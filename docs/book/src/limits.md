@@ -1586,12 +1586,14 @@ and this is **what a shell realm may reach that an app realm may not**:
   mints it and passes it down the spawn path as an inherited file descriptor —
   so nothing is mounted, no path is opened, no Landlock rule is added, and the
   realm's mount table stays closed. A measured walk of a realm's whole
-  filesystem finds exactly the shim's two sockets (`wayland-0` and
-  `designation.sock`, both its own — the second since P2.6.7,
-  [#191](https://github.com/vitrin-os/vitrin-os/issues/191)), and that stays
+  filesystem finds exactly the shim's three sockets (`wayland-0`,
+  `designation.sock` and `a11y-bus`, all its own — the second since P2.6.7,
+  [#191](https://github.com/vitrin-os/vitrin-os/issues/191), the third, its
+  private accessibility bus, since P2.1.3,
+  [#325](https://github.com/vitrin-os/vitrin-os/issues/325)), and that stays
   true after this. Everything else about a shell realm — its mount table, its
   Landlock domain, its namespaces, its retained supplementary groups — is the
-  confinement every realm gets. **An app realm is handed its own shim's two
+  confinement every realm gets. **An app realm is handed its own shim's three
   sockets, and nothing else.**
 - **What the connection buys is fenced.** It may petition, and it may hold
   `layout_focus`, `layout_arrange` and `realm_launch` over *other* realms — the

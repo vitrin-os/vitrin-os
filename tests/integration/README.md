@@ -567,13 +567,18 @@ Read it as three separate facts, because they have three different remedies.
 The mount table alone already hides the socket — the `--landlock=off` arm walked
 the realm's whole filesystem, was truncated by nothing, and found only the
 shim's own AF_UNIX inodes: on the date of the table above, one (`wayland-0`);
-since P2.6.7 (#191), exactly the shim's two sockets (`wayland-0` and
-`designation.sock`, the relay's, bound before the app is forked), which the
+since P2.6.7 (#191), two; and since P2.1.3 (#325),
+exactly the shim's three sockets (`wayland-0`, `designation.sock`, the
+relay's, and `a11y-bus`, its private accessibility bus, both bound before the
+app is forked), which the
 instrument now allow-lists by derivation from `$WAYLAND_DISPLAY` and
-**requires** to have been found and answered as a live `SOCK_SEQPACKET` socket
-(`EPROTOTYPE` to the walker's `SOCK_STREAM` probe, the kernel's answer only
-after it has located a live socket by inode), so an allowlist entry for a
-socket that is not there cannot pass. Its three `P311-WALK-DENIED` rows are `ENOENT`,
+**requires** to have been found live: `designation.sock` answered as a
+`SOCK_SEQPACKET` socket (`EPROTOTYPE` to the walker's `SOCK_STREAM` probe, the
+kernel's answer only after it has located a live socket by inode) and
+`a11y-bus` accepting the STREAM connection, so an allowlist entry for a socket
+that is not there cannot pass. **This walk has not been re-run since P2.1.3**:
+it needs a host that can start a realm, and the count of three is what the
+instrument now asserts, not yet a reading. Its three `P311-WALK-DENIED` rows are `ENOENT`,
 `ENOENT` and `ENOTDIR` (`/run/user`, `/var`, `/vitrin/shim`) — seeds that do not
 exist in that realm, **not** places the walk was refused, which is the
 distinction that decides whether "found nothing" means anything. The Landlock
@@ -588,8 +593,9 @@ control.
 
 What the run does **not** establish: that no route exists, only that none of the
 enumerated ones did on this kernel, and that a full walk of the realm's tree
-found no AF_UNIX inode other than the shim's own (one on that date; exactly the
-shim's two sockets since P2.6.7). The `off` arm's walk hit its 60000-inode budget
+found no AF_UNIX inode other than the shim's own (one on that date; two since
+P2.6.7; three since P2.1.3, asserted by the instrument but not yet re-measured).
+The `off` arm's walk hit its 60000-inode budget
 cap (`truncated=1`), so its 142 sockets are a floor and not a census — that arm
 is a positive control and needs no exhaustiveness. The 0 in the last row is the
 row that makes every other 0 above it a measurement.
@@ -607,6 +613,32 @@ cannot silently drift.
   `cargo build --workspace` beforehand as an untimed warm-up step, so
   `run.sh` reuses the already-built binaries rather than budgeting for a
   cold compile.
+- **Measured with the accessibility bridge on (P2.1.3, #325; plan 02 risk
+  R2.8).** `GTK_A11Y=none` / `NO_AT_BRIDGE=1` existed because the bridge's
+  wait for a bus that did not exist cost ~20 s per GTK app. With each shim
+  serving its own bus, the full `MILESTONE_GATES` set was re-run in CI with
+  the bridge live and re-timed against main on the same day (2026-12-17),
+  two runs each side. Per-gate seconds are the sum of each test's interval
+  between consecutive unittest result lines in the job log:
+
+  | Gate | main 5a1e766 | main c61187b | #361 936c12e | #362 4fdd301 |
+  |---|---|---|---|---|
+  | `test_real_app.py` (M1.2) | 0.8 | 0.7 | 0.6 | 0.7 |
+  | `test_real_capture_fidelity.py` (M1.3) | 7.4 | 7.5 | 7.3 | 7.4 |
+  | `test_real_actuation.py` (M1.4) | 11.7 | 11.2 | 10.9 | 11.1 |
+  | `test_real_deadman.py` (M1.4) | 2.8 | 2.9 | 2.8 | 2.9 |
+  | `test_real_consent.py` (M1.4) | 4.4 | 4.6 | 4.3 | 4.5 |
+  | `test_demo.py` (M1.5) | 7.0 | 5.4 | 4.3 | 7.3 |
+  | `test_real_ransomware.py` (M2.5) | 9.5 | 9.7 | 9.6 | 9.8 |
+  | **`MILESTONE_GATES` total** | **43.5** | **42.0** | **39.7** | **43.7** |
+  | whole suite, unittest's `Ran 139 tests in` | 176.9 | 178.1 | 171.9 | 180.3 |
+  | Firefox gate step, `Ran 1 test in` | 5.6 | 7.2 | 5.6 | 5.2 |
+
+  The bridge being on costs nothing measurable: every difference is inside
+  the spread between the two main runs. The `run.sh` step takes about
+  3 minutes of its 10-minute cap either way, so **no timeout moves**, and R2.8
+  needs no `ci-docs` change beyond this record. CI runs 50024275907,
+  50033049733, 50039790856 and 50039819336.
 - **Environment:** GPU-less `ubuntu-latest` runner — pixman rendering + shm
   buffers only (plan §6 D3); nested mode is never a CI dependency (§7 R1).
   Toolchain from `rust-toolchain.toml`; runner `python3` is 3.12 (satisfies

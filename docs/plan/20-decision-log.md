@@ -1700,6 +1700,25 @@ Three findings from that run carry the reasoning below, and they have three diff
 > (`app-realm-is-handed-the-shims-two-sockets`) holds this entry to keeping
 > **both** numbers — the measured one above, unedited, and this block.
 
+> **CORRECTED 2026-12-17 BY P2.1.3
+> ([#325](https://github.com/vitrin-os/vitrin-os/issues/325)): FINDING 1'S
+> COUNT IS NOW THREE.** Everything above stands as written, the block above
+> included; this one corrects the same number again, appended for the same
+> reason. P2.1.3 gives each shim its own accessibility bus: the shim binds
+> `/run/vitrin/a11y-bus` beside the Wayland socket by the same sibling rule as
+> `designation.sock`, before the app is forked, and a private `dbus-daemon`
+> serves it. So the standing statement is *its own shim's three sockets and
+> nothing else*. `tests/integration/p311_principal_socket_reach.py` allow-lists
+> the third by derivation from `$WAYLAND_DISPLAY` and refuses a run in which it
+> was not found accepting a `SOCK_STREAM` connection. **The walk itself has not
+> been re-run for this correction**: it needs a host that can start a realm,
+> so three is what the instrument asserts, not yet a reading. Decision 1's
+> argument survives on the same ground as before: the principal connection
+> still adds no inode, and the bus is an inode the shim binds itself.
+> `cargo xtask limits-check` now holds this entry as
+> `app-realm-is-handed-the-shims-three-sockets`, the row the block above names
+> under its old id.
+
 > **SPENT 2026-09-11 BY P2.6.8
 > ([#192](https://github.com/vitrin-os/vitrin-os/issues/192), recorded as
 > D-048): DECISION 2'S "THAT FEATURE DOES NOT EXIST IN THE TREE YET" IS NOW

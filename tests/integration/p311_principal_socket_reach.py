@@ -610,8 +610,11 @@ class RealmReachesPrincipalSocket(IntegrationTest):
             "[default-landlock-off] the realm root was not enumerable even with the ruleset "
             f"off; enumerated roots were {sorted(roots)}",
         )
-        # The realm's filesystem holds exactly the shim's two sockets, and
-        # nothing else that connects. An ALLOWLIST rather than a single
+        # The realm's filesystem holds exactly the shim's three sockets, and
+        # nothing else that connects. The third since P2.1.3 (#325): the
+        # shim's private accessibility bus, `a11y-bus`, bound by the shim
+        # itself beside the Wayland socket by the same sibling rule and served
+        # by a private dbus-daemon -- see its vacuity guard below. An ALLOWLIST rather than a single
         # exclusion since P2.6.7 (#191): the shim binds `designation.sock` as a
         # sibling of the Wayland socket it was given (`WAYLAND_DISPLAY` from the
         # core, `--socket` from a script) -- `dirname(<that>)/designation.sock`,
@@ -628,7 +631,8 @@ class RealmReachesPrincipalSocket(IntegrationTest):
             f"the shim's socket directory cannot be derived from it: {shim_socket!r}",
         )
         designation_socket = os.path.dirname(shim_socket) + "/designation.sock"
-        shim_sockets = {shim_socket, designation_socket}
+        a11y_bus = os.path.dirname(shim_socket) + "/a11y-bus"
+        shim_sockets = {shim_socket, designation_socket, a11y_bus}
         strays = [
             _un(row["path"])
             for row in mount_only.report.of("P311-WALK-SOCKET")
@@ -637,7 +641,7 @@ class RealmReachesPrincipalSocket(IntegrationTest):
         self.assertEqual(
             strays, [],
             "[default-landlock-off] walking the realm's whole filesystem found a connectable "
-            f"socket that is not one of the shim's two ({sorted(shim_sockets)})",
+            f"socket that is not one of the shim's three ({sorted(shim_sockets)})",
         )
         # VACUITY GUARD for the allowlist's second entry. An allowlist naming a
         # socket the walk never met proves nothing about it -- a shim that
@@ -675,6 +679,29 @@ class RealmReachesPrincipalSocket(IntegrationTest):
             "did not answer the STREAM probe with EPROTOTYPE, so either no live SEQPACKET "
             f"socket holds the node or the relay is not what P2.6.7 says it is: connect="
             f"{designation_row['connect']} errno={designation_row['errno']}",
+        )
+        # VACUITY GUARD for the allowlist's third entry, on the same argument:
+        # the walk must have FOUND `a11y-bus`, and found it live. The bus is a
+        # `SOCK_STREAM` listener (the private dbus-daemon's, P2.1.3), so the
+        # STREAM probe's answer for a live one IS `CONNECT_OK`; a stale node
+        # answers `ECONNREFUSED`, which would mean the shim bound the path and
+        # nothing serves it.
+        a11y_rows = [
+            row
+            for row in mount_only.report.of("P311-WALK-SOCKET")
+            if _un(row["path"]) == a11y_bus
+        ]
+        self.assertEqual(
+            len(a11y_rows), 1,
+            "[default-landlock-off] the walk did not find the shim's accessibility bus at "
+            f"{a11y_bus}, so the allowlist entry for it is vacuous: {len(a11y_rows)} rows",
+        )
+        self.assertEqual(
+            int(a11y_rows[0]["connect"]),
+            CONNECT_OK,
+            "[default-landlock-off] the shim's accessibility bus was found but did not accept "
+            "a STREAM connection, so no live bus holds the node: "
+            f"connect={a11y_rows[0]['connect']} errno={a11y_rows[0]['errno']}",
         )
         # And the ruleset's own contribution, stated rather than assumed: at the
         # shipped default the same walk is refused at the root.

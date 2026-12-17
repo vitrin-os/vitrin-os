@@ -336,7 +336,7 @@ ninja -C build
 meson test -C build          # header-compiles, loader-independence, idle-inhibit,
                              # xdg-conformance, focus-succession, wire-designation,
                              # designation-receive, designation-relay, inventories,
-                             # a11y-private-bus
+                             # a11y-private-bus, a11y-mirror-convergence
 
 # Build the vendored wlroots from source (e.g. CI, or no system wlroots-0.19),
 # taking wlroots' own dependencies from the system:
@@ -454,6 +454,17 @@ the private accessibility bus is a 0700 socket in the runtime dir, that every
 bus the app's composed environment names is that one bus and never the decoy,
 and that the registry names on it are the shim's; it is a component test, and
 the adversarial realm-level gate is P2.1.10's.
+
+`a11y-mirror-convergence` (P2.1.4) is not one of those scripts: it is
+[`tests/a11y_converge.py`](tests/a11y_converge.py), built only where GTK 3 is
+found and reporting SKIP without `python3-gi`. It runs the shim with
+[`tests/a11y_fixture.c`](tests/a11y_fixture.c), a GTK 3 app that mutates its
+own accessible tree on command, as its app, scripts 240 seeded mutations across
+the four signal classes the collector subscribes to, and after each one
+compares the collector's mirror (`--a11y-mirror`) with a fresh full walk of the
+same bus by [`tests/a11y_walk.py`](tests/a11y_walk.py), an independent GDBus
+client. A repo-authored fixture under the mock core makes it a component test;
+the gate for unmodified apps is P2.1.9's.
 That number and that list are the only ones stated anywhere in this file, and
 neither is typed twice: `meson test inventories`
 ([`tests/inventories.sh`](tests/inventories.sh)) derives both from

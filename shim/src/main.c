@@ -260,6 +260,7 @@ static void parse_args(int argc, char **argv, struct vitrin_config *cfg) {
 	cfg->width = 1280;
 	cfg->height = 720;
 	cfg->globals_log = NULL;
+	cfg->a11y_mirror = NULL;
 	cfg->probe_globals = false;
 	cfg->probe_filter = NULL;
 	cfg->app_argv = NULL;
@@ -279,6 +280,8 @@ static void parse_args(int argc, char **argv, struct vitrin_config *cfg) {
 			cfg->socket_name = argv[++i];
 		} else if (strcmp(argv[i], "--globals-log") == 0 && i + 1 < argc) {
 			cfg->globals_log = argv[++i];
+		} else if (strcmp(argv[i], "--a11y-mirror") == 0 && i + 1 < argc) {
+			cfg->a11y_mirror = argv[++i];
 		} else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
 			cfg->width = atoi(argv[++i]);
 		} else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
@@ -302,7 +305,7 @@ static void parse_args(int argc, char **argv, struct vitrin_config *cfg) {
 		} else {
 			fprintf(stderr,
 				"usage: %s [--socket NAME] [--dmabuf] [--no-upstream] "
-				"[--width W] [--height H] [--globals-log PATH] "
+				"[--width W] [--height H] [--globals-log PATH] [--a11y-mirror PATH] "
 				"[--probe-globals[=IFACE,IFACE,...]]\n",
 				argv[0]);
 			exit(2);
@@ -337,6 +340,14 @@ static void parse_args(int argc, char **argv, struct vitrin_config *cfg) {
 		const char *env = getenv("VITRIN_SHIM_GLOBALS_LOG");
 		if (env != NULL && env[0] != '\0') {
 			cfg->globals_log = env;
+		}
+	}
+	/* The accessibility mirror's dump (a11y.h) follows the same rule, for
+	 * the same reason: a real-core gate asks for it by environment. */
+	if (cfg->a11y_mirror == NULL) {
+		const char *env = getenv("VITRIN_SHIM_A11Y_MIRROR");
+		if (env != NULL && env[0] != '\0') {
+			cfg->a11y_mirror = env;
 		}
 	}
 	if (!cfg->probe_globals) {

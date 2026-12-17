@@ -1,0 +1,258 @@
+# SPDX-License-Identifier: MPL-2.0
+"""The collector's convergence test (P2.1.4, issue #326). COMPONENT TEST.
+
+Runs the real shim under mock_core.c with the GTK 3 fixture
+(tests/a11y_fixture.c) as its app, then scripts at least 200 seeded
+mutations spanning the four subscribed signal classes. After EACH one it
+checks, in this order:
+
+  1. the mutation is visible on the bus: a fresh walk (a11y_walk.py, an
+     independent GDBus client) differs from the walk before it, so a
+     mutation that did nothing cannot pass as converged;
+  2. the shim's mirror converges to a fresh full walk of the same bus,
+     taken anew at every comparison -- never to a value this script
+     computed.
+
+At the end it checks the mirror was MAINTAINED rather than rebuilt (one
+root walk for the whole run, payloads applied) and that signal storms were
+coalesced (a burst of many signals costs far fewer pushes than signals).
+
+Not gate evidence: the fixture is repo-authored and the core is a mock
+(CLAUDE.md; the plan's §4 seam table). The gate for unmodified apps is
+★P2.1.9.
+
+usage: a11y_converge.py SHIM MOCK_CORE FIXTURE [--mutations N] [--seed S]
+"""
+
+import argparse
+import os
+import random
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+try:
+    import a11y_walk
+except ImportError as e:  # python3-gi missing
+    print("SKIP: the convergence walker needs python3-gi (%s)" % e)
+    sys.exit(77)
+
+CLASSES = ("children-changed", "state-changed", "text-changed", "property-change")
+WORDS = ["kiwi", "lime", "fig", "plum", "é", "世界", "a b", 'q"uote', "back\\slash"]
+
+
+def fail(msg, ctx):
+    sys.stderr.write("FAIL: %s\n" % msg)
+    for name in ("shim.log", "core.log"):
+        p = os.path.join(ctx["rt"], name)
+        if os.path.exists(p):
+            with open(p, errors="replace") as f:
+                sys.stderr.write("---- %s (tail) ----\n%s\n" % (name, "".join(f.readlines()[-40:])))
+    sys.exit(1)
+
+
+def read_mirror(path):
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        return None, []
+    lines = data.split(b"\n")
+    header = dict(kv.split(b"=", 1) for kv in lines[0].split()[2:])
+    return {k.decode(): int(v) for k, v in header.items()}, [l for l in lines[1:] if l]
+
+
+def converge(ctx, conn, what, timeout=10.0):
+    """Wait until the mirror equals a fresh walk; return (header, walk)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        header, mirror = read_mirror(ctx["mirror"])
+        walk = a11y_walk.walk(conn)
+        if header is not None and header["pending"] == 0 and mirror == walk and walk:
+            return header, walk
+        if time.monotonic() > deadline:
+            diff = "\n".join(
+                "  mirror: %r\n  walk:   %r" % (m, w)
+                for m, w in zip(mirror + [b""] * len(walk), walk + [b""] * len(mirror))
+                if m != w)
+            fail("%s: the mirror did not converge to a fresh walk in %.0fs; header %s\n%s"
+                 % (what, timeout, header, diff), ctx)
+        time.sleep(0.02)
+
+
+class Driver:
+    def __init__(self, ctx, conn, seed):
+        self.ctx, self.conn = ctx, conn
+        self.rng = random.Random(seed)
+        self.kids = ["check", "label", "check"]  # the fixture's inner box
+        self.text = ""
+        self.fd = None
+        self.sent = 0
+        self.counts = {c: 0 for c in CLASSES}
+        self.serial = 0
+
+    def send(self, line):
+        if self.fd is None:
+            self.fd = os.open(self.ctx["cmd"], os.O_WRONLY)
+        os.write(self.fd, (line + "\n").encode())
+        self.sent += 1
+        deadline = time.monotonic() + 10
+        want = ("ack %d" % self.sent).encode()
+        while time.monotonic() < deadline:
+            with open(self.ctx["acks"], "rb") as f:
+                done = f.read().split(b"\n")
+            if want in done:
+                return
+            if ("nak %d" % self.sent).encode() in done:
+                fail("the fixture refused %r" % line, self.ctx)
+            time.sleep(0.005)
+        fail("the fixture never acknowledged %r" % line, self.ctx)
+
+    def word(self):
+        self.serial += 1
+        return "%s-%d" % (self.rng.choice(WORDS), self.serial)
+
+    def mutation(self, cls):
+        """One command of class `cls` that changes the tree."""
+        r = self.rng
+        n = len(self.kids)
+        if cls == "children-changed":
+            if n > 1 and (n >= 10 or r.random() < 0.45):
+                i = r.randrange(n)
+                del self.kids[i]
+                return "remove %d" % i
+            kind = r.choice(["check", "label"])
+            self.kids.append(kind)
+            return "add-%s %s" % (kind, self.word())
+        if cls == "state-changed":
+            checks = [i for i, k in enumerate(self.kids) if k == "check"]
+            if checks and r.random() < 0.6:
+                return "toggle %d" % r.choice(checks)
+            return "sensitive %d" % r.randrange(n)
+        if cls == "text-changed":
+            if self.text and r.random() < 0.4:
+                a = r.randrange(len(self.text))
+                b = r.randint(a + 1, len(self.text))
+                self.text = self.text[:a] + self.text[b:]
+                return "delete %d %d" % (a, b)
+            w = self.word()
+            if r.random() < 0.15:
+                # GTK reports an append at -1 as offset -1: the collector's
+                # refetch path, kept exercised on purpose.
+                self.text += w
+                return "insert -1 %s" % w
+            pos = r.randint(0, len(self.text))
+            self.text = self.text[:pos] + w + self.text[pos:]
+            return "insert %d %s" % (pos, w)
+        i = r.randrange(n)
+        return "%s %d %s" % (r.choice(["name", "desc"]), i, self.word())
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("shim")
+    ap.add_argument("mock_core")
+    ap.add_argument("fixture")
+    ap.add_argument("--mutations", type=int, default=240)
+    ap.add_argument("--seed", type=int, default=326)
+    args = ap.parse_args()
+    args.shim, args.mock_core, args.fixture = (
+        os.path.abspath(p) for p in (args.shim, args.mock_core, args.fixture))
+    if args.mutations < 200:
+        sys.exit("the criterion is >= 200 mutations")
+
+    rt = tempfile.mkdtemp(prefix="vitrin-a11y.", dir="/tmp")
+    os.chmod(rt, 0o700)
+    ctx = {"rt": rt, "mirror": os.path.join(rt, "mirror"),
+           "cmd": os.path.join(rt, "cmd"), "acks": os.path.join(rt, "acks")}
+    os.mkfifo(ctx["cmd"], 0o600)
+    open(ctx["acks"], "w").close()
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("WAYLAND_DISPLAY", "DISPLAY", "GTK_A11Y", "NO_AT_BRIDGE")}
+    env.update(XDG_RUNTIME_DIR=rt, WLR_BACKENDS="headless", WLR_RENDERER="pixman",
+               WLR_RENDERER_ALLOW_SOFTWARE="1", WLR_LIBINPUT_NO_DEVICES="1",
+               GDK_BACKEND="wayland")
+    argv = [args.mock_core, "--size", "640x480", "--run-ms", "600000", "--",
+            args.shim, "--socket", "a11y-0", "--a11y-mirror", ctx["mirror"], "--",
+            args.fixture, "--commands", ctx["cmd"], "--acks", ctx["acks"]]
+    with open(os.path.join(rt, "core.log"), "wb") as out, \
+            open(os.path.join(rt, "shim.log"), "wb") as err:
+        core = subprocess.Popen(argv, env=env, stdout=out, stderr=err)
+    try:
+        run(ctx, args, core)
+    finally:
+        if core.poll() is None:
+            core.send_signal(signal.SIGTERM)
+            try:
+                core.wait(10)
+            except subprocess.TimeoutExpired:
+                core.kill()
+    if os.environ.get("VITRIN_A11Y_KEEP"):
+        print("kept: %s (shim.log, core.log, mirror)" % rt)
+    else:
+        shutil.rmtree(rt, ignore_errors=True)
+
+
+def run(ctx, args, core):
+    deadline = time.monotonic() + 30
+    while read_mirror(ctx["mirror"])[0] is None:
+        if core.poll() is not None or time.monotonic() > deadline:
+            fail("the shim never pushed a mirror (no walk at surface map?)", ctx)
+        time.sleep(0.05)
+    conn = a11y_walk.connect("unix:path=%s" % os.path.join(ctx["rt"], "a11y-bus"))
+    header, walk = converge(ctx, conn, "the initial walk", timeout=20)
+    print("OK: the initial walk converged (%d nodes, walks=%d)" % (len(walk), header["walks"]))
+
+    d = Driver(ctx, conn, args.seed)
+    bursts = []
+    for k in range(args.mutations):
+        cls = CLASSES[k % 4] if k < 8 else d.rng.choice(CLASSES)
+        cmd = d.mutation(cls)
+        before = walk
+        d.send(cmd)
+        if a11y_walk.walk(conn) == before:
+            fail("mutation %d (%s) changed nothing a fresh walk can see" % (k + 1, cmd), ctx)
+        header, walk = converge(ctx, conn, "mutation %d (%s)" % (k + 1, cmd))
+        d.counts[cls] += 1
+        if (k + 1) % 40 == 0:
+            pre = header
+            d.send("burst 25")
+            header, walk = converge(ctx, conn, "the burst after mutation %d" % (k + 1))
+            bursts.append((header["applied"] - pre["applied"], header["pushes"] - pre["pushes"]))
+    print("OK: %d scripted mutations, each converged to a fresh full walk: %s"
+          % (args.mutations, ", ".join("%s %d" % (c, d.counts[c]) for c in CLASSES)))
+
+    if min(d.counts.values()) < 20:
+        fail("a signal class was barely exercised: %s" % d.counts, ctx)
+    if header["walks"] != 1:
+        fail("the root was walked %d times: the mirror was rebuilt, not maintained"
+             % header["walks"], ctx)
+    if header["refetches"] == 0:
+        fail("no signal was ever re-read: the refetch path went unexercised", ctx)
+    if header["applied"] < args.mutations:
+        fail("only %d signals were applied from their payload for %d mutations"
+             % (header["applied"], args.mutations), ctx)
+    for applied, pushes in bursts:
+        # The rule is one push per dispatch round (a11y.h), so how many
+        # pushes a burst costs depends on how many rounds its signals arrive
+        # over. What must hold is that rounds merged them: fewer pushes than
+        # signals, in every burst.
+        if applied < 50 or pushes >= applied:
+            fail("a burst applied %d signals in %d pushes: storms are not coalesced"
+                 % (applied, pushes), ctx)
+    print("OK: maintained, not rebuilt: walks=1 signals=%d applied=%d ignored=%d "
+          "refetches=%d pushes=%d errors=%d"
+          % tuple(header[k] for k in ("signals", "applied", "ignored", "refetches",
+                                      "pushes", "errors")))
+    print("OK: %d bursts coalesced: %s" % (len(bursts), ", ".join(
+        "%d signals in %d pushes" % b for b in bursts)))
+    d.send("quit")
+    print("PASS: shim/tests/a11y_converge.py (COMPONENT test against mock_core.c "
+          "and a repo-authored fixture; the gate for unmodified apps is P2.1.9)")
+
+
+if __name__ == "__main__":
+    main()

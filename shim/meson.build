@@ -446,6 +446,7 @@ shim_exe = executable(
     'src/ledger.c',
     'src/designation.c',
     'src/a11y_bus.c',
+    'src/a11y.c',
   ),
   protocol_sources,
   protocol_headers,
@@ -564,6 +565,7 @@ if wlcs_opt.enabled() or (wlcs_opt.auto() and wlcs_dep.found())
       'src/ledger.c',
       'src/designation.c',
       'src/a11y_bus.c',
+      'src/a11y.c',
     ),
     protocol_sources,
     protocol_headers,
@@ -1017,4 +1019,35 @@ elif gtk4.found()
   )
 else
   message('GTK not found: the R5 text-field gate will report SKIP, not PASS')
+endif
+
+# The accessibility collector's convergence test (P2.1.4, #326). Its fixture
+# is GTK 3 on purpose: what it exercises is the real atk-bridge's signals,
+# and GTK 3 is the toolkit whose bridge the collector meets in most legacy
+# apps. A COMPONENT test -- a repo-authored fixture under mock_core.c -- and
+# never gate evidence (CLAUDE.md); the gate for unmodified apps is P2.1.9.
+# Without GTK 3 or python3-gi it reports SKIP (exit 77), never PASS.
+if gtk3.found()
+  a11y_fixture = executable(
+    'a11y-fixture',
+    files('tests/a11y_fixture.c'),
+    dependencies: [gtk3],
+  )
+  test(
+    'a11y-mirror-convergence',
+    find_program('python3'),
+    args: [
+      files('tests/a11y_converge.py'),
+      shim_exe,
+      mock_core,
+      a11y_fixture,
+    ],
+    depends: [shim_exe, mock_core, a11y_fixture],
+    # 240 mutations and six bursts, each waiting for a GTK round trip and
+    # fresh full walks until the mirror matches: measured 30-118 s in an
+    # ubuntu:24.04 container, depending on load, so the budget is ~5x that.
+    timeout: 600,
+  )
+else
+  message('GTK 3 not found: the a11y-mirror-convergence test is not built')
 endif

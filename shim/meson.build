@@ -1047,6 +1047,14 @@ if gtk3.found()
     # fresh full walks until the mirror matches: measured 30-118 s in an
     # ubuntu:24.04 container, depending on load, so the budget is ~5x that.
     timeout: 600,
+    # Run alone. It keeps a GTK app, a shim and two D-Bus clients busy for
+    # its whole run, and designation-relay's bulk arm fails when its client
+    # falls ~280 messages behind (the shim's send buffer fills, and the shim
+    # drops the connection by design; #355 documents the host-speed
+    # dependence). In #362's CI the two overlapped and the client stopped at
+    # 284 of 1000, a failure that came from this test's load and not from
+    # the relay's code.
+    is_parallel: false,
   )
 else
   message('GTK 3 not found: the a11y-mirror-convergence test is not built')

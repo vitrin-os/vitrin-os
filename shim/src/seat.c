@@ -134,8 +134,16 @@ _Static_assert(VITRIN_SHIM_SEAT_EVT_GESTURE_END_OPCODE < VITRIN_SEAT_EVENT_SLOTS
  * the two tasks appended in parallel and each measured only its own branch.
  * The merge is the union of both appends, so the pin is 48 + 6 + 4 = 58 rather
  * than either branch's figure -- which is exactly the arithmetic this assert
- * exists to force someone to do out loud. */
-_Static_assert(VITRIN_MESSAGE_COUNT == 58,
+ * exists to force someone to do out loud.
+ *
+ * Re-pinned 58 -> 61 by P2.1.2 (issue #324), the same check made against all
+ * three added messages: `vitrin_view.observe_tree` is a REQUEST and
+ * `vitrin_view.tree_ready` an EVENT on the view interface, and
+ * `vitrin_shim_surface.push_tree` is a REQUEST on the shim surface. None is a
+ * `vitrin_shim_seat` event -- that interface's event list still ends at
+ * `gesture_end` (opcode 9), so `VITRIN_SEAT_EVENT_SLOTS` is still 10 and
+ * `delivered[]` is untouched. */
+_Static_assert(VITRIN_MESSAGE_COUNT == 61,
 	"a message was appended to the IDL -- read the paragraph above before touching "
 	"delivered[]");
 

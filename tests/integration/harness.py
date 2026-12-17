@@ -143,6 +143,12 @@ IN_REALM_RUNTIME_DIR = "/run/vitrin"
 IN_REALM_WAYLAND_SOCKET = "/run/vitrin/wayland-0"
 IN_REALM_HOME = "/vitrin/home"
 IN_REALM_SHIM = "/vitrin/vitrin-shim"
+#: The shim's private accessibility bus (P2.1.3, #325), bound by the shim
+#: itself beside `wayland-0` inside the already-bound runtime directory --
+#: `IN_REALM_A11Y_BUS` in the same Rust file. Not injected by the core: the
+#: shim composes the app's `DBUS_SESSION_BUS_ADDRESS` and `AT_SPI_BUS_ADDRESS`
+#: to name it.
+IN_REALM_A11Y_BUS = "/run/vitrin/a11y-bus"
 
 #: The highest Landlock ABI rung this build knows how to request, mirroring
 #: `LANDLOCK_BUILD_MAX_RUNG` in `crates/vitrin-realm-init/src/lib.rs` (P2.6.3,

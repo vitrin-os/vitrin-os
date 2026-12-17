@@ -241,7 +241,7 @@ Task IDs are `P2.<epic>.<task>` — `P2.6.1` is E2.6's first task. Every task ca
   - Node schema: adopt AccessKit's schema with extensions (recommended, given Newton/COSMIC gravity) vs. an independent superset. Record the PRD caveat that Newton's protocols are unfinalized: pin the schema by version and track it as a moving dependency (WS-A liaison table).
   - Private per-shim AT-SPI bus mechanics: an own session-bus instance inside the shim's namespace — never the session bus (closing the AT-SPI backdoor by construction). Interacts with E2.7: the bus socket must exist *inside* the realm's namespaces.
   - Normalization split: the shim normalizes to the schema; the core only stores/serves — parser code stays out of the TCB.
-- **Exit criteria:** agent SDK `find(role, name)` works against live Firefox; a coverage matrix (checked cells, not prose) published for Firefox, Chromium/Electron, GTK4, Qt6; a test — not an assertion — proves no path from a realm to the host session a11y bus.
+- **Exit criteria:** agent SDK `find(role, name)` works against live Firefox; a coverage matrix (checked cells, not prose) published for Firefox, Chromium/Electron, GTK4, Qt6 and an AccessKit application (GPUI; column added 2026-12-17 by D-051(3)); a test — not an assertion — proves no path from a realm to the host session a11y bus.
 
 **Tasks**
 
@@ -254,10 +254,10 @@ Task IDs are `P2.<epic>.<task>` — `P2.6.1` is E2.6's first task. Every task ca
 | **P2.1.5** | Normalize and push: map AT-SPI roles/states/attributes onto the P2.1.1 schema inside the shim, serialize the tree into a memfd, and emit `vitrin_shim_surface.push_tree` alongside the surface's buffer commit in shim/src/upstream.c. | The shim normalizes and the core only stores/serves — no AT-SPI vocabulary, no D-Bus types and no parser code cross the TCB boundary, which is the epic's stated normalization split and R7 (TCB dependency creep) carried into Phase 2. | P2.1.2, P2.1.4 | Golden normalization fixtures: recorded AT-SPI dumps from real Firefox ESR, Chromium, a GTK4 app and a Qt6 app are checked in under tests/golden/ and normalize byte-identically to checked-in expected trees, regenerated only via `cargo xtask bless`. | `c-shim` |
 | **P2.1.6** | Store and serve in the core: a new crates/vitrin-core/src/semantic/ module holding one canonical tree per surface, populated by `push_tree` in shim.rs and served through `observe_tree`/`tree_ready` behind the existing single enforcement chokepoint in enforcement.rs, copied into a fresh sealed memfd exactly as capture.rs does for pixels. | The core stores and serves and does nothing else to the tree in E2.1 — no parsing, no interpretation, no role logic; structural work arrives in E2.2. Serving a tree is an `observe`-verb use through the same chokepoint as `capture_frame`, so revocation, expiry, rate ceilings and consent_held apply to trees with zero new authority code, and P1.4.4's… | P2.1.2, P2.1.5 | Component test with vitrin-mock-shim pushing a synthetic tree: `observe_tree` under a live grant returns it byte-identically; under a revoked grant returns `refused(observe, revoked)` and never a stale tree; under a rate-limited grant returns `refused(observe, rate_limited)` with retry_after_ms > 0. | `rust-core` |
 | **P2.1.7** | Land `find(role, name)` in the Python SDK: a new `sdk/python/src/vitrin_os/tree.py` deserializing the P2.1.1 format independently of `crates/vitrin-protocol` (D8), exposing `obs.tree`, `find`/`find_all` with fail-closed ambiguity, and carrying the `accept_synthetic` option defaulted off so E2.4 populates a slot rather than flipping a default. | The SDK deserializes independently of crates/vitrin-protocol, per D8 — two independent implementations of the wire is the mechanism that keeps the format honest, and P2.1.2's golden vectors are what pins them together. `find` returning nothing is a return value, not an exception | P2.1.6 | Unit tests against the P2.1.5 fixtures cover role-only, name-only, role+name, nth-match, no-match and unknown-role lookups. The Verb parity check fails when protocol/vitrin-v0.xml gains a verb bit the SDK does not mirror — demonstrated by adding a bit in the test and watching it go red. | `sdk` |
-| **P2.1.8** | Build the semantic coverage matrix as generated output, not prose: a harness (tests/integration/test_semantic_coverage.py) that boots Firefox ESR, Chromium/Electron, a GTK4 app and a Qt6 app each in a realm and emits a checked-cell table into docs/book/src/semantic-coverage.md. | Cells are measured, never asserted: each (app x capability) cell carries a number or an explicit 'not tested', on a fixed capability axis — tree-present, roles-mapped fraction, names-present fraction, actionable-nodes-present, live-update latency. | P2.1.5, P2.1.11 | The published page is byte-identical to the harness's output (CI regenerates and diffs; any drift fails). Every cell is either a measured number with its measurement definition or the literal string 'not tested' with a reason — a lint rejects free prose in a cell. | `ci-docs` |
+| **P2.1.8** | Build the semantic coverage matrix as generated output, not prose: a harness (tests/integration/test_semantic_coverage.py) that boots Firefox ESR, Chromium/Electron, a GTK4 app, a Qt6 app and an AccessKit (GPUI) app each in a realm and emits a checked-cell table into docs/book/src/semantic-coverage.md. | Cells are measured, never asserted: each (app x capability) cell carries a number or an explicit 'not tested', on a fixed capability axis — tree-present, roles-mapped fraction, names-present fraction, actionable-nodes-present, live-update latency. | P2.1.5, P2.1.11 | The published page is byte-identical to the harness's output (CI regenerates and diffs; any drift fails). Every cell is either a measured number with its measurement definition or the literal string 'not tested' with a reason — a lint rejects free prose in a cell. | `ci-docs` |
 | **P2.1.9** ★ | The epic's semantic gate: tests/integration/test_real_semantic_firefox.py drives the shipped `vitrind` binary + real `vitrin-shim` + real Firefox ESR + the real Python SDK over a real socket, calls `find(role, name)` for a named element, and proves the returned node is that element by actuating at its geometry and reading the app's own visible… | `find` returning a node is not evidence that the node is the right one — the P1.9.8 lesson (a metric's name is not evidence about the metric) applied to semantics. The gate therefore closes the loop through pixels: locate by tree, act at the node's geometry, require a visible response only that element produces. | P2.1.7, P2.1.8 | Green against real software on every seam it claims: shipped `vitrind` (not an in-process runtime), real `vitrin-shim` booted with an explicit `shim=str(self.shim_bin)` path (never the bare `Core()` that defaults to vitrin-mock-shim), real Firefox ESR at the pin, real dbus-daemon on the private bus, real Python SDK over a real Unix socket. | `sdk` |
 | **P2.1.10** ★ | Prove the AT-SPI backdoor is closed, adversarially: tests/integration/test_real_a11y_isolation.py runs a hostile probe as the realm's app against the shipped binaries and attempts every route from inside the realm to the host session's accessibility bus. | This is the epic's security exit criterion and it is a test, not an assertion — the epic says so in those words. Routes probed: the composed environment, /proc/self/environ, the well-known XDG_RUNTIME_DIR session-bus path, the abstract-socket namespace, org.a11y.Bus activation on any reachable bus, and the host's a11y registry name on the private bus. | P2.1.3, P2.1.9 | The probe reports zero successful reaches on every enumerated route, and the test fails if the route list shrinks (route count pinned, so deleting a probe cannot make the gate pass). | `c-shim` |
-| **P2.1.11** | Build and pin the coverage matrix's missing fixtures: a GTK4 probe (`shim/meson.build` has `gtk4` optional and `gtk_entry_probe.c` is GTK3 by design), a Qt6 fixture (none exists), and a Chromium/Electron pin with the accessibility-enable flag it needs. | The epic's exit criterion asks for a matrix published *for* four toolkits; a matrix reading "not tested" in half its columns satisfies a lint but not the criterion. Fixtures are pinned by version like the Firefox ESR pin, so a matrix cell names software a reader can reproduce. | — | Each of GTK4, Qt6 and Chromium/Electron builds or resolves in CI and reaches a mapped, non-empty tree through the real shim; every matrix column has a pinned version string; a fixture that fails to build fails the matrix generation rather than silently emitting "not tested". | `c-shim` |
+| **P2.1.11** | Build and pin the coverage matrix's missing fixtures: a GTK4 probe (`shim/meson.build` has `gtk4` optional and `gtk_entry_probe.c` is GTK3 by design), a Qt6 fixture (none exists), a Chromium/Electron pin with the accessibility-enable flag it needs, and a minimal GPUI application whose tree reaches AT-SPI2 through AccessKit (none exists; added 2026-12-17 by D-051(3), because the first consumer waiting on E2.1, delurio's desktop editor, is a GPUI app). | The epic's exit criterion asks for a matrix published *for* five toolkits; a matrix reading "not tested" in half its columns satisfies a lint but not the criterion. Fixtures are pinned by version like the Firefox ESR pin, so a matrix cell names software a reader can reproduce. | — | Each of GTK4, Qt6, Chromium/Electron and the AccessKit (GPUI) app builds or resolves in CI and reaches a mapped, non-empty tree through the real shim; the GPUI fixture is built only by the matrix harness and is never linked into `vitrind` or `vitrin-shim`; every matrix column has a pinned version string; a fixture that fails to build fails the matrix generation rather than silently emitting "not tested". | `c-shim` |
 
 #### P2.1.2, corrected
 
@@ -1119,6 +1119,39 @@ confinement claim §4 records: measured against a realm with accessibility **off
 bounded until E2.1 lands regardless of which order is taken. Choosing M2a first does
 not escape that bound; it accepts it and dates it.
 
+#### REALIGNED 2026-12-17 BY D-051 — the semantic spine runs before the rest of M2a
+
+> **D-051 decision 1 is the owner's**, taken 2026-12-17; decision 2 is derived.
+> The standing order above stays as written. It is the record of what ran from
+> 2026-08-25 to now, and its M2a bracket ran as far as ★P2.6.9 (PR #352). **Every
+> row it lists after that is re-ordered here**, and this block is the standing order.
+
+**Standing serial order, from 2026-12-17:**
+
+1. **`#335` (P2.6.11) first.** It is an M2a row, and it goes ahead because P2.1.3
+   binds the a11y-bus socket that P2.6.11's second Landlock domain protects
+   (D-051 decision 2; §4's realignment block; #325's "Depends on").
+2. **E2.1:** `#323 (P2.1.1) → #324 (P2.1.2) → Track A/B to ★#331/★#332`, with
+   `#333` (P2.1.11) ahead of `#330` (P2.1.8).
+3. **E2.2 → E2.3 → E2.5**, each epic's task issues cut when it starts (D-047
+   decision 2).
+4. **The rest of M2a:** `#336` (P2.6.12), `#194` (P2.6.10), and
+   `#197 → #198 → #199 → ★#200`.
+5. **E2.4 → E2.8 → E2.9.** Track D (IME) is still the only track deferrable
+   wholesale.
+
+**Why.** The first consumer that has asked for the semantic layer is an
+AccessKit application, delurio's GPUI desktop editor, and it writes no interim
+driver of its own (D-051). So this phase's differentiator now has a user
+waiting on it, and M2a's remaining demos do not.
+
+**What changes for M2a.** M2a still closes before M2b, because M2b's exit needs
+E2.4, E2.8 and E2.9, which stay behind M2a. What changes is the work order:
+★#200 waits behind four epics. **The accessibility-off bound in the paragraph
+above can now be lifted before M2a closes:** P2.1.3 and P2.1.4 land in step 2,
+so `#336` runs in step 4 against a realm that runs the accessibility stack, and
+M2a ships with that measurement rather than with the bound.
+
 
 One consequence no epic states on its own: **E2.1 reverses `GTK_A11Y=none` and `NO_AT_BRIDGE=1`**, set precisely because a11y activation cost ~20 s. This sentence named four sites and there are **nine**, in three classes — the count was wrong and is corrected here rather than in a block, because nothing was ever decided about it:
 
@@ -1261,6 +1294,13 @@ for no gain.
 landed, the confinement/powerbox track is four of sixteen built, and E2.6 is the
 one epic among C1–C5's producers that is decomposed at all. Under the inversion
 M2a's two demos are a handful of tasks from done; M2b's spine has not started.
+
+> **REALIGNED 2026-12-17 BY D-051.** The paragraph above is the record of
+> 2026-08-25 and stays as written. The work order behind it has changed: E2.1,
+> E2.2, E2.3 and E2.5 now run before M2a's open rows, P2.6.11 first (§3, "REALIGNED
+> 2026-12-17 BY D-051"). M2a still closes first, now because M2b's exit also needs
+> E2.4, E2.8 and E2.9, which stay behind it, and no longer because anyone chose it.
+> M2.1, M2.2 and M2.3 close before M2.5 does. M2.4 does not: ★P2.4.7 is behind M2a.
 
 **Where the three rows added on 2026-08-25 land, and one that does not land
 where its epic does.** (Two of them are D-047's — P2.3.8 from the epoch

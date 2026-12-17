@@ -2073,6 +2073,97 @@ recorded decision: the sentence it withdraws never had one.
 
 ---
 
+### D-051 — The semantic spine runs before the rest of M2a: E2.1, E2.2, E2.3 and E2.5 go ahead of the remaining P2.6–P2.9 rows; P2.6.11 travels with E2.1 because P2.1.3 stands on it; and the coverage matrix gains an AccessKit column
+
+**Status:** accepted (2026-12-17), append-only. **Decision 1 is the owner's**,
+taken 2026-12-17; **decisions 2 and 3 are derived** from it and are marked so,
+on D-047's precedent. It **reverses one owner clause**: the order half of
+D-047 decision 3 (*"M2a … ships first"*, read in
+[02-phase-2-semantic-epochs.md](02-phase-2-semantic-epochs.md) §3 as *"M2a
+first … then M2b"*). The split of M2 into M2a and M2b, which is the rest of
+that decision, stands. D-047's provenance note applies here unchanged: this is
+the maintainer's recorded and dated call, with no second party to attest it.
+
+**Why now, and for whom.** The question came from outside this repository.
+delurio ([delurio-labs/delurio](https://github.com/delurio-labs/delurio)) is
+planning a desktop editor on GPUI, a Rust UI toolkit whose accessibility tree
+reaches AT-SPI2 through AccessKit. Its end-to-end replay has to drive that
+window by its accessibility tree, and its plan puts that driver on Vitrin
+rather than writing an AT-SPI client on the host session bus, which is the
+backdoor E2.1 exists to close. Its question was whether to build an
+interim in-process driver while Vitrin's semantic layer is unbuilt, or to bring
+that layer forward. The owner's answer, in his words translated: **"let's bring
+vitrin forward now."** He chose the option with no interim driver. That makes
+the desktop editor the first named consumer of C1, C2, C3 and C6, and an
+AccessKit application the first toolkit with a user waiting on it.
+
+---
+
+**Decision 1, the owner's: E2.1 → E2.2 → E2.3 → E2.5 run before the M2a rows
+that are still open.** Those rows are P2.6.10 (#194), P2.6.12 (#336) and E2.7's
+P2.7.3–P2.7.6 (#197, #198, #199, ★#200). E2.4, E2.8 and E2.9 keep their place
+after M2a. The standing order is the block headed "REALIGNED 2026-12-17 BY
+D-051" in [02-phase-2-semantic-epochs.md](02-phase-2-semantic-epochs.md) §3.
+
+**What does not move.** M2a still closes before M2b, but now as a consequence
+and no longer as a choice: M2b's exit needs ★P2.4.7, ★P2.8.5 and ★P2.9.1, and
+E2.4, E2.8 and E2.9 all stay behind M2a. What moves is the **work order**:
+M2.1, M2.2 and M2.3 close, and E2.3's and E2.5's gates turn green, before
+★P2.7.6 is written. D-047 decision 2 holds as written: E2.2, E2.3 and E2.5
+have no task issues yet, and each is cut when it starts.
+
+---
+
+**Decision 2, DERIVED: P2.6.11 (#335) runs first, ahead of P2.1.3.** It is an
+M2a row, so decision 1 read literally would push it back. It cannot go back:
+§4's realignment block records it as **a prerequisite of E2.1**, and #325's
+"Depends on" section says why. The second Landlock domain it puts around the
+app protects the `/run/vitrin` sockets, and one of them is
+`IN_REALM_A11Y_BUS`, the private bus P2.1.3 binds. Without it, an app can
+replace the socket the collector trusts and impersonate its own accessibility
+bus. Bringing the semantic work forward is no reason to ship it on a socket
+the app can swap.
+
+---
+
+**Decision 3, DERIVED: the coverage matrix gains a fifth column, an AccessKit
+application, and P2.1.11 builds its fixture.** E2.1's exit criterion names four
+toolkits: Firefox, Chromium/Electron, GTK4 and Qt6. None of them reaches AT-SPI
+through AccessKit, and the consumer that brought this work forward does. A
+matrix without that column could not tell it whether Vitrin reads its tree.
+The fixture is a minimal GPUI application, pinned by version like the Firefox
+ESR pin, that reaches a mapped, non-empty tree through the real shim. The rows
+are P2.1.8 and P2.1.11 in
+[02-phase-2-semantic-epochs.md](02-phase-2-semantic-epochs.md) §2. The epic's
+exit criterion and both rows name five columns from today. Their issues (#330,
+#333) still name four, and are brought into line when this entry lands.
+
+---
+
+**Costs, stated:**
+- **WS-C's second announcement beat is keyed to M2a**
+  ([12-workstream-community.md](12-workstream-community.md)) and moves later by
+  however long E2.1, E2.2, E2.3 and E2.5 take. No date is given, because
+  [00-roadmap.md](00-roadmap.md) refuses dates.
+- **M2a's nearest demo stays unwritten for longer.** ★P2.7.6, the `ssh
+  localhost` gate, was four rows away. It now waits behind four epics.
+- **One cost goes away.** §3 records that M2a would ship with its seccomp and
+  Landlock policies measured against a realm with accessibility **off**, because
+  P2.6.12 (#336) is blocked on P2.1.3 and P2.1.4. Under this order P2.1.3 and
+  P2.1.4 land before M2a closes, so P2.6.12 can run first and M2a can ship
+  measured against a realm running the accessibility stack.
+- **The fifth column adds a fixture with a large dependency tree** (GPUI pulls
+  wgpu, font-kit and zbus). It is a test fixture, built only by the matrix
+  harness, and never linked into `vitrind` or `vitrin-shim`.
+
+**What this entry does not do.** It cuts no issue for E2.2, E2.3 or E2.5. It
+promises the consumer no date. It writes no driver for any toolkit: the only
+driver is the SDK's `find` and node-addressed actuation over the tree the shim
+pushes. And it does not turn the AccessKit column's cell into a claim before
+the harness has measured it.
+
+---
+
 ## Part B — Open questions (PRD §20), with owners and decide-by gates
 
 Each row: the PRD §20 question (kept verbatim there; summarized here), the epic(s) it blocks, and the milestone or moment by which a decision must exist. Epic IDs refer to [02-phase-2-semantic-epochs.md](02-phase-2-semantic-epochs.md) and [03-phase-3-network-x11-fleet.md](03-phase-3-network-x11-fleet.md); milestones to [00-roadmap.md](00-roadmap.md).

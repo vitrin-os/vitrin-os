@@ -8,7 +8,9 @@ Companion files in this directory:
 
 | File | What it is |
 |---|---|
-| [`globals-touched-firefox-140.12.0esr.log`](globals-touched-firefox-140.12.0esr.log) | Raw, unedited ledger output from a probe run — the evidence |
+| [`globals-touched-firefox-140.12.0esr.log`](globals-touched-firefox-140.12.0esr.log) | Raw, unedited ledger output from a probe run of the shim as it ships, re-taken by P2.1.3 with the accessibility bridge live — the evidence |
+| [`globals-demand-pre-ws-e-140.12.0esr.log`](globals-demand-pre-ws-e-140.12.0esr.log) | The run §4 describes: the main ledger until P2.1.3, kept because it holds the demand lines four later v0 additions cite |
+| [`globals-demand-wl_subcompositor-140.12.0esr.log`](globals-demand-wl_subcompositor-140.12.0esr.log) | The pre-addition run for P1.6.4's own addition |
 | [`firefox-refused-globals.txt`](firefox-refused-globals.txt) | The machine-readable allowlist of interfaces we knowingly refuse |
 
 ---
@@ -124,10 +126,17 @@ GDK_BACKEND=wayland      and make GTK agree, so a stray DISPLAY cannot
 MOZ_ACCELERATED=0        no GPU compositing; see software WebRender below
 LIBGL_ALWAYS_SOFTWARE=1  and no GL driver probing behind its back
 MOZ_CRASHREPORTER_DISABLE=1   a crash must fail the run, not open a dialog
-GTK_A11Y=none            no accessibility bus…
-NO_AT_BRIDGE=1           …and no AT-SPI bridge: neither exists here, and
-                         waiting for them adds ~20 s of nothing to startup
 ```
+
+`GTK_A11Y=none` and `NO_AT_BRIDGE=1` used to close this list, with the reason
+"no accessibility bus… and no AT-SPI bridge: neither exists here, and waiting
+for them adds ~20 s of nothing to startup". Both halves stopped being true with
+P2.1.3 ([#325](https://github.com/vitrin-os/vitrin-os/issues/325)): the shim
+gives every app its own accessibility bus, answers on it as the registry, and
+composes the app's `AT_SPI_BUS_ADDRESS` and `DBUS_SESSION_BUS_ADDRESS` to name
+that bus and no other (`src/a11y_bus.c`). The ~20 s was the bridge waiting on a
+bus nobody served; with the shim serving one, the bridge comes up live, and the
+harness no longer switches it off.
 
 The harness passes these with `env -i`, so the browser inherits *exactly* this
 and nothing from the operator's session — no host `WAYLAND_DISPLAY`, no
@@ -207,8 +216,15 @@ Four guarantees, in order of how badly each would corrupt a result:
 
 ## 4. What Firefox actually touched
 
-Read [`globals-touched-firefox-140.12.0esr.log`](globals-touched-firefox-140.12.0esr.log)
-for the raw record. The mechanism that produced it — and why an interface we
+Read [`globals-demand-pre-ws-e-140.12.0esr.log`](globals-demand-pre-ws-e-140.12.0esr.log)
+for the raw record of the run this section describes ("this run" below). It
+was the main ledger until P2.1.3 (#325) re-took that file with the
+accessibility bridge live; the re-take,
+[`globals-touched-firefox-140.12.0esr.log`](globals-touched-firefox-140.12.0esr.log),
+binds the same v0 set, shows the four rows marked below as `class=v0`, and
+leaves two of the eleven refused interfaces unbound (`wp_cursor_shape_manager_v1`,
+`zxdg_exporter_v2`). A control run on the same build with the bridge switched
+off bound exactly the same, so none of that is the bridge. The mechanism that produced it — and why an interface we
 do *not* advertise is otherwise completely invisible — is documented in
 [`../include/ledger.h`](../include/ledger.h).
 
@@ -556,15 +572,14 @@ command = "$(bash shim/tests/firefox/fetch-esr.sh --print)"
 args = ["--profile", "/tmp/ff-nested-profile", "--no-remote",
         "file://$PWD/shim/tests/firefox/pages/solid.html"]
 env_allow = ["MOZ_ENABLE_WAYLAND", "GDK_BACKEND", "MOZ_ACCELERATED",
-             "LIBGL_ALWAYS_SOFTWARE", "MOZ_CRASHREPORTER_DISABLE",
-             "GTK_A11Y", "NO_AT_BRIDGE", "HOME"]
+             "LIBGL_ALWAYS_SOFTWARE", "MOZ_CRASHREPORTER_DISABLE", "HOME"]
 TOML
 
 # The core, nested: it appears as one window in your host compositor, and
 # Firefox's realm composites inside it. You watch; the agent captures.
 MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland MOZ_ACCELERATED=0 \
-LIBGL_ALWAYS_SOFTWARE=1 MOZ_CRASHREPORTER_DISABLE=1 GTK_A11Y=none \
-NO_AT_BRIDGE=1 HOME=/tmp/ff-nested-profile \
+LIBGL_ALWAYS_SOFTWARE=1 MOZ_CRASHREPORTER_DISABLE=1 \
+HOME=/tmp/ff-nested-profile \
   target/debug/vitrind --nested --consent=interactive \
     --shim "$PWD/shim/build/vitrin-shim" \
     --realm /tmp/ff-nested-realm.toml \
@@ -707,8 +722,8 @@ bash shim/tests/firefox/fetch-esr.sh
 # (/tmp/ff-nested-realm.toml) — reused here unchanged.
 
 MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland MOZ_ACCELERATED=0 \
-LIBGL_ALWAYS_SOFTWARE=1 MOZ_CRASHREPORTER_DISABLE=1 GTK_A11Y=none \
-NO_AT_BRIDGE=1 HOME=/tmp/ff-nested-profile \
+LIBGL_ALWAYS_SOFTWARE=1 MOZ_CRASHREPORTER_DISABLE=1 \
+HOME=/tmp/ff-nested-profile \
   target/debug/vitrind --nested --consent=interactive \
     --shim "$PWD/shim/build/vitrin-shim" \
     --realm /tmp/ff-nested-realm.toml \

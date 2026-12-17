@@ -31,6 +31,12 @@
 # that only ever reports SKIP in CI is a criterion nobody is holding. It is a
 # pure C/GLib package, so the no-Rust invariant below is untouched.
 #
+# libsystemd-dev + dbus-daemon are the private accessibility bus (P2.1.3,
+# issue #325): sd-bus is the client library the shim speaks its own bus with,
+# and dbus-daemon is the program it execs to serve that bus. Neither is
+# optional -- a shim that cannot bring its bus up refuses to start, so a
+# missing daemon fails every acceptance run loudly rather than skipping one.
+#
 # binutils is for `meson test loader-independence` (issue #283), which reads
 # the shim's dynamic section with `readelf` and FAILS rather than skips when
 # the tool is absent -- that policy is the point of the test, so the tool has
@@ -80,4 +86,5 @@ apt-get "${APT_ACQUIRE[@]}" install -y -qq \
   libdisplay-info-dev libliftoff-dev hwdata \
   libexpat1-dev libxml2-dev \
   weston wayland-utils fonts-dejavu-core \
-  libgtk-3-dev
+  libgtk-3-dev \
+  libsystemd-dev dbus-daemon

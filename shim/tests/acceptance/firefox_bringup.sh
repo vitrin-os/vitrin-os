@@ -285,6 +285,14 @@ $(cat "$SHIM_LOG")"
 	# documents and nothing from the operator's session -- no host
 	# WAYLAND_DISPLAY, no DISPLAY, no toolkit theme, no locale. See
 	# shim/docs/firefox.md for what each variable is for.
+	#
+	# The two bus addresses are the ones the shim composes for an app it
+	# spawns itself (src/a11y_bus.c, vitrin_a11y_bus_compose_env). This
+	# script starts the browser beside the shim rather than as its app, so it
+	# has to hand them over: without them the bridge GTK_A11Y=none used to
+	# switch off (P2.1.3, #325) is live but finds no bus, and the run would
+	# say nothing about accessibility on.
+	local a11y_bus="unix:path=$XDG_RUNTIME_DIR/a11y-bus"
 	local url="about:blank"
 	[[ -n "$page" ]] && url="file://$page"
 	# THE BROWSER'S FATE IS EVIDENCE, so it is captured rather than discarded.
@@ -302,8 +310,8 @@ $(cat "$SHIM_LOG")"
 		MOZ_ACCELERATED=0 \
 		LIBGL_ALWAYS_SOFTWARE=1 \
 		MOZ_CRASHREPORTER_DISABLE=1 \
-		GTK_A11Y=none \
-		NO_AT_BRIDGE=1 \
+		AT_SPI_BUS_ADDRESS="$a11y_bus" \
+		DBUS_SESSION_BUS_ADDRESS="$a11y_bus" \
 		timeout -k 5 "$secs" "$FIREFOX_BIN" --profile "$prof" --no-remote "$url" \
 		>"$APP_LOG" 2>&1 || ff_rc=$?
 

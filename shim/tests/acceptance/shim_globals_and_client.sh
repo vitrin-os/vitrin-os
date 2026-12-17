@@ -66,7 +66,7 @@ WANT_DMABUF="${WANT_DMABUF:-0}"
 #     #222): protocol version 2 grew `relative_motion` and the four gesture
 #     events, and neither has any other way to reach an app -- `wl_pointer.motion`
 #     carries a destination, and a pinch has no expression in core wl_pointer
-#     at all. Evidence: docs/globals-touched-firefox-140.12.0esr.log:154, and
+#     at all. Evidence: docs/globals-demand-pre-ws-e-140.12.0esr.log:154, and
 #     :99 + :156.
 #   zwp_pointer_constraints_v1 (WS-E.4.2, same issue, second half): a pointer
 #     lock or confinement, which -- unlike the two above -- is an ASK rather
@@ -79,7 +79,7 @@ WANT_DMABUF="${WANT_DMABUF:-0}"
 #     extensions -- is an ASK, so it could not be served until the wire grew a
 #     verb for the core to hear it on (`vitrin_shim_session.idle_inhibit`).
 #     Firefox 140.12.0esr bound it: evidence at
-#     docs/globals-touched-firefox-140.12.0esr.log:157-158, summarised at :289
+#     docs/globals-demand-pre-ws-e-140.12.0esr.log:157-158, summarised at :289
 #     as `class=probe advertised=1 binds=1 status=bound`. See include/idle.h,
 #     and note that docs/firefox.md still lists the interface among the refused
 #     ones with the argument that overturning it had to answer.

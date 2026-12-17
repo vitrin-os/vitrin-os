@@ -22,6 +22,7 @@
 #include <wayland-server-core.h>
 
 #include "ledger.h"
+#include "a11y_bus.h"
 #include "clipboard.h"
 #include "constraint.h"
 #include "designation.h"
@@ -116,6 +117,14 @@ struct vitrin_shim {
 	 * flow is core -> shim -> app only, and the socket accepts nothing. */
 	struct vitrin_designation designation;
 
+	/* The private accessibility bus (P2.1.3, a11y_bus.h): the `a11y-bus`
+	 * socket, the `dbus-daemon` serving it, and the shim's own connection,
+	 * on which it is the realm's accessibility registry. Brought up after
+	 * the designation relay and before the app is forked, because the app's
+	 * environment is composed from its address and its names must be the
+	 * shim's before the app can ask for them. */
+	struct vitrin_a11y_bus a11y_bus;
+
 	/* Phase A -- core. */
 	struct wl_display *display;
 	struct wl_event_loop *loop;
@@ -176,6 +185,24 @@ struct vitrin_shim {
 	 * itself in at creation and unlinks in its destroy handler. */
 	struct wl_list toplevels;
 };
+
+/* The directory the realm's mount namespace presents its runtime dir at
+ * (`crates/vitrin-realm-init`'s IN_REALM_RUNTIME_DIR). `tier=in-realm` in a
+ * socket's log record means the socket's directory is EXACTLY this string --
+ * no normalisation of trailing slashes or `..`, because the core passes the
+ * constant and anything else is, by definition, not the constant. */
+#define VITRIN_IN_REALM_RUNTIME_DIR "/run/vitrin"
+
+/* Where a socket the shim binds beside its Wayland socket goes (server.c):
+ * the Wayland socket's own directory when its name is absolute (the core's
+ * spelling), else `$XDG_RUNTIME_DIR`. Writes `<dir>/<name>` into `out` and
+ * reports whether `<dir>` is exactly `VITRIN_IN_REALM_RUNTIME_DIR`. False,
+ * with the reason logged under `who`, when there is no directory to put it in
+ * or the path does not fit `sun_path`. Shared by designation.sock and the
+ * accessibility bus, so the two names cannot come to live in different
+ * places. */
+bool vitrin_runtime_sibling(const struct vitrin_shim *s, const char *who, const char *name,
+	char *out, size_t cap, bool *in_realm);
 
 /* Phase A (server.c): wl_display, event loop, headless backend, renderer,
  * allocator, and the single wl_shm global. */

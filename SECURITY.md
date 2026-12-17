@@ -327,12 +327,16 @@ does not spend a weekend on something the project already says out loud:
   session.
 - **The session D-Bus is reachable at `--isolation=off`, and not at
   `--isolation=default`.** The core injects no `DBUS_SESSION_BUS_ADDRESS` and
-  points `XDG_RUNTIME_DIR` at the realm's private directory in either mode.
-  Unconfined that is advertisement rather than reachability:
-  `/run/user/<uid>/bus` is still on the filesystem, still connectable by any
-  process of this uid, and the abstract-socket namespace is still shared —
-  and an operator who allow-lists `DBUS_SESSION_BUS_ADDRESS` in `realm.toml`
-  there hands that realm the host's own bus. Since P2.6.2 the closure is the
+  points `XDG_RUNTIME_DIR` at the realm's private directory in either mode, and
+  since P2.1.3 ([#325](https://github.com/vitrin-os/vitrin-os/issues/325)) the
+  shim composes the app's `DBUS_SESSION_BUS_ADDRESS` and `AT_SPI_BUS_ADDRESS`
+  to name the realm's own private accessibility bus, discarding any bus address
+  it inherited — so an operator who allow-lists the host's address in
+  `realm.toml` no longer hands it to the app. Unconfined that is advertisement
+  rather than reachability: `/run/user/<uid>/bus` is still on the filesystem,
+  still connectable by any process of this uid, and the abstract-socket
+  namespace is still shared, so an app that ignores its environment reaches the
+  host's own bus. Since P2.6.2 the closure is the
   kernel's rather than this project's cleverness: the realm's mount table
   publishes a `/run` holding one entry, `vitrin`, so the bus has no path, and
   `CLONE_NEWNET` — in the same six-flag `unshare` as the rest

@@ -47,10 +47,15 @@
 # class, so it could not be served until the wire grew a verb for the core to
 # hear it on (`vitrin_shim_session.idle_inhibit`). It is now in the v0 set in
 # shim/src/globals.c, citing the `globals-demand` line at
-# globals-touched-firefox-140.12.0esr.log:158, and is removed from here rather
+# globals-demand-pre-ws-e-140.12.0esr.log:158, and is removed from here rather
 # than left as a stale entry claiming a refusal that is no longer true.
 #
-# Evidence: globals-touched-firefox-140.12.0esr.log
+# Evidence: globals-demand-pre-ws-e-140.12.0esr.log, the run that bound all
+# eleven. The current ledger, globals-touched-firefox-140.12.0esr.log
+# (re-taken by P2.1.3, #325, with the accessibility bridge live), demands nine
+# of them and none outside this list; wp_cursor_shape_manager_v1 and
+# zxdg_exporter_v2 went unbound there, which is why the older run stays the
+# evidence rather than the list shrinking to what one run happened to touch.
 
 wp_cursor_shape_manager_v1
 wp_fractional_scale_manager_v1

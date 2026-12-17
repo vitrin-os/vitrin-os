@@ -98,12 +98,17 @@ export WLR_BACKENDS=headless
 export WLR_RENDERER=pixman
 export WLR_RENDERER_ALLOW_SOFTWARE=1
 export WLR_LIBINPUT_NO_DEVICES=1
-# GTK must not go looking for an accessibility bus or an IBus daemon: neither
-# exists here, and waiting for them turns a 4-second probe into a 30-second
-# one. `gtk-im-context-simple` is also the input method the R5 gate is about
-# -- the one a legacy app gets with no IME running.
-export GTK_A11Y=none
-export NO_AT_BRIDGE=1
+# GTK must not go looking for an IBus daemon: none exists here, and waiting
+# for it stalls the probe. `gtk-im-context-simple` is also the input method
+# the R5 gate is about -- the one a legacy app gets with no IME running.
+#
+# The accessibility bridge is NOT switched off any more (P2.1.3, #325): this
+# script used to export GTK_A11Y=none and NO_AT_BRIDGE=1 because no bus
+# existed and the bridge's wait for one cost ~20 s. The shim now gives every
+# app its own bus and answers on it, so the probe runs with the bridge live,
+# as an app in a realm does. The probe is started beside the shim, not as its
+# app, so it is handed the addresses the shim composes for an app it spawns
+# (src/a11y_bus.c) once RUNTIME_DIR exists, below.
 export GTK_IM_MODULE=gtk-im-context-simple
 
 # Short runtime dir: a Unix socket path is capped at 108 bytes and the
@@ -111,6 +116,9 @@ export GTK_IM_MODULE=gtk-im-context-simple
 RUNTIME_DIR="$(mktemp -d /tmp/vitrin-seat.XXXXXX)"
 chmod 700 "$RUNTIME_DIR"
 export XDG_RUNTIME_DIR="$RUNTIME_DIR"
+# Each scenario's shim binds its bus here; the scenarios run one at a time.
+export AT_SPI_BUS_ADDRESS="unix:path=$RUNTIME_DIR/a11y-bus"
+export DBUS_SESSION_BUS_ADDRESS="$AT_SPI_BUS_ADDRESS"
 unset WAYLAND_DISPLAY DISPLAY
 
 cleanup() {

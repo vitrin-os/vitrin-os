@@ -50,13 +50,6 @@
 #include "ledger.h"
 #include "server.h"
 
-/* The directory the realm's mount namespace presents its runtime dir at
- * (`crates/vitrin-realm-init`'s IN_REALM_RUNTIME_DIR). `tier=in-realm` in the
- * ledger means the socket's directory is EXACTLY this string -- no
- * normalisation of trailing slashes or `..`, because the core passes the
- * constant and anything else is, by definition, not the constant. */
-#define VITRIN_DESIGNATION_IN_REALM_DIR "/run/vitrin"
-
 /* ---- teardown primitives --------------------------------------------- */
 
 /* Free the held-connection slot: remove the source, then close the original.
@@ -391,74 +384,12 @@ enum vitrin_ledger_designation_outcome vitrin_designation_relay(struct vitrin_sh
 /* ---- bring-up -------------------------------------------------------------- */
 
 /* Where the socket goes: a sibling of the Wayland socket (designation.h).
- * Writes the path into `out` and reports whether its directory is the in-realm
- * constant. False, with the reason logged, when there is no directory to put
- * it in or the path does not fit `sun_path`. */
+ * The derivation is shared with the accessibility bus (a11y_bus.c), which
+ * lives in the same directory by the same convention, so the two names cannot
+ * drift apart: see `vitrin_runtime_sibling` in server.c. */
 static bool derive_path(const struct vitrin_shim *s, char *out, size_t cap, bool *in_realm) {
-	const char *sock = s->cfg.socket_name;
-	char dir[VITRIN_DESIGNATION_PATH_MAX];
-
-	if (sock != NULL && sock[0] == '/') {
-		/* An absolute socket name (the core's `WAYLAND_DISPLAY`, or an
-		 * absolute `--socket`; parse_args folds both into cfg): dirname of it. The
-		 * corner where the socket lives in `/` itself gives dir "/", which
-		 * the join below handles without producing "//". */
-		const char *slash = strrchr(sock, '/');
-		size_t dirlen = (size_t)(slash - sock);
-		if (dirlen == 0) {
-			dirlen = 1; /* "/" */
-		}
-		if (dirlen >= sizeof(dir)) {
-			wlr_log(WLR_ERROR,
-				"designation: the Wayland socket's directory is longer than an "
-				"AF_UNIX path allows, so %s cannot live beside it",
-				VITRIN_DESIGNATION_SOCKET_NAME);
-			return false;
-		}
-		memcpy(dir, sock, dirlen);
-		dir[dirlen] = '\0';
-	} else {
-		/* Relative `--socket` (what the acceptance scripts pass, and what
-		 * libwayland resolves under $XDG_RUNTIME_DIR): the same directory.
-		 * Neither available means there is nowhere to bind; libwayland is
-		 * about to fail the Wayland bind for the same reason, so failing here
-		 * first, with the reason named, costs nothing. */
-		const char *runtime = getenv("XDG_RUNTIME_DIR");
-		if (runtime == NULL || runtime[0] == '\0') {
-			wlr_log(WLR_ERROR,
-				"designation: the Wayland socket name '%s' is relative and "
-				"XDG_RUNTIME_DIR is unset, so there is no directory to bind %s in "
-				"(libwayland would refuse the Wayland socket for the same reason)",
-				sock != NULL ? sock : "(null)", VITRIN_DESIGNATION_SOCKET_NAME);
-			return false;
-		}
-		if (snprintf(dir, sizeof(dir), "%s", runtime) >= (int)sizeof(dir)) {
-			wlr_log(WLR_ERROR,
-				"designation: XDG_RUNTIME_DIR is longer than an AF_UNIX path allows");
-			return false;
-		}
-	}
-
-	int n = snprintf(out, cap, "%s%s%s", dir, strcmp(dir, "/") == 0 ? "" : "/",
-		VITRIN_DESIGNATION_SOCKET_NAME);
-	if (n < 0 || (size_t)n >= cap) {
-		/* ENAMETOOLONG. Reachable at `--isolation=off`, where the runtime dir
-		 * is `$XDG_RUNTIME_DIR/vitrin-0/<realm_id>` and a 64-byte realm id
-		 * under a seven-digit uid (`/run/user/1000000/...`) is one byte past
-		 * what the 108-byte `sun_path` holds. Fatal with
-		 * the remedy named, never served from a shorter name the app would
-		 * not look for. */
-		wlr_log(WLR_ERROR,
-			"designation: %s/%s does not fit an AF_UNIX path (%zu bytes max). "
-			"This happens at --isolation=off with a long realm id under a long "
-			"runtime dir; the remedy is --isolation=default, where the path is "
-			"the constant %s/%s",
-			dir, VITRIN_DESIGNATION_SOCKET_NAME, cap - 1,
-			VITRIN_DESIGNATION_IN_REALM_DIR, VITRIN_DESIGNATION_SOCKET_NAME);
-		return false;
-	}
-	*in_realm = strcmp(dir, VITRIN_DESIGNATION_IN_REALM_DIR) == 0;
-	return true;
+	return vitrin_runtime_sibling(s, "designation", VITRIN_DESIGNATION_SOCKET_NAME, out, cap,
+		in_realm);
 }
 
 /* The stale-node probe. Returns true with `*unlink_first` set when binding

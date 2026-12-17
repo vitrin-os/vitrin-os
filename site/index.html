@@ -526,24 +526,30 @@ grant.pointer.click(640, 84)</pre>
       <thead><tr><th>The gap</th><th>What it means for a person using this</th></tr></thead>
       <tbody>
         <tr>
-          <td>No accessibility of any kind</td>
+          <td>No accessibility for humans, of any kind</td>
           <td>No screen reader, no magnifier, no on-screen keyboard, no sticky or
-          slow keys, and no <strong>AT-SPI2</strong> bus <em>advertised</em> to a
-          realm — a missing service, never a confinement. At
-          <code>--isolation=off</code> the
-          host session bus, where <code>org.a11y.Bus</code> is activated, stays
-          connectable and nothing here blocks it. At the shipped
+          slow keys, and no <strong>AT-SPI2</strong> bus that anything a human
+          runs can reach — a missing service, never a confinement. Each realm
+          does have one: every shim starts a private bus on a 0700 socket in the
+          realm's runtime directory, owns the accessibility registry on it and
+          composes the app's <code>AT_SPI_BUS_ADDRESS</code> and
+          <code>DBUS_SESSION_BUS_ADDRESS</code> to name that bus and no other, so
+          the one reader of the app's tree is the shim, for the agent path — no
+          assistive technology on the host can join it. An operator who
+          allow-lists <code>DBUS_SESSION_BUS_ADDRESS</code> now hands it only to
+          the shim, which discards it. That is advertisement. At
+          <code>--isolation=off</code> the host session bus, where
+          <code>org.a11y.Bus</code> is activated, is still connectable by any
+          process of this uid and nothing here blocks it. At the shipped
           <code>--isolation=default</code> the core's own spawn docs record
           it closed twice over — the realm's <code>/run</code> holds
           one entry, <code>vitrin</code>, and the abstract socket the bus also
           listens on is scoped to the realm's own network namespace —
-          so an operator who allow-lists <code>DBUS_SESSION_BUS_ADDRESS</code>
-          there gets a variable naming something that is not there, unless that
-          same operator names a host path in <code>binds</code>. That is the
-          confinement doing it, not this absence, and it is <em>derived from the
-          mount table rather than measured</em>: the adversarial probe that would
-          attempt <code>org.a11y.Bus</code> activation on every bus reachable from
-          inside a realm has still not been written.
+          unless an operator names a host path in <code>binds</code>. That is
+          the confinement doing it, not this absence, and it is <em>derived from
+          the mount table rather than measured</em>: the adversarial probe that
+          would attempt every route from inside a realm to the host's
+          accessibility bus has still not been written.
           The semantic tree Phase 2 builds for <em>agents</em> is derived from
           accessibility technology and is <strong>not a substitute for
           it</strong> — different consumer, different transport, and only under a
@@ -580,8 +586,9 @@ grant.pointer.click(640, 84)</pre>
         </tr>
         <tr>
           <td>No portals</td>
-          <td>No <code>xdg-desktop-portal</code>, and a realm is advertised no
-          session bus: no portal file chooser, no screen sharing, no
+          <td>No <code>xdg-desktop-portal</code>, and the only session bus a
+          realm is advertised is its shim's private accessibility bus, on which
+          no portal runs: no portal file chooser, no screen sharing, no
           notifications. It buys no security — the absence is advertisement, not
           reachability, and what closes it is the confinement rather than this
           row. At <code>--isolation=off</code> every word of the older claim
@@ -590,9 +597,9 @@ grant.pointer.click(640, 84)</pre>
           abstract-socket namespace is shared. At the shipped default the realm
           is spawned into a mount namespace whose <code>/run</code> holds one
           entry, <code>vitrin</code>, and into a network namespace, which scopes
-          the abstract-socket namespace away with it, so an operator who
-          allow-lists <code>DBUS_SESSION_BUS_ADDRESS</code> hands the realm a
-          variable naming something that is not there, unless that same operator
+          the abstract-socket namespace away with it, so the host bus is not
+          there to reach (an allow-listed <code>DBUS_SESSION_BUS_ADDRESS</code>
+          reaches only the shim, which discards it), unless an operator
           names a host path in <code>binds</code> (D-037 supersedes D9 for
           that path only). Read that as a consequence of how the mount table is
           built rather than as a measurement: no test asserts the absence of

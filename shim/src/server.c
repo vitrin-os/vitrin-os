@@ -7,6 +7,10 @@
  * explicitly (not wlr_backend_autocreate) so the shim can never grab a DRM
  * device or a seat -- the trusted core owns the real screen.
  */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
 #include <wayland-server-core.h>
 
 #include <wlr/backend.h>
@@ -22,6 +26,76 @@
 #include "idle.h"
 #include "server.h"
 #include "upstream.h"
+
+/* The runtime-dir sibling rule, shared by every socket the shim binds beside
+ * its Wayland socket (designation.sock, a11y-bus). Moved here from
+ * designation.c unchanged in substance when the accessibility bus became the
+ * second user of it, so one function decides where both names live. */
+bool vitrin_runtime_sibling(const struct vitrin_shim *s, const char *who, const char *name,
+		char *out, size_t cap, bool *in_realm) {
+	const char *sock = s->cfg.socket_name;
+	char dir[108]; /* sizeof(sun_path) */
+
+	if (sock != NULL && sock[0] == '/') {
+		/* An absolute socket name (the core's `WAYLAND_DISPLAY`, or an
+		 * absolute `--socket`; parse_args folds both into cfg): dirname of it. The
+		 * corner where the socket lives in `/` itself gives dir "/", which
+		 * the join below handles without producing "//". */
+		const char *slash = strrchr(sock, '/');
+		size_t dirlen = (size_t)(slash - sock);
+		if (dirlen == 0) {
+			dirlen = 1; /* "/" */
+		}
+		if (dirlen >= sizeof(dir)) {
+			wlr_log(WLR_ERROR,
+				"%s: the Wayland socket's directory is longer than an "
+				"AF_UNIX path allows, so %s cannot live beside it",
+				who, name);
+			return false;
+		}
+		memcpy(dir, sock, dirlen);
+		dir[dirlen] = '\0';
+	} else {
+		/* Relative `--socket` (what the acceptance scripts pass, and what
+		 * libwayland resolves under $XDG_RUNTIME_DIR): the same directory.
+		 * Neither available means there is nowhere to bind; libwayland is
+		 * about to fail the Wayland bind for the same reason, so failing here
+		 * first, with the reason named, costs nothing. */
+		const char *runtime = getenv("XDG_RUNTIME_DIR");
+		if (runtime == NULL || runtime[0] == '\0') {
+			wlr_log(WLR_ERROR,
+				"%s: the Wayland socket name '%s' is relative and "
+				"XDG_RUNTIME_DIR is unset, so there is no directory to bind %s in "
+				"(libwayland would refuse the Wayland socket for the same reason)",
+				who, sock != NULL ? sock : "(null)", name);
+			return false;
+		}
+		if (snprintf(dir, sizeof(dir), "%s", runtime) >= (int)sizeof(dir)) {
+			wlr_log(WLR_ERROR,
+				"%s: XDG_RUNTIME_DIR is longer than an AF_UNIX path allows", who);
+			return false;
+		}
+	}
+
+	int n = snprintf(out, cap, "%s%s%s", dir, strcmp(dir, "/") == 0 ? "" : "/", name);
+	if (n < 0 || (size_t)n >= cap) {
+		/* ENAMETOOLONG. Reachable at `--isolation=off`, where the runtime dir
+		 * is `$XDG_RUNTIME_DIR/vitrin-0/<realm_id>` and a 64-byte realm id
+		 * under a seven-digit uid (`/run/user/1000000/...`) is one byte past
+		 * what the 108-byte `sun_path` holds. Fatal with
+		 * the remedy named, never served from a shorter name the app would
+		 * not look for. */
+		wlr_log(WLR_ERROR,
+			"%s: %s/%s does not fit an AF_UNIX path (%zu bytes max). "
+			"This happens at --isolation=off with a long realm id under a long "
+			"runtime dir; the remedy is --isolation=default, where the path is "
+			"the constant %s/%s",
+			who, dir, name, cap - 1, VITRIN_IN_REALM_RUNTIME_DIR, name);
+		return false;
+	}
+	*in_realm = strcmp(dir, VITRIN_IN_REALM_RUNTIME_DIR) == 0;
+	return true;
+}
 
 bool vitrin_backend_bringup(struct vitrin_shim *s) {
 	s->display = wl_display_create();

@@ -1052,12 +1052,16 @@ fn demo(headless: bool, task: &[String]) -> Result<()> {
         // grows by): the Wayland/session names below, the Firefox
         // software-render names this function sets on `core_cmd`, and the
         // WLR_* names the shim itself needs.
-        let firefox_env: [(&str, &str); 5] = [
+        //
+        // No GTK_A11Y / NO_AT_BRIDGE, and no DBUS_SESSION_BUS_ADDRESS (P2.1.3,
+        // #325): the shim gives Firefox its own accessibility bus and
+        // composes both bus variables itself, stripping every D-Bus address
+        // it inherited, so forwarding the host session's bus here would only
+        // hand the shim a name it discards.
+        let firefox_env: [(&str, &str); 3] = [
             ("MOZ_ACCELERATED", "0"),
             ("LIBGL_ALWAYS_SOFTWARE", "1"),
             ("MOZ_CRASHREPORTER_DISABLE", "1"),
-            ("GTK_A11Y", "none"),
-            ("NO_AT_BRIDGE", "1"),
         ];
         let env_allow = toml_string_array(
             [
@@ -1066,7 +1070,6 @@ fn demo(headless: bool, task: &[String]) -> Result<()> {
                 "XDG_SESSION_TYPE",
                 "MOZ_ENABLE_WAYLAND",
                 "GDK_BACKEND",
-                "DBUS_SESSION_BUS_ADDRESS",
             ]
             .into_iter()
             .chain(firefox_env.iter().map(|(name, _)| *name))

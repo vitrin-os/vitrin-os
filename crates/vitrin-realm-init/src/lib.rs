@@ -121,8 +121,12 @@ pub const IN_REALM_RUNTIME_DIR: &str = "/run/vitrin";
 /// takes an absolute name verbatim, so the shim binds exactly this.
 pub const IN_REALM_WAYLAND_SOCKET: &str = "/run/vitrin/wayland-0";
 
-/// **Reserved** (D-020(4)): the path P2.1.3's per-realm accessibility bus
-/// daemon will bind, and the only thing that may ever be bound there.
+/// **Bound since P2.1.3** (#325; reserved by D-020(4)): the socket of the
+/// shim's private accessibility bus, and the only thing that may ever be
+/// bound there. The shim binds it itself at mode 0700, before the app
+/// exists, and hands the listening socket to its own `dbus-daemon` by
+/// socket activation (`shim/src/a11y_bus.c`); the app learns the address
+/// from the environment the shim composes for it, never from the core.
 ///
 /// It is a name plus an ordering, not a mount. The directory it sits in is
 /// the core-created realm runtime directory bound at
@@ -133,7 +137,8 @@ pub const IN_REALM_WAYLAND_SOCKET: &str = "/run/vitrin/wayland-0";
 /// app can `unlink` and rebind any socket in [`IN_REALM_RUNTIME_DIR`],
 /// including `wayland-0` and this path. Mode bits cannot stop it (the shim
 /// and the app are one uid inside a single-id map), the blast radius is that
-/// one realm, and the closure is P2.6.3's shim-side Landlock stack.
+/// one realm, and the closure is the shim-side Landlock domain P2.6.11
+/// (#335) puts around the app, which D-051(2) orders ahead of P2.1.3 shipping.
 pub const IN_REALM_A11Y_BUS: &str = "/run/vitrin/a11y-bus";
 
 /// **Reserved** (P2.6.7, #191): the path the shim's designation relay binds,
@@ -1354,6 +1359,19 @@ mod tests {
         // `--socket`; `vitrin_core::spawn::child_env`), so the two spellings
         // agree only if this constant is the Wayland socket's directory plus
         // the shim's fixed basename.
+        // P2.1.3's bus has the same two ends: the shim binds
+        // `dirname(<wayland socket>)/a11y-bus` (`vitrin_runtime_sibling` with
+        // `VITRIN_A11Y_BUS_SOCKET_NAME`, shim/include/a11y_bus.h).
+        assert_eq!(
+            IN_REALM_A11Y_BUS,
+            format!(
+                "{}/a11y-bus",
+                IN_REALM_WAYLAND_SOCKET
+                    .rsplit_once('/')
+                    .expect("absolute")
+                    .0
+            )
+        );
         assert!(IN_REALM_DESIGNATION_SOCKET.starts_with(IN_REALM_RUNTIME_DIR));
         assert_ne!(IN_REALM_DESIGNATION_SOCKET, IN_REALM_WAYLAND_SOCKET);
         assert_ne!(IN_REALM_DESIGNATION_SOCKET, IN_REALM_A11Y_BUS);

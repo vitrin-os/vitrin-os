@@ -4,9 +4,9 @@
  *
  * Owns the process lifecycle and the single load-bearing bring-up order:
  *
- *   upstream -> backend -> ledger -> designation socket -> globals -> output
- *   -> window -> bind socket -> start backend -> arm the core link -> run loop
- *   -> teardown
+ *   upstream -> backend -> ledger -> designation socket -> accessibility bus
+ *   -> globals -> output -> window -> bind socket -> start backend -> arm the
+ *   core link -> run loop -> teardown
  *
  * The first step is first for a protocol reason, not a stylistic one. The
  * core's `configure` is "guaranteed to precede the processing of any shim
@@ -72,6 +72,12 @@ static int handle_sigchld(int sig, void *data) {
 	int status;
 	pid_t pid;
 	while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+		/* The shim's other child: the accessibility bus daemon (P2.1.3).
+		 * Its death is recorded and survived -- the app keeps running
+		 * without a bus -- never mistaken for the app's. */
+		if (vitrin_a11y_bus_daemon_exited(s, pid, status)) {
+			continue;
+		}
 		if (pid != s->app_pid) {
 			continue; /* not the app we track */
 		}
@@ -105,11 +111,23 @@ static int handle_sigchld(int sig, void *data) {
  * its own realm's connectors, which is a confusion rather than an escalation
  * (one realm, one trust domain), but still not its to have. So execve drops
  * every one.
- * We assert two flags before forking rather than trust them: fd 3's, the one
- * descriptor whose leak matters most, and the designation listener's, the
- * one this file's own bring-up order most recently added. Returns false only
- * on a fork failure the caller must treat as a bring-up failure; on execv
- * failure the CHILD _exit(127)s and the parent learns via SIGCHLD. */
+ * We assert three flags before forking rather than trust them: fd 3's, the
+ * one descriptor whose leak matters most; the designation listener's; and
+ * the accessibility bus connection's (P2.1.3), the one this file's bring-up
+ * order most recently added -- sd-bus opens it SOCK_CLOEXEC, and an app that
+ * inherited it could speak AS the realm's registry. The bus daemon's
+ * listener needs no check: the shim closed its own copy the moment the
+ * daemon was forked (a11y_bus.c), so there is nothing left to leak.
+ *
+ * The app is exec'd with an environment COMPOSED here rather than inherited
+ * whole: the shim's own, less every variable naming a D-Bus bus, plus
+ * `AT_SPI_BUS_ADDRESS` and `DBUS_SESSION_BUS_ADDRESS` both naming the
+ * realm's private accessibility bus (a11y_bus.h). The core injects no bus
+ * address (crates/vitrin-core/src/spawn.rs) and still does not; the shim,
+ * which owns the bus, is the only party that names it. Returns false only
+ * on a fork or allocation failure the caller must treat as a bring-up
+ * failure; on execve failure the CHILD _exit(127)s and the parent learns via
+ * SIGCHLD. */
 static bool vitrin_spawn_app(struct vitrin_shim *s) {
 	if (s->cfg.app_argv == NULL) {
 		wlr_log(WLR_INFO, "no app command after `--`; spawning nothing");
@@ -144,9 +162,27 @@ static bool vitrin_spawn_app(struct vitrin_shim *s) {
 			return false;
 		}
 	}
+	if (s->a11y_bus.bus != NULL) {
+		int bfd = vitrin_a11y_bus_fd(s);
+		int fl = bfd >= 0 ? fcntl(bfd, F_GETFD) : -1;
+		if (fl < 0 || (fl & FD_CLOEXEC) == 0) {
+			wlr_log(WLR_ERROR,
+				"the accessibility bus connection (fd %d) is not FD_CLOEXEC before "
+				"app spawn; refusing to hand the confined app the registry's "
+				"connection",
+				bfd);
+			return false;
+		}
+	}
+	/* Composed BEFORE the fork, so the child does nothing but execve it. */
+	char **envp = vitrin_a11y_bus_compose_env(s);
+	if (envp == NULL) {
+		return false;
+	}
 	pid_t pid = fork();
 	if (pid < 0) {
 		wlr_log(WLR_ERROR, "cannot fork the app: %s", strerror(errno));
+		vitrin_a11y_bus_free_env(envp);
 		return false;
 	}
 	if (pid == 0) {
@@ -167,9 +203,10 @@ static bool vitrin_spawn_app(struct vitrin_shim *s) {
 		 * execvp, so no $PATH search can substitute a different binary than
 		 * the audited one. On failure the child dies with 127, the shell's
 		 * "cannot exec" code, and the parent sees it via SIGCHLD. */
-		execv(s->cfg.app_argv[0], s->cfg.app_argv);
+		execve(s->cfg.app_argv[0], s->cfg.app_argv, envp);
 		_exit(127);
 	}
+	vitrin_a11y_bus_free_env(envp);
 	s->app_pid = pid;
 	wlr_log(WLR_INFO, "spawned app pid=%d: %s", (int)pid, s->cfg.app_argv[0]);
 	return true;
@@ -369,6 +406,15 @@ int main(int argc, char **argv) {
 		wlr_log(WLR_ERROR, "designation socket bring-up failed");
 		goto err;
 	}
+	/* The accessibility bus (P2.1.3): beside the designation socket, by the
+	 * same directory rule, and long before the app is forked -- its names
+	 * must be the shim's before the app can ask for them, and the app's
+	 * environment is composed from its address. Fatal on failure, the same
+	 * posture as the two sockets either side of it. */
+	if (!vitrin_a11y_bus_init(&s)) {
+		wlr_log(WLR_ERROR, "accessibility bus bring-up failed");
+		goto err;
+	}
 	if (!vitrin_create_globals(&s)) {
 		wlr_log(WLR_ERROR, "global creation failed");
 		goto err;
@@ -440,13 +486,20 @@ int main(int argc, char **argv) {
 		(unsigned long long)s.up.buffer_dones);
 
 	/* Take the app down with the shim before releasing the compositor it
-	 * renders into, so a shim exit never orphans its app. */
+	 * renders into, so a shim exit never orphans its app; then the bus the
+	 * app was speaking on, so its last messages had somewhere to go. */
 	vitrin_reap_app(&s);
+	vitrin_a11y_bus_finish(&s);
 	vitrin_shim_finish(&s);
+	/* Last: the bus daemon was signalled above, and is waited for only now
+	 * that the core link is closed (a11y_bus.h says why the order matters). */
+	vitrin_a11y_bus_reap(&s);
 	return 0;
 
 err:
 	vitrin_reap_app(&s);
+	vitrin_a11y_bus_finish(&s);
 	vitrin_shim_finish(&s);
+	vitrin_a11y_bus_reap(&s);
 	return 1;
 }

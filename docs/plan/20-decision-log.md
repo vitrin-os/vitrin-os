@@ -2134,9 +2134,9 @@ matrix without that column could not tell it whether Vitrin reads its tree.
 The fixture is a minimal GPUI application, pinned by version like the Firefox
 ESR pin, that reaches a mapped, non-empty tree through the real shim. The rows
 are P2.1.8 and P2.1.11 in
-[02-phase-2-semantic-epochs.md](02-phase-2-semantic-epochs.md) §2; the epic's
-exit criterion, the plan row and the two issues (#330, #333) all name five
-columns from today.
+[02-phase-2-semantic-epochs.md](02-phase-2-semantic-epochs.md) §2. The epic's
+exit criterion and both rows name five columns from today. Their issues (#330,
+#333) still name four, and are brought into line when this entry lands.
 
 ---
 

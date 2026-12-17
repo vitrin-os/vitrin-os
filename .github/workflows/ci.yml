@@ -797,6 +797,22 @@ jobs:
         # --workspace`, so the gate does not depend on this step existing.
         run: cargo xtask protocol-tables --check
 
+      - name: cargo xtask semantic-map --check
+        # P2.1.1 (#323): the semantic node schema is AccessKit's, pinned to one
+        # exact version. protocol/accesskit-map.txt maps every role and every
+        # state of that version to exactly one vitrin_view.node_role /
+        # node_state entry or names it unmapped with a reason; this fails when
+        # an AccessKit entry is in neither set, when a line names an entry the
+        # pin does not have, when a target is not an IDL entry, and when the
+        # pin disagrees between the table, crates/xtask/Cargo.toml and
+        # Cargo.lock. It reads the pinned crate's OWN source, which Cargo
+        # fetched for xtask's build and Cargo.lock pins by checksum, through
+        # `cargo metadata` -- never a copy kept in this tree.
+        #
+        # Reads files, writes nothing. Runs here AND as a test in `cargo test
+        # --workspace`, so the gate does not depend on this step existing.
+        run: cargo xtask semantic-map --check
+
   deny:
     name: deny (TCB dependency budget - plan risk R7)
     runs-on: ubuntu-latest

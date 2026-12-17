@@ -189,6 +189,8 @@ _Static_assert((int)vitrin_messages_listed == (int)VITRIN_MESSAGE_COUNT,
     X(vitrin_consent_consent_state)                                          \
     X(vitrin_view_format)                                                    \
     X(vitrin_view_frame_flags)                                               \
+    X(vitrin_view_node_role)                                                 \
+    X(vitrin_view_node_state)                                                \
     X(vitrin_actuator_pointer_button_state)                                  \
     X(vitrin_actuator_pointer_axis)                                          \
     X(vitrin_shim_session_selection_status)                                  \

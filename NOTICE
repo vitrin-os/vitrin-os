@@ -17,7 +17,8 @@ stated in one place rather than inferred.
 
 APACHE-2.0 (LICENSE) — explicit patent grant
 
-  - the protocol itself: protocol/vitrin-v0.xml, protocol/vitrin-v0.rng;
+  - the protocol itself: protocol/vitrin-v0.xml, protocol/vitrin-v0.rng,
+    and the semantic node schema's mapping table protocol/accesskit-map.txt;
   - everything transliterated from it: crates/vitrin-protocol (its
     checked-in generated bindings *and* the hand-written wire/fixed-point/
     error code around them) and shim/include/vitrin-protocol.h, the C

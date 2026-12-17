@@ -334,3 +334,883 @@ impl std::ops::BitOr for FrameFlags {
         FrameFlags(self.0 | rhs.0)
     }
 }
+
+/// Enum `node_role` on `vitrin_view`.
+///
+/// what a semantic node is: AccessKit's roles, pinned
+///
+/// Plain enum: a wire value MUST exactly equal one defined entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum NodeRole {
+    /// AccessKit Role::Unknown
+    Unknown = 0,
+    /// AccessKit Role::TextRun
+    TextRun = 1,
+    /// AccessKit Role::Cell
+    Cell = 2,
+    /// AccessKit Role::Label
+    Label = 3,
+    /// AccessKit Role::Image
+    Image = 4,
+    /// AccessKit Role::Link
+    Link = 5,
+    /// AccessKit Role::Row
+    Row = 6,
+    /// AccessKit Role::ListItem
+    ListItem = 7,
+    /// AccessKit Role::ListMarker
+    ListMarker = 8,
+    /// AccessKit Role::TreeItem
+    TreeItem = 9,
+    /// AccessKit Role::ListBoxOption
+    ListBoxOption = 10,
+    /// AccessKit Role::MenuItem
+    MenuItem = 11,
+    /// AccessKit Role::MenuListOption
+    MenuListOption = 12,
+    /// AccessKit Role::Paragraph
+    Paragraph = 13,
+    /// AccessKit Role::GenericContainer
+    GenericContainer = 14,
+    /// AccessKit Role::CheckBox
+    CheckBox = 15,
+    /// AccessKit Role::RadioButton
+    RadioButton = 16,
+    /// AccessKit Role::TextInput
+    TextInput = 17,
+    /// AccessKit Role::Button
+    Button = 18,
+    /// AccessKit Role::DefaultButton
+    DefaultButton = 19,
+    /// AccessKit Role::Pane
+    Pane = 20,
+    /// AccessKit Role::RowHeader
+    RowHeader = 21,
+    /// AccessKit Role::ColumnHeader
+    ColumnHeader = 22,
+    /// AccessKit Role::RowGroup
+    RowGroup = 23,
+    /// AccessKit Role::List
+    List = 24,
+    /// AccessKit Role::Table
+    Table = 25,
+    /// AccessKit Role::LayoutTableCell
+    LayoutTableCell = 26,
+    /// AccessKit Role::LayoutTableRow
+    LayoutTableRow = 27,
+    /// AccessKit Role::LayoutTable
+    LayoutTable = 28,
+    /// AccessKit Role::Switch
+    Switch = 29,
+    /// AccessKit Role::Menu
+    Menu = 30,
+    /// AccessKit Role::MultilineTextInput
+    MultilineTextInput = 31,
+    /// AccessKit Role::SearchInput
+    SearchInput = 32,
+    /// AccessKit Role::DateInput
+    DateInput = 33,
+    /// AccessKit Role::DateTimeInput
+    DateTimeInput = 34,
+    /// AccessKit Role::WeekInput
+    WeekInput = 35,
+    /// AccessKit Role::MonthInput
+    MonthInput = 36,
+    /// AccessKit Role::TimeInput
+    TimeInput = 37,
+    /// AccessKit Role::EmailInput
+    EmailInput = 38,
+    /// AccessKit Role::NumberInput
+    NumberInput = 39,
+    /// AccessKit Role::PasswordInput
+    PasswordInput = 40,
+    /// AccessKit Role::PhoneNumberInput
+    PhoneNumberInput = 41,
+    /// AccessKit Role::UrlInput
+    UrlInput = 42,
+    /// AccessKit Role::Abbr
+    Abbr = 43,
+    /// AccessKit Role::Alert
+    Alert = 44,
+    /// AccessKit Role::AlertDialog
+    AlertDialog = 45,
+    /// AccessKit Role::Application
+    Application = 46,
+    /// AccessKit Role::Article
+    Article = 47,
+    /// AccessKit Role::Audio
+    Audio = 48,
+    /// AccessKit Role::Banner
+    Banner = 49,
+    /// AccessKit Role::Blockquote
+    Blockquote = 50,
+    /// AccessKit Role::Canvas
+    Canvas = 51,
+    /// AccessKit Role::Caption
+    Caption = 52,
+    /// AccessKit Role::Caret
+    Caret = 53,
+    /// AccessKit Role::Code
+    Code = 54,
+    /// AccessKit Role::ColorWell
+    ColorWell = 55,
+    /// AccessKit Role::ComboBox
+    ComboBox = 56,
+    /// AccessKit Role::EditableComboBox
+    EditableComboBox = 57,
+    /// AccessKit Role::Complementary
+    Complementary = 58,
+    /// AccessKit Role::Comment
+    Comment = 59,
+    /// AccessKit Role::ContentDeletion
+    ContentDeletion = 60,
+    /// AccessKit Role::ContentInsertion
+    ContentInsertion = 61,
+    /// AccessKit Role::ContentInfo
+    ContentInfo = 62,
+    /// AccessKit Role::Definition
+    Definition = 63,
+    /// AccessKit Role::DescriptionList
+    DescriptionList = 64,
+    /// AccessKit Role::Details
+    Details = 65,
+    /// AccessKit Role::Dialog
+    Dialog = 66,
+    /// AccessKit Role::DisclosureTriangle
+    DisclosureTriangle = 67,
+    /// AccessKit Role::Document
+    Document = 68,
+    /// AccessKit Role::EmbeddedObject
+    EmbeddedObject = 69,
+    /// AccessKit Role::Emphasis
+    Emphasis = 70,
+    /// AccessKit Role::Feed
+    Feed = 71,
+    /// AccessKit Role::FigureCaption
+    FigureCaption = 72,
+    /// AccessKit Role::Figure
+    Figure = 73,
+    /// AccessKit Role::Footer
+    Footer = 74,
+    /// AccessKit Role::Form
+    Form = 75,
+    /// AccessKit Role::Grid
+    Grid = 76,
+    /// AccessKit Role::GridCell
+    GridCell = 77,
+    /// AccessKit Role::Group
+    Group = 78,
+    /// AccessKit Role::Header
+    Header = 79,
+    /// AccessKit Role::Heading
+    Heading = 80,
+    /// AccessKit Role::Iframe
+    Iframe = 81,
+    /// AccessKit Role::IframePresentational
+    IframePresentational = 82,
+    /// AccessKit Role::ImeCandidate
+    ImeCandidate = 83,
+    /// AccessKit Role::Keyboard
+    Keyboard = 84,
+    /// AccessKit Role::Legend
+    Legend = 85,
+    /// AccessKit Role::LineBreak
+    LineBreak = 86,
+    /// AccessKit Role::ListBox
+    ListBox = 87,
+    /// AccessKit Role::Log
+    Log = 88,
+    /// AccessKit Role::Main
+    Main = 89,
+    /// AccessKit Role::Mark
+    Mark = 90,
+    /// AccessKit Role::Marquee
+    Marquee = 91,
+    /// AccessKit Role::Math
+    Math = 92,
+    /// AccessKit Role::MenuBar
+    MenuBar = 93,
+    /// AccessKit Role::MenuItemCheckBox
+    MenuItemCheckBox = 94,
+    /// AccessKit Role::MenuItemRadio
+    MenuItemRadio = 95,
+    /// AccessKit Role::MenuListPopup
+    MenuListPopup = 96,
+    /// AccessKit Role::Meter
+    Meter = 97,
+    /// AccessKit Role::Navigation
+    Navigation = 98,
+    /// AccessKit Role::Note
+    Note = 99,
+    /// AccessKit Role::PluginObject
+    PluginObject = 100,
+    /// AccessKit Role::ProgressIndicator
+    ProgressIndicator = 101,
+    /// AccessKit Role::RadioGroup
+    RadioGroup = 102,
+    /// AccessKit Role::Region
+    Region = 103,
+    /// AccessKit Role::RootWebArea
+    RootWebArea = 104,
+    /// AccessKit Role::Ruby
+    Ruby = 105,
+    /// AccessKit Role::RubyAnnotation
+    RubyAnnotation = 106,
+    /// AccessKit Role::ScrollBar
+    ScrollBar = 107,
+    /// AccessKit Role::ScrollView
+    ScrollView = 108,
+    /// AccessKit Role::Search
+    Search = 109,
+    /// AccessKit Role::Section
+    Section = 110,
+    /// AccessKit Role::SectionFooter
+    SectionFooter = 111,
+    /// AccessKit Role::SectionHeader
+    SectionHeader = 112,
+    /// AccessKit Role::Slider
+    Slider = 113,
+    /// AccessKit Role::SpinButton
+    SpinButton = 114,
+    /// AccessKit Role::Splitter
+    Splitter = 115,
+    /// AccessKit Role::Status
+    Status = 116,
+    /// AccessKit Role::Strong
+    Strong = 117,
+    /// AccessKit Role::Suggestion
+    Suggestion = 118,
+    /// AccessKit Role::SvgRoot
+    SvgRoot = 119,
+    /// AccessKit Role::Tab
+    Tab = 120,
+    /// AccessKit Role::TabList
+    TabList = 121,
+    /// AccessKit Role::TabPanel
+    TabPanel = 122,
+    /// AccessKit Role::Term
+    Term = 123,
+    /// AccessKit Role::Time
+    Time = 124,
+    /// AccessKit Role::Timer
+    Timer = 125,
+    /// AccessKit Role::TitleBar
+    TitleBar = 126,
+    /// AccessKit Role::Toolbar
+    Toolbar = 127,
+    /// AccessKit Role::Tooltip
+    Tooltip = 128,
+    /// AccessKit Role::Tree
+    Tree = 129,
+    /// AccessKit Role::TreeGrid
+    TreeGrid = 130,
+    /// AccessKit Role::Video
+    Video = 131,
+    /// AccessKit Role::WebView
+    WebView = 132,
+    /// AccessKit Role::Window
+    Window = 133,
+    /// AccessKit Role::PdfActionableHighlight
+    PdfActionableHighlight = 134,
+    /// AccessKit Role::PdfRoot
+    PdfRoot = 135,
+    /// AccessKit Role::GraphicsDocument
+    GraphicsDocument = 136,
+    /// AccessKit Role::GraphicsObject
+    GraphicsObject = 137,
+    /// AccessKit Role::GraphicsSymbol
+    GraphicsSymbol = 138,
+    /// AccessKit Role::DocAbstract
+    DocAbstract = 139,
+    /// AccessKit Role::DocAcknowledgements
+    DocAcknowledgements = 140,
+    /// AccessKit Role::DocAfterword
+    DocAfterword = 141,
+    /// AccessKit Role::DocAppendix
+    DocAppendix = 142,
+    /// AccessKit Role::DocBackLink
+    DocBackLink = 143,
+    /// AccessKit Role::DocBiblioEntry
+    DocBiblioEntry = 144,
+    /// AccessKit Role::DocBibliography
+    DocBibliography = 145,
+    /// AccessKit Role::DocBiblioRef
+    DocBiblioRef = 146,
+    /// AccessKit Role::DocChapter
+    DocChapter = 147,
+    /// AccessKit Role::DocColophon
+    DocColophon = 148,
+    /// AccessKit Role::DocConclusion
+    DocConclusion = 149,
+    /// AccessKit Role::DocCover
+    DocCover = 150,
+    /// AccessKit Role::DocCredit
+    DocCredit = 151,
+    /// AccessKit Role::DocCredits
+    DocCredits = 152,
+    /// AccessKit Role::DocDedication
+    DocDedication = 153,
+    /// AccessKit Role::DocEndnote
+    DocEndnote = 154,
+    /// AccessKit Role::DocEndnotes
+    DocEndnotes = 155,
+    /// AccessKit Role::DocEpigraph
+    DocEpigraph = 156,
+    /// AccessKit Role::DocEpilogue
+    DocEpilogue = 157,
+    /// AccessKit Role::DocErrata
+    DocErrata = 158,
+    /// AccessKit Role::DocExample
+    DocExample = 159,
+    /// AccessKit Role::DocFootnote
+    DocFootnote = 160,
+    /// AccessKit Role::DocForeword
+    DocForeword = 161,
+    /// AccessKit Role::DocGlossary
+    DocGlossary = 162,
+    /// AccessKit Role::DocGlossRef
+    DocGlossRef = 163,
+    /// AccessKit Role::DocIndex
+    DocIndex = 164,
+    /// AccessKit Role::DocIntroduction
+    DocIntroduction = 165,
+    /// AccessKit Role::DocNoteRef
+    DocNoteRef = 166,
+    /// AccessKit Role::DocNotice
+    DocNotice = 167,
+    /// AccessKit Role::DocPageBreak
+    DocPageBreak = 168,
+    /// AccessKit Role::DocPageFooter
+    DocPageFooter = 169,
+    /// AccessKit Role::DocPageHeader
+    DocPageHeader = 170,
+    /// AccessKit Role::DocPageList
+    DocPageList = 171,
+    /// AccessKit Role::DocPart
+    DocPart = 172,
+    /// AccessKit Role::DocPreface
+    DocPreface = 173,
+    /// AccessKit Role::DocPrologue
+    DocPrologue = 174,
+    /// AccessKit Role::DocPullquote
+    DocPullquote = 175,
+    /// AccessKit Role::DocQna
+    DocQna = 176,
+    /// AccessKit Role::DocSubtitle
+    DocSubtitle = 177,
+    /// AccessKit Role::DocTip
+    DocTip = 178,
+    /// AccessKit Role::DocToc
+    DocToc = 179,
+    /// AccessKit Role::ListGrid
+    ListGrid = 180,
+    /// AccessKit Role::Terminal
+    Terminal = 181,
+}
+
+impl NodeRole {
+    /// Every defined entry, in document order. Lets generic code (property
+    /// tests, a future C backend) enumerate valid values without hardcoding
+    /// them, so an appended entry can never be silently missed.
+    pub const ALL: &'static [NodeRole] = &[
+        NodeRole::Unknown,
+        NodeRole::TextRun,
+        NodeRole::Cell,
+        NodeRole::Label,
+        NodeRole::Image,
+        NodeRole::Link,
+        NodeRole::Row,
+        NodeRole::ListItem,
+        NodeRole::ListMarker,
+        NodeRole::TreeItem,
+        NodeRole::ListBoxOption,
+        NodeRole::MenuItem,
+        NodeRole::MenuListOption,
+        NodeRole::Paragraph,
+        NodeRole::GenericContainer,
+        NodeRole::CheckBox,
+        NodeRole::RadioButton,
+        NodeRole::TextInput,
+        NodeRole::Button,
+        NodeRole::DefaultButton,
+        NodeRole::Pane,
+        NodeRole::RowHeader,
+        NodeRole::ColumnHeader,
+        NodeRole::RowGroup,
+        NodeRole::List,
+        NodeRole::Table,
+        NodeRole::LayoutTableCell,
+        NodeRole::LayoutTableRow,
+        NodeRole::LayoutTable,
+        NodeRole::Switch,
+        NodeRole::Menu,
+        NodeRole::MultilineTextInput,
+        NodeRole::SearchInput,
+        NodeRole::DateInput,
+        NodeRole::DateTimeInput,
+        NodeRole::WeekInput,
+        NodeRole::MonthInput,
+        NodeRole::TimeInput,
+        NodeRole::EmailInput,
+        NodeRole::NumberInput,
+        NodeRole::PasswordInput,
+        NodeRole::PhoneNumberInput,
+        NodeRole::UrlInput,
+        NodeRole::Abbr,
+        NodeRole::Alert,
+        NodeRole::AlertDialog,
+        NodeRole::Application,
+        NodeRole::Article,
+        NodeRole::Audio,
+        NodeRole::Banner,
+        NodeRole::Blockquote,
+        NodeRole::Canvas,
+        NodeRole::Caption,
+        NodeRole::Caret,
+        NodeRole::Code,
+        NodeRole::ColorWell,
+        NodeRole::ComboBox,
+        NodeRole::EditableComboBox,
+        NodeRole::Complementary,
+        NodeRole::Comment,
+        NodeRole::ContentDeletion,
+        NodeRole::ContentInsertion,
+        NodeRole::ContentInfo,
+        NodeRole::Definition,
+        NodeRole::DescriptionList,
+        NodeRole::Details,
+        NodeRole::Dialog,
+        NodeRole::DisclosureTriangle,
+        NodeRole::Document,
+        NodeRole::EmbeddedObject,
+        NodeRole::Emphasis,
+        NodeRole::Feed,
+        NodeRole::FigureCaption,
+        NodeRole::Figure,
+        NodeRole::Footer,
+        NodeRole::Form,
+        NodeRole::Grid,
+        NodeRole::GridCell,
+        NodeRole::Group,
+        NodeRole::Header,
+        NodeRole::Heading,
+        NodeRole::Iframe,
+        NodeRole::IframePresentational,
+        NodeRole::ImeCandidate,
+        NodeRole::Keyboard,
+        NodeRole::Legend,
+        NodeRole::LineBreak,
+        NodeRole::ListBox,
+        NodeRole::Log,
+        NodeRole::Main,
+        NodeRole::Mark,
+        NodeRole::Marquee,
+        NodeRole::Math,
+        NodeRole::MenuBar,
+        NodeRole::MenuItemCheckBox,
+        NodeRole::MenuItemRadio,
+        NodeRole::MenuListPopup,
+        NodeRole::Meter,
+        NodeRole::Navigation,
+        NodeRole::Note,
+        NodeRole::PluginObject,
+        NodeRole::ProgressIndicator,
+        NodeRole::RadioGroup,
+        NodeRole::Region,
+        NodeRole::RootWebArea,
+        NodeRole::Ruby,
+        NodeRole::RubyAnnotation,
+        NodeRole::ScrollBar,
+        NodeRole::ScrollView,
+        NodeRole::Search,
+        NodeRole::Section,
+        NodeRole::SectionFooter,
+        NodeRole::SectionHeader,
+        NodeRole::Slider,
+        NodeRole::SpinButton,
+        NodeRole::Splitter,
+        NodeRole::Status,
+        NodeRole::Strong,
+        NodeRole::Suggestion,
+        NodeRole::SvgRoot,
+        NodeRole::Tab,
+        NodeRole::TabList,
+        NodeRole::TabPanel,
+        NodeRole::Term,
+        NodeRole::Time,
+        NodeRole::Timer,
+        NodeRole::TitleBar,
+        NodeRole::Toolbar,
+        NodeRole::Tooltip,
+        NodeRole::Tree,
+        NodeRole::TreeGrid,
+        NodeRole::Video,
+        NodeRole::WebView,
+        NodeRole::Window,
+        NodeRole::PdfActionableHighlight,
+        NodeRole::PdfRoot,
+        NodeRole::GraphicsDocument,
+        NodeRole::GraphicsObject,
+        NodeRole::GraphicsSymbol,
+        NodeRole::DocAbstract,
+        NodeRole::DocAcknowledgements,
+        NodeRole::DocAfterword,
+        NodeRole::DocAppendix,
+        NodeRole::DocBackLink,
+        NodeRole::DocBiblioEntry,
+        NodeRole::DocBibliography,
+        NodeRole::DocBiblioRef,
+        NodeRole::DocChapter,
+        NodeRole::DocColophon,
+        NodeRole::DocConclusion,
+        NodeRole::DocCover,
+        NodeRole::DocCredit,
+        NodeRole::DocCredits,
+        NodeRole::DocDedication,
+        NodeRole::DocEndnote,
+        NodeRole::DocEndnotes,
+        NodeRole::DocEpigraph,
+        NodeRole::DocEpilogue,
+        NodeRole::DocErrata,
+        NodeRole::DocExample,
+        NodeRole::DocFootnote,
+        NodeRole::DocForeword,
+        NodeRole::DocGlossary,
+        NodeRole::DocGlossRef,
+        NodeRole::DocIndex,
+        NodeRole::DocIntroduction,
+        NodeRole::DocNoteRef,
+        NodeRole::DocNotice,
+        NodeRole::DocPageBreak,
+        NodeRole::DocPageFooter,
+        NodeRole::DocPageHeader,
+        NodeRole::DocPageList,
+        NodeRole::DocPart,
+        NodeRole::DocPreface,
+        NodeRole::DocPrologue,
+        NodeRole::DocPullquote,
+        NodeRole::DocQna,
+        NodeRole::DocSubtitle,
+        NodeRole::DocTip,
+        NodeRole::DocToc,
+        NodeRole::ListGrid,
+        NodeRole::Terminal,
+    ];
+
+    /// Decode a wire value, by whole-value membership in the defined entries.
+    pub fn from_wire(value: u32) -> Result<Self, crate::error::DecodeError> {
+        match value {
+            0 => Ok(NodeRole::Unknown),
+            1 => Ok(NodeRole::TextRun),
+            2 => Ok(NodeRole::Cell),
+            3 => Ok(NodeRole::Label),
+            4 => Ok(NodeRole::Image),
+            5 => Ok(NodeRole::Link),
+            6 => Ok(NodeRole::Row),
+            7 => Ok(NodeRole::ListItem),
+            8 => Ok(NodeRole::ListMarker),
+            9 => Ok(NodeRole::TreeItem),
+            10 => Ok(NodeRole::ListBoxOption),
+            11 => Ok(NodeRole::MenuItem),
+            12 => Ok(NodeRole::MenuListOption),
+            13 => Ok(NodeRole::Paragraph),
+            14 => Ok(NodeRole::GenericContainer),
+            15 => Ok(NodeRole::CheckBox),
+            16 => Ok(NodeRole::RadioButton),
+            17 => Ok(NodeRole::TextInput),
+            18 => Ok(NodeRole::Button),
+            19 => Ok(NodeRole::DefaultButton),
+            20 => Ok(NodeRole::Pane),
+            21 => Ok(NodeRole::RowHeader),
+            22 => Ok(NodeRole::ColumnHeader),
+            23 => Ok(NodeRole::RowGroup),
+            24 => Ok(NodeRole::List),
+            25 => Ok(NodeRole::Table),
+            26 => Ok(NodeRole::LayoutTableCell),
+            27 => Ok(NodeRole::LayoutTableRow),
+            28 => Ok(NodeRole::LayoutTable),
+            29 => Ok(NodeRole::Switch),
+            30 => Ok(NodeRole::Menu),
+            31 => Ok(NodeRole::MultilineTextInput),
+            32 => Ok(NodeRole::SearchInput),
+            33 => Ok(NodeRole::DateInput),
+            34 => Ok(NodeRole::DateTimeInput),
+            35 => Ok(NodeRole::WeekInput),
+            36 => Ok(NodeRole::MonthInput),
+            37 => Ok(NodeRole::TimeInput),
+            38 => Ok(NodeRole::EmailInput),
+            39 => Ok(NodeRole::NumberInput),
+            40 => Ok(NodeRole::PasswordInput),
+            41 => Ok(NodeRole::PhoneNumberInput),
+            42 => Ok(NodeRole::UrlInput),
+            43 => Ok(NodeRole::Abbr),
+            44 => Ok(NodeRole::Alert),
+            45 => Ok(NodeRole::AlertDialog),
+            46 => Ok(NodeRole::Application),
+            47 => Ok(NodeRole::Article),
+            48 => Ok(NodeRole::Audio),
+            49 => Ok(NodeRole::Banner),
+            50 => Ok(NodeRole::Blockquote),
+            51 => Ok(NodeRole::Canvas),
+            52 => Ok(NodeRole::Caption),
+            53 => Ok(NodeRole::Caret),
+            54 => Ok(NodeRole::Code),
+            55 => Ok(NodeRole::ColorWell),
+            56 => Ok(NodeRole::ComboBox),
+            57 => Ok(NodeRole::EditableComboBox),
+            58 => Ok(NodeRole::Complementary),
+            59 => Ok(NodeRole::Comment),
+            60 => Ok(NodeRole::ContentDeletion),
+            61 => Ok(NodeRole::ContentInsertion),
+            62 => Ok(NodeRole::ContentInfo),
+            63 => Ok(NodeRole::Definition),
+            64 => Ok(NodeRole::DescriptionList),
+            65 => Ok(NodeRole::Details),
+            66 => Ok(NodeRole::Dialog),
+            67 => Ok(NodeRole::DisclosureTriangle),
+            68 => Ok(NodeRole::Document),
+            69 => Ok(NodeRole::EmbeddedObject),
+            70 => Ok(NodeRole::Emphasis),
+            71 => Ok(NodeRole::Feed),
+            72 => Ok(NodeRole::FigureCaption),
+            73 => Ok(NodeRole::Figure),
+            74 => Ok(NodeRole::Footer),
+            75 => Ok(NodeRole::Form),
+            76 => Ok(NodeRole::Grid),
+            77 => Ok(NodeRole::GridCell),
+            78 => Ok(NodeRole::Group),
+            79 => Ok(NodeRole::Header),
+            80 => Ok(NodeRole::Heading),
+            81 => Ok(NodeRole::Iframe),
+            82 => Ok(NodeRole::IframePresentational),
+            83 => Ok(NodeRole::ImeCandidate),
+            84 => Ok(NodeRole::Keyboard),
+            85 => Ok(NodeRole::Legend),
+            86 => Ok(NodeRole::LineBreak),
+            87 => Ok(NodeRole::ListBox),
+            88 => Ok(NodeRole::Log),
+            89 => Ok(NodeRole::Main),
+            90 => Ok(NodeRole::Mark),
+            91 => Ok(NodeRole::Marquee),
+            92 => Ok(NodeRole::Math),
+            93 => Ok(NodeRole::MenuBar),
+            94 => Ok(NodeRole::MenuItemCheckBox),
+            95 => Ok(NodeRole::MenuItemRadio),
+            96 => Ok(NodeRole::MenuListPopup),
+            97 => Ok(NodeRole::Meter),
+            98 => Ok(NodeRole::Navigation),
+            99 => Ok(NodeRole::Note),
+            100 => Ok(NodeRole::PluginObject),
+            101 => Ok(NodeRole::ProgressIndicator),
+            102 => Ok(NodeRole::RadioGroup),
+            103 => Ok(NodeRole::Region),
+            104 => Ok(NodeRole::RootWebArea),
+            105 => Ok(NodeRole::Ruby),
+            106 => Ok(NodeRole::RubyAnnotation),
+            107 => Ok(NodeRole::ScrollBar),
+            108 => Ok(NodeRole::ScrollView),
+            109 => Ok(NodeRole::Search),
+            110 => Ok(NodeRole::Section),
+            111 => Ok(NodeRole::SectionFooter),
+            112 => Ok(NodeRole::SectionHeader),
+            113 => Ok(NodeRole::Slider),
+            114 => Ok(NodeRole::SpinButton),
+            115 => Ok(NodeRole::Splitter),
+            116 => Ok(NodeRole::Status),
+            117 => Ok(NodeRole::Strong),
+            118 => Ok(NodeRole::Suggestion),
+            119 => Ok(NodeRole::SvgRoot),
+            120 => Ok(NodeRole::Tab),
+            121 => Ok(NodeRole::TabList),
+            122 => Ok(NodeRole::TabPanel),
+            123 => Ok(NodeRole::Term),
+            124 => Ok(NodeRole::Time),
+            125 => Ok(NodeRole::Timer),
+            126 => Ok(NodeRole::TitleBar),
+            127 => Ok(NodeRole::Toolbar),
+            128 => Ok(NodeRole::Tooltip),
+            129 => Ok(NodeRole::Tree),
+            130 => Ok(NodeRole::TreeGrid),
+            131 => Ok(NodeRole::Video),
+            132 => Ok(NodeRole::WebView),
+            133 => Ok(NodeRole::Window),
+            134 => Ok(NodeRole::PdfActionableHighlight),
+            135 => Ok(NodeRole::PdfRoot),
+            136 => Ok(NodeRole::GraphicsDocument),
+            137 => Ok(NodeRole::GraphicsObject),
+            138 => Ok(NodeRole::GraphicsSymbol),
+            139 => Ok(NodeRole::DocAbstract),
+            140 => Ok(NodeRole::DocAcknowledgements),
+            141 => Ok(NodeRole::DocAfterword),
+            142 => Ok(NodeRole::DocAppendix),
+            143 => Ok(NodeRole::DocBackLink),
+            144 => Ok(NodeRole::DocBiblioEntry),
+            145 => Ok(NodeRole::DocBibliography),
+            146 => Ok(NodeRole::DocBiblioRef),
+            147 => Ok(NodeRole::DocChapter),
+            148 => Ok(NodeRole::DocColophon),
+            149 => Ok(NodeRole::DocConclusion),
+            150 => Ok(NodeRole::DocCover),
+            151 => Ok(NodeRole::DocCredit),
+            152 => Ok(NodeRole::DocCredits),
+            153 => Ok(NodeRole::DocDedication),
+            154 => Ok(NodeRole::DocEndnote),
+            155 => Ok(NodeRole::DocEndnotes),
+            156 => Ok(NodeRole::DocEpigraph),
+            157 => Ok(NodeRole::DocEpilogue),
+            158 => Ok(NodeRole::DocErrata),
+            159 => Ok(NodeRole::DocExample),
+            160 => Ok(NodeRole::DocFootnote),
+            161 => Ok(NodeRole::DocForeword),
+            162 => Ok(NodeRole::DocGlossary),
+            163 => Ok(NodeRole::DocGlossRef),
+            164 => Ok(NodeRole::DocIndex),
+            165 => Ok(NodeRole::DocIntroduction),
+            166 => Ok(NodeRole::DocNoteRef),
+            167 => Ok(NodeRole::DocNotice),
+            168 => Ok(NodeRole::DocPageBreak),
+            169 => Ok(NodeRole::DocPageFooter),
+            170 => Ok(NodeRole::DocPageHeader),
+            171 => Ok(NodeRole::DocPageList),
+            172 => Ok(NodeRole::DocPart),
+            173 => Ok(NodeRole::DocPreface),
+            174 => Ok(NodeRole::DocPrologue),
+            175 => Ok(NodeRole::DocPullquote),
+            176 => Ok(NodeRole::DocQna),
+            177 => Ok(NodeRole::DocSubtitle),
+            178 => Ok(NodeRole::DocTip),
+            179 => Ok(NodeRole::DocToc),
+            180 => Ok(NodeRole::ListGrid),
+            181 => Ok(NodeRole::Terminal),
+            _ => Err(crate::error::DecodeError::InvalidEnumValue {
+                interface: "vitrin_view",
+                enum_name: "node_role",
+                value,
+            }),
+        }
+    }
+
+    /// The wire value for this entry.
+    pub fn to_wire(self) -> u32 {
+        self as u32
+    }
+}
+
+/// Enum `node_state` on `vitrin_view`.
+///
+/// what is true of a semantic node: a set of these
+///
+/// Plain enum: a wire value MUST exactly equal one defined entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum NodeState {
+    /// the tree's focused node (AccessKit TreeUpdate::focus)
+    Focused = 0,
+    /// perceivable but not operable
+    Disabled = 1,
+    /// its value can be read but not changed
+    ReadOnly = 2,
+    /// input or selection is required
+    Required = 3,
+    /// excluded from what assistive technology is shown
+    Hidden = 4,
+    /// a modal: the rest of the window is inert while it is up
+    Modal = 5,
+    /// being modified; its subtree may be incomplete
+    Busy = 6,
+    /// a link that has been visited
+    Visited = 7,
+    /// more than one descendant may be selected
+    Multiselectable = 8,
+    /// a toggle control, whatever its current value
+    Checkable = 9,
+    /// a toggle control that is on (implies checkable)
+    Checked = 10,
+    /// a toggle control that is partly on (implies checkable)
+    Mixed = 11,
+    /// can be expanded or collapsed, whatever it is now
+    Expandable = 12,
+    /// expanded (implies expandable)
+    Expanded = 13,
+    /// can be selected, whatever it is now
+    Selectable = 14,
+    /// selected (implies selectable)
+    Selected = 15,
+    /// its input is invalid
+    Invalid = 16,
+    /// its input or text has a grammar error
+    InvalidGrammar = 17,
+    /// its input or text has a spelling error
+    InvalidSpelling = 18,
+    /// reserved for E2.3: mid-transition, geometry not final
+    InTransition = 32768,
+    /// reserved for E2.4: inferred from pixels, not reported by the app
+    Synthetic = 32769,
+}
+
+impl NodeState {
+    /// Every defined entry, in document order. Lets generic code (property
+    /// tests, a future C backend) enumerate valid values without hardcoding
+    /// them, so an appended entry can never be silently missed.
+    pub const ALL: &'static [NodeState] = &[
+        NodeState::Focused,
+        NodeState::Disabled,
+        NodeState::ReadOnly,
+        NodeState::Required,
+        NodeState::Hidden,
+        NodeState::Modal,
+        NodeState::Busy,
+        NodeState::Visited,
+        NodeState::Multiselectable,
+        NodeState::Checkable,
+        NodeState::Checked,
+        NodeState::Mixed,
+        NodeState::Expandable,
+        NodeState::Expanded,
+        NodeState::Selectable,
+        NodeState::Selected,
+        NodeState::Invalid,
+        NodeState::InvalidGrammar,
+        NodeState::InvalidSpelling,
+        NodeState::InTransition,
+        NodeState::Synthetic,
+    ];
+
+    /// Decode a wire value, by whole-value membership in the defined entries.
+    pub fn from_wire(value: u32) -> Result<Self, crate::error::DecodeError> {
+        match value {
+            0 => Ok(NodeState::Focused),
+            1 => Ok(NodeState::Disabled),
+            2 => Ok(NodeState::ReadOnly),
+            3 => Ok(NodeState::Required),
+            4 => Ok(NodeState::Hidden),
+            5 => Ok(NodeState::Modal),
+            6 => Ok(NodeState::Busy),
+            7 => Ok(NodeState::Visited),
+            8 => Ok(NodeState::Multiselectable),
+            9 => Ok(NodeState::Checkable),
+            10 => Ok(NodeState::Checked),
+            11 => Ok(NodeState::Mixed),
+            12 => Ok(NodeState::Expandable),
+            13 => Ok(NodeState::Expanded),
+            14 => Ok(NodeState::Selectable),
+            15 => Ok(NodeState::Selected),
+            16 => Ok(NodeState::Invalid),
+            17 => Ok(NodeState::InvalidGrammar),
+            18 => Ok(NodeState::InvalidSpelling),
+            32768 => Ok(NodeState::InTransition),
+            32769 => Ok(NodeState::Synthetic),
+            _ => Err(crate::error::DecodeError::InvalidEnumValue {
+                interface: "vitrin_view",
+                enum_name: "node_state",
+                value,
+            }),
+        }
+    }
+
+    /// The wire value for this entry.
+    pub fn to_wire(self) -> u32 {
+        self as u32
+    }
+}

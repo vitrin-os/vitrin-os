@@ -183,7 +183,7 @@ Operationalizes Q7 and the PRD Caveats: every moving external dependency is pinn
 
 | Dependency | What we pin | Why it moves | Re-check |
 |---|---|---|---|
-| AccessKit schema | schema version adopted at E2.1 | Newton/COSMIC evolution | each milestone; before core 1.0-candidate |
+| AccessKit schema | `accesskit` **=0.25.2**, pinned at P2.1.1 (#323): an exact requirement in `crates/xtask/Cargo.toml`, locked by checksum in `Cargo.lock`, and the `pin` line of `protocol/accesskit-map.txt`; `cargo xtask semantic-map --check` holds the table against that version's own source ([12-semantic-nodes.md](../protocol/12-semantic-nodes.md)). GPUI 0.3.0 depends on `accesskit` ^0.24, which does not matter in Phase 2, where every tree reaches the shim through AT-SPI2 | Newton/COSMIC evolution | each milestone; before core 1.0-candidate; and before E2.5, whose native path carries AccessKit-shaped trees directly |
 | GNOME Newton protocols | prototype status noted; no hard dependency | "not yet finalized" (PRD §1.3) | each milestone |
 | IETF AIMS (`draft-klrc-aiagent-auth`) | none — behind the pluggable verifier (D-008) | Security Considerations still "TODO" | each milestone |
 | MCP authorization spec | revision referenced in consent design (PRD Doc 2 §5.3) | active revision cycle | each milestone |

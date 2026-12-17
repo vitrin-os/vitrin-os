@@ -13,7 +13,9 @@ Request opcodes (document order):
     vitrin_grant:            get_launcher=0, get_layout_focus=1,
                              get_layout_arrange=2, get_powerbox=3,
                              get_egress=4           (all since=2)
-    vitrin_view:             capture_frame=0
+    vitrin_view:             capture_frame=0, observe_tree=1
+                                                    (observe_tree since=2;
+                                                    not encoded yet, see below)
     vitrin_actuator_pointer: move=0, button=1, scroll=2
     vitrin_actuator_text:    type=0
     vitrin_launcher:         launch=0               (since=2)
@@ -34,6 +36,12 @@ alongside the mechanism that makes an answer possible. That facet's own
 messages are left out of both tables entirely rather than listed and disowned,
 because it is not reachable without its mint.
 
+`vitrin_view.observe_tree` (request opcode 1) and its `tree_ready` event
+(event opcode 1) are not encoded either, on the same argument: no deployment
+serves them before P2.1.6 (#328). P2.1.7 (#329) adds both codecs together with
+the tree payload's deserializer, and asserts them against the golden bytes
+already in tests/vectors.py.
+
 `vitrin_grant.get_powerbox` and `vitrin_powerbox` were in that paragraph too,
 on the same argument, until P2.6.6 landed the core-drawn picker and the
 reference core moved `designate_file` into its served set. The argument is
@@ -49,7 +57,8 @@ Event opcodes (document order):
     vitrin_principal:        bound=0, attention=1        (attention since=2)
     vitrin_grant:            resolved=0, refused=1
     vitrin_consent:          state=0
-    vitrin_view:             frame_ready=0 (fd_count=1)
+    vitrin_view:             frame_ready=0 (fd_count=1), tree_ready=1
+                             (fd_count=1; since=2; not decoded yet)
     vitrin_launcher:         launched=0                  (since=2)
     vitrin_powerbox:         designated=0 (fd_count=1), refused=1
                                                         (both since=2)

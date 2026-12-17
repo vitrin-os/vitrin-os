@@ -143,3 +143,85 @@ fn golden_frame_ready_fd_header_and_fourcc_enum() {
     assert_eq!((decoded.width, decoded.height, decoded.stride), (1, 2, 4));
     assert_eq!(decoded.flags, gen::vitrin_view::FrameFlags::default());
 }
+
+// --- P2.1.2 (#324): the semantic tree messages ------------------------------
+//
+// Asserted here and in `sdk/python/tests/test_golden_vectors.py`, byte for
+// byte, and NOT in `shim/tests/test_golden_frames.c`: the shim sends
+// `push_tree` from P2.1.5 (#327) on, and that task adds its C half. The bytes
+// are written down from the IDL, never taken from an encoder's output.
+
+#[test]
+fn golden_observe_tree_carries_its_reserved_options_word() {
+    let frame = gen::vitrin_view::requests::ObserveTree {
+        since_version: 7,
+        options: gen::vitrin_view::ObserveOptions::default(),
+    }
+    .encode(5);
+    assert_eq!(
+        frame,
+        [
+            5, 0, 0, 0, 16, 0, 1, 0, // header: object 5, size 16, request opcode 1, no fd
+            7, 0, 0, 0, // since_version
+            0, 0, 0, 0, // options (none; the word exists for E2.4's accept_synthetic)
+        ]
+    );
+    let (object_id, decoded) =
+        gen::vitrin_view::requests::ObserveTree::decode(&frame, None).unwrap();
+    assert_eq!(object_id, 5);
+    assert_eq!(decoded.since_version, 7);
+    assert_eq!(decoded.options.bits(), 0);
+}
+
+#[test]
+fn golden_tree_ready_fd_header_and_epoch_version() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    let frame = gen::vitrin_view::events::TreeReady {
+        fd: reader.into(),
+        size: 70,
+        version: 3,
+        flags: gen::vitrin_view::TreeFlags::default(),
+    }
+    .encode(5);
+    assert_eq!(
+        frame,
+        [
+            5, 0, 0, 0, 20, 0, 1, 1, // header: size 20, event opcode 1, fd_count = 1
+            70, 0, 0, 0, // size: the 70-byte one-button example of 12-semantic-nodes.md
+            3, 0, 0, 0, // version: the view's epoch value
+            0, 0, 0, 0, // flags (none: a full, app-reported tree)
+        ]
+    );
+    let (object_id, decoded) =
+        gen::vitrin_view::events::TreeReady::decode(&frame, Some(writer.into())).unwrap();
+    assert_eq!(object_id, 5);
+    assert_eq!((decoded.size, decoded.version), (70, 3));
+    assert_eq!(decoded.flags.bits(), 0);
+}
+
+#[test]
+fn golden_push_tree_fd_header_and_format() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    let frame = gen::vitrin_shim_surface::requests::PushTree {
+        fd: reader.into(),
+        size: 70,
+        version: 1,
+        format: gen::vitrin_view::TreeFormat::CanonicalV1,
+    }
+    .encode(9);
+    assert_eq!(
+        frame,
+        [
+            9, 0, 0, 0, 20, 0, 3,
+            1, // header: object 9, size 20, request opcode 3, fd_count = 1
+            70, 0, 0, 0, // size
+            1, 0, 0, 0, // version: the shim's tree serial
+            1, 0, 0, 0, // format: canonical_v1
+        ]
+    );
+    let (object_id, decoded) =
+        gen::vitrin_shim_surface::requests::PushTree::decode(&frame, Some(writer.into())).unwrap();
+    assert_eq!(object_id, 9);
+    assert_eq!((decoded.size, decoded.version), (70, 1));
+    assert_eq!(decoded.format, gen::vitrin_view::TreeFormat::CanonicalV1);
+}

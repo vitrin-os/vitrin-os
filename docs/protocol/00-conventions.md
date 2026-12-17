@@ -605,6 +605,7 @@ as a wire code):
 | `invalid_buffer` | geometry inconsistent with the fd's actual size, a zero dimension, or a stride overflow in `attach` |
 | `bad_order` | `damage` or `commit` against a surface that has never been attached, an unknown `buffer_id`, or re-attaching a dmabuf `buffer_id` that has not yet received `buffer_done` |
 | `already_initialized` | a second `get_seat` on a session |
+| `invalid_tree` *(since 2)* | `push_tree` with a payload over the size bound of [12 — semantic nodes](12-semantic-nodes.md#the-payload-canonical_v1), a serial that does not increase strictly, or an unsealed fd or one shorter than `size` (a `format` outside `tree_format` fails decoding first, like every out-of-range enum value) |
 
 ### 5.3 Recoverable errors
 
@@ -808,6 +809,7 @@ record of what an undispatched mint cost.
 | `vitrin_handshake.sync` | `vitrin_handshake.done` |
 | `vitrin_realm.request_grant` | `vitrin_grant.resolved` (delivered when the petition resolves — exempt from cross-request order, §4) |
 | `vitrin_view.capture_frame` | `vitrin_view.frame_ready` **or** `vitrin_grant.refused(observe, …)` |
+| `vitrin_view.observe_tree` *(since 2)* | `vitrin_view.tree_ready` **or** `vitrin_grant.refused(observe, …)` — not served before P2.1.6 ([`vitrin_view`](06-vitrin_view.md#observe_tree-since-2)) |
 | `vitrin_launcher.launch` *(since 2)* | `vitrin_launcher.launched` **or** `vitrin_grant.refused(realm_launch, …)` |
 | `vitrin_powerbox.request_file` *(since 2)* | `vitrin_powerbox.designated` **or** `vitrin_powerbox.refused` **or** `vitrin_grant.refused(designate_file, …)` |
 | `vitrin_powerbox.request_dir` *(since 2)* | the same three |
@@ -918,11 +920,13 @@ still holds.
 ### 6.2 Fire-and-forget requests
 
 `move`, `button`, `scroll` (`vitrin_actuator_pointer`); `type`
-(`vitrin_actuator_text`); `attach`, `damage`, `commit`
+(`vitrin_actuator_text`); `attach`, `damage`, `commit`, `push_tree`
 (`vitrin_shim_surface`); `focus` ([`vitrin_layout_focus`](17-vitrin_layout_focus.md))
 and `set_fullscreen` ([`vitrin_layout_arrange`](18-vitrin_layout_arrange.md));
 `selection`, `pointer_constraint` and `idle_inhibit`
-(`vitrin_shim_session`). Every message named after `commit` is *since 2*. These
+(`vitrin_shim_session`). Every message named after `commit` is *since 2*.
+`push_tree` is double-buffered surface state like `attach`, so it has no reply
+of its own: it takes effect at the next `commit`. These
 carry no reply. Their **refusals
 MAY be coalesced**:
 
@@ -952,9 +956,9 @@ This list is a **closed enumeration**, and it has now gone stale twice.
 here, and were added after the fact rather than in the change that shipped
 them. What would catch the next omission without inventing a tool: §6's three
 classes partition every `<request>` in `protocol/vitrin-v0.xml`, of which there
-are **twenty-eight** — eight
+are **thirty** — nine
 reply-bearing ([§6.1](#61-reply-bearing-requests)), eight structural mints
-([§6](#6-delivery-classification)), and the **twelve** named above. Those counts
+([§6](#6-delivery-classification)), and the **thirteen** named above. Those counts
 are stated as numbers *and* as lists for the same reason the version table's
 enum count is ([§7.3](#73-version-semantics)): counting `<request name=` in
 `protocol/vitrin-v0.xml` and comparing it against the number is the cheapest way
@@ -971,8 +975,11 @@ the branch that carried them neither reached §6: the mint list said six,
 [§6.1](#61-reply-bearing-requests)'s table had no `request_connect` row, and
 the total said twenty-three — in a section that declares itself closed. Merging
 that branch with P2.6.5's took the counts to **28 requests, 8 reply-bearing, 8
-mints**, which is the arithmetic neither branch could do alone. The
-fire-and-forget twelve are the one count that has not moved through any of
+mints**, which is the arithmetic neither branch could do alone.
+P2.1.2 then moved two counts in the change that shipped its messages (28 → 30
+requests, 8 → 9 reply-bearing, 12 → 13 fire-and-forget): `observe_tree` is
+reply-bearing and `push_tree` is fire-and-forget surface state. Until P2.1.2 the
+fire-and-forget twelve were the one count that had not moved through any of
 this: `request_file`, `request_dir` and `request_connect` are reply-bearing and
 `get_powerbox` and `get_egress` are mints, so nothing was appended to the list
 above.
@@ -1134,6 +1141,8 @@ messages, and nothing else:
 | `vitrin_egress` | request `request_connect`, events `connected`, `connect_failed` |
 | `vitrin_shim_session` | events `request_selection`, `offer_selection`, `pointer_constraint_state`, `designation`; requests `selection`, `pointer_constraint`, `idle_inhibit` |
 | `vitrin_shim_seat` | events `relative_motion`, `gesture_begin`, `gesture_swipe_update`, `gesture_pinch_update`, `gesture_end` |
+| `vitrin_view` | request `observe_tree`, event `tree_ready` (P2.1.2) |
+| `vitrin_shim_surface` | request `push_tree` (P2.1.2) |
 
 `egress` (128) appended **no message at all** when the bit landed, and it is
 listed above with
@@ -1147,7 +1156,7 @@ that negotiated version 1 sees neither the mint nor the facet, and may still
 name the verb in a petition and be answered `unsupported`. `designate_file`
 (64) did not take that shape: its bit and its facet landed together at P2.6.5.
 
-Plus, at the same version and for the same reason, twelve enums that carry
+Plus, at the same version and for the same reason, fifteen enums that carry
 arguments of those messages and are defined nowhere else:
 `vitrin_shim_session.selection_status`,
 `vitrin_shim_session.pointer_constraint_kind`,
@@ -1159,11 +1168,15 @@ arguments of those messages and are defined nowhere else:
 `vitrin_layout_arrange.mode`,
 `vitrin_powerbox.mode`,
 `vitrin_powerbox.kind`,
-`vitrin_powerbox.refusal` and
-`vitrin_egress.failure`. And two more that carry **no** message argument at
+`vitrin_powerbox.refusal`,
+`vitrin_egress.failure`,
+`vitrin_view.tree_format`,
+`vitrin_view.tree_flags` and
+`vitrin_view.observe_options`. And three more that carry **no** message argument at
 all, because they are the vocabulary of the semantic tree payload rather than
 of a message: `vitrin_view.node_role` and `vitrin_view.node_state`, the node
-schema of [12 — semantic nodes](12-semantic-nodes.md) (P2.1.1). Enum entries
+schema of [12 — semantic nodes](12-semantic-nodes.md) (P2.1.1), and
+`vitrin_view.node_property`, its property ids (P2.1.2). Enum entries
 carry no `since` of their own (see [§7.4](#74-growth-rules-wayland-style)), so
 the version a new enum belongs to is recorded here or nowhere.
 
@@ -1492,6 +1505,7 @@ record of *how* it arrived, which is what a later seam copies.
 | proof-of-possession credential exchange | new `since="2"` challenge event + response request on `vitrin_handshake` | version-0 schemes are bearer-shaped (presented whole in `hello`); a `credential_type` demanding proof of possession (e.g. X.509-SVID) adds a server-driven exchange inside VERIFYING as appended messages — the exchange is part of the handshake itself, so the response request is exempt from the queued-until-BOUND rule (which scopes to non-handshake requests, §7.1) and the unauthenticated deadline stays armed while the server awaits the response; `hello` and `bound` stay frozen, and version-1 connections and bearer schemes never see the new messages |
 | dmabuf params builder | new `since="2"` builder on `vitrin_shim_surface`, one fd per add | `attach` stays single-plane linear (no modifier argument to fail to honor); explicit modifiers / multi-planar formats accumulate fds across messages, preserving the one-fd rule |
 | `frame_ready` `flags` bits | reserved bits in the existing `frame_flags` bitfield | a later zero-copy dmabuf handoff sets a flag on the *same* `frame_ready` message; `flags` is always 0 in version 0, so setting a bit is additive |
+| **the semantic tree** *(landed, version 2: P2.1.2)* | one `since="2"` request on [`vitrin_shim_surface`](10-vitrin_shim_surface.md#push_tree-since-2) (`push_tree(fd, size, version, format)`, request opcode 3, double-buffered and applied at `commit`) and a reply-bearing pair on [`vitrin_view`](06-vitrin_view.md#observe_tree-since-2) (`observe_tree(since_version, options)` at request opcode 1, `tree_ready(fd, size, version, flags)` at event opcode 1) | three messages appended, no signature changed; every argument a later Phase-2 epic needs is reserved in the landed signatures (`options`, `flags`, and one `version` number space shared with E2.4's `observed_epoch`), so E2.2–E2.4 grow by enum entries, not by sibling requests |
 | capture streaming | new `since="2"` sibling messages on `vitrin_view` (a subscription request and its frame-push event, appended after the poll pair) | `capture_frame`/`frame_ready` stay valid forever; refusals still voice through `vitrin_grant.refused`, and each pushed frame carries one fd, so the one-fd rule holds |
 | realm enumeration events | new `since="2"` events on `vitrin_realm` | `vitrin_realm` is authority-free and carries no version-0 events; multi-realm phases add enumeration/lifecycle here instead of re-plumbing addressing |
 | drag intents | new `since="2"` sibling requests on `vitrin_actuator_pointer` | intent-level motion (drag with duration/easing, interpolated server-side) is added beside `move`/`button`/`scroll`, which stay valid forever |

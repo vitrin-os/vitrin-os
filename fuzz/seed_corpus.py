@@ -106,9 +106,9 @@ def frame(object_id: int, opcode: int, payload: bytes, *, size_override: int | N
 # ---------------------------------------------------------------------------
 
 SEL_HELLO = 0
-SEL_FRAME_READY = 17
-SEL_ATTACH = 32
-SEL_CONNECTED = 56
+SEL_FRAME_READY = 18
+SEL_ATTACH = 34
+SEL_CONNECTED = 59
 
 
 def protocol_decode_seeds() -> dict[str, bytes]:

@@ -103,6 +103,8 @@ static int sink = 0;
     X(vitrin_consent_evt_state)                                              \
     X(vitrin_view_req_capture_frame)                                         \
     X(vitrin_view_evt_frame_ready)                                           \
+    X(vitrin_view_req_observe_tree)                                          \
+    X(vitrin_view_evt_tree_ready)                                            \
     X(vitrin_actuator_pointer_req_move)                                      \
     X(vitrin_actuator_pointer_req_button)                                    \
     X(vitrin_actuator_pointer_req_scroll)                                    \
@@ -120,6 +122,7 @@ static int sink = 0;
     X(vitrin_shim_surface_req_attach)                                        \
     X(vitrin_shim_surface_req_damage)                                        \
     X(vitrin_shim_surface_req_commit)                                        \
+    X(vitrin_shim_surface_req_push_tree)                                     \
     X(vitrin_shim_surface_evt_frame_done)                                    \
     X(vitrin_shim_surface_evt_buffer_done)                                   \
     X(vitrin_shim_seat_evt_motion)                                           \
@@ -189,7 +192,11 @@ _Static_assert((int)vitrin_messages_listed == (int)VITRIN_MESSAGE_COUNT,
     X(vitrin_consent_consent_state)                                          \
     X(vitrin_view_format)                                                    \
     X(vitrin_view_frame_flags)                                               \
+    X(vitrin_view_tree_format)                                               \
+    X(vitrin_view_tree_flags)                                                \
+    X(vitrin_view_observe_options)                                           \
     X(vitrin_view_node_role)                                                 \
+    X(vitrin_view_node_property)                                             \
     X(vitrin_view_node_state)                                                \
     X(vitrin_actuator_pointer_button_state)                                  \
     X(vitrin_actuator_pointer_axis)                                          \

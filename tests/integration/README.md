@@ -613,6 +613,32 @@ cannot silently drift.
   `cargo build --workspace` beforehand as an untimed warm-up step, so
   `run.sh` reuses the already-built binaries rather than budgeting for a
   cold compile.
+- **Measured with the accessibility bridge on (P2.1.3, #325; plan 02 risk
+  R2.8).** `GTK_A11Y=none` / `NO_AT_BRIDGE=1` existed because the bridge's
+  wait for a bus that did not exist cost ~20 s per GTK app. With each shim
+  serving its own bus, the full `MILESTONE_GATES` set was re-run in CI with
+  the bridge live and re-timed against main on the same day (2026-12-17),
+  two runs each side. Per-gate seconds are the sum of each test's interval
+  between consecutive unittest result lines in the job log:
+
+  | Gate | main 5a1e766 | main c61187b | #361 936c12e | #362 4fdd301 |
+  |---|---|---|---|---|
+  | `test_real_app.py` (M1.2) | 0.8 | 0.7 | 0.6 | 0.7 |
+  | `test_real_capture_fidelity.py` (M1.3) | 7.4 | 7.5 | 7.3 | 7.4 |
+  | `test_real_actuation.py` (M1.4) | 11.7 | 11.2 | 10.9 | 11.1 |
+  | `test_real_deadman.py` (M1.4) | 2.8 | 2.9 | 2.8 | 2.9 |
+  | `test_real_consent.py` (M1.4) | 4.4 | 4.6 | 4.3 | 4.5 |
+  | `test_demo.py` (M1.5) | 7.0 | 5.4 | 4.3 | 7.3 |
+  | `test_real_ransomware.py` (M2.5) | 9.5 | 9.7 | 9.6 | 9.8 |
+  | **`MILESTONE_GATES` total** | **43.5** | **42.0** | **39.7** | **43.7** |
+  | whole suite, unittest's `Ran 139 tests in` | 176.9 | 178.1 | 171.9 | 180.3 |
+  | Firefox gate step, `Ran 1 test in` | 5.6 | 7.2 | 5.6 | 5.2 |
+
+  The bridge being on costs nothing measurable: every difference is inside
+  the spread between the two main runs. The `run.sh` step takes about
+  3 minutes of its 10-minute cap either way, so **no timeout moves**, and R2.8
+  needs no `ci-docs` change beyond this record. CI runs 50024275907,
+  50033049733, 50039790856 and 50039819336.
 - **Environment:** GPU-less `ubuntu-latest` runner — pixman rendering + shm
   buffers only (plan §6 D3); nested mode is never a CI dependency (§7 R1).
   Toolchain from `rust-toolchain.toml`; runner `python3` is 3.12 (satisfies

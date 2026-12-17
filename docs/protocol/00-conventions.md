@@ -1467,7 +1467,13 @@ deployment and lives in the reference core, not on the wire.
 Beyond schema validation, the CI scanner enforces:
 
 - **append-only opcodes** (document order is the opcode; reordering or
-  inserting a message is a breaking change and is rejected);
+  inserting a message is a breaking change). The scanner rejects the part a
+  single document can show: within each interface, its requests and,
+  separately, its events must carry a non-decreasing `since` in document
+  order, so a later version's message can only be appended. A swap or an
+  insertion among messages of the *same* `since` needs the previous release
+  as a baseline, which the scanner does not have; the golden wire vectors and
+  the regenerated-code diff are where that shows;
 - signatures expressible in both Rust and the generated C header (no exotic
   types);
 - the round-trip property `encode(decode(bytes)) == bytes` (canonical encoding:

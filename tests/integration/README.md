@@ -567,13 +567,18 @@ Read it as three separate facts, because they have three different remedies.
 The mount table alone already hides the socket — the `--landlock=off` arm walked
 the realm's whole filesystem, was truncated by nothing, and found only the
 shim's own AF_UNIX inodes: on the date of the table above, one (`wayland-0`);
-since P2.6.7 (#191), exactly the shim's two sockets (`wayland-0` and
-`designation.sock`, the relay's, bound before the app is forked), which the
+since P2.6.7 (#191), two; and since P2.1.3 (#325),
+exactly the shim's three sockets (`wayland-0`, `designation.sock`, the
+relay's, and `a11y-bus`, its private accessibility bus, both bound before the
+app is forked), which the
 instrument now allow-lists by derivation from `$WAYLAND_DISPLAY` and
-**requires** to have been found and answered as a live `SOCK_SEQPACKET` socket
-(`EPROTOTYPE` to the walker's `SOCK_STREAM` probe, the kernel's answer only
-after it has located a live socket by inode), so an allowlist entry for a
-socket that is not there cannot pass. Its three `P311-WALK-DENIED` rows are `ENOENT`,
+**requires** to have been found live: `designation.sock` answered as a
+`SOCK_SEQPACKET` socket (`EPROTOTYPE` to the walker's `SOCK_STREAM` probe, the
+kernel's answer only after it has located a live socket by inode) and
+`a11y-bus` accepting the STREAM connection, so an allowlist entry for a socket
+that is not there cannot pass. **This walk has not been re-run since P2.1.3**:
+it needs a host that can start a realm, and the count of three is what the
+instrument now asserts, not yet a reading. Its three `P311-WALK-DENIED` rows are `ENOENT`,
 `ENOENT` and `ENOTDIR` (`/run/user`, `/var`, `/vitrin/shim`) — seeds that do not
 exist in that realm, **not** places the walk was refused, which is the
 distinction that decides whether "found nothing" means anything. The Landlock
@@ -588,8 +593,9 @@ control.
 
 What the run does **not** establish: that no route exists, only that none of the
 enumerated ones did on this kernel, and that a full walk of the realm's tree
-found no AF_UNIX inode other than the shim's own (one on that date; exactly the
-shim's two sockets since P2.6.7). The `off` arm's walk hit its 60000-inode budget
+found no AF_UNIX inode other than the shim's own (one on that date; two since
+P2.6.7; three since P2.1.3, asserted by the instrument but not yet re-measured).
+The `off` arm's walk hit its 60000-inode budget
 cap (`truncated=1`), so its 142 sockets are a floor and not a census — that arm
 is a positive control and needs no exhaustiveness. The 0 in the last row is the
 row that makes every other 0 above it a measurement.

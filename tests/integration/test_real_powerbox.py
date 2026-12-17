@@ -178,6 +178,7 @@ than a search that finds nothing anywhere.
 
 from __future__ import annotations
 
+import gc
 import os
 import pathlib
 import shutil
@@ -449,7 +450,19 @@ def _fd_set() -> set[str]:
     The phantom is identified exactly, by the one thing it is: a descriptor
     onto this process's own `/proc/<pid>/fd`. Nothing the picker can designate
     reads back as that, because the picker root is a temp directory.
+
+    **The garbage collector runs first, and that is not tidiness either.**
+    Earlier tests in the same process leave SDK sockets in reference cycles,
+    and the cyclic collector closes them whenever an allocation happens to
+    trigger it. If that lands between two samples, a number in the first one
+    is freed, the delivered descriptor takes it (the kernel always hands out
+    the lowest free number), and the difference is empty although a
+    descriptor did arrive. Measured on #361's CI: `ResourceWarning: unclosed
+    <socket fd=4..13, raddr=.../core.sock>` printed mid-test, then "this
+    process gained []". Collecting before each sample means every number in
+    it belongs to a live object, which only an explicit close can free.
     """
+    gc.collect()
     here = f"/proc/{os.getpid()}/fd"
     live: set[str] = set()
     for name in os.listdir("/proc/self/fd"):

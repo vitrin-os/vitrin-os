@@ -2,10 +2,14 @@
 
 **Not an interface page.** This page is normative for the vocabulary of a
 surface's semantic tree: what a node's role and states may be, how their values
-are allocated, and which external schema they are pinned to. Its two enums live
-on [`vitrin_view`](./06-vitrin_view.md) (`node_role`, `node_state`). The tree
-**payload** (the serialization carried over an fd) and the messages that carry
-it are P2.1.2's and are specified on the interface pages that own them.
+are allocated, which external schema they are pinned to (P2.1.1), and the
+**payload**: the serialization a tree travels in over an fd (P2.1.2). Its enums
+live on [`vitrin_view`](./06-vitrin_view.md) (`node_role`, `node_state`,
+`node_property`, `tree_format`). The messages that carry a payload are on the
+interface pages that own them:
+[`vitrin_shim_surface.push_tree`](./10-vitrin_shim_surface.md#push_tree-since-2),
+[`vitrin_view.observe_tree`](./06-vitrin_view.md#observe_tree-since-2) and
+[`vitrin_view.tree_ready`](./06-vitrin_view.md#tree_ready-since-2).
 
 > Framing, object-id allocation, the error taxonomy and the growth rules are
 > defined once on the [conventions page](./00-conventions.md). Where this page
@@ -94,12 +98,12 @@ appended entry, not a change.
 
 ## Values: the derived range and the Vitrin extension namespace
 
-One rule for every enum of the node schema: `node_role`, `node_state`, and the
-node property ids that P2.1.2's payload defines.
+One rule for every enum of the node schema: `node_role`, `node_state` and
+`node_property`.
 
 | Values | Meaning |
 |---|---|
-| `0` – `0x7fff` | **AccessKit-derived.** Every value here is the target of at least one line of the mapping table. A later pin appends here. |
+| `0` – `0x7fff` | **AccessKit-derived.** For roles and states, every value here is the target of at least one line of the mapping table. For properties, every value here names the AccessKit property it carries (§ the payload). A later pin appends here. |
 | `0x8000` – `0xffff` | **The Vitrin extension namespace**, for what AccessKit does not carry. No mapping-table line may target it. |
 | above `0xffff` | Reserved. |
 
@@ -119,9 +123,105 @@ extension after golden delta vectors have shipped. Three are reserved:
 | `synthetic` | `node_state` `0x8001` | E2.4 (Q3) | the node was inferred from pixels by the VLM fallback, not reported by the app; an agent sees it only with `accept_synthetic` |
 | `confidence` | node property id `0x8000` | E2.4 (Q3) | the inference confidence of a `synthetic` node |
 
-`confidence` is a property, not a state, and the property-id table is P2.1.2's.
-**The id `0x8000` is reserved for it here.** P2.1.2 MUST allocate it at that
-value, and no other property may take it.
+`confidence` is a property, not a state. P2.1.1 reserved the id `0x8000` for
+it, and P2.1.2 allocated it there as `node_property.confidence`; no other
+property may take it.
+
+## The payload: `canonical_v1`
+
+The serialization a tree travels in: [`tree_format`](./06-vitrin_view.md#tree_format)
+`canonical_v1` (1). It is **length-prefixed** (a reader can skip what it does
+not know) and **canonically ordered** (one tree has exactly one encoding), so
+that two producers of the same tree produce the same bytes. That byte-equality
+is what E2.5 turns into a test (C6), and what P2.1.5's shim serializer and
+P2.1.7's SDK deserializer are held to by golden vectors.
+
+All integers are **little-endian**, like the wire. `u32` is unsigned, `i32`
+two's complement. There is no padding anywhere.
+
+**Header**, 16 bytes:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `magic` | 4 bytes | ASCII `VTRE` (`56 54 52 45`) |
+| `format` | `u32` | `1`, the `tree_format` value, repeated so a payload read from an fd describes itself |
+| `node_count` | `u32` | number of node records that follow |
+| `root` | `u32` | the root node's `id`; `0` if and only if `node_count` is `0` |
+
+**Node records**, `node_count` of them, in **strictly ascending `id`** order:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `record_len` | `u32` | bytes in this record after this field |
+| `id` | `u32` | nonzero, unique within this payload; no meaning across payloads (identity across trees is E2.2's, and it is core-owned) |
+| `role` | `u32` | a `node_role` value |
+| `record_flags` | `u32` | bit 0: the node has bounds; every other bit MUST be zero |
+| `x`, `y` | `i32` × 2 | bounds origin; both `0` when bit 0 is clear |
+| `width`, `height` | `u32` × 2 | bounds size; both `0` when bit 0 is clear |
+| `state_count` | `u32` | then `state_count` × `u32` `node_state` values, **strictly ascending** |
+| `child_count` | `u32` | then `child_count` × `u32` child ids, **in document order** |
+| `property_count` | `u32` | then that many properties in **strictly ascending id**: `id` (`u32`), `len` (`u32`), `len` bytes |
+
+Bounds are in the surface's buffer coordinates, the space of `attach` and
+`damage`. Mapping them into the realm view's coordinates, the space of
+`frame_ready` and of actuation, is P2.1.6's. This page promises nothing about
+view coordinates until P2.1.6 states how.
+
+**Properties**, `node_property`:
+
+| Property | Id | Value | AccessKit property it carries |
+|---|---|---|---|
+| `name` | `1` | UTF-8, at most 4096 bytes, no NUL | `label` |
+| `description` | `2` | UTF-8, at most 4096 bytes, no NUL | `description` |
+| `value` | `3` | UTF-8, at most 4096 bytes, no NUL | `value` |
+| `confidence` | `0x8000` | 1 byte, reserved for E2.4 | none: Vitrin extension |
+
+AccessKit carries far more properties than these three: text layout, table
+metrics, live-region settings and more. The rest are added by appending ids
+when a consumer needs one. A reader **skips** a property id it does not know,
+which is what lets the set grow inside `canonical_v1`.
+
+**What makes a payload well-formed.** A reader MUST reject the whole payload
+(fail closed, never "best effort") unless every one of these holds:
+
+1. `magic` and `format` are as above, and the payload's length is exactly what
+   the header and the records' `record_len` fields account for;
+2. ids are nonzero and strictly ascending, and every `record_len` equals the
+   bytes its fields take;
+3. `root` is the id of a record (or `0` for the empty tree), and appears in no
+   child list;
+4. every child id is the id of a record, and every node except the root
+   appears in exactly one child list, so the records form one tree with no
+   cycle, all of it reachable from `root`;
+5. states and property ids are strictly ascending, values are entries of their
+   enums or (for properties only) skipped as unknown, and strings are valid
+   UTF-8 within their bounds.
+
+**Bounds that hold the core's memory, not just a reader's.** A payload is at
+most **16 MiB** (16 777 216 bytes), at most **65 536** nodes, at most **64**
+states and **64** properties per node. The core checks the size in E2.1 (it
+does not parse the payload: the shim normalizes, the core stores and serves).
+A shim that exceeds it is closed with `invalid_tree`. Readers check the rest.
+
+**The empty tree** is the header alone, 16 bytes: `node_count` and `root` both
+`0`. A view for which no tree has been stored serves it, with `tree_ready`
+`version` `0`.
+
+**Two worked examples**, which P2.1.5's and P2.1.7's golden vectors restate
+byte for byte:
+
+```
+empty tree (16 bytes)
+56 54 52 45  01 00 00 00  00 00 00 00  00 00 00 00
+
+one button named "OK" at (10, 20), 80 x 30 (70 bytes)
+56 54 52 45  01 00 00 00  01 00 00 00  01 00 00 00     header: 1 node, root 1
+32 00 00 00                                            record_len 50
+01 00 00 00  12 00 00 00  01 00 00 00                  id 1, role button (18), has bounds
+0a 00 00 00  14 00 00 00  50 00 00 00  1e 00 00 00     x 10, y 20, width 80, height 30
+00 00 00 00  00 00 00 00                               no states, no children
+01 00 00 00  01 00 00 00  02 00 00 00  4f 4b           1 property: name (1), 2 bytes, "OK"
+```
 
 ## The mapping table and its lint
 
@@ -184,7 +284,7 @@ What it means for this schema in particular:
 | Version | Change |
 |---|---|
 | 1 | no node schema |
-| 2 | `vitrin_view.node_role` (182 entries, AccessKit 0.25.2) and `vitrin_view.node_state` (19 derived entries, `in_transition` and `synthetic` reserved in the extension namespace); property id `0x8000` reserved for `confidence` |
+| 2 | P2.1.1: `vitrin_view.node_role` (182 entries, AccessKit 0.25.2) and `vitrin_view.node_state` (19 derived entries, `in_transition` and `synthetic` reserved in the extension namespace); property id `0x8000` reserved for `confidence`. P2.1.2: the `canonical_v1` payload, `vitrin_view.node_property` (`name`, `description`, `value`, and `confidence` at `0x8000`) and `vitrin_view.tree_format` |
 
 ## License
 

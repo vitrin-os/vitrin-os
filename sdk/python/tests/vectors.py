@@ -217,3 +217,45 @@ GOLDEN_DESIGNATED = bytes(
 # rather than `cancelled` (0) so the payload is not all zeros: a decoder that
 # ignored the body entirely would still match a zero-valued code.
 GOLDEN_POWERBOX_REFUSED = bytes([14, 0, 0, 0, 12, 0, 1, 0, 2, 0, 0, 0])
+
+
+# ---------------------------------------------------------------------------
+# The semantic tree (P2.1.2, #324).
+#
+# Written down from the IDL and from docs/protocol/12-semantic-nodes.md, and
+# byte for byte the frames in crates/vitrin-protocol/tests/golden.rs. The SDK
+# does not encode observe_tree or decode tree_ready yet: no deployment serves
+# them before P2.1.6 (#328), and this module's codecs follow that rule (see
+# vitrin_os/messages.py on egress). P2.1.7 (#329) adds them, with the payload
+# deserializer, and asserts them against these bytes rather than against the
+# Rust encoder. Until then the Python side holds the bytes and the test-side
+# builder's agreement with them; the Rust side holds its codec to them.
+# ---------------------------------------------------------------------------
+
+# vitrin_view.observe_tree(since_version=7, options=0) on object 5: request
+# opcode 1, no fd.
+GOLDEN_OBSERVE_TREE = bytes([5, 0, 0, 0, 16, 0, 1, 0, 7, 0, 0, 0, 0, 0, 0, 0])
+
+# vitrin_view.tree_ready(fd, size=70, version=3, flags=0) on object 5: event
+# opcode 1, fd_count 1, the fd never in the body.
+GOLDEN_TREE_READY = bytes(
+    [5, 0, 0, 0, 20, 0, 1, 1, 70, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0]
+)
+
+# vitrin_shim_surface.push_tree(fd, size=70, version=1, format=canonical_v1)
+# on object 9: request opcode 3, fd_count 1. Shim class; recorded here because
+# the corpus is the IDL's, not the SDK's.
+GOLDEN_PUSH_TREE = bytes(
+    [9, 0, 0, 0, 20, 0, 3, 1, 70, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]
+)
+
+# The two worked payloads of 12-semantic-nodes.md, "The payload: canonical_v1".
+GOLDEN_TREE_PAYLOAD_EMPTY = bytes.fromhex("56545245" "01000000" "00000000" "00000000")
+GOLDEN_TREE_PAYLOAD_BUTTON = bytes.fromhex(
+    "56545245" "01000000" "01000000" "01000000"  # header: 1 node, root 1
+    "32000000"  # record_len 50
+    "01000000" "12000000" "01000000"  # id 1, role button (18), has bounds
+    "0a000000" "14000000" "50000000" "1e000000"  # x 10, y 20, width 80, height 30
+    "00000000" "00000000"  # no states, no children
+    "01000000" "01000000" "02000000" "4f4b"  # name (1), 2 bytes, "OK"
+)

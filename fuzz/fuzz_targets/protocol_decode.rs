@@ -85,6 +85,8 @@ type ConnectFailed = gen::vitrin_egress::events::ConnectFailed;
 type ConsentStateEvent = gen::vitrin_consent::events::State;
 type CaptureFrame = gen::vitrin_view::requests::CaptureFrame;
 type FrameReady = gen::vitrin_view::events::FrameReady;
+type ObserveTree = gen::vitrin_view::requests::ObserveTree;
+type TreeReady = gen::vitrin_view::events::TreeReady;
 type PointerMove = gen::vitrin_actuator_pointer::requests::Move;
 type PointerButton = gen::vitrin_actuator_pointer::requests::Button;
 type PointerScroll = gen::vitrin_actuator_pointer::requests::Scroll;
@@ -102,6 +104,7 @@ type SessionDesignation = gen::vitrin_shim_session::events::Designation;
 type Attach = gen::vitrin_shim_surface::requests::Attach;
 type Damage = gen::vitrin_shim_surface::requests::Damage;
 type Commit = gen::vitrin_shim_surface::requests::Commit;
+type PushTree = gen::vitrin_shim_surface::requests::PushTree;
 type FrameDone = gen::vitrin_shim_surface::events::FrameDone;
 type BufferDone = gen::vitrin_shim_surface::events::BufferDone;
 type SeatMotion = gen::vitrin_shim_seat::events::Motion;
@@ -241,6 +244,7 @@ impl_decode_msg_no_fd!(
     Refused,
     ConsentStateEvent,
     CaptureFrame,
+    ObserveTree,
     PointerMove,
     PointerButton,
     PointerScroll,
@@ -282,9 +286,10 @@ impl_decode_msg_no_fd!(
     PowerboxRequestDir,
     PowerboxRefused,
 );
-// The five fd-bearing messages in v0.xml (grep for an `fd`-typed arg),
+// The seven fd-bearing messages in v0.xml (grep for an `fd`-typed arg),
 // matching tests/roundtrip.rs's dedicated-block split. P2.6.5 (#189) took
-// this set from two to four and P2.7.2 (#196) to five; `roundtrip.rs`'s
+// this set from two to four, P2.7.2 (#196) to five and P2.1.2 (#324) to
+// seven; `roundtrip.rs`'s
 // equivalent split was updated
 // with the IDL and this one was not, which is how a message can be listed
 // as fd-less here while its generated `decode` demands an fd -- every call
@@ -292,7 +297,9 @@ impl_decode_msg_no_fd!(
 // with the fuzzer reporting no crash.
 impl_decode_msg_with_fd!(
     FrameReady,
+    TreeReady,
     Attach,
+    PushTree,
     SessionDesignation,
     PowerboxDesignated,
     Connected
@@ -366,7 +373,9 @@ static DECODERS: &[Decoder] = decoder_table!(
     Refused,
     ConsentStateEvent,
     CaptureFrame,
+    ObserveTree,
     FrameReady,
+    TreeReady,
     PointerMove,
     PointerButton,
     PointerScroll,
@@ -384,6 +393,7 @@ static DECODERS: &[Decoder] = decoder_table!(
     Attach,
     Damage,
     Commit,
+    PushTree,
     FrameDone,
     BufferDone,
     SeatMotion,

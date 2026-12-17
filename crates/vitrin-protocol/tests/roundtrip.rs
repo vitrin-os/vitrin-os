@@ -90,6 +90,9 @@ type ConsentStateEvent = gen::vitrin_consent::events::State;
 
 type CaptureFrame = gen::vitrin_view::requests::CaptureFrame;
 type FrameReady = gen::vitrin_view::events::FrameReady;
+type ObserveTree = gen::vitrin_view::requests::ObserveTree;
+type TreeReady = gen::vitrin_view::events::TreeReady;
+type PushTree = gen::vitrin_shim_surface::requests::PushTree;
 
 type PointerMove = gen::vitrin_actuator_pointer::requests::Move;
 type PointerButton = gen::vitrin_actuator_pointer::requests::Button;
@@ -290,6 +293,9 @@ impl_message!(
     RequestConnect,
     Connected,
     ConnectFailed,
+    ObserveTree,
+    TreeReady,
+    PushTree,
 );
 
 /// Exhaustiveness gate: the `impl_message!` table must cover every message
@@ -890,6 +896,20 @@ fn seat_gesture_end() -> impl Strategy<Value = SeatGestureEnd> {
         })
 }
 
+fn observe_tree() -> impl Strategy<Value = ObserveTree> {
+    (
+        any_u32(),
+        bitfield_mask(
+            gen::vitrin_view::ObserveOptions::VALID_MASK,
+            gen::vitrin_view::ObserveOptions::from_bits,
+        ),
+    )
+        .prop_map(|(since_version, options)| ObserveTree {
+            since_version,
+            options,
+        })
+}
+
 fn launch() -> impl Strategy<Value = Launch> {
     Just(Launch {})
 }
@@ -1015,6 +1035,9 @@ roundtrip_test!(roundtrip_vitrin_grant_refused, refused());
 roundtrip_test!(roundtrip_vitrin_consent_state, consent_state_event());
 
 roundtrip_test!(roundtrip_vitrin_view_capture_frame, capture_frame());
+roundtrip_test!(roundtrip_vitrin_view_observe_tree, observe_tree());
+// vitrin_view.tree_ready and vitrin_shim_surface.push_tree: fd-bearing, see
+// dedicated blocks below.
 // vitrin_view.frame_ready: fd-bearing, see dedicated block below.
 
 roundtrip_test!(roundtrip_vitrin_actuator_pointer_move, pointer_move());
@@ -1142,6 +1165,37 @@ proptest! {
             stride,
             flags,
         };
+        assert_roundtrip(value, object_id, Some(OwnedFd::from(writer)));
+    }
+}
+
+proptest! {
+    #[test]
+    fn roundtrip_vitrin_view_tree_ready(
+        object_id in any::<u32>(),
+        size in any_u32(),
+        version in any_u32(),
+        flags in bitfield_mask(
+            gen::vitrin_view::TreeFlags::VALID_MASK,
+            gen::vitrin_view::TreeFlags::from_bits,
+        ),
+    ) {
+        let (reader, writer) = std::io::pipe().expect("creating a disposable pipe for fd round-trip coverage");
+        let value = TreeReady { fd: OwnedFd::from(reader), size, version, flags };
+        assert_roundtrip(value, object_id, Some(OwnedFd::from(writer)));
+    }
+}
+
+proptest! {
+    #[test]
+    fn roundtrip_vitrin_shim_surface_push_tree(
+        object_id in any::<u32>(),
+        size in any_u32(),
+        version in any_u32(),
+        format in plain_enum(gen::vitrin_view::TreeFormat::ALL),
+    ) {
+        let (reader, writer) = std::io::pipe().expect("creating a disposable pipe for fd round-trip coverage");
+        let value = PushTree { fd: OwnedFd::from(reader), size, version, format };
         assert_roundtrip(value, object_id, Some(OwnedFd::from(writer)));
     }
 }

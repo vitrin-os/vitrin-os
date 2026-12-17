@@ -1445,7 +1445,7 @@
     </enum>
   </interface>
 
-  <interface name="vitrin_view" version="1" verb="observe">
+  <interface name="vitrin_view" version="2" verb="observe">
     <description summary="observation facet (poll-model capture)">
       The observation capability onto a realm's composited framebuffer: in
       version 1, one view is the realm's whole view. Capture is a poll
@@ -1598,6 +1598,64 @@
       <arg name="flags" type="uint" enum="frame_flags" summary="frame flags; always 0 in version 1"/>
     </event>
 
+    <request name="observe_tree" since="2">
+      <description summary="request the view's semantic tree">
+        Reply-bearing, exactly like capture_frame: exactly one terminal
+        event per request - tree_ready on success or
+        vitrin_grant.refused(observe, ...) on failure - in request order,
+        never coalesced, rate-limited by the same grant bucket. Observing a
+        tree is a use of the observe verb through the same enforcement
+        chokepoint as a capture, so revocation, expiry, rate ceilings and
+        consent_held apply to trees with no authority of their own.
+
+        since_version names the last tree version this observer holds, or
+        0 for none. Until E2.2 lands deltas, the reply is always a full
+        tree, whatever since_version says; from E2.2 a reply may be a
+        delta against since_version, and tree_flags says which. The
+        argument exists now because a signature is immutable forever.
+
+        options is a word of observe_options bits. Every bit not defined
+        there is reserved and MUST be zero (a set unknown bit is a decode
+        failure, fatal invalid_argument, as for every bitfield).
+
+        Served status: this request is not served before P2.1.6 (#328),
+        which stores and serves trees. Until then a core answers it as an
+        unknown opcode. That is the conformance gap D-047 records for
+        vocabulary landed ahead of its server; it is open from this
+        landing until #328, and no client outside this repository speaks
+        version 2 (D-032(6)).
+      </description>
+      <arg name="since_version" type="uint" summary="the tree version this observer holds, or 0 for none"/>
+      <arg name="options" type="uint" enum="observe_options" summary="observe_options bits; undefined bits MUST be zero"/>
+    </request>
+
+    <event name="tree_ready" since="2">
+      <description summary="one semantic tree of the view, in a fresh sealed memfd">
+        The success reply to observe_tree. fd is a fresh memfd holding
+        size bytes of the tree payload that docs/protocol/12-semantic-nodes.md
+        specifies, sealed against shrinking, growing and writing exactly as
+        frame_ready's memfd is, and always a copy: never the store the
+        core keeps, so nothing an observer does to its fd reaches another
+        observer or the shim.
+
+        version is the view's epoch value at which this tree was current:
+        one monotonic per-view counter (E2.3 defines what bumps it), never
+        reused within a session, and the same number space as
+        observe_tree.since_version and as E2.4's observed_epoch. There is
+        one clock, not a tree clock beside an epoch clock. Version 0 means
+        that no tree has been stored for the view: the payload is then the
+        empty tree.
+
+        flags says how to read the payload: whether it is a full tree or a
+        delta (E2.2), and whether it carries synthetic nodes (E2.4). Before
+        those epics every flag is zero and every payload is a full tree.
+      </description>
+      <arg name="fd" type="fd" summary="fresh sealed memfd holding the tree payload; ownership transfers to the receiver"/>
+      <arg name="size" type="uint" summary="payload length in bytes"/>
+      <arg name="version" type="uint" summary="the view's epoch value at which this tree was current; 0 for no tree stored"/>
+      <arg name="flags" type="uint" enum="tree_flags" summary="how to read the payload; zero before E2.2 and E2.4"/>
+    </event>
+
     <enum name="format">
       <description summary="pixel formats (DRM fourcc values)">
         Values are DRM fourcc codes so the enum never diverges from the
@@ -1641,6 +1699,42 @@
       </description>
       <entry name="y_invert" value="1" summary="rows are bottom-up (reserved; never set in version 1)"/>
       <entry name="dmabuf" value="2" summary="fd is a dmabuf, not a memfd (reserved; never set in version 1)"/>
+    </enum>
+
+    <enum name="tree_format">
+      <description summary="the serialization a tree payload is in">
+        The serialization of a tree payload, carried on
+        vitrin_shim_surface.push_tree and in the payload's own header.
+        canonical_v1 is the length-prefixed, canonically ordered format
+        docs/protocol/12-semantic-nodes.md specifies; byte-equality of two
+        producers' canonical_v1 output is what makes "one node model" a
+        test result (C6). A new serialization is a new entry, never a
+        change to canonical_v1. Value 0 is invalid. Entries are appended,
+        never renumbered, like every enum here.
+      </description>
+      <entry name="canonical_v1" value="1" summary="the canonical length-prefixed serialization, version 1"/>
+    </enum>
+
+    <enum name="tree_flags" bitfield="true">
+      <description summary="how to read a tree_ready payload">
+        Bits of tree_ready.flags. Both are reserved now so that the epics
+        that set them change no signature. Before E2.2 and E2.4 no core
+        sets either, and every payload is a full, app-reported tree.
+        Future bits append as new entries with immutable values.
+      </description>
+      <entry name="delta" value="1" summary="reserved for E2.2: the payload is a delta against observe_tree.since_version, not a full tree"/>
+      <entry name="synthetic" value="2" summary="reserved for E2.4: the tree carries nodes inferred from pixels (node_state synthetic)"/>
+    </enum>
+
+    <enum name="observe_options" bitfield="true">
+      <description summary="what an observer asks of observe_tree">
+        Bits of observe_tree.options. The word exists so that E2.4's
+        accept_synthetic is a request flag on this message rather than a
+        sibling request; it is a flag, not a verb. Before E2.4 no tree
+        carries synthetic nodes, so setting it changes nothing. Future bits
+        append as new entries with immutable values.
+      </description>
+      <entry name="accept_synthetic" value="1" summary="reserved for E2.4: the observer accepts synthetic nodes in the reply"/>
     </enum>
 
     <enum name="node_role">
@@ -1848,6 +1942,25 @@
       <entry name="doc_toc" value="179" summary="AccessKit Role::DocToc"/>
       <entry name="list_grid" value="180" summary="AccessKit Role::ListGrid"/>
       <entry name="terminal" value="181" summary="AccessKit Role::Terminal"/>
+    </enum>
+
+    <enum name="node_property">
+      <description summary="the ids of a semantic node's properties">
+        Property ids of the tree payload (P2.1.2). A node record carries
+        its properties in ascending id order, each as id, byte length and
+        bytes, so a reader skips an id it does not know. The value ranges
+        are node_role's: 0 to 0x7fff for properties AccessKit carries,
+        named by the AccessKit property on docs/protocol/12-semantic-nodes.md;
+        0x8000 to 0xffff the Vitrin extension namespace; above 0xffff
+        reserved. Version 2 carries three text properties, and confidence
+        (0x8000) is reserved for E2.4 as P2.1.1 required. Value 0 is
+        invalid. Entries are appended, never renumbered, like every enum
+        here.
+      </description>
+      <entry name="name" value="1" summary="the node's accessible name (AccessKit label), UTF-8"/>
+      <entry name="description" value="2" summary="the node's accessible description, UTF-8"/>
+      <entry name="value" value="3" summary="the node's text value, UTF-8"/>
+      <entry name="confidence" value="0x8000" summary="reserved for E2.4: inference confidence of a synthetic node, one byte"/>
     </enum>
 
     <enum name="node_state">
@@ -2665,7 +2778,7 @@
     </enum>
   </interface>
 
-  <interface name="vitrin_shim_surface" version="1">
+  <interface name="vitrin_shim_surface" version="2">
     <description summary="shim-to-core buffer path">
       The buffer path from shim to core, with Wayland's proven
       pending-state semantics: attach and damage mutate pending state
@@ -2721,6 +2834,42 @@
         Damage or commit against a surface that has never been attached is
         the log-and-close condition bad_order.
       </description>
+    </request>
+
+    <request name="push_tree" since="2">
+      <description summary="stage the surface's semantic tree as pending">
+        Stages a semantic tree for the next commit, beside attach and
+        damage: tree state is double-buffered and applied at commit, so a
+        committed tree never describes pixels that are not on screen. A
+        commit with no new push_tree keeps the current tree; a second
+        push_tree before commit replaces the pending one.
+
+        fd is a memfd holding size bytes of the payload in format (a
+        tree_format value), as docs/protocol/12-semantic-nodes.md
+        specifies, sealed against shrinking, growing and writing before it
+        is sent, so its bytes cannot change after the core has read them.
+        version is the shim's own tree serial for this surface and MUST
+        increase strictly with every push_tree on it; it is not the view's
+        epoch, which the core stamps. The core copies the payload in and
+        keeps nothing of the fd.
+
+        The shim normalizes; the core stores and serves. The core does not
+        parse the payload in E2.1. A payload over the page's size bound, a
+        serial that does not increase, or an unsealed fd or one shorter
+        than size is the log-and-close condition invalid_tree. A format
+        value that is not a tree_format entry fails decoding, as every
+        out-of-range enum value does, and closes the connection as a
+        malformed message.
+
+        Served status: this request is not served before P2.1.6 (#328),
+        which stores the tree. Until then a core treats it as an unknown
+        opcode. P2.1.5 (#327), the first shim that sends it, lands with
+        #328.
+      </description>
+      <arg name="fd" type="fd" summary="sealed memfd holding the tree payload"/>
+      <arg name="size" type="uint" summary="payload length in bytes"/>
+      <arg name="version" type="uint" summary="the shim's tree serial for this surface; strictly increasing"/>
+      <arg name="format" type="uint" enum="vitrin_view.tree_format" summary="the payload's serialization"/>
     </request>
 
     <event name="frame_done">

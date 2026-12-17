@@ -5,12 +5,12 @@
 // Source: protocol/vitrin-v0.xml
 // Regenerate with: cargo xtask codegen
 
-//! Interface `vitrin_view`, version 1.
+//! Interface `vitrin_view`, version 2.
 //!
 //! observation facet (poll-model capture)
 
 pub const INTERFACE_NAME: &str = "vitrin_view";
-pub const INTERFACE_VERSION: u32 = 1;
+pub const INTERFACE_VERSION: u32 = 2;
 
 /// Every request on this interface exercises the grant verb `observe`.
 pub const VERB: &str = "observe";
@@ -103,6 +103,112 @@ pub mod requests {
                 });
             }
             Ok((header.object_id, CaptureFrame {}))
+        }
+    }
+
+    /// Request `observe_tree` (opcode 1) on `vitrin_view`.
+    ///
+    /// request the view's semantic tree
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ObserveTree {
+        /// the tree version this observer holds, or 0 for none
+        pub since_version: u32,
+        /// observe_options bits; undefined bits MUST be zero
+        pub options: crate::generated::vitrin_view::ObserveOptions,
+    }
+
+    impl ObserveTree {
+        pub const OPCODE: u8 = 1;
+        pub const HAS_FD: bool = false;
+        /// First protocol version at which this message is defined (`message/@since`);
+        /// this opcode is not defined on a connection whose negotiated version is
+        /// lower, where using it is fatal `invalid_opcode`.
+        pub const SINCE: u32 = 2;
+
+        /// Encode into a complete frame (header + argument payload). The fd
+        /// argument, if this message has one, is not written here -- send it
+        /// out-of-band via `SCM_RIGHTS` alongside these bytes.
+        pub fn encode(&self, object_id: u32) -> Vec<u8> {
+            let mut out = Vec::new();
+            crate::wire::FrameHeader {
+                object_id,
+                size: 0,
+                opcode: Self::OPCODE,
+                fd_count: Self::HAS_FD as u8,
+            }
+            .encode_with_placeholder_size(&mut out);
+            crate::wire::write_uint(&mut out, self.since_version);
+            crate::wire::write_uint(&mut out, self.options.bits());
+            crate::wire::patch_size(&mut out);
+            out
+        }
+
+        /// Decode a complete frame (header + argument payload) plus, iff
+        /// `Self::HAS_FD`, the fd received alongside it out-of-band. Returns the
+        /// frame's `object_id` (routing data the caller's dispatcher needs)
+        /// alongside the decoded message.
+        ///
+        /// `docs/protocol/00-conventions.md` 2.4/5.2 define `fd_violation` as two
+        /// independent disjuncts, both checked here: the header's own `fd_count`
+        /// byte disagreeing with this message's signature, and the out-of-band
+        /// `fd` parameter disagreeing with it. A hostile or buggy peer can make
+        /// either one lie without the other, so neither check substitutes for
+        /// the other.
+        ///
+        /// The header's `opcode` and `size` fields are validated in the same
+        /// defense-in-depth spirit: the dispatcher already selected this message
+        /// type by opcode and delimited the frame by size, but a dispatcher bug
+        /// (or a header whose size field lies about the delivered byte count,
+        /// fatal `oversized` per conventions 2.1) must surface as an error here,
+        /// not as a silently mis-decoded message.
+        pub fn decode(
+            bytes: &[u8],
+            fd: Option<std::os::fd::OwnedFd>,
+        ) -> Result<(u32, Self), crate::error::DecodeError> {
+            if fd.is_some() != Self::HAS_FD {
+                return Err(crate::error::DecodeError::FdCountMismatch {
+                    expected: Self::HAS_FD as u8,
+                    actual: fd.is_some() as u8,
+                });
+            }
+            let header = crate::wire::FrameHeader::decode(bytes)?;
+            if header.opcode != Self::OPCODE {
+                return Err(crate::error::DecodeError::OpcodeMismatch {
+                    expected: Self::OPCODE,
+                    actual: header.opcode,
+                });
+            }
+            if header.size as usize != bytes.len() {
+                return Err(crate::error::DecodeError::SizeMismatch {
+                    declared: header.size,
+                    actual: bytes.len(),
+                });
+            }
+            if header.fd_count != Self::HAS_FD as u8 {
+                return Err(crate::error::DecodeError::FdCountMismatch {
+                    expected: Self::HAS_FD as u8,
+                    actual: header.fd_count,
+                });
+            }
+            #[allow(unused_mut)]
+            let mut pos = crate::wire::HEADER_LEN;
+            let since_version = crate::wire::read_uint(bytes, &mut pos)?;
+            let options = crate::generated::vitrin_view::ObserveOptions::from_bits(
+                crate::wire::read_uint(bytes, &mut pos)?,
+            )?;
+            if pos != bytes.len() {
+                return Err(crate::error::DecodeError::TrailingBytes {
+                    consumed: pos,
+                    total: bytes.len(),
+                });
+            }
+            Ok((
+                header.object_id,
+                ObserveTree {
+                    since_version,
+                    options,
+                },
+            ))
         }
     }
 }
@@ -235,6 +341,121 @@ pub mod events {
             ))
         }
     }
+
+    /// Event `tree_ready` (opcode 1) on `vitrin_view`.
+    ///
+    /// one semantic tree of the view, in a fresh sealed memfd
+    #[derive(Debug)]
+    pub struct TreeReady {
+        /// fresh sealed memfd holding the tree payload; ownership transfers to the receiver (not present in the byte buffer; carried out-of-band via SCM_RIGHTS)
+        pub fd: std::os::fd::OwnedFd,
+        /// payload length in bytes
+        pub size: u32,
+        /// the view's epoch value at which this tree was current; 0 for no tree stored
+        pub version: u32,
+        /// how to read the payload; zero before E2.2 and E2.4
+        pub flags: crate::generated::vitrin_view::TreeFlags,
+    }
+
+    impl TreeReady {
+        pub const OPCODE: u8 = 1;
+        pub const HAS_FD: bool = true;
+        /// First protocol version at which this message is defined (`message/@since`);
+        /// this opcode is not defined on a connection whose negotiated version is
+        /// lower, where using it is fatal `invalid_opcode`.
+        pub const SINCE: u32 = 2;
+
+        /// Encode into a complete frame (header + argument payload). The fd
+        /// argument, if this message has one, is not written here -- send it
+        /// out-of-band via `SCM_RIGHTS` alongside these bytes.
+        pub fn encode(&self, object_id: u32) -> Vec<u8> {
+            let mut out = Vec::new();
+            crate::wire::FrameHeader {
+                object_id,
+                size: 0,
+                opcode: Self::OPCODE,
+                fd_count: Self::HAS_FD as u8,
+            }
+            .encode_with_placeholder_size(&mut out);
+            crate::wire::write_uint(&mut out, self.size);
+            crate::wire::write_uint(&mut out, self.version);
+            crate::wire::write_uint(&mut out, self.flags.bits());
+            crate::wire::patch_size(&mut out);
+            out
+        }
+
+        /// Decode a complete frame (header + argument payload) plus, iff
+        /// `Self::HAS_FD`, the fd received alongside it out-of-band. Returns the
+        /// frame's `object_id` (routing data the caller's dispatcher needs)
+        /// alongside the decoded message.
+        ///
+        /// `docs/protocol/00-conventions.md` 2.4/5.2 define `fd_violation` as two
+        /// independent disjuncts, both checked here: the header's own `fd_count`
+        /// byte disagreeing with this message's signature, and the out-of-band
+        /// `fd` parameter disagreeing with it. A hostile or buggy peer can make
+        /// either one lie without the other, so neither check substitutes for
+        /// the other.
+        ///
+        /// The header's `opcode` and `size` fields are validated in the same
+        /// defense-in-depth spirit: the dispatcher already selected this message
+        /// type by opcode and delimited the frame by size, but a dispatcher bug
+        /// (or a header whose size field lies about the delivered byte count,
+        /// fatal `oversized` per conventions 2.1) must surface as an error here,
+        /// not as a silently mis-decoded message.
+        pub fn decode(
+            bytes: &[u8],
+            fd: Option<std::os::fd::OwnedFd>,
+        ) -> Result<(u32, Self), crate::error::DecodeError> {
+            if fd.is_some() != Self::HAS_FD {
+                return Err(crate::error::DecodeError::FdCountMismatch {
+                    expected: Self::HAS_FD as u8,
+                    actual: fd.is_some() as u8,
+                });
+            }
+            let header = crate::wire::FrameHeader::decode(bytes)?;
+            if header.opcode != Self::OPCODE {
+                return Err(crate::error::DecodeError::OpcodeMismatch {
+                    expected: Self::OPCODE,
+                    actual: header.opcode,
+                });
+            }
+            if header.size as usize != bytes.len() {
+                return Err(crate::error::DecodeError::SizeMismatch {
+                    declared: header.size,
+                    actual: bytes.len(),
+                });
+            }
+            if header.fd_count != Self::HAS_FD as u8 {
+                return Err(crate::error::DecodeError::FdCountMismatch {
+                    expected: Self::HAS_FD as u8,
+                    actual: header.fd_count,
+                });
+            }
+            #[allow(unused_mut)]
+            let mut pos = crate::wire::HEADER_LEN;
+            let fd = fd.expect("fd presence already validated above");
+            let size = crate::wire::read_uint(bytes, &mut pos)?;
+            let version = crate::wire::read_uint(bytes, &mut pos)?;
+            let flags = crate::generated::vitrin_view::TreeFlags::from_bits(
+                crate::wire::read_uint(bytes, &mut pos)?,
+            )?;
+            if pos != bytes.len() {
+                return Err(crate::error::DecodeError::TrailingBytes {
+                    consumed: pos,
+                    total: bytes.len(),
+                });
+            }
+            Ok((
+                header.object_id,
+                TreeReady {
+                    fd,
+                    size,
+                    version,
+                    flags,
+                },
+            ))
+        }
+    }
 }
 
 /// Enum `format` on `vitrin_view`.
@@ -332,6 +553,158 @@ impl std::ops::BitOr for FrameFlags {
 
     fn bitor(self, rhs: FrameFlags) -> FrameFlags {
         FrameFlags(self.0 | rhs.0)
+    }
+}
+
+/// Enum `tree_format` on `vitrin_view`.
+///
+/// the serialization a tree payload is in
+///
+/// Plain enum: a wire value MUST exactly equal one defined entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum TreeFormat {
+    /// the canonical length-prefixed serialization, version 1
+    CanonicalV1 = 1,
+}
+
+impl TreeFormat {
+    /// Every defined entry, in document order. Lets generic code (property
+    /// tests, a future C backend) enumerate valid values without hardcoding
+    /// them, so an appended entry can never be silently missed.
+    pub const ALL: &'static [TreeFormat] = &[TreeFormat::CanonicalV1];
+
+    /// Decode a wire value, by whole-value membership in the defined entries.
+    pub fn from_wire(value: u32) -> Result<Self, crate::error::DecodeError> {
+        match value {
+            1 => Ok(TreeFormat::CanonicalV1),
+            _ => Err(crate::error::DecodeError::InvalidEnumValue {
+                interface: "vitrin_view",
+                enum_name: "tree_format",
+                value,
+            }),
+        }
+    }
+
+    /// The wire value for this entry.
+    pub fn to_wire(self) -> u32 {
+        self as u32
+    }
+}
+
+/// Enum `tree_flags` on `vitrin_view` (bitfield).
+///
+/// how to read a tree_ready payload
+///
+/// Bitfield: any combination of the defined entries' bits is a legal wire
+/// value; a bit outside their union is invalid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct TreeFlags(u32);
+
+impl TreeFlags {
+    /// reserved for E2.2: the payload is a delta against observe_tree.since_version, not a full tree
+    pub const DELTA: TreeFlags = TreeFlags(1);
+    /// reserved for E2.4: the tree carries nodes inferred from pixels (node_state synthetic)
+    pub const SYNTHETIC: TreeFlags = TreeFlags(2);
+
+    /// Union of every defined entry's bits; a wire value with any other
+    /// bit set is invalid.
+    pub const VALID_MASK: u32 = 1 | 2;
+
+    /// Every defined entry as `(wire name, bit value)`, in IDL document
+    /// order. `VALID_MASK` is the union of the values here; this constant
+    /// adds the *names*, so a partition of the bitfield (served vs.
+    /// unserved, facet-bearing vs. facetless) can be derived by name
+    /// instead of transcribed into a list a human has to remember to
+    /// update.
+    pub const ENTRIES: &'static [(&'static str, u32)] = &[("delta", 1), ("synthetic", 2)];
+
+    /// Decode a wire value, rejecting any bit outside `VALID_MASK`.
+    pub fn from_bits(value: u32) -> Result<Self, crate::error::DecodeError> {
+        if value & !Self::VALID_MASK != 0 {
+            Err(crate::error::DecodeError::InvalidBitfieldValue {
+                interface: "vitrin_view",
+                enum_name: "tree_flags",
+                value,
+            })
+        } else {
+            Ok(TreeFlags(value))
+        }
+    }
+
+    /// The raw wire bitmask.
+    pub fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Whether every bit set in `other` is also set in `self`.
+    pub fn contains(self, other: TreeFlags) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl std::ops::BitOr for TreeFlags {
+    type Output = TreeFlags;
+
+    fn bitor(self, rhs: TreeFlags) -> TreeFlags {
+        TreeFlags(self.0 | rhs.0)
+    }
+}
+
+/// Enum `observe_options` on `vitrin_view` (bitfield).
+///
+/// what an observer asks of observe_tree
+///
+/// Bitfield: any combination of the defined entries' bits is a legal wire
+/// value; a bit outside their union is invalid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ObserveOptions(u32);
+
+impl ObserveOptions {
+    /// reserved for E2.4: the observer accepts synthetic nodes in the reply
+    pub const ACCEPT_SYNTHETIC: ObserveOptions = ObserveOptions(1);
+
+    /// Union of every defined entry's bits; a wire value with any other
+    /// bit set is invalid.
+    pub const VALID_MASK: u32 = 1;
+
+    /// Every defined entry as `(wire name, bit value)`, in IDL document
+    /// order. `VALID_MASK` is the union of the values here; this constant
+    /// adds the *names*, so a partition of the bitfield (served vs.
+    /// unserved, facet-bearing vs. facetless) can be derived by name
+    /// instead of transcribed into a list a human has to remember to
+    /// update.
+    pub const ENTRIES: &'static [(&'static str, u32)] = &[("accept_synthetic", 1)];
+
+    /// Decode a wire value, rejecting any bit outside `VALID_MASK`.
+    pub fn from_bits(value: u32) -> Result<Self, crate::error::DecodeError> {
+        if value & !Self::VALID_MASK != 0 {
+            Err(crate::error::DecodeError::InvalidBitfieldValue {
+                interface: "vitrin_view",
+                enum_name: "observe_options",
+                value,
+            })
+        } else {
+            Ok(ObserveOptions(value))
+        }
+    }
+
+    /// The raw wire bitmask.
+    pub fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Whether every bit set in `other` is also set in `self`.
+    pub fn contains(self, other: ObserveOptions) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl std::ops::BitOr for ObserveOptions {
+    type Output = ObserveOptions;
+
+    fn bitor(self, rhs: ObserveOptions) -> ObserveOptions {
+        ObserveOptions(self.0 | rhs.0)
     }
 }
 
@@ -1086,6 +1459,56 @@ impl NodeRole {
             _ => Err(crate::error::DecodeError::InvalidEnumValue {
                 interface: "vitrin_view",
                 enum_name: "node_role",
+                value,
+            }),
+        }
+    }
+
+    /// The wire value for this entry.
+    pub fn to_wire(self) -> u32 {
+        self as u32
+    }
+}
+
+/// Enum `node_property` on `vitrin_view`.
+///
+/// the ids of a semantic node's properties
+///
+/// Plain enum: a wire value MUST exactly equal one defined entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum NodeProperty {
+    /// the node's accessible name (AccessKit label), UTF-8
+    Name = 1,
+    /// the node's accessible description, UTF-8
+    Description = 2,
+    /// the node's text value, UTF-8
+    Value = 3,
+    /// reserved for E2.4: inference confidence of a synthetic node, one byte
+    Confidence = 32768,
+}
+
+impl NodeProperty {
+    /// Every defined entry, in document order. Lets generic code (property
+    /// tests, a future C backend) enumerate valid values without hardcoding
+    /// them, so an appended entry can never be silently missed.
+    pub const ALL: &'static [NodeProperty] = &[
+        NodeProperty::Name,
+        NodeProperty::Description,
+        NodeProperty::Value,
+        NodeProperty::Confidence,
+    ];
+
+    /// Decode a wire value, by whole-value membership in the defined entries.
+    pub fn from_wire(value: u32) -> Result<Self, crate::error::DecodeError> {
+        match value {
+            1 => Ok(NodeProperty::Name),
+            2 => Ok(NodeProperty::Description),
+            3 => Ok(NodeProperty::Value),
+            32768 => Ok(NodeProperty::Confidence),
+            _ => Err(crate::error::DecodeError::InvalidEnumValue {
+                interface: "vitrin_view",
+                enum_name: "node_property",
                 value,
             }),
         }

@@ -1,6 +1,6 @@
 # vitrin_view — observation facet (poll-model frame capture)
 
-**Interface version:** 1 · **Connection class:** principal · **Grant verb:** `observe` · **Messages:** 1 request + 1 event
+**Interface version:** 2 · **Connection class:** principal · **Grant verb:** `observe` · **Messages:** 2 requests + 2 events (`observe_tree` and `tree_ready` since 2)
 
 ## Purpose
 
@@ -67,6 +67,19 @@ Three refusal codes are deliberately absent from this table. `preempted` and `co
 
 (Fatal errors — bad opcode, an unsolicited fd, a foreign object id — belong to the framing and object-graph layers documented in [conventions § error taxonomy](00-conventions.md), not to `capture_frame`'s semantics.)
 
+### observe_tree (since 2)
+
+```
+observe_tree(since_version: uint, options: uint<observe_options>)
+```
+
+Asks for the view's semantic tree (P2.1.2). **Reply-bearing, exactly like `capture_frame`:** exactly one terminal event per request — [`tree_ready`](#tree_ready-since-2) on success or [`vitrin_grant.refused`](04-vitrin_grant.md)`(observe, …)` on failure — in request order, never coalesced, and rate-limited by the same grant bucket. Observing a tree is a use of the `observe` verb through the same enforcement chokepoint as a capture, so revocation, expiry, rate ceilings and `consent_held` apply to trees with **no authority code of their own**, and a refusal carries the same codes as `capture_frame`'s table above.
+
+- **`since_version`** names the last tree version this observer holds, or `0` for none. Until E2.2 lands deltas the reply is always a full tree, whatever `since_version` says. From E2.2 a reply may be a delta against it, and [`tree_flags`](#tree_flags) says which. The argument exists now because a signature is immutable forever.
+- **`options`** is a word of [`observe_options`](#observe_options) bits. Every bit not defined there is reserved and MUST be zero; a set unknown bit is a decode failure, fatal `invalid_argument`, as for every bitfield. It exists so that E2.4's `accept_synthetic` is a request flag rather than a sibling request.
+
+**Served status.** `observe_tree` is **not served before P2.1.6** ([#328](https://github.com/vitrin-os/vitrin-os/issues/328)), which stores one tree per surface and serves it through the chokepoint. Until then a core answers it as an unknown opcode, which is fatal. That is the conformance gap D-047 records for vocabulary landed ahead of its server, stated here rather than left for a client to discover: it is open from this landing until #328, which lands on the next card, and no client outside this repository speaks version 2 (D-032(6)).
+
 ## Events
 
 ### frame_ready
@@ -109,6 +122,20 @@ Binding whenever the `dmabuf` flag is unset — in version 1, always:
 
 **Delivery class:** the success terminal of a reply-bearing request (paired one-to-one with `capture_frame`, in request order, never coalesced).
 
+### tree_ready (since 2)
+
+```
+tree_ready(fd: fd, size: uint, version: uint, flags: uint<tree_flags>)
+```
+
+The success reply to `observe_tree`.
+
+- **`fd`** is a fresh memfd holding `size` bytes of the tree payload ([12 — semantic nodes § the payload](12-semantic-nodes.md#the-payload-canonical_v1)), sealed against shrinking, growing and writing exactly as `frame_ready`'s memfd is. It is always a **copy**, never the store the core keeps, so nothing an observer does to its fd reaches another observer or the shim.
+- **`version`** is the view's **epoch** value at which this tree was current. There is one monotonic counter per view (E2.3 defines what bumps it: frame content, view geometry and stacking, D-018(5)), never reused within a session. `observe_tree.since_version` and E2.4's `observed_epoch` live in the same number space. **There is one clock**, not a tree clock beside an epoch clock ([the Phase-2 plan](../plan/02-phase-2-semantic-epochs.md)'s artifact C3: per-node epochs are derived from the view's counter, "not a second clock"). `0` means no tree has been stored for the view, and the payload is then the empty tree.
+- **`flags`** says how to read the payload: a full tree or a delta (`delta`, E2.2), and whether it carries synthetic nodes (`synthetic`, E2.4). Before those epics every flag is zero and every payload is a full, app-reported tree.
+
+The counter is a `uint`. At one bump per composited frame at 60 Hz it is exhausted after about 828 days of one session. What a view does at exhaustion is E2.3's to specify. Reuse is never the answer.
+
 ## Enums
 
 ### format
@@ -136,9 +163,34 @@ Exact semantics, pinned now so the later handoff needs no re-litigation:
 
 The bits compose (a later version may deliver a y-inverted dmabuf). Future bits append as new entries with immutable values.
 
-### node_role and node_state
+### tree_format
 
-The semantic node schema (P2.1.1, since protocol version 2). No message argument carries either enum; they are the vocabulary of the semantic tree payload. They are **defined on `vitrin_view`** because the principal observes trees through this facet. `node_role` is AccessKit 0.25.2's `Role`, one to one (182 entries). `node_state` is the set of states a node may carry (19 entries derived from AccessKit, and `in_transition` and `synthetic` reserved at `0x8000` and `0x8001` in the Vitrin extension namespace). Their values, ranges, mapping table and pin are specified on [12 — semantic nodes](12-semantic-nodes.md), which is normative for both; the tables are not restated here, because the IDL and `protocol/accesskit-map.txt` are their source and `cargo xtask semantic-map --check` holds the two together.
+The serialization a tree payload is in, carried on [`vitrin_shim_surface.push_tree`](10-vitrin_shim_surface.md#push_tree-since-2) and in the payload's own header. Shared cross-interface, like `format`. Value `0` is invalid. A new serialization is a new entry, never a change to an existing one.
+
+| entry | value | meaning |
+| --- | --- | --- |
+| `canonical_v1` | `1` | the length-prefixed, canonically ordered serialization of [12 — semantic nodes](12-semantic-nodes.md#the-payload-canonical_v1) |
+
+### tree_flags
+
+Bits of `tree_ready.flags`. Both are reserved now so that the epics that set them change no signature. Before E2.2 and E2.4 no core sets either.
+
+| entry | value | meaning |
+| --- | --- | --- |
+| `delta` | `1` | reserved for E2.2: the payload is a delta against `observe_tree.since_version`, not a full tree |
+| `synthetic` | `2` | reserved for E2.4: the tree carries nodes inferred from pixels (`node_state` `synthetic`) |
+
+### observe_options
+
+Bits of `observe_tree.options`. `accept_synthetic` is a request flag and **not a verb** ([the Phase-2 plan](../plan/02-phase-2-semantic-epochs.md)'s P2.4.1 row). Before E2.4 no tree carries synthetic nodes, so setting it changes nothing.
+
+| entry | value | meaning |
+| --- | --- | --- |
+| `accept_synthetic` | `1` | reserved for E2.4: the observer accepts synthetic nodes in the reply |
+
+### node_role, node_state and node_property
+
+The semantic node schema (P2.1.1, since protocol version 2). No message argument carries either enum; they are the vocabulary of the semantic tree payload. They are **defined on `vitrin_view`** because the principal observes trees through this facet. `node_role` is AccessKit 0.25.2's `Role`, one to one (182 entries). `node_state` is the set of states a node may carry (19 entries derived from AccessKit, and `in_transition` and `synthetic` reserved at `0x8000` and `0x8001` in the Vitrin extension namespace). `node_property` (P2.1.2) holds the payload's property ids: `name`, `description` and `value`, with `confidence` reserved at `0x8000`. Their values, ranges, mapping table and pin are specified on [12 — semantic nodes](12-semantic-nodes.md), which is normative for both; the tables are not restated here, because the IDL and `protocol/accesskit-map.txt` are their source and `cargo xtask semantic-map --check` holds the two together.
 
 ## Threadless client shape
 
@@ -223,5 +275,7 @@ Every version-2+ addition below is purely additive: version-1 clients see no sig
 - **Streaming capture.** Deliberately deferred (decision D6). If a later version adds it, it arrives as `since`-gated sibling messages (a subscription request and its frame-push event appended after the poll pair); `capture_frame`/`frame_ready` stay valid forever, refusals still voice through [`vitrin_grant.refused`](04-vitrin_grant.md), and each pushed frame would still carry one fd (the one-fd rule holds).
 - **Geometry and multi-view realms.** Version 1's "one view is the whole realm" is a deliberate floor; multi-surface and multi-view realms add their enumeration and geometry surface to [`vitrin_realm`](03-vitrin_realm.md) and its addressing objects, not by re-plumbing `vitrin_view`.
 - **Cursor-bearing captures.** Serving the [`observe_cursor`](04-vitrin_grant.md) verb widens what this *same* `frame_ready` composites for a grant that holds it — the human's cursor appears in the frame. No new message and no changed signature: the verb bit already exists, and version 1 refuses it `unsupported` (D-017). Another *agent* principal's cursor stays out of the frame at every version; that one is not purchasable, which is why the rule above is stated as an asymmetry rather than as a blanket exclusion.
+
+- **The semantic tree** *(landed at version 2, P2.1.2)*. `observe_tree` and `tree_ready` appended at request and event opcode 1, beside the poll pair they mirror, with every argument a later Phase-2 epic needs already in their signatures: `since_version` and `options` for E2.2's deltas and E2.4's `accept_synthetic`, `flags` for the payload's kind, and a `version` in the view epoch's number space, so E2.4's `observed_epoch` names the same counter. E2.2–E2.4 grow these by enum entries, not by sibling messages.
 
 See [conventions § versioning](00-conventions.md) for the append-only growth rules and the additive-safety table naming every reserved seam.

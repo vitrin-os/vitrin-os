@@ -12895,9 +12895,19 @@ mod tests {
         // 58 is 48 + 6 + 4: the two appends were authored in parallel against
         // 48, so the merge that brought them together carries both rather than
         // either branch's total.
+        //
+        // Re-pinned 58 -> 61 by P2.1.2 (issue #324), decision taken rather
+        // than skipped: the three messages are `vitrin_view.observe_tree`,
+        // its `tree_ready` event and `vitrin_shim_surface.push_tree`. None is
+        // a request on either layout interface, so invariant 2 is not at
+        // stake. The served-status question they do raise is #322's, one
+        // interface over: `observe_tree` has no dispatch arm until P2.1.6
+        // (#328) decides which use of the view facet authorizes a tree, and
+        // both pages say so. No client can send it before then: version 2 is
+        // unreleased (D-032(6)) and the SDK encodes it only from P2.1.7 (#329).
         assert_eq!(
             vitrin_protocol::generated::MESSAGE_COUNT,
-            58,
+            61,
             "a message was added to the IDL. If it is a request on \
              vitrin_layout_arrange or vitrin_layout_focus, D-018(2) invariant 2 is at \
              stake: this scene shows one realm, unstacked and unoverlapped, so it cannot \

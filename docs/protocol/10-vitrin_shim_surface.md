@@ -1,6 +1,6 @@
 # vitrin_shim_surface — the shim-to-core buffer path
 
-**Interface version:** 1 · **Connection class:** shim · **Messages:** 3 requests + 2 events
+**Interface version:** 2 · **Connection class:** shim · **Messages:** 4 requests + 2 events (`push_tree` since 2)
 
 > Framing, object-id rules, the error taxonomy, delivery classification, and versioning are defined once in [00-conventions.md](./00-conventions.md) and are not restated here. This page documents only what `vitrin_shim_surface` adds.
 
@@ -81,6 +81,26 @@ A `commit` with no new pending `attach` re-presents the current buffer with the 
 
 **Failure modes.** `commit` against a surface that has never been attached is the log-and-close condition `bad_order`.
 
+Since version 2, `commit` also latches a pending [`push_tree`](#push_tree-since-2): the buffer, its damage and its semantic tree become current together, or not at all.
+
+### push_tree (since 2)
+
+```
+push_tree(fd: fd, size: uint, version: uint, format: uint<vitrin_view.tree_format>)
+```
+
+Stages the surface's semantic tree for the next `commit` (P2.1.2). Tree state is **double-buffered surface state applied at `commit`**, beside `attach` and `damage`, so a committed tree can never describe pixels that are not on screen. A `commit` with no new `push_tree` keeps the current tree. A second `push_tree` before `commit` replaces the pending one.
+
+- **`fd`** is a memfd holding `size` bytes of the payload, in the serialization `format` names ([12 — semantic nodes § the payload](12-semantic-nodes.md#the-payload-canonical_v1)). The shim seals it against shrinking, growing and writing **before** sending it, so its bytes cannot change after the core has read them. The core copies the payload in and keeps nothing of the fd.
+- **`version`** is the shim's own tree serial for this surface, and MUST increase strictly with every `push_tree` on it. It is **not** the view's epoch: the core stamps that ([`vitrin_view.tree_ready`](06-vitrin_view.md#tree_ready-since-2)), and a native app never sees an epoch.
+- **`format`** is a [`tree_format`](06-vitrin_view.md#tree_format) value. In version 2 the only one is `canonical_v1`.
+
+**The shim normalizes; the core stores and serves.** No AT-SPI vocabulary, no D-Bus types and no parser cross into the core with this message: in E2.1 the core does not parse the payload at all (the epic's normalization split). What the core does check is the envelope.
+
+**Failure modes.** A payload over the size bound, a serial that does not increase strictly, or an unsealed fd or one shorter than `size` is the log-and-close condition `invalid_tree`. A `format` that is not a `tree_format` entry fails decoding before any of these, as every out-of-range enum value does, and the core closes the connection as a malformed message.
+
+**Served status.** `push_tree` is **not served before P2.1.6** ([#328](https://github.com/vitrin-os/vitrin-os/issues/328)), which stores the tree. Until then a core treats it as an unknown opcode and closes the connection. The first shim that sends it, P2.1.5 ([#327](https://github.com/vitrin-os/vitrin-os/issues/327)), lands with #328, so no shipped shim meets the gap.
+
 ## Events
 
 Neither event is a reply to a request in the reply-bearing sense; both are server-originated facts about buffers and pacing. `buffer_done`, however, is an exactly-once terminal per `attach` and is the interface's one recoverable-signal carrier (its failure statuses drive the dmabuf-to-shm fallback).
@@ -144,12 +164,13 @@ The disposition of one `attach`, carried by `buffer_done`.
 
 ## Failure modes on this interface
 
-Because `vitrin_shim_surface` is a shim-connection interface, it has no fatal-error event. Every protocol violation is a **log-and-close** condition — the core logs a named reason and closes the connection. Version 1's named conditions reachable through this interface:
+Because `vitrin_shim_surface` is a shim-connection interface, it has no fatal-error event. Every protocol violation is a **log-and-close** condition — the core logs a named reason and closes the connection. The named conditions reachable through this interface (`invalid_tree` since version 2):
 
 | condition | triggered by |
 |---|---|
 | `invalid_buffer` | `attach` with geometry inconsistent with the fd's actual size, a zero dimension, or a stride overflow |
 | `bad_order` | `damage` or `commit` against a never-attached surface; an unknown `buffer_id`; re-attaching a `dmabuf` `buffer_id` that has not yet received `buffer_done` |
+| `invalid_tree` *(since 2)* | `push_tree` with a payload over the size bound, a serial that does not increase strictly, or an unsealed fd or one shorter than `size` |
 
 These are conditions a correct shim can always avoid, so they are treated like a client's own object-graph violation — not a recoverable refusal. The dmabuf-import path does have a recoverable outcome, but it is delivered as `buffer_done(status ≠ released)`, not as a connection death.
 
@@ -193,6 +214,8 @@ If the shim is killed mid-loop, the socketpair reaches EOF. The core closes ever
 ## Growth
 
 Version 1 freezes the three request signatures and the two event signatures forever; growth is [additive](./00-conventions.md#74-growth-rules-wayland-style). The named version-2+ seams for this interface:
+
+- **The semantic tree** *(landed at version 2, P2.1.2)*. `push_tree` appended at request opcode 3, as double-buffered surface state that `commit` latches. E2.5's native path relays a native app's tree through this same request, so "one node model from two producers" is a byte comparison of two `push_tree` payloads (C6).
 
 - **Explicit dmabuf modifiers and multi-planar formats.** Version 1's `attach` is single-plane with a linear modifier implied — deliberately no modifier or plane-count argument. Richer buffers arrive as a since-gated *parameter builder* request (linux-dmabuf precedent): a small object accumulates one fd per message, so the one-fd-per-message framing invariant never becomes a wall. `attach` itself is untouched.
 - **The `kind`, `format`, and `buffer_status` enums are open.** New fd kinds, pixel formats, and failure dispositions are appended with immutable values; nothing shifts. `format` is shared with `vitrin_view`, so a format added there is available here automatically.

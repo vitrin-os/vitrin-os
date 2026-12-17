@@ -341,6 +341,38 @@ check_rejected connect-failed-without-description \
 check_rejected egress-failure-entry-without-value \
   's|<entry name="resolution_failed" value="3" |<entry name="resolution_failed" |'
 
+# --- P2.1.1 / P2.1.2 (#323, #324): the semantic node schema and the tree ------
+#
+# Pinned on what these two issues added, for the WS-E.2.1 block's reason. As for
+# #189 (D-045), #324's "fd_count mismatch dying fatal fd_violation" is a frame
+# header byte the dialect cannot express; it lives in
+# crates/vitrin-protocol/tests/decode_errors.rs
+# (`tree_messages_reject_an_fd_count_mismatch_in_both_directions`), against the
+# real decoder and asserting the real wire code.
+
+# tree_ready carries one of the protocol's fd arguments; an fd has no null form.
+check_rejected tree-ready-fd-allow-null \
+  's|<arg name="fd" type="fd" summary="fresh sealed memfd holding the tree payload; ownership transfers to the receiver"/>|<arg name="fd" type="fd" allow-null="true" summary="fresh sealed memfd holding the tree payload; ownership transfers to the receiver"/>|'
+
+# The reserved options word is a uint; the argument-type set is closed at seven
+# and admits no `array`, which is what a "list of options" would reach for.
+check_rejected observe-tree-options-as-array \
+  's|<arg name="options" type="uint" enum="observe_options"|<arg name="options" type="array" enum="observe_options"|'
+
+# `since` names a protocol version, a positive integer: push_tree cannot be
+# defined "since 0".
+check_rejected push-tree-since-zero \
+  's|<request name="push_tree" since="2">|<request name="push_tree" since="0">|'
+
+# Enum entry values are required: tree_format's one entry may not drop it.
+check_rejected tree-format-entry-without-value \
+  's|<entry name="canonical_v1" value="1" |<entry name="canonical_v1" |'
+
+# The same for node_role's first entry, whose value 0 is the easiest to think
+# of as a default.
+check_rejected node-role-entry-without-value \
+  's|<entry name="unknown" value="0" summary="AccessKit Role::Unknown"/>|<entry name="unknown" summary="AccessKit Role::Unknown"/>|'
+
 if [ "$fail" -ne 0 ]; then
   echo "test-mutations: FAILURES"
   exit 1

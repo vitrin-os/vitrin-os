@@ -10,6 +10,8 @@ endianness, reordered fields, renumbered opcodes) cannot hide.
 
 from __future__ import annotations
 
+import struct
+
 import pytest
 
 import vectors
@@ -295,3 +297,46 @@ def test_golden_powerbox_refused_is_event_one_and_not_the_grants_refusal() -> No
     )
     assert isinstance(event, PowerboxRefusedEvent)
     assert event.code == protocol.PowerboxRefusal.BUSY
+
+
+# ---------------------------------------------------------------------------
+# The semantic tree (P2.1.2, #324). See the block in vectors.py for why these
+# are asserted against the test-side builder here and against the SDK codec
+# only from P2.1.7 (#329) on.
+# ---------------------------------------------------------------------------
+
+
+def test_golden_tree_messages_match_the_idl_restatement() -> None:
+    assert (
+        vectors.frame(5, 1, vectors.u32(7) + vectors.u32(0))
+        == vectors.GOLDEN_OBSERVE_TREE
+    )
+    assert (
+        vectors.frame(5, 1, vectors.u32(70) + vectors.u32(3) + vectors.u32(0), fd_count=1)
+        == vectors.GOLDEN_TREE_READY
+    )
+    assert (
+        vectors.frame(9, 3, vectors.u32(70) + vectors.u32(1) + vectors.u32(1), fd_count=1)
+        == vectors.GOLDEN_PUSH_TREE
+    )
+    for frame, opcode, fd_count in (
+        (vectors.GOLDEN_OBSERVE_TREE, 1, 0),
+        (vectors.GOLDEN_TREE_READY, 1, 1),
+        (vectors.GOLDEN_PUSH_TREE, 3, 1),
+    ):
+        _, size, got_opcode, got_fds = unpack_header(frame)
+        assert (size, got_opcode, got_fds) == (len(frame), opcode, fd_count)
+
+
+def test_golden_tree_payloads_match_the_page() -> None:
+    assert vectors.GOLDEN_TREE_PAYLOAD_EMPTY == b"VTRE" + struct.pack("<III", 1, 0, 0)
+    record = (
+        struct.pack("<III", 1, 18, 1)
+        + struct.pack("<iiII", 10, 20, 80, 30)
+        + struct.pack("<II", 0, 0)
+        + struct.pack("<III", 1, 1, 2)
+        + b"OK"
+    )
+    button = b"VTRE" + struct.pack("<IIII", 1, 1, 1, len(record)) + record
+    assert vectors.GOLDEN_TREE_PAYLOAD_BUTTON == button
+    assert len(button) == 70 and len(record) == 50

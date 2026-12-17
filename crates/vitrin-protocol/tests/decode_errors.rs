@@ -670,3 +670,141 @@ fn decode_error_bridges_to_the_wire_error_enum() {
         WireError::InvalidObject
     );
 }
+
+// --- P2.1.2 (#324): the semantic tree messages ------------------------------
+//
+// #324 asks for "an `fd_count` mismatch that must die fatal `fd_violation`"
+// in `protocol/test-mutations.sh`. As for #189 (D-045), `fd_count` is a frame
+// header byte the IDL dialect cannot express, so the case lives here against
+// the real decoder; the mutation script carries the schema-level cases.
+
+/// Both one-fd tree messages reject an `fd_count` that disagrees with their
+/// signature, in both directions, as the fatal wire code `fd_violation`.
+#[test]
+fn tree_messages_reject_an_fd_count_mismatch_in_both_directions() {
+    let (r1, w1) = std::io::pipe().unwrap();
+    let mut push = gen::vitrin_shim_surface::requests::PushTree {
+        fd: r1.into(),
+        size: 16,
+        version: 1,
+        format: gen::vitrin_view::TreeFormat::CanonicalV1,
+    }
+    .encode(4);
+    let err = gen::vitrin_shim_surface::requests::PushTree::decode(&push, None).unwrap_err();
+    assert_eq!(
+        err,
+        DecodeError::FdCountMismatch {
+            expected: 1,
+            actual: 0
+        }
+    );
+    assert_eq!(
+        err.to_wire_error(),
+        gen::vitrin_handshake::Error::FdViolation
+    );
+    push[7] = 0;
+    let err =
+        gen::vitrin_shim_surface::requests::PushTree::decode(&push, Some(w1.into())).unwrap_err();
+    assert_eq!(
+        err,
+        DecodeError::FdCountMismatch {
+            expected: 1,
+            actual: 0
+        }
+    );
+    assert_eq!(
+        err.to_wire_error(),
+        gen::vitrin_handshake::Error::FdViolation
+    );
+
+    let (r2, w2) = std::io::pipe().unwrap();
+    let mut ready = gen::vitrin_view::events::TreeReady {
+        fd: r2.into(),
+        size: 16,
+        version: 0,
+        flags: gen::vitrin_view::TreeFlags::default(),
+    }
+    .encode(4);
+    let err = gen::vitrin_view::events::TreeReady::decode(&ready, None).unwrap_err();
+    assert_eq!(
+        err,
+        DecodeError::FdCountMismatch {
+            expected: 1,
+            actual: 0
+        }
+    );
+    assert_eq!(
+        err.to_wire_error(),
+        gen::vitrin_handshake::Error::FdViolation
+    );
+    ready[7] = 0;
+    let err = gen::vitrin_view::events::TreeReady::decode(&ready, Some(w2.into())).unwrap_err();
+    assert_eq!(
+        err,
+        DecodeError::FdCountMismatch {
+            expected: 1,
+            actual: 0
+        }
+    );
+    assert_eq!(
+        err.to_wire_error(),
+        gen::vitrin_handshake::Error::FdViolation
+    );
+}
+
+/// `observe_tree` carries no fd, so an unsolicited one is `fd_violation`.
+#[test]
+fn observe_tree_rejects_an_unsolicited_fd() {
+    let (reader, _writer) = std::io::pipe().unwrap();
+    let bytes = craft_frame(1, 1, |b| {
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+    });
+    let err =
+        gen::vitrin_view::requests::ObserveTree::decode(&bytes, Some(reader.into())).unwrap_err();
+    assert_eq!(
+        err.to_wire_error(),
+        gen::vitrin_handshake::Error::FdViolation
+    );
+}
+
+/// A reserved `options` bit set before it is defined is a decode failure,
+/// fatal `invalid_argument`, like every bitfield: the word is reserved, not
+/// free.
+#[test]
+fn observe_tree_rejects_an_undefined_options_bit() {
+    let bytes = craft_frame(1, 0, |b| {
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&2u32.to_le_bytes()); // bit 1: not an observe_options entry
+    });
+    let err = gen::vitrin_view::requests::ObserveTree::decode(&bytes, None).unwrap_err();
+    assert!(
+        matches!(err, DecodeError::InvalidBitfieldValue { .. }),
+        "{err:?}"
+    );
+    assert_eq!(
+        err.to_wire_error(),
+        gen::vitrin_handshake::Error::InvalidArgument
+    );
+}
+
+/// `tree_format` value 0 is invalid: a push must name its serialization.
+#[test]
+fn push_tree_rejects_format_zero() {
+    let (reader, _writer) = std::io::pipe().unwrap();
+    let bytes = craft_frame(3, 1, |b| {
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+    });
+    let err = gen::vitrin_shim_surface::requests::PushTree::decode(&bytes, Some(reader.into()))
+        .unwrap_err();
+    assert!(
+        matches!(err, DecodeError::InvalidEnumValue { .. }),
+        "{err:?}"
+    );
+    assert_eq!(
+        err.to_wire_error(),
+        gen::vitrin_handshake::Error::InvalidArgument
+    );
+}

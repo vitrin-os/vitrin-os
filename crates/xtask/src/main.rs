@@ -216,6 +216,7 @@ mod kana_atlas;
 mod kernel_matrix;
 mod limits;
 mod protocol_tables;
+mod semantic_map;
 mod session_matrix;
 mod skip_census;
 mod test_census;
@@ -239,7 +240,7 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> &'static str {
-    "usage: cargo xtask codegen [--check]\n       cargo xtask demo [--headless] [--task K=V]...\n       cargo xtask bless [--filter SUBSTR]\n       cargo xtask session-matrix [--check]\n       cargo xtask isolation-matrix [--check]\n       cargo xtask kernel-matrix [--check]\n       cargo xtask limits-check [--tracker]\n       cargo xtask verb-sets [--check]\n       cargo xtask protocol-tables [--check]\n       cargo xtask kana-atlas [--check]\n       cargo xtask skip-scan\n       cargo xtask skip-census --min-tests N [--expect-self-marker] -- CMD [ARG...]"
+    "usage: cargo xtask codegen [--check]\n       cargo xtask demo [--headless] [--task K=V]...\n       cargo xtask bless [--filter SUBSTR]\n       cargo xtask session-matrix [--check]\n       cargo xtask isolation-matrix [--check]\n       cargo xtask kernel-matrix [--check]\n       cargo xtask limits-check [--tracker]\n       cargo xtask verb-sets [--check]\n       cargo xtask protocol-tables [--check]\n       cargo xtask semantic-map [--check]\n       cargo xtask kana-atlas [--check]\n       cargo xtask skip-scan\n       cargo xtask skip-census --min-tests N [--expect-self-marker] -- CMD [ARG...]"
 }
 
 fn run() -> Result<()> {
@@ -422,6 +423,25 @@ fn run() -> Result<()> {
                 }
             }
             let report = protocol_tables::check(&workspace_root()?)?;
+            println!("{report}");
+            Ok(())
+        }
+        "semantic-map" => {
+            // Reads protocol/accesskit-map.txt, the IDL's two schema enums and
+            // the pinned AccessKit crate's own source; writes nothing.
+            // `--check` is the only mode, as for `protocol-tables`: the table
+            // is written by hand, and this holds it complete.
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "--check" => {}
+                    "-h" | "--help" => {
+                        println!("{}", usage());
+                        return Ok(());
+                    }
+                    other => bail!("unknown flag '{other}' for 'semantic-map'\n\n{}", usage()),
+                }
+            }
+            let report = semantic_map::check(&workspace_root()?)?;
             println!("{report}");
             Ok(())
         }

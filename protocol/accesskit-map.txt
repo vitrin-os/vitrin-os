@@ -1,0 +1,246 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# The semantic node schema's mapping table: every role and every state of the
+# pinned AccessKit version, mapped to exactly one Vitrin `vitrin_view.node_role`
+# or `vitrin_view.node_state` entry, or named on an `unmapped` line with its
+# reason. Normative prose: docs/protocol/12-semantic-nodes.md.
+#
+# Checked by `cargo xtask semantic-map --check`, which reads the pinned crate's
+# own source (resolved through Cargo.lock, never a copy kept here) and fails
+# when an AccessKit entry is in neither set, when a line names an entry the
+# pinned version does not have, when a target is not an IDL entry, or when the
+# pin here, crates/xtask/Cargo.toml and Cargo.lock disagree.
+#
+# Line forms, one per line; `#` starts a comment:
+#   pin accesskit <exact version>
+#   role <accesskit::Role variant> <node_role entry>
+#   state <source> <node_state entry>
+#   unmapped <source> <reason, to end of line>
+# A state <source> is one of:
+#   flag:<Flag variant>          a boolean node flag
+#   toggled:<Toggled variant>    the value of the `toggled` property
+#   invalid:<Invalid variant>    the value of the `invalid` property
+#   bool:<property>:true|false   a value of an Option<bool> property
+#   tree:focus                   TreeUpdate::focus, the tree's focused node
+
+pin accesskit 0.25.2
+
+# -- roles: every variant of accesskit::Role, one to one, in declaration order.
+# Adopting the whole vocabulary is deliberate: a distinction merged away here
+# (PasswordInput into TextInput, say) could only come back as a new entry, and
+# entry values are immutable forever (00-conventions.md §7.4).
+role Unknown unknown
+role TextRun text_run
+role Cell cell
+role Label label
+role Image image
+role Link link
+role Row row
+role ListItem list_item
+role ListMarker list_marker
+role TreeItem tree_item
+role ListBoxOption list_box_option
+role MenuItem menu_item
+role MenuListOption menu_list_option
+role Paragraph paragraph
+role GenericContainer generic_container
+role CheckBox check_box
+role RadioButton radio_button
+role TextInput text_input
+role Button button
+role DefaultButton default_button
+role Pane pane
+role RowHeader row_header
+role ColumnHeader column_header
+role RowGroup row_group
+role List list
+role Table table
+role LayoutTableCell layout_table_cell
+role LayoutTableRow layout_table_row
+role LayoutTable layout_table
+role Switch switch
+role Menu menu
+role MultilineTextInput multiline_text_input
+role SearchInput search_input
+role DateInput date_input
+role DateTimeInput date_time_input
+role WeekInput week_input
+role MonthInput month_input
+role TimeInput time_input
+role EmailInput email_input
+role NumberInput number_input
+role PasswordInput password_input
+role PhoneNumberInput phone_number_input
+role UrlInput url_input
+role Abbr abbr
+role Alert alert
+role AlertDialog alert_dialog
+role Application application
+role Article article
+role Audio audio
+role Banner banner
+role Blockquote blockquote
+role Canvas canvas
+role Caption caption
+role Caret caret
+role Code code
+role ColorWell color_well
+role ComboBox combo_box
+role EditableComboBox editable_combo_box
+role Complementary complementary
+role Comment comment
+role ContentDeletion content_deletion
+role ContentInsertion content_insertion
+role ContentInfo content_info
+role Definition definition
+role DescriptionList description_list
+role Details details
+role Dialog dialog
+role DisclosureTriangle disclosure_triangle
+role Document document
+role EmbeddedObject embedded_object
+role Emphasis emphasis
+role Feed feed
+role FigureCaption figure_caption
+role Figure figure
+role Footer footer
+role Form form
+role Grid grid
+role GridCell grid_cell
+role Group group
+role Header header
+role Heading heading
+role Iframe iframe
+role IframePresentational iframe_presentational
+role ImeCandidate ime_candidate
+role Keyboard keyboard
+role Legend legend
+role LineBreak line_break
+role ListBox list_box
+role Log log
+role Main main
+role Mark mark
+role Marquee marquee
+role Math math
+role MenuBar menu_bar
+role MenuItemCheckBox menu_item_check_box
+role MenuItemRadio menu_item_radio
+role MenuListPopup menu_list_popup
+role Meter meter
+role Navigation navigation
+role Note note
+role PluginObject plugin_object
+role ProgressIndicator progress_indicator
+role RadioGroup radio_group
+role Region region
+role RootWebArea root_web_area
+role Ruby ruby
+role RubyAnnotation ruby_annotation
+role ScrollBar scroll_bar
+role ScrollView scroll_view
+role Search search
+role Section section
+role SectionFooter section_footer
+role SectionHeader section_header
+role Slider slider
+role SpinButton spin_button
+role Splitter splitter
+role Status status
+role Strong strong
+role Suggestion suggestion
+role SvgRoot svg_root
+role Tab tab
+role TabList tab_list
+role TabPanel tab_panel
+role Term term
+role Time time
+role Timer timer
+role TitleBar title_bar
+role Toolbar toolbar
+role Tooltip tooltip
+role Tree tree
+role TreeGrid tree_grid
+role Video video
+role WebView web_view
+role Window window
+role PdfActionableHighlight pdf_actionable_highlight
+role PdfRoot pdf_root
+role GraphicsDocument graphics_document
+role GraphicsObject graphics_object
+role GraphicsSymbol graphics_symbol
+role DocAbstract doc_abstract
+role DocAcknowledgements doc_acknowledgements
+role DocAfterword doc_afterword
+role DocAppendix doc_appendix
+role DocBackLink doc_back_link
+role DocBiblioEntry doc_biblio_entry
+role DocBibliography doc_bibliography
+role DocBiblioRef doc_biblio_ref
+role DocChapter doc_chapter
+role DocColophon doc_colophon
+role DocConclusion doc_conclusion
+role DocCover doc_cover
+role DocCredit doc_credit
+role DocCredits doc_credits
+role DocDedication doc_dedication
+role DocEndnote doc_endnote
+role DocEndnotes doc_endnotes
+role DocEpigraph doc_epigraph
+role DocEpilogue doc_epilogue
+role DocErrata doc_errata
+role DocExample doc_example
+role DocFootnote doc_footnote
+role DocForeword doc_foreword
+role DocGlossary doc_glossary
+role DocGlossRef doc_gloss_ref
+role DocIndex doc_index
+role DocIntroduction doc_introduction
+role DocNoteRef doc_note_ref
+role DocNotice doc_notice
+role DocPageBreak doc_page_break
+role DocPageFooter doc_page_footer
+role DocPageHeader doc_page_header
+role DocPageList doc_page_list
+role DocPart doc_part
+role DocPreface doc_preface
+role DocPrologue doc_prologue
+role DocPullquote doc_pullquote
+role DocQna doc_qna
+role DocSubtitle doc_subtitle
+role DocTip doc_tip
+role DocToc doc_toc
+role ListGrid list_grid
+role Terminal terminal
+
+# -- states
+state tree:focus focused
+state flag:Disabled disabled
+state flag:ReadOnly read_only
+state flag:Required required
+state flag:Hidden hidden
+state flag:Modal modal
+state flag:Busy busy
+state flag:Visited visited
+state flag:Multiselectable multiselectable
+state toggled:False checkable
+state toggled:True checked
+state toggled:Mixed mixed
+state bool:Expanded:false expandable
+state bool:Expanded:true expanded
+state bool:Selected:false selectable
+state bool:Selected:true selected
+state invalid:True invalid
+state invalid:Grammar invalid_grammar
+state invalid:Spelling invalid_spelling
+state flag:IsGrammarError invalid_grammar
+state flag:IsSpellingError invalid_spelling
+
+# -- unmapped: AccessKit entries with no Vitrin state, each with its reason.
+unmapped flag:LiveAtomic a property of how a live region is announced, not a state of the node; carried with the live-region properties when they are mapped, not here
+unmapped flag:TouchTransparent a hit-testing hint for touch input; agents actuate through the core's pointer and node verbs, never by touch
+unmapped flag:Italic text formatting of a text run, not a state; agents read text, not its style
+unmapped flag:ClipsChildren a layout hint for hit testing; geometry reaches agents as bounds, not as clipping rules
+unmapped flag:IsLineBreakingObject a text-layout hint for screen readers walking lines; no agent-facing meaning
+unmapped flag:IsPageBreakingObject a pagination hint for screen readers walking pages; no agent-facing meaning
+unmapped flag:IsSearchMatch marks a run matching the app's own find-in-page; transient UI decoration, not a node state
+unmapped flag:IsSuggestion marks a run as an editing suggestion; text annotation, not a node state

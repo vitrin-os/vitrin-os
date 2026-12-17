@@ -26,3 +26,11 @@ rustix = { version = "1", features = ["process"] }
 # there is one definition, not two. Dependency-free, and Apache-2.0 like this
 # crate, which is why it had to sit on that half of the split.
 vitrin-skip = { path = "../vitrin-skip" }
+# The semantic node schema's pin (P2.1.1, docs/protocol/12-semantic-nodes.md).
+# Never `use`d: `semantic-map --check` reads this exact version's own source,
+# which Cargo fetches and Cargo.lock pins by checksum, and checks
+# protocol/accesskit-map.txt against it. An exact requirement, because the
+# table is a statement about one version; bumping it is a deliberate act that
+# moves the table, the IDL and this line together. No default features: only
+# `uuid` comes with it.
+accesskit = { version = "=0.25.2", default-features = false }

@@ -73,8 +73,12 @@ use vitrin_scanner::ir::{ArgType, Protocol};
 const XML_PATH: &str = "protocol/vitrin-v0.xml";
 /// The directory holding one prose page per interface.
 const PROSE_DIR: &str = "docs/protocol";
-/// The one page in [`PROSE_DIR`] that is not an interface page.
+/// The conventions page, which is not an interface page.
 const CONVENTIONS: &str = "00-conventions.md";
+/// Every page in [`PROSE_DIR`] that is not an interface page, by name. The node
+/// schema page (P2.1.1) specifies two enums of `vitrin_view` and no interface
+/// of its own; naming it here keeps the bijection a bijection.
+const NON_INTERFACE_PAGES: &[&str] = &[CONVENTIONS, "12-semantic-nodes.md"];
 /// The heading that opens the per-argument string-bound registry.
 const BOUNDS_HEADING: &str = "### 2.3 Per-argument string bounds";
 /// The literal each interface page's header line opens with.
@@ -333,7 +337,7 @@ pub fn check(root: &Path) -> Result<String> {
     for entry in std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.ends_with(".md") || name == CONVENTIONS {
+        if !name.ends_with(".md") || NON_INTERFACE_PAGES.contains(&name.as_str()) {
             continue;
         }
         let stem = &name[..name.len() - 3];
@@ -351,8 +355,8 @@ pub fn check(root: &Path) -> Result<String> {
             }
             _ => failures.push(format!(
                 "{PROSE_DIR}/{name}: not named `NN-<interface>.md`. Every page in this \
-                 directory is either `{CONVENTIONS}` or one interface's page, and the file \
-                 name is how this gate pairs the two."
+                 directory is one interface's page or is named in `NON_INTERFACE_PAGES`, and \
+                 the file name is how this gate pairs the two."
             )),
         }
     }
@@ -687,7 +691,7 @@ mod tests {
         let mut pages: Vec<String> = std::fs::read_dir(&dir)
             .expect("docs/protocol")
             .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
-            .filter(|n| n.ends_with(".md") && n != CONVENTIONS)
+            .filter(|n| n.ends_with(".md") && !NON_INTERFACE_PAGES.contains(&n.as_str()))
             .collect();
         pages.sort();
         let protocol = protocol();

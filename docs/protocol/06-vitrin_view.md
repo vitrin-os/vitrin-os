@@ -136,6 +136,10 @@ Exact semantics, pinned now so the later handoff needs no re-litigation:
 
 The bits compose (a later version may deliver a y-inverted dmabuf). Future bits append as new entries with immutable values.
 
+### node_role and node_state
+
+The semantic node schema (P2.1.1, since protocol version 2). No message argument carries either enum; they are the vocabulary of the semantic tree payload. They are **defined on `vitrin_view`** because the principal observes trees through this facet. `node_role` is AccessKit 0.25.2's `Role`, one to one (182 entries). `node_state` is the set of states a node may carry (19 entries derived from AccessKit, and `in_transition` and `synthetic` reserved at `0x8000` and `0x8001` in the Vitrin extension namespace). Their values, ranges, mapping table and pin are specified on [12 — semantic nodes](12-semantic-nodes.md), which is normative for both; the tables are not restated here, because the IDL and `protocol/accesskit-map.txt` are their source and `cargo xtask semantic-map --check` holds the two together.
+
 ## Threadless client shape
 
 The message design is sized so a pure-Python, blocking, single-threaded SDK expresses the whole flow — this is a design constraint, not an afterthought. Three properties carry it: `capture_frame` is reply-bearing with **exactly one** terminal event; terminals arrive **in request order** on the connection's **single ordered event stream** (so the *n*-th terminal answers the *n*-th outstanding capture); and the fd rides the terminal itself, matched positionally (no side channel to poll). A blocking capture is therefore one send followed by one read loop:

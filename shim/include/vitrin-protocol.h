@@ -326,7 +326,7 @@ static inline vitrin_decode_status_t vitrin_frame_header_decode(
 /* already recorded two earlier misses in its own comment. An */
 /* untype-checked validity predicate is exactly the class of check that */
 /* stops checking while still compiling green. */
-#define VITRIN_ENUM_COUNT 26
+#define VITRIN_ENUM_COUNT 28
 
 /* ==================================================================== */
 /* Section 1: per-interface metadata and enums.                          */
@@ -655,6 +655,651 @@ typedef uint32_t vitrin_view_frame_flags_t;
    VITRIN_VIEW_FRAME_FLAGS_VALID_MASK. */
 static inline bool vitrin_view_frame_flags_is_valid(uint32_t v) {
     return (v & ~((uint32_t)VITRIN_VIEW_FRAME_FLAGS_VALID_MASK)) == 0u;
+}
+
+/* Enum `node_role` on `vitrin_view`.
+ *
+ * what a semantic node is: AccessKit's roles, pinned
+ *
+ * Plain enum: a wire value MUST exactly equal one defined entry. */
+typedef enum {
+    /* AccessKit Role::Unknown */
+    VITRIN_VIEW_NODE_ROLE_UNKNOWN = 0,
+    /* AccessKit Role::TextRun */
+    VITRIN_VIEW_NODE_ROLE_TEXT_RUN = 1,
+    /* AccessKit Role::Cell */
+    VITRIN_VIEW_NODE_ROLE_CELL = 2,
+    /* AccessKit Role::Label */
+    VITRIN_VIEW_NODE_ROLE_LABEL = 3,
+    /* AccessKit Role::Image */
+    VITRIN_VIEW_NODE_ROLE_IMAGE = 4,
+    /* AccessKit Role::Link */
+    VITRIN_VIEW_NODE_ROLE_LINK = 5,
+    /* AccessKit Role::Row */
+    VITRIN_VIEW_NODE_ROLE_ROW = 6,
+    /* AccessKit Role::ListItem */
+    VITRIN_VIEW_NODE_ROLE_LIST_ITEM = 7,
+    /* AccessKit Role::ListMarker */
+    VITRIN_VIEW_NODE_ROLE_LIST_MARKER = 8,
+    /* AccessKit Role::TreeItem */
+    VITRIN_VIEW_NODE_ROLE_TREE_ITEM = 9,
+    /* AccessKit Role::ListBoxOption */
+    VITRIN_VIEW_NODE_ROLE_LIST_BOX_OPTION = 10,
+    /* AccessKit Role::MenuItem */
+    VITRIN_VIEW_NODE_ROLE_MENU_ITEM = 11,
+    /* AccessKit Role::MenuListOption */
+    VITRIN_VIEW_NODE_ROLE_MENU_LIST_OPTION = 12,
+    /* AccessKit Role::Paragraph */
+    VITRIN_VIEW_NODE_ROLE_PARAGRAPH = 13,
+    /* AccessKit Role::GenericContainer */
+    VITRIN_VIEW_NODE_ROLE_GENERIC_CONTAINER = 14,
+    /* AccessKit Role::CheckBox */
+    VITRIN_VIEW_NODE_ROLE_CHECK_BOX = 15,
+    /* AccessKit Role::RadioButton */
+    VITRIN_VIEW_NODE_ROLE_RADIO_BUTTON = 16,
+    /* AccessKit Role::TextInput */
+    VITRIN_VIEW_NODE_ROLE_TEXT_INPUT = 17,
+    /* AccessKit Role::Button */
+    VITRIN_VIEW_NODE_ROLE_BUTTON = 18,
+    /* AccessKit Role::DefaultButton */
+    VITRIN_VIEW_NODE_ROLE_DEFAULT_BUTTON = 19,
+    /* AccessKit Role::Pane */
+    VITRIN_VIEW_NODE_ROLE_PANE = 20,
+    /* AccessKit Role::RowHeader */
+    VITRIN_VIEW_NODE_ROLE_ROW_HEADER = 21,
+    /* AccessKit Role::ColumnHeader */
+    VITRIN_VIEW_NODE_ROLE_COLUMN_HEADER = 22,
+    /* AccessKit Role::RowGroup */
+    VITRIN_VIEW_NODE_ROLE_ROW_GROUP = 23,
+    /* AccessKit Role::List */
+    VITRIN_VIEW_NODE_ROLE_LIST = 24,
+    /* AccessKit Role::Table */
+    VITRIN_VIEW_NODE_ROLE_TABLE = 25,
+    /* AccessKit Role::LayoutTableCell */
+    VITRIN_VIEW_NODE_ROLE_LAYOUT_TABLE_CELL = 26,
+    /* AccessKit Role::LayoutTableRow */
+    VITRIN_VIEW_NODE_ROLE_LAYOUT_TABLE_ROW = 27,
+    /* AccessKit Role::LayoutTable */
+    VITRIN_VIEW_NODE_ROLE_LAYOUT_TABLE = 28,
+    /* AccessKit Role::Switch */
+    VITRIN_VIEW_NODE_ROLE_SWITCH = 29,
+    /* AccessKit Role::Menu */
+    VITRIN_VIEW_NODE_ROLE_MENU = 30,
+    /* AccessKit Role::MultilineTextInput */
+    VITRIN_VIEW_NODE_ROLE_MULTILINE_TEXT_INPUT = 31,
+    /* AccessKit Role::SearchInput */
+    VITRIN_VIEW_NODE_ROLE_SEARCH_INPUT = 32,
+    /* AccessKit Role::DateInput */
+    VITRIN_VIEW_NODE_ROLE_DATE_INPUT = 33,
+    /* AccessKit Role::DateTimeInput */
+    VITRIN_VIEW_NODE_ROLE_DATE_TIME_INPUT = 34,
+    /* AccessKit Role::WeekInput */
+    VITRIN_VIEW_NODE_ROLE_WEEK_INPUT = 35,
+    /* AccessKit Role::MonthInput */
+    VITRIN_VIEW_NODE_ROLE_MONTH_INPUT = 36,
+    /* AccessKit Role::TimeInput */
+    VITRIN_VIEW_NODE_ROLE_TIME_INPUT = 37,
+    /* AccessKit Role::EmailInput */
+    VITRIN_VIEW_NODE_ROLE_EMAIL_INPUT = 38,
+    /* AccessKit Role::NumberInput */
+    VITRIN_VIEW_NODE_ROLE_NUMBER_INPUT = 39,
+    /* AccessKit Role::PasswordInput */
+    VITRIN_VIEW_NODE_ROLE_PASSWORD_INPUT = 40,
+    /* AccessKit Role::PhoneNumberInput */
+    VITRIN_VIEW_NODE_ROLE_PHONE_NUMBER_INPUT = 41,
+    /* AccessKit Role::UrlInput */
+    VITRIN_VIEW_NODE_ROLE_URL_INPUT = 42,
+    /* AccessKit Role::Abbr */
+    VITRIN_VIEW_NODE_ROLE_ABBR = 43,
+    /* AccessKit Role::Alert */
+    VITRIN_VIEW_NODE_ROLE_ALERT = 44,
+    /* AccessKit Role::AlertDialog */
+    VITRIN_VIEW_NODE_ROLE_ALERT_DIALOG = 45,
+    /* AccessKit Role::Application */
+    VITRIN_VIEW_NODE_ROLE_APPLICATION = 46,
+    /* AccessKit Role::Article */
+    VITRIN_VIEW_NODE_ROLE_ARTICLE = 47,
+    /* AccessKit Role::Audio */
+    VITRIN_VIEW_NODE_ROLE_AUDIO = 48,
+    /* AccessKit Role::Banner */
+    VITRIN_VIEW_NODE_ROLE_BANNER = 49,
+    /* AccessKit Role::Blockquote */
+    VITRIN_VIEW_NODE_ROLE_BLOCKQUOTE = 50,
+    /* AccessKit Role::Canvas */
+    VITRIN_VIEW_NODE_ROLE_CANVAS = 51,
+    /* AccessKit Role::Caption */
+    VITRIN_VIEW_NODE_ROLE_CAPTION = 52,
+    /* AccessKit Role::Caret */
+    VITRIN_VIEW_NODE_ROLE_CARET = 53,
+    /* AccessKit Role::Code */
+    VITRIN_VIEW_NODE_ROLE_CODE = 54,
+    /* AccessKit Role::ColorWell */
+    VITRIN_VIEW_NODE_ROLE_COLOR_WELL = 55,
+    /* AccessKit Role::ComboBox */
+    VITRIN_VIEW_NODE_ROLE_COMBO_BOX = 56,
+    /* AccessKit Role::EditableComboBox */
+    VITRIN_VIEW_NODE_ROLE_EDITABLE_COMBO_BOX = 57,
+    /* AccessKit Role::Complementary */
+    VITRIN_VIEW_NODE_ROLE_COMPLEMENTARY = 58,
+    /* AccessKit Role::Comment */
+    VITRIN_VIEW_NODE_ROLE_COMMENT = 59,
+    /* AccessKit Role::ContentDeletion */
+    VITRIN_VIEW_NODE_ROLE_CONTENT_DELETION = 60,
+    /* AccessKit Role::ContentInsertion */
+    VITRIN_VIEW_NODE_ROLE_CONTENT_INSERTION = 61,
+    /* AccessKit Role::ContentInfo */
+    VITRIN_VIEW_NODE_ROLE_CONTENT_INFO = 62,
+    /* AccessKit Role::Definition */
+    VITRIN_VIEW_NODE_ROLE_DEFINITION = 63,
+    /* AccessKit Role::DescriptionList */
+    VITRIN_VIEW_NODE_ROLE_DESCRIPTION_LIST = 64,
+    /* AccessKit Role::Details */
+    VITRIN_VIEW_NODE_ROLE_DETAILS = 65,
+    /* AccessKit Role::Dialog */
+    VITRIN_VIEW_NODE_ROLE_DIALOG = 66,
+    /* AccessKit Role::DisclosureTriangle */
+    VITRIN_VIEW_NODE_ROLE_DISCLOSURE_TRIANGLE = 67,
+    /* AccessKit Role::Document */
+    VITRIN_VIEW_NODE_ROLE_DOCUMENT = 68,
+    /* AccessKit Role::EmbeddedObject */
+    VITRIN_VIEW_NODE_ROLE_EMBEDDED_OBJECT = 69,
+    /* AccessKit Role::Emphasis */
+    VITRIN_VIEW_NODE_ROLE_EMPHASIS = 70,
+    /* AccessKit Role::Feed */
+    VITRIN_VIEW_NODE_ROLE_FEED = 71,
+    /* AccessKit Role::FigureCaption */
+    VITRIN_VIEW_NODE_ROLE_FIGURE_CAPTION = 72,
+    /* AccessKit Role::Figure */
+    VITRIN_VIEW_NODE_ROLE_FIGURE = 73,
+    /* AccessKit Role::Footer */
+    VITRIN_VIEW_NODE_ROLE_FOOTER = 74,
+    /* AccessKit Role::Form */
+    VITRIN_VIEW_NODE_ROLE_FORM = 75,
+    /* AccessKit Role::Grid */
+    VITRIN_VIEW_NODE_ROLE_GRID = 76,
+    /* AccessKit Role::GridCell */
+    VITRIN_VIEW_NODE_ROLE_GRID_CELL = 77,
+    /* AccessKit Role::Group */
+    VITRIN_VIEW_NODE_ROLE_GROUP = 78,
+    /* AccessKit Role::Header */
+    VITRIN_VIEW_NODE_ROLE_HEADER = 79,
+    /* AccessKit Role::Heading */
+    VITRIN_VIEW_NODE_ROLE_HEADING = 80,
+    /* AccessKit Role::Iframe */
+    VITRIN_VIEW_NODE_ROLE_IFRAME = 81,
+    /* AccessKit Role::IframePresentational */
+    VITRIN_VIEW_NODE_ROLE_IFRAME_PRESENTATIONAL = 82,
+    /* AccessKit Role::ImeCandidate */
+    VITRIN_VIEW_NODE_ROLE_IME_CANDIDATE = 83,
+    /* AccessKit Role::Keyboard */
+    VITRIN_VIEW_NODE_ROLE_KEYBOARD = 84,
+    /* AccessKit Role::Legend */
+    VITRIN_VIEW_NODE_ROLE_LEGEND = 85,
+    /* AccessKit Role::LineBreak */
+    VITRIN_VIEW_NODE_ROLE_LINE_BREAK = 86,
+    /* AccessKit Role::ListBox */
+    VITRIN_VIEW_NODE_ROLE_LIST_BOX = 87,
+    /* AccessKit Role::Log */
+    VITRIN_VIEW_NODE_ROLE_LOG = 88,
+    /* AccessKit Role::Main */
+    VITRIN_VIEW_NODE_ROLE_MAIN = 89,
+    /* AccessKit Role::Mark */
+    VITRIN_VIEW_NODE_ROLE_MARK = 90,
+    /* AccessKit Role::Marquee */
+    VITRIN_VIEW_NODE_ROLE_MARQUEE = 91,
+    /* AccessKit Role::Math */
+    VITRIN_VIEW_NODE_ROLE_MATH = 92,
+    /* AccessKit Role::MenuBar */
+    VITRIN_VIEW_NODE_ROLE_MENU_BAR = 93,
+    /* AccessKit Role::MenuItemCheckBox */
+    VITRIN_VIEW_NODE_ROLE_MENU_ITEM_CHECK_BOX = 94,
+    /* AccessKit Role::MenuItemRadio */
+    VITRIN_VIEW_NODE_ROLE_MENU_ITEM_RADIO = 95,
+    /* AccessKit Role::MenuListPopup */
+    VITRIN_VIEW_NODE_ROLE_MENU_LIST_POPUP = 96,
+    /* AccessKit Role::Meter */
+    VITRIN_VIEW_NODE_ROLE_METER = 97,
+    /* AccessKit Role::Navigation */
+    VITRIN_VIEW_NODE_ROLE_NAVIGATION = 98,
+    /* AccessKit Role::Note */
+    VITRIN_VIEW_NODE_ROLE_NOTE = 99,
+    /* AccessKit Role::PluginObject */
+    VITRIN_VIEW_NODE_ROLE_PLUGIN_OBJECT = 100,
+    /* AccessKit Role::ProgressIndicator */
+    VITRIN_VIEW_NODE_ROLE_PROGRESS_INDICATOR = 101,
+    /* AccessKit Role::RadioGroup */
+    VITRIN_VIEW_NODE_ROLE_RADIO_GROUP = 102,
+    /* AccessKit Role::Region */
+    VITRIN_VIEW_NODE_ROLE_REGION = 103,
+    /* AccessKit Role::RootWebArea */
+    VITRIN_VIEW_NODE_ROLE_ROOT_WEB_AREA = 104,
+    /* AccessKit Role::Ruby */
+    VITRIN_VIEW_NODE_ROLE_RUBY = 105,
+    /* AccessKit Role::RubyAnnotation */
+    VITRIN_VIEW_NODE_ROLE_RUBY_ANNOTATION = 106,
+    /* AccessKit Role::ScrollBar */
+    VITRIN_VIEW_NODE_ROLE_SCROLL_BAR = 107,
+    /* AccessKit Role::ScrollView */
+    VITRIN_VIEW_NODE_ROLE_SCROLL_VIEW = 108,
+    /* AccessKit Role::Search */
+    VITRIN_VIEW_NODE_ROLE_SEARCH = 109,
+    /* AccessKit Role::Section */
+    VITRIN_VIEW_NODE_ROLE_SECTION = 110,
+    /* AccessKit Role::SectionFooter */
+    VITRIN_VIEW_NODE_ROLE_SECTION_FOOTER = 111,
+    /* AccessKit Role::SectionHeader */
+    VITRIN_VIEW_NODE_ROLE_SECTION_HEADER = 112,
+    /* AccessKit Role::Slider */
+    VITRIN_VIEW_NODE_ROLE_SLIDER = 113,
+    /* AccessKit Role::SpinButton */
+    VITRIN_VIEW_NODE_ROLE_SPIN_BUTTON = 114,
+    /* AccessKit Role::Splitter */
+    VITRIN_VIEW_NODE_ROLE_SPLITTER = 115,
+    /* AccessKit Role::Status */
+    VITRIN_VIEW_NODE_ROLE_STATUS = 116,
+    /* AccessKit Role::Strong */
+    VITRIN_VIEW_NODE_ROLE_STRONG = 117,
+    /* AccessKit Role::Suggestion */
+    VITRIN_VIEW_NODE_ROLE_SUGGESTION = 118,
+    /* AccessKit Role::SvgRoot */
+    VITRIN_VIEW_NODE_ROLE_SVG_ROOT = 119,
+    /* AccessKit Role::Tab */
+    VITRIN_VIEW_NODE_ROLE_TAB = 120,
+    /* AccessKit Role::TabList */
+    VITRIN_VIEW_NODE_ROLE_TAB_LIST = 121,
+    /* AccessKit Role::TabPanel */
+    VITRIN_VIEW_NODE_ROLE_TAB_PANEL = 122,
+    /* AccessKit Role::Term */
+    VITRIN_VIEW_NODE_ROLE_TERM = 123,
+    /* AccessKit Role::Time */
+    VITRIN_VIEW_NODE_ROLE_TIME = 124,
+    /* AccessKit Role::Timer */
+    VITRIN_VIEW_NODE_ROLE_TIMER = 125,
+    /* AccessKit Role::TitleBar */
+    VITRIN_VIEW_NODE_ROLE_TITLE_BAR = 126,
+    /* AccessKit Role::Toolbar */
+    VITRIN_VIEW_NODE_ROLE_TOOLBAR = 127,
+    /* AccessKit Role::Tooltip */
+    VITRIN_VIEW_NODE_ROLE_TOOLTIP = 128,
+    /* AccessKit Role::Tree */
+    VITRIN_VIEW_NODE_ROLE_TREE = 129,
+    /* AccessKit Role::TreeGrid */
+    VITRIN_VIEW_NODE_ROLE_TREE_GRID = 130,
+    /* AccessKit Role::Video */
+    VITRIN_VIEW_NODE_ROLE_VIDEO = 131,
+    /* AccessKit Role::WebView */
+    VITRIN_VIEW_NODE_ROLE_WEB_VIEW = 132,
+    /* AccessKit Role::Window */
+    VITRIN_VIEW_NODE_ROLE_WINDOW = 133,
+    /* AccessKit Role::PdfActionableHighlight */
+    VITRIN_VIEW_NODE_ROLE_PDF_ACTIONABLE_HIGHLIGHT = 134,
+    /* AccessKit Role::PdfRoot */
+    VITRIN_VIEW_NODE_ROLE_PDF_ROOT = 135,
+    /* AccessKit Role::GraphicsDocument */
+    VITRIN_VIEW_NODE_ROLE_GRAPHICS_DOCUMENT = 136,
+    /* AccessKit Role::GraphicsObject */
+    VITRIN_VIEW_NODE_ROLE_GRAPHICS_OBJECT = 137,
+    /* AccessKit Role::GraphicsSymbol */
+    VITRIN_VIEW_NODE_ROLE_GRAPHICS_SYMBOL = 138,
+    /* AccessKit Role::DocAbstract */
+    VITRIN_VIEW_NODE_ROLE_DOC_ABSTRACT = 139,
+    /* AccessKit Role::DocAcknowledgements */
+    VITRIN_VIEW_NODE_ROLE_DOC_ACKNOWLEDGEMENTS = 140,
+    /* AccessKit Role::DocAfterword */
+    VITRIN_VIEW_NODE_ROLE_DOC_AFTERWORD = 141,
+    /* AccessKit Role::DocAppendix */
+    VITRIN_VIEW_NODE_ROLE_DOC_APPENDIX = 142,
+    /* AccessKit Role::DocBackLink */
+    VITRIN_VIEW_NODE_ROLE_DOC_BACK_LINK = 143,
+    /* AccessKit Role::DocBiblioEntry */
+    VITRIN_VIEW_NODE_ROLE_DOC_BIBLIO_ENTRY = 144,
+    /* AccessKit Role::DocBibliography */
+    VITRIN_VIEW_NODE_ROLE_DOC_BIBLIOGRAPHY = 145,
+    /* AccessKit Role::DocBiblioRef */
+    VITRIN_VIEW_NODE_ROLE_DOC_BIBLIO_REF = 146,
+    /* AccessKit Role::DocChapter */
+    VITRIN_VIEW_NODE_ROLE_DOC_CHAPTER = 147,
+    /* AccessKit Role::DocColophon */
+    VITRIN_VIEW_NODE_ROLE_DOC_COLOPHON = 148,
+    /* AccessKit Role::DocConclusion */
+    VITRIN_VIEW_NODE_ROLE_DOC_CONCLUSION = 149,
+    /* AccessKit Role::DocCover */
+    VITRIN_VIEW_NODE_ROLE_DOC_COVER = 150,
+    /* AccessKit Role::DocCredit */
+    VITRIN_VIEW_NODE_ROLE_DOC_CREDIT = 151,
+    /* AccessKit Role::DocCredits */
+    VITRIN_VIEW_NODE_ROLE_DOC_CREDITS = 152,
+    /* AccessKit Role::DocDedication */
+    VITRIN_VIEW_NODE_ROLE_DOC_DEDICATION = 153,
+    /* AccessKit Role::DocEndnote */
+    VITRIN_VIEW_NODE_ROLE_DOC_ENDNOTE = 154,
+    /* AccessKit Role::DocEndnotes */
+    VITRIN_VIEW_NODE_ROLE_DOC_ENDNOTES = 155,
+    /* AccessKit Role::DocEpigraph */
+    VITRIN_VIEW_NODE_ROLE_DOC_EPIGRAPH = 156,
+    /* AccessKit Role::DocEpilogue */
+    VITRIN_VIEW_NODE_ROLE_DOC_EPILOGUE = 157,
+    /* AccessKit Role::DocErrata */
+    VITRIN_VIEW_NODE_ROLE_DOC_ERRATA = 158,
+    /* AccessKit Role::DocExample */
+    VITRIN_VIEW_NODE_ROLE_DOC_EXAMPLE = 159,
+    /* AccessKit Role::DocFootnote */
+    VITRIN_VIEW_NODE_ROLE_DOC_FOOTNOTE = 160,
+    /* AccessKit Role::DocForeword */
+    VITRIN_VIEW_NODE_ROLE_DOC_FOREWORD = 161,
+    /* AccessKit Role::DocGlossary */
+    VITRIN_VIEW_NODE_ROLE_DOC_GLOSSARY = 162,
+    /* AccessKit Role::DocGlossRef */
+    VITRIN_VIEW_NODE_ROLE_DOC_GLOSS_REF = 163,
+    /* AccessKit Role::DocIndex */
+    VITRIN_VIEW_NODE_ROLE_DOC_INDEX = 164,
+    /* AccessKit Role::DocIntroduction */
+    VITRIN_VIEW_NODE_ROLE_DOC_INTRODUCTION = 165,
+    /* AccessKit Role::DocNoteRef */
+    VITRIN_VIEW_NODE_ROLE_DOC_NOTE_REF = 166,
+    /* AccessKit Role::DocNotice */
+    VITRIN_VIEW_NODE_ROLE_DOC_NOTICE = 167,
+    /* AccessKit Role::DocPageBreak */
+    VITRIN_VIEW_NODE_ROLE_DOC_PAGE_BREAK = 168,
+    /* AccessKit Role::DocPageFooter */
+    VITRIN_VIEW_NODE_ROLE_DOC_PAGE_FOOTER = 169,
+    /* AccessKit Role::DocPageHeader */
+    VITRIN_VIEW_NODE_ROLE_DOC_PAGE_HEADER = 170,
+    /* AccessKit Role::DocPageList */
+    VITRIN_VIEW_NODE_ROLE_DOC_PAGE_LIST = 171,
+    /* AccessKit Role::DocPart */
+    VITRIN_VIEW_NODE_ROLE_DOC_PART = 172,
+    /* AccessKit Role::DocPreface */
+    VITRIN_VIEW_NODE_ROLE_DOC_PREFACE = 173,
+    /* AccessKit Role::DocPrologue */
+    VITRIN_VIEW_NODE_ROLE_DOC_PROLOGUE = 174,
+    /* AccessKit Role::DocPullquote */
+    VITRIN_VIEW_NODE_ROLE_DOC_PULLQUOTE = 175,
+    /* AccessKit Role::DocQna */
+    VITRIN_VIEW_NODE_ROLE_DOC_QNA = 176,
+    /* AccessKit Role::DocSubtitle */
+    VITRIN_VIEW_NODE_ROLE_DOC_SUBTITLE = 177,
+    /* AccessKit Role::DocTip */
+    VITRIN_VIEW_NODE_ROLE_DOC_TIP = 178,
+    /* AccessKit Role::DocToc */
+    VITRIN_VIEW_NODE_ROLE_DOC_TOC = 179,
+    /* AccessKit Role::ListGrid */
+    VITRIN_VIEW_NODE_ROLE_LIST_GRID = 180,
+    /* AccessKit Role::Terminal */
+    VITRIN_VIEW_NODE_ROLE_TERMINAL = 181,
+} vitrin_view_node_role_t;
+
+/* Whole-value membership check for `vitrin_view_node_role_t` (decode a wire value by
+   whether it equals one of the defined entries above). */
+static inline bool vitrin_view_node_role_is_valid(uint32_t v) {
+    switch (v) {
+        case VITRIN_VIEW_NODE_ROLE_UNKNOWN:
+        case VITRIN_VIEW_NODE_ROLE_TEXT_RUN:
+        case VITRIN_VIEW_NODE_ROLE_CELL:
+        case VITRIN_VIEW_NODE_ROLE_LABEL:
+        case VITRIN_VIEW_NODE_ROLE_IMAGE:
+        case VITRIN_VIEW_NODE_ROLE_LINK:
+        case VITRIN_VIEW_NODE_ROLE_ROW:
+        case VITRIN_VIEW_NODE_ROLE_LIST_ITEM:
+        case VITRIN_VIEW_NODE_ROLE_LIST_MARKER:
+        case VITRIN_VIEW_NODE_ROLE_TREE_ITEM:
+        case VITRIN_VIEW_NODE_ROLE_LIST_BOX_OPTION:
+        case VITRIN_VIEW_NODE_ROLE_MENU_ITEM:
+        case VITRIN_VIEW_NODE_ROLE_MENU_LIST_OPTION:
+        case VITRIN_VIEW_NODE_ROLE_PARAGRAPH:
+        case VITRIN_VIEW_NODE_ROLE_GENERIC_CONTAINER:
+        case VITRIN_VIEW_NODE_ROLE_CHECK_BOX:
+        case VITRIN_VIEW_NODE_ROLE_RADIO_BUTTON:
+        case VITRIN_VIEW_NODE_ROLE_TEXT_INPUT:
+        case VITRIN_VIEW_NODE_ROLE_BUTTON:
+        case VITRIN_VIEW_NODE_ROLE_DEFAULT_BUTTON:
+        case VITRIN_VIEW_NODE_ROLE_PANE:
+        case VITRIN_VIEW_NODE_ROLE_ROW_HEADER:
+        case VITRIN_VIEW_NODE_ROLE_COLUMN_HEADER:
+        case VITRIN_VIEW_NODE_ROLE_ROW_GROUP:
+        case VITRIN_VIEW_NODE_ROLE_LIST:
+        case VITRIN_VIEW_NODE_ROLE_TABLE:
+        case VITRIN_VIEW_NODE_ROLE_LAYOUT_TABLE_CELL:
+        case VITRIN_VIEW_NODE_ROLE_LAYOUT_TABLE_ROW:
+        case VITRIN_VIEW_NODE_ROLE_LAYOUT_TABLE:
+        case VITRIN_VIEW_NODE_ROLE_SWITCH:
+        case VITRIN_VIEW_NODE_ROLE_MENU:
+        case VITRIN_VIEW_NODE_ROLE_MULTILINE_TEXT_INPUT:
+        case VITRIN_VIEW_NODE_ROLE_SEARCH_INPUT:
+        case VITRIN_VIEW_NODE_ROLE_DATE_INPUT:
+        case VITRIN_VIEW_NODE_ROLE_DATE_TIME_INPUT:
+        case VITRIN_VIEW_NODE_ROLE_WEEK_INPUT:
+        case VITRIN_VIEW_NODE_ROLE_MONTH_INPUT:
+        case VITRIN_VIEW_NODE_ROLE_TIME_INPUT:
+        case VITRIN_VIEW_NODE_ROLE_EMAIL_INPUT:
+        case VITRIN_VIEW_NODE_ROLE_NUMBER_INPUT:
+        case VITRIN_VIEW_NODE_ROLE_PASSWORD_INPUT:
+        case VITRIN_VIEW_NODE_ROLE_PHONE_NUMBER_INPUT:
+        case VITRIN_VIEW_NODE_ROLE_URL_INPUT:
+        case VITRIN_VIEW_NODE_ROLE_ABBR:
+        case VITRIN_VIEW_NODE_ROLE_ALERT:
+        case VITRIN_VIEW_NODE_ROLE_ALERT_DIALOG:
+        case VITRIN_VIEW_NODE_ROLE_APPLICATION:
+        case VITRIN_VIEW_NODE_ROLE_ARTICLE:
+        case VITRIN_VIEW_NODE_ROLE_AUDIO:
+        case VITRIN_VIEW_NODE_ROLE_BANNER:
+        case VITRIN_VIEW_NODE_ROLE_BLOCKQUOTE:
+        case VITRIN_VIEW_NODE_ROLE_CANVAS:
+        case VITRIN_VIEW_NODE_ROLE_CAPTION:
+        case VITRIN_VIEW_NODE_ROLE_CARET:
+        case VITRIN_VIEW_NODE_ROLE_CODE:
+        case VITRIN_VIEW_NODE_ROLE_COLOR_WELL:
+        case VITRIN_VIEW_NODE_ROLE_COMBO_BOX:
+        case VITRIN_VIEW_NODE_ROLE_EDITABLE_COMBO_BOX:
+        case VITRIN_VIEW_NODE_ROLE_COMPLEMENTARY:
+        case VITRIN_VIEW_NODE_ROLE_COMMENT:
+        case VITRIN_VIEW_NODE_ROLE_CONTENT_DELETION:
+        case VITRIN_VIEW_NODE_ROLE_CONTENT_INSERTION:
+        case VITRIN_VIEW_NODE_ROLE_CONTENT_INFO:
+        case VITRIN_VIEW_NODE_ROLE_DEFINITION:
+        case VITRIN_VIEW_NODE_ROLE_DESCRIPTION_LIST:
+        case VITRIN_VIEW_NODE_ROLE_DETAILS:
+        case VITRIN_VIEW_NODE_ROLE_DIALOG:
+        case VITRIN_VIEW_NODE_ROLE_DISCLOSURE_TRIANGLE:
+        case VITRIN_VIEW_NODE_ROLE_DOCUMENT:
+        case VITRIN_VIEW_NODE_ROLE_EMBEDDED_OBJECT:
+        case VITRIN_VIEW_NODE_ROLE_EMPHASIS:
+        case VITRIN_VIEW_NODE_ROLE_FEED:
+        case VITRIN_VIEW_NODE_ROLE_FIGURE_CAPTION:
+        case VITRIN_VIEW_NODE_ROLE_FIGURE:
+        case VITRIN_VIEW_NODE_ROLE_FOOTER:
+        case VITRIN_VIEW_NODE_ROLE_FORM:
+        case VITRIN_VIEW_NODE_ROLE_GRID:
+        case VITRIN_VIEW_NODE_ROLE_GRID_CELL:
+        case VITRIN_VIEW_NODE_ROLE_GROUP:
+        case VITRIN_VIEW_NODE_ROLE_HEADER:
+        case VITRIN_VIEW_NODE_ROLE_HEADING:
+        case VITRIN_VIEW_NODE_ROLE_IFRAME:
+        case VITRIN_VIEW_NODE_ROLE_IFRAME_PRESENTATIONAL:
+        case VITRIN_VIEW_NODE_ROLE_IME_CANDIDATE:
+        case VITRIN_VIEW_NODE_ROLE_KEYBOARD:
+        case VITRIN_VIEW_NODE_ROLE_LEGEND:
+        case VITRIN_VIEW_NODE_ROLE_LINE_BREAK:
+        case VITRIN_VIEW_NODE_ROLE_LIST_BOX:
+        case VITRIN_VIEW_NODE_ROLE_LOG:
+        case VITRIN_VIEW_NODE_ROLE_MAIN:
+        case VITRIN_VIEW_NODE_ROLE_MARK:
+        case VITRIN_VIEW_NODE_ROLE_MARQUEE:
+        case VITRIN_VIEW_NODE_ROLE_MATH:
+        case VITRIN_VIEW_NODE_ROLE_MENU_BAR:
+        case VITRIN_VIEW_NODE_ROLE_MENU_ITEM_CHECK_BOX:
+        case VITRIN_VIEW_NODE_ROLE_MENU_ITEM_RADIO:
+        case VITRIN_VIEW_NODE_ROLE_MENU_LIST_POPUP:
+        case VITRIN_VIEW_NODE_ROLE_METER:
+        case VITRIN_VIEW_NODE_ROLE_NAVIGATION:
+        case VITRIN_VIEW_NODE_ROLE_NOTE:
+        case VITRIN_VIEW_NODE_ROLE_PLUGIN_OBJECT:
+        case VITRIN_VIEW_NODE_ROLE_PROGRESS_INDICATOR:
+        case VITRIN_VIEW_NODE_ROLE_RADIO_GROUP:
+        case VITRIN_VIEW_NODE_ROLE_REGION:
+        case VITRIN_VIEW_NODE_ROLE_ROOT_WEB_AREA:
+        case VITRIN_VIEW_NODE_ROLE_RUBY:
+        case VITRIN_VIEW_NODE_ROLE_RUBY_ANNOTATION:
+        case VITRIN_VIEW_NODE_ROLE_SCROLL_BAR:
+        case VITRIN_VIEW_NODE_ROLE_SCROLL_VIEW:
+        case VITRIN_VIEW_NODE_ROLE_SEARCH:
+        case VITRIN_VIEW_NODE_ROLE_SECTION:
+        case VITRIN_VIEW_NODE_ROLE_SECTION_FOOTER:
+        case VITRIN_VIEW_NODE_ROLE_SECTION_HEADER:
+        case VITRIN_VIEW_NODE_ROLE_SLIDER:
+        case VITRIN_VIEW_NODE_ROLE_SPIN_BUTTON:
+        case VITRIN_VIEW_NODE_ROLE_SPLITTER:
+        case VITRIN_VIEW_NODE_ROLE_STATUS:
+        case VITRIN_VIEW_NODE_ROLE_STRONG:
+        case VITRIN_VIEW_NODE_ROLE_SUGGESTION:
+        case VITRIN_VIEW_NODE_ROLE_SVG_ROOT:
+        case VITRIN_VIEW_NODE_ROLE_TAB:
+        case VITRIN_VIEW_NODE_ROLE_TAB_LIST:
+        case VITRIN_VIEW_NODE_ROLE_TAB_PANEL:
+        case VITRIN_VIEW_NODE_ROLE_TERM:
+        case VITRIN_VIEW_NODE_ROLE_TIME:
+        case VITRIN_VIEW_NODE_ROLE_TIMER:
+        case VITRIN_VIEW_NODE_ROLE_TITLE_BAR:
+        case VITRIN_VIEW_NODE_ROLE_TOOLBAR:
+        case VITRIN_VIEW_NODE_ROLE_TOOLTIP:
+        case VITRIN_VIEW_NODE_ROLE_TREE:
+        case VITRIN_VIEW_NODE_ROLE_TREE_GRID:
+        case VITRIN_VIEW_NODE_ROLE_VIDEO:
+        case VITRIN_VIEW_NODE_ROLE_WEB_VIEW:
+        case VITRIN_VIEW_NODE_ROLE_WINDOW:
+        case VITRIN_VIEW_NODE_ROLE_PDF_ACTIONABLE_HIGHLIGHT:
+        case VITRIN_VIEW_NODE_ROLE_PDF_ROOT:
+        case VITRIN_VIEW_NODE_ROLE_GRAPHICS_DOCUMENT:
+        case VITRIN_VIEW_NODE_ROLE_GRAPHICS_OBJECT:
+        case VITRIN_VIEW_NODE_ROLE_GRAPHICS_SYMBOL:
+        case VITRIN_VIEW_NODE_ROLE_DOC_ABSTRACT:
+        case VITRIN_VIEW_NODE_ROLE_DOC_ACKNOWLEDGEMENTS:
+        case VITRIN_VIEW_NODE_ROLE_DOC_AFTERWORD:
+        case VITRIN_VIEW_NODE_ROLE_DOC_APPENDIX:
+        case VITRIN_VIEW_NODE_ROLE_DOC_BACK_LINK:
+        case VITRIN_VIEW_NODE_ROLE_DOC_BIBLIO_ENTRY:
+        case VITRIN_VIEW_NODE_ROLE_DOC_BIBLIOGRAPHY:
+        case VITRIN_VIEW_NODE_ROLE_DOC_BIBLIO_REF:
+        case VITRIN_VIEW_NODE_ROLE_DOC_CHAPTER:
+        case VITRIN_VIEW_NODE_ROLE_DOC_COLOPHON:
+        case VITRIN_VIEW_NODE_ROLE_DOC_CONCLUSION:
+        case VITRIN_VIEW_NODE_ROLE_DOC_COVER:
+        case VITRIN_VIEW_NODE_ROLE_DOC_CREDIT:
+        case VITRIN_VIEW_NODE_ROLE_DOC_CREDITS:
+        case VITRIN_VIEW_NODE_ROLE_DOC_DEDICATION:
+        case VITRIN_VIEW_NODE_ROLE_DOC_ENDNOTE:
+        case VITRIN_VIEW_NODE_ROLE_DOC_ENDNOTES:
+        case VITRIN_VIEW_NODE_ROLE_DOC_EPIGRAPH:
+        case VITRIN_VIEW_NODE_ROLE_DOC_EPILOGUE:
+        case VITRIN_VIEW_NODE_ROLE_DOC_ERRATA:
+        case VITRIN_VIEW_NODE_ROLE_DOC_EXAMPLE:
+        case VITRIN_VIEW_NODE_ROLE_DOC_FOOTNOTE:
+        case VITRIN_VIEW_NODE_ROLE_DOC_FOREWORD:
+        case VITRIN_VIEW_NODE_ROLE_DOC_GLOSSARY:
+        case VITRIN_VIEW_NODE_ROLE_DOC_GLOSS_REF:
+        case VITRIN_VIEW_NODE_ROLE_DOC_INDEX:
+        case VITRIN_VIEW_NODE_ROLE_DOC_INTRODUCTION:
+        case VITRIN_VIEW_NODE_ROLE_DOC_NOTE_REF:
+        case VITRIN_VIEW_NODE_ROLE_DOC_NOTICE:
+        case VITRIN_VIEW_NODE_ROLE_DOC_PAGE_BREAK:
+        case VITRIN_VIEW_NODE_ROLE_DOC_PAGE_FOOTER:
+        case VITRIN_VIEW_NODE_ROLE_DOC_PAGE_HEADER:
+        case VITRIN_VIEW_NODE_ROLE_DOC_PAGE_LIST:
+        case VITRIN_VIEW_NODE_ROLE_DOC_PART:
+        case VITRIN_VIEW_NODE_ROLE_DOC_PREFACE:
+        case VITRIN_VIEW_NODE_ROLE_DOC_PROLOGUE:
+        case VITRIN_VIEW_NODE_ROLE_DOC_PULLQUOTE:
+        case VITRIN_VIEW_NODE_ROLE_DOC_QNA:
+        case VITRIN_VIEW_NODE_ROLE_DOC_SUBTITLE:
+        case VITRIN_VIEW_NODE_ROLE_DOC_TIP:
+        case VITRIN_VIEW_NODE_ROLE_DOC_TOC:
+        case VITRIN_VIEW_NODE_ROLE_LIST_GRID:
+        case VITRIN_VIEW_NODE_ROLE_TERMINAL:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/* Enum `node_state` on `vitrin_view`.
+ *
+ * what is true of a semantic node: a set of these
+ *
+ * Plain enum: a wire value MUST exactly equal one defined entry. */
+typedef enum {
+    /* the tree's focused node (AccessKit TreeUpdate::focus) */
+    VITRIN_VIEW_NODE_STATE_FOCUSED = 0,
+    /* perceivable but not operable */
+    VITRIN_VIEW_NODE_STATE_DISABLED = 1,
+    /* its value can be read but not changed */
+    VITRIN_VIEW_NODE_STATE_READ_ONLY = 2,
+    /* input or selection is required */
+    VITRIN_VIEW_NODE_STATE_REQUIRED = 3,
+    /* excluded from what assistive technology is shown */
+    VITRIN_VIEW_NODE_STATE_HIDDEN = 4,
+    /* a modal: the rest of the window is inert while it is up */
+    VITRIN_VIEW_NODE_STATE_MODAL = 5,
+    /* being modified; its subtree may be incomplete */
+    VITRIN_VIEW_NODE_STATE_BUSY = 6,
+    /* a link that has been visited */
+    VITRIN_VIEW_NODE_STATE_VISITED = 7,
+    /* more than one descendant may be selected */
+    VITRIN_VIEW_NODE_STATE_MULTISELECTABLE = 8,
+    /* a toggle control, whatever its current value */
+    VITRIN_VIEW_NODE_STATE_CHECKABLE = 9,
+    /* a toggle control that is on (implies checkable) */
+    VITRIN_VIEW_NODE_STATE_CHECKED = 10,
+    /* a toggle control that is partly on (implies checkable) */
+    VITRIN_VIEW_NODE_STATE_MIXED = 11,
+    /* can be expanded or collapsed, whatever it is now */
+    VITRIN_VIEW_NODE_STATE_EXPANDABLE = 12,
+    /* expanded (implies expandable) */
+    VITRIN_VIEW_NODE_STATE_EXPANDED = 13,
+    /* can be selected, whatever it is now */
+    VITRIN_VIEW_NODE_STATE_SELECTABLE = 14,
+    /* selected (implies selectable) */
+    VITRIN_VIEW_NODE_STATE_SELECTED = 15,
+    /* its input is invalid */
+    VITRIN_VIEW_NODE_STATE_INVALID = 16,
+    /* its input or text has a grammar error */
+    VITRIN_VIEW_NODE_STATE_INVALID_GRAMMAR = 17,
+    /* its input or text has a spelling error */
+    VITRIN_VIEW_NODE_STATE_INVALID_SPELLING = 18,
+    /* reserved for E2.3: mid-transition, geometry not final */
+    VITRIN_VIEW_NODE_STATE_IN_TRANSITION = 32768,
+    /* reserved for E2.4: inferred from pixels, not reported by the app */
+    VITRIN_VIEW_NODE_STATE_SYNTHETIC = 32769,
+} vitrin_view_node_state_t;
+
+/* Whole-value membership check for `vitrin_view_node_state_t` (decode a wire value by
+   whether it equals one of the defined entries above). */
+static inline bool vitrin_view_node_state_is_valid(uint32_t v) {
+    switch (v) {
+        case VITRIN_VIEW_NODE_STATE_FOCUSED:
+        case VITRIN_VIEW_NODE_STATE_DISABLED:
+        case VITRIN_VIEW_NODE_STATE_READ_ONLY:
+        case VITRIN_VIEW_NODE_STATE_REQUIRED:
+        case VITRIN_VIEW_NODE_STATE_HIDDEN:
+        case VITRIN_VIEW_NODE_STATE_MODAL:
+        case VITRIN_VIEW_NODE_STATE_BUSY:
+        case VITRIN_VIEW_NODE_STATE_VISITED:
+        case VITRIN_VIEW_NODE_STATE_MULTISELECTABLE:
+        case VITRIN_VIEW_NODE_STATE_CHECKABLE:
+        case VITRIN_VIEW_NODE_STATE_CHECKED:
+        case VITRIN_VIEW_NODE_STATE_MIXED:
+        case VITRIN_VIEW_NODE_STATE_EXPANDABLE:
+        case VITRIN_VIEW_NODE_STATE_EXPANDED:
+        case VITRIN_VIEW_NODE_STATE_SELECTABLE:
+        case VITRIN_VIEW_NODE_STATE_SELECTED:
+        case VITRIN_VIEW_NODE_STATE_INVALID:
+        case VITRIN_VIEW_NODE_STATE_INVALID_GRAMMAR:
+        case VITRIN_VIEW_NODE_STATE_INVALID_SPELLING:
+        case VITRIN_VIEW_NODE_STATE_IN_TRANSITION:
+        case VITRIN_VIEW_NODE_STATE_SYNTHETIC:
+            return true;
+        default:
+            return false;
+    }
 }
 
 /* ==== vitrin_actuator_pointer (version 1) ==== */

@@ -1642,6 +1642,260 @@
       <entry name="y_invert" value="1" summary="rows are bottom-up (reserved; never set in version 1)"/>
       <entry name="dmabuf" value="2" summary="fd is a dmabuf, not a memfd (reserved; never set in version 1)"/>
     </enum>
+
+    <enum name="node_role">
+      <description summary="what a semantic node is: AccessKit's roles, pinned">
+        The role of one node of a surface's semantic tree (P2.1.1). The
+        schema is AccessKit's node model, pinned to one exact crate version
+        (accesskit 0.25.2), and every one of that version's Role variants
+        is an entry here, one to one, in its declaration order. AccessKit is
+        the schema, not the transport: a tree reaches the core from the
+        app's own accessibility stack, normalized inside the shim.
+
+        The values are Vitrin's own, not AccessKit's discriminants, which
+        move between AccessKit versions. Values 0 to 0x7fff are the
+        AccessKit-derived range and a later pin appends its new roles
+        there; 0x8000 to 0xffff is the Vitrin extension namespace, for
+        roles AccessKit does not carry (none yet); values above 0xffff are
+        reserved. The checked-in mapping table protocol/accesskit-map.txt
+        maps every pinned AccessKit role to an entry here, and cargo xtask
+        semantic-map --check holds the two together against the pinned
+        crate's own source.
+
+        No message argument carries this enum: it is the vocabulary of the
+        tree payload, which docs/protocol/12-semantic-nodes.md specifies.
+        Entries are appended, never renumbered, like every enum here.
+      </description>
+      <entry name="unknown" value="0" summary="AccessKit Role::Unknown"/>
+      <entry name="text_run" value="1" summary="AccessKit Role::TextRun"/>
+      <entry name="cell" value="2" summary="AccessKit Role::Cell"/>
+      <entry name="label" value="3" summary="AccessKit Role::Label"/>
+      <entry name="image" value="4" summary="AccessKit Role::Image"/>
+      <entry name="link" value="5" summary="AccessKit Role::Link"/>
+      <entry name="row" value="6" summary="AccessKit Role::Row"/>
+      <entry name="list_item" value="7" summary="AccessKit Role::ListItem"/>
+      <entry name="list_marker" value="8" summary="AccessKit Role::ListMarker"/>
+      <entry name="tree_item" value="9" summary="AccessKit Role::TreeItem"/>
+      <entry name="list_box_option" value="10" summary="AccessKit Role::ListBoxOption"/>
+      <entry name="menu_item" value="11" summary="AccessKit Role::MenuItem"/>
+      <entry name="menu_list_option" value="12" summary="AccessKit Role::MenuListOption"/>
+      <entry name="paragraph" value="13" summary="AccessKit Role::Paragraph"/>
+      <entry name="generic_container" value="14" summary="AccessKit Role::GenericContainer"/>
+      <entry name="check_box" value="15" summary="AccessKit Role::CheckBox"/>
+      <entry name="radio_button" value="16" summary="AccessKit Role::RadioButton"/>
+      <entry name="text_input" value="17" summary="AccessKit Role::TextInput"/>
+      <entry name="button" value="18" summary="AccessKit Role::Button"/>
+      <entry name="default_button" value="19" summary="AccessKit Role::DefaultButton"/>
+      <entry name="pane" value="20" summary="AccessKit Role::Pane"/>
+      <entry name="row_header" value="21" summary="AccessKit Role::RowHeader"/>
+      <entry name="column_header" value="22" summary="AccessKit Role::ColumnHeader"/>
+      <entry name="row_group" value="23" summary="AccessKit Role::RowGroup"/>
+      <entry name="list" value="24" summary="AccessKit Role::List"/>
+      <entry name="table" value="25" summary="AccessKit Role::Table"/>
+      <entry name="layout_table_cell" value="26" summary="AccessKit Role::LayoutTableCell"/>
+      <entry name="layout_table_row" value="27" summary="AccessKit Role::LayoutTableRow"/>
+      <entry name="layout_table" value="28" summary="AccessKit Role::LayoutTable"/>
+      <entry name="switch" value="29" summary="AccessKit Role::Switch"/>
+      <entry name="menu" value="30" summary="AccessKit Role::Menu"/>
+      <entry name="multiline_text_input" value="31" summary="AccessKit Role::MultilineTextInput"/>
+      <entry name="search_input" value="32" summary="AccessKit Role::SearchInput"/>
+      <entry name="date_input" value="33" summary="AccessKit Role::DateInput"/>
+      <entry name="date_time_input" value="34" summary="AccessKit Role::DateTimeInput"/>
+      <entry name="week_input" value="35" summary="AccessKit Role::WeekInput"/>
+      <entry name="month_input" value="36" summary="AccessKit Role::MonthInput"/>
+      <entry name="time_input" value="37" summary="AccessKit Role::TimeInput"/>
+      <entry name="email_input" value="38" summary="AccessKit Role::EmailInput"/>
+      <entry name="number_input" value="39" summary="AccessKit Role::NumberInput"/>
+      <entry name="password_input" value="40" summary="AccessKit Role::PasswordInput"/>
+      <entry name="phone_number_input" value="41" summary="AccessKit Role::PhoneNumberInput"/>
+      <entry name="url_input" value="42" summary="AccessKit Role::UrlInput"/>
+      <entry name="abbr" value="43" summary="AccessKit Role::Abbr"/>
+      <entry name="alert" value="44" summary="AccessKit Role::Alert"/>
+      <entry name="alert_dialog" value="45" summary="AccessKit Role::AlertDialog"/>
+      <entry name="application" value="46" summary="AccessKit Role::Application"/>
+      <entry name="article" value="47" summary="AccessKit Role::Article"/>
+      <entry name="audio" value="48" summary="AccessKit Role::Audio"/>
+      <entry name="banner" value="49" summary="AccessKit Role::Banner"/>
+      <entry name="blockquote" value="50" summary="AccessKit Role::Blockquote"/>
+      <entry name="canvas" value="51" summary="AccessKit Role::Canvas"/>
+      <entry name="caption" value="52" summary="AccessKit Role::Caption"/>
+      <entry name="caret" value="53" summary="AccessKit Role::Caret"/>
+      <entry name="code" value="54" summary="AccessKit Role::Code"/>
+      <entry name="color_well" value="55" summary="AccessKit Role::ColorWell"/>
+      <entry name="combo_box" value="56" summary="AccessKit Role::ComboBox"/>
+      <entry name="editable_combo_box" value="57" summary="AccessKit Role::EditableComboBox"/>
+      <entry name="complementary" value="58" summary="AccessKit Role::Complementary"/>
+      <entry name="comment" value="59" summary="AccessKit Role::Comment"/>
+      <entry name="content_deletion" value="60" summary="AccessKit Role::ContentDeletion"/>
+      <entry name="content_insertion" value="61" summary="AccessKit Role::ContentInsertion"/>
+      <entry name="content_info" value="62" summary="AccessKit Role::ContentInfo"/>
+      <entry name="definition" value="63" summary="AccessKit Role::Definition"/>
+      <entry name="description_list" value="64" summary="AccessKit Role::DescriptionList"/>
+      <entry name="details" value="65" summary="AccessKit Role::Details"/>
+      <entry name="dialog" value="66" summary="AccessKit Role::Dialog"/>
+      <entry name="disclosure_triangle" value="67" summary="AccessKit Role::DisclosureTriangle"/>
+      <entry name="document" value="68" summary="AccessKit Role::Document"/>
+      <entry name="embedded_object" value="69" summary="AccessKit Role::EmbeddedObject"/>
+      <entry name="emphasis" value="70" summary="AccessKit Role::Emphasis"/>
+      <entry name="feed" value="71" summary="AccessKit Role::Feed"/>
+      <entry name="figure_caption" value="72" summary="AccessKit Role::FigureCaption"/>
+      <entry name="figure" value="73" summary="AccessKit Role::Figure"/>
+      <entry name="footer" value="74" summary="AccessKit Role::Footer"/>
+      <entry name="form" value="75" summary="AccessKit Role::Form"/>
+      <entry name="grid" value="76" summary="AccessKit Role::Grid"/>
+      <entry name="grid_cell" value="77" summary="AccessKit Role::GridCell"/>
+      <entry name="group" value="78" summary="AccessKit Role::Group"/>
+      <entry name="header" value="79" summary="AccessKit Role::Header"/>
+      <entry name="heading" value="80" summary="AccessKit Role::Heading"/>
+      <entry name="iframe" value="81" summary="AccessKit Role::Iframe"/>
+      <entry name="iframe_presentational" value="82" summary="AccessKit Role::IframePresentational"/>
+      <entry name="ime_candidate" value="83" summary="AccessKit Role::ImeCandidate"/>
+      <entry name="keyboard" value="84" summary="AccessKit Role::Keyboard"/>
+      <entry name="legend" value="85" summary="AccessKit Role::Legend"/>
+      <entry name="line_break" value="86" summary="AccessKit Role::LineBreak"/>
+      <entry name="list_box" value="87" summary="AccessKit Role::ListBox"/>
+      <entry name="log" value="88" summary="AccessKit Role::Log"/>
+      <entry name="main" value="89" summary="AccessKit Role::Main"/>
+      <entry name="mark" value="90" summary="AccessKit Role::Mark"/>
+      <entry name="marquee" value="91" summary="AccessKit Role::Marquee"/>
+      <entry name="math" value="92" summary="AccessKit Role::Math"/>
+      <entry name="menu_bar" value="93" summary="AccessKit Role::MenuBar"/>
+      <entry name="menu_item_check_box" value="94" summary="AccessKit Role::MenuItemCheckBox"/>
+      <entry name="menu_item_radio" value="95" summary="AccessKit Role::MenuItemRadio"/>
+      <entry name="menu_list_popup" value="96" summary="AccessKit Role::MenuListPopup"/>
+      <entry name="meter" value="97" summary="AccessKit Role::Meter"/>
+      <entry name="navigation" value="98" summary="AccessKit Role::Navigation"/>
+      <entry name="note" value="99" summary="AccessKit Role::Note"/>
+      <entry name="plugin_object" value="100" summary="AccessKit Role::PluginObject"/>
+      <entry name="progress_indicator" value="101" summary="AccessKit Role::ProgressIndicator"/>
+      <entry name="radio_group" value="102" summary="AccessKit Role::RadioGroup"/>
+      <entry name="region" value="103" summary="AccessKit Role::Region"/>
+      <entry name="root_web_area" value="104" summary="AccessKit Role::RootWebArea"/>
+      <entry name="ruby" value="105" summary="AccessKit Role::Ruby"/>
+      <entry name="ruby_annotation" value="106" summary="AccessKit Role::RubyAnnotation"/>
+      <entry name="scroll_bar" value="107" summary="AccessKit Role::ScrollBar"/>
+      <entry name="scroll_view" value="108" summary="AccessKit Role::ScrollView"/>
+      <entry name="search" value="109" summary="AccessKit Role::Search"/>
+      <entry name="section" value="110" summary="AccessKit Role::Section"/>
+      <entry name="section_footer" value="111" summary="AccessKit Role::SectionFooter"/>
+      <entry name="section_header" value="112" summary="AccessKit Role::SectionHeader"/>
+      <entry name="slider" value="113" summary="AccessKit Role::Slider"/>
+      <entry name="spin_button" value="114" summary="AccessKit Role::SpinButton"/>
+      <entry name="splitter" value="115" summary="AccessKit Role::Splitter"/>
+      <entry name="status" value="116" summary="AccessKit Role::Status"/>
+      <entry name="strong" value="117" summary="AccessKit Role::Strong"/>
+      <entry name="suggestion" value="118" summary="AccessKit Role::Suggestion"/>
+      <entry name="svg_root" value="119" summary="AccessKit Role::SvgRoot"/>
+      <entry name="tab" value="120" summary="AccessKit Role::Tab"/>
+      <entry name="tab_list" value="121" summary="AccessKit Role::TabList"/>
+      <entry name="tab_panel" value="122" summary="AccessKit Role::TabPanel"/>
+      <entry name="term" value="123" summary="AccessKit Role::Term"/>
+      <entry name="time" value="124" summary="AccessKit Role::Time"/>
+      <entry name="timer" value="125" summary="AccessKit Role::Timer"/>
+      <entry name="title_bar" value="126" summary="AccessKit Role::TitleBar"/>
+      <entry name="toolbar" value="127" summary="AccessKit Role::Toolbar"/>
+      <entry name="tooltip" value="128" summary="AccessKit Role::Tooltip"/>
+      <entry name="tree" value="129" summary="AccessKit Role::Tree"/>
+      <entry name="tree_grid" value="130" summary="AccessKit Role::TreeGrid"/>
+      <entry name="video" value="131" summary="AccessKit Role::Video"/>
+      <entry name="web_view" value="132" summary="AccessKit Role::WebView"/>
+      <entry name="window" value="133" summary="AccessKit Role::Window"/>
+      <entry name="pdf_actionable_highlight" value="134" summary="AccessKit Role::PdfActionableHighlight"/>
+      <entry name="pdf_root" value="135" summary="AccessKit Role::PdfRoot"/>
+      <entry name="graphics_document" value="136" summary="AccessKit Role::GraphicsDocument"/>
+      <entry name="graphics_object" value="137" summary="AccessKit Role::GraphicsObject"/>
+      <entry name="graphics_symbol" value="138" summary="AccessKit Role::GraphicsSymbol"/>
+      <entry name="doc_abstract" value="139" summary="AccessKit Role::DocAbstract"/>
+      <entry name="doc_acknowledgements" value="140" summary="AccessKit Role::DocAcknowledgements"/>
+      <entry name="doc_afterword" value="141" summary="AccessKit Role::DocAfterword"/>
+      <entry name="doc_appendix" value="142" summary="AccessKit Role::DocAppendix"/>
+      <entry name="doc_back_link" value="143" summary="AccessKit Role::DocBackLink"/>
+      <entry name="doc_biblio_entry" value="144" summary="AccessKit Role::DocBiblioEntry"/>
+      <entry name="doc_bibliography" value="145" summary="AccessKit Role::DocBibliography"/>
+      <entry name="doc_biblio_ref" value="146" summary="AccessKit Role::DocBiblioRef"/>
+      <entry name="doc_chapter" value="147" summary="AccessKit Role::DocChapter"/>
+      <entry name="doc_colophon" value="148" summary="AccessKit Role::DocColophon"/>
+      <entry name="doc_conclusion" value="149" summary="AccessKit Role::DocConclusion"/>
+      <entry name="doc_cover" value="150" summary="AccessKit Role::DocCover"/>
+      <entry name="doc_credit" value="151" summary="AccessKit Role::DocCredit"/>
+      <entry name="doc_credits" value="152" summary="AccessKit Role::DocCredits"/>
+      <entry name="doc_dedication" value="153" summary="AccessKit Role::DocDedication"/>
+      <entry name="doc_endnote" value="154" summary="AccessKit Role::DocEndnote"/>
+      <entry name="doc_endnotes" value="155" summary="AccessKit Role::DocEndnotes"/>
+      <entry name="doc_epigraph" value="156" summary="AccessKit Role::DocEpigraph"/>
+      <entry name="doc_epilogue" value="157" summary="AccessKit Role::DocEpilogue"/>
+      <entry name="doc_errata" value="158" summary="AccessKit Role::DocErrata"/>
+      <entry name="doc_example" value="159" summary="AccessKit Role::DocExample"/>
+      <entry name="doc_footnote" value="160" summary="AccessKit Role::DocFootnote"/>
+      <entry name="doc_foreword" value="161" summary="AccessKit Role::DocForeword"/>
+      <entry name="doc_glossary" value="162" summary="AccessKit Role::DocGlossary"/>
+      <entry name="doc_gloss_ref" value="163" summary="AccessKit Role::DocGlossRef"/>
+      <entry name="doc_index" value="164" summary="AccessKit Role::DocIndex"/>
+      <entry name="doc_introduction" value="165" summary="AccessKit Role::DocIntroduction"/>
+      <entry name="doc_note_ref" value="166" summary="AccessKit Role::DocNoteRef"/>
+      <entry name="doc_notice" value="167" summary="AccessKit Role::DocNotice"/>
+      <entry name="doc_page_break" value="168" summary="AccessKit Role::DocPageBreak"/>
+      <entry name="doc_page_footer" value="169" summary="AccessKit Role::DocPageFooter"/>
+      <entry name="doc_page_header" value="170" summary="AccessKit Role::DocPageHeader"/>
+      <entry name="doc_page_list" value="171" summary="AccessKit Role::DocPageList"/>
+      <entry name="doc_part" value="172" summary="AccessKit Role::DocPart"/>
+      <entry name="doc_preface" value="173" summary="AccessKit Role::DocPreface"/>
+      <entry name="doc_prologue" value="174" summary="AccessKit Role::DocPrologue"/>
+      <entry name="doc_pullquote" value="175" summary="AccessKit Role::DocPullquote"/>
+      <entry name="doc_qna" value="176" summary="AccessKit Role::DocQna"/>
+      <entry name="doc_subtitle" value="177" summary="AccessKit Role::DocSubtitle"/>
+      <entry name="doc_tip" value="178" summary="AccessKit Role::DocTip"/>
+      <entry name="doc_toc" value="179" summary="AccessKit Role::DocToc"/>
+      <entry name="list_grid" value="180" summary="AccessKit Role::ListGrid"/>
+      <entry name="terminal" value="181" summary="AccessKit Role::Terminal"/>
+    </enum>
+
+    <enum name="node_state">
+      <description summary="what is true of a semantic node: a set of these">
+        A state of one node of a surface's semantic tree (P2.1.1). A node
+        carries a set of states, and a state absent from the set is false.
+        The values are identifiers, not bit positions: they are sparse by
+        design, so a payload carries a node's set as a list and never as a
+        fixed-width mask.
+
+        Values 0 to 0x7fff are derived from the pinned AccessKit version's
+        boolean flags and state-valued properties, by the mapping table
+        protocol/accesskit-map.txt; 0x8000 to 0xffff is the Vitrin
+        extension namespace, for states AccessKit does not carry. Two are
+        reserved there now because a slot missed here costs a later
+        schema extension after golden vectors have shipped: in_transition
+        (E2.3, a node mid-animation whose geometry is not yet final) and
+        synthetic (E2.4, a node inferred from pixels rather than reported
+        by the app). Values above 0xffff are reserved.
+
+        Some states imply others, and a normalizer emits both: checked and
+        mixed imply checkable, expanded implies expandable, selected
+        implies selectable. docs/protocol/12-semantic-nodes.md is the
+        normative page. Entries are appended, never renumbered, like every
+        enum here.
+      </description>
+      <entry name="focused" value="0" summary="the tree's focused node (AccessKit TreeUpdate::focus)"/>
+      <entry name="disabled" value="1" summary="perceivable but not operable"/>
+      <entry name="read_only" value="2" summary="its value can be read but not changed"/>
+      <entry name="required" value="3" summary="input or selection is required"/>
+      <entry name="hidden" value="4" summary="excluded from what assistive technology is shown"/>
+      <entry name="modal" value="5" summary="a modal: the rest of the window is inert while it is up"/>
+      <entry name="busy" value="6" summary="being modified; its subtree may be incomplete"/>
+      <entry name="visited" value="7" summary="a link that has been visited"/>
+      <entry name="multiselectable" value="8" summary="more than one descendant may be selected"/>
+      <entry name="checkable" value="9" summary="a toggle control, whatever its current value"/>
+      <entry name="checked" value="10" summary="a toggle control that is on (implies checkable)"/>
+      <entry name="mixed" value="11" summary="a toggle control that is partly on (implies checkable)"/>
+      <entry name="expandable" value="12" summary="can be expanded or collapsed, whatever it is now"/>
+      <entry name="expanded" value="13" summary="expanded (implies expandable)"/>
+      <entry name="selectable" value="14" summary="can be selected, whatever it is now"/>
+      <entry name="selected" value="15" summary="selected (implies selectable)"/>
+      <entry name="invalid" value="16" summary="its input is invalid"/>
+      <entry name="invalid_grammar" value="17" summary="its input or text has a grammar error"/>
+      <entry name="invalid_spelling" value="18" summary="its input or text has a spelling error"/>
+      <entry name="in_transition" value="0x8000" summary="reserved for E2.3: mid-transition, geometry not final"/>
+      <entry name="synthetic" value="0x8001" summary="reserved for E2.4: inferred from pixels, not reported by the app"/>
+    </enum>
   </interface>
 
   <interface name="vitrin_actuator_pointer" version="1" verb="actuate_pointer">

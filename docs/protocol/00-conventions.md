@@ -57,6 +57,7 @@ Interface pages:
 - [09 — vitrin_shim_session](09-vitrin_shim_session.md)
 - [10 — vitrin_shim_surface](10-vitrin_shim_surface.md)
 - [11 — vitrin_shim_seat](11-vitrin_shim_seat.md)
+- [12 — semantic nodes](12-semantic-nodes.md) *(since version 2; the node schema, not an interface)*
 - [13 — vitrin_powerbox](13-vitrin_powerbox.md) *(since version 2)*
 - [16 — vitrin_launcher](16-vitrin_launcher.md) *(since version 2)*
 - [17 — vitrin_layout_focus](17-vitrin_layout_focus.md) *(since version 2)*
@@ -1159,9 +1160,12 @@ arguments of those messages and are defined nowhere else:
 `vitrin_powerbox.mode`,
 `vitrin_powerbox.kind`,
 `vitrin_powerbox.refusal` and
-`vitrin_egress.failure`. Enum entries carry no `since` of their own
-(see [§7.4](#74-growth-rules-wayland-style)), so the version a new enum belongs
-to is recorded here or nowhere.
+`vitrin_egress.failure`. And two more that carry **no** message argument at
+all, because they are the vocabulary of the semantic tree payload rather than
+of a message: `vitrin_view.node_role` and `vitrin_view.node_state`, the node
+schema of [12 — semantic nodes](12-semantic-nodes.md) (P2.1.1). Enum entries
+carry no `since` of their own (see [§7.4](#74-growth-rules-wayland-style)), so
+the version a new enum belongs to is recorded here or nowhere.
 
 > **P2.6.5's six messages and three enums were added here in the change that
 > shipped them**, which is what the rule below asks for and what the three

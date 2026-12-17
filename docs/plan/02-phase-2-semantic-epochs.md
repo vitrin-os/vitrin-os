@@ -1119,6 +1119,39 @@ confinement claim §4 records: measured against a realm with accessibility **off
 bounded until E2.1 lands regardless of which order is taken. Choosing M2a first does
 not escape that bound; it accepts it and dates it.
 
+#### REALIGNED 2026-12-17 BY D-051 — the semantic spine runs before the rest of M2a
+
+> **D-051 decision 1 is the owner's**, taken 2026-12-17; decision 2 is derived.
+> The standing order above stays as written. It is the record of what ran from
+> 2026-08-25 to now, and its M2a bracket ran as far as ★P2.6.9 (PR #352). **Every
+> row it lists after that is re-ordered here**, and this block is the standing order.
+
+**Standing serial order, from 2026-12-17:**
+
+1. **`#335` (P2.6.11) first.** It is an M2a row, and it goes ahead because P2.1.3
+   binds the a11y-bus socket that P2.6.11's second Landlock domain protects
+   (D-051 decision 2; §4's realignment block; #325's "Depends on").
+2. **E2.1:** `#323 (P2.1.1) → #324 (P2.1.2) → Track A/B to ★#331/★#332`, with
+   `#333` (P2.1.11) ahead of `#330` (P2.1.8).
+3. **E2.2 → E2.3 → E2.5**, each epic's task issues cut when it starts (D-047
+   decision 2).
+4. **The rest of M2a:** `#336` (P2.6.12), `#194` (P2.6.10), and
+   `#197 → #198 → #199 → ★#200`.
+5. **E2.4 → E2.8 → E2.9.** Track D (IME) is still the only track deferrable
+   wholesale.
+
+**Why.** The first consumer that has asked for the semantic layer is an
+AccessKit application, delurio's GPUI desktop editor, and it writes no interim
+driver of its own (D-051). So this phase's differentiator now has a user
+waiting on it, and M2a's remaining demos do not.
+
+**What changes for M2a.** M2a still closes before M2b, because M2b's exit needs
+E2.4, E2.8 and E2.9, which stay behind M2a. What changes is the work order:
+★#200 waits behind four epics. **The accessibility-off bound in the paragraph
+above can now be lifted before M2a closes:** P2.1.3 and P2.1.4 land in step 2,
+so `#336` runs in step 4 against a realm that runs the accessibility stack, and
+M2a ships with that measurement rather than with the bound.
+
 
 One consequence no epic states on its own: **E2.1 reverses `GTK_A11Y=none` and `NO_AT_BRIDGE=1`**, set precisely because a11y activation cost ~20 s. This sentence named four sites and there are **nine**, in three classes — the count was wrong and is corrected here rather than in a block, because nothing was ever decided about it:
 
@@ -1261,6 +1294,13 @@ for no gain.
 landed, the confinement/powerbox track is four of sixteen built, and E2.6 is the
 one epic among C1–C5's producers that is decomposed at all. Under the inversion
 M2a's two demos are a handful of tasks from done; M2b's spine has not started.
+
+> **REALIGNED 2026-12-17 BY D-051.** The paragraph above is the record of
+> 2026-08-25 and stays as written. The work order behind it has changed: E2.1,
+> E2.2, E2.3 and E2.5 now run before M2a's open rows, P2.6.11 first (§3, "REALIGNED
+> 2026-12-17 BY D-051"). M2a still closes first, now because M2b's exit also needs
+> E2.4, E2.8 and E2.9, which stay behind it, and no longer because anyone chose it.
+> M2.1, M2.2 and M2.3 close before M2.5 does. M2.4 does not: ★P2.4.7 is behind M2a.
 
 **Where the three rows added on 2026-08-25 land, and one that does not land
 where its epic does.** (Two of them are D-047's — P2.3.8 from the epoch

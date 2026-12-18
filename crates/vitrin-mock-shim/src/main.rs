@@ -195,8 +195,11 @@ fn main() -> ExitCode {
     // the animation commits, so the core has a tree to store and serve.
     // `--tree-list` (P2.2.1): the same, with `list_tree`, whose records the
     // shim renumbers every frame while its elements stay.
+    // `--bad-tree-at N` (P2.5.3): the same, with a cyclic tree at frame
+    // `N`, which the core must refuse and close the realm for.
     shim.list_trees = flag("--tree-list");
-    shim.push_trees = flag("--tree") || shim.list_trees;
+    shim.bad_tree_at = value("--bad-tree-at");
+    shim.push_trees = flag("--tree") || shim.list_trees || shim.bad_tree_at.is_some();
 
     if let Some(frames) = value("--animate") {
         let _ = shim.run_paced_animation(frames);

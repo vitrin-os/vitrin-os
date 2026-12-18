@@ -463,11 +463,24 @@ impl Tree {
         Self::default()
     }
 
-    /// Reads a full `canonical_v1` payload, rejecting it unless every rule
-    /// of the page holds.
-    pub fn decode(bytes: &[u8]) -> Result<Self, TreeError> {
-        check_size(bytes)?;
-        let mut r = Reader::new(bytes);
+    /// The rules a full payload's header holds on its own, checked on the
+    /// payload's first bytes before any record is read: the size bound, the
+    /// magic, the format and the node bound, in [`Tree::decode`]'s order and
+    /// with its errors, because `decode` runs exactly this first. `len` is the
+    /// whole payload's length and `header` its start -- at least
+    /// [`FULL_HEADER_BYTES`] of it, or as much as there is.
+    ///
+    /// For a reader whose payload is still in a file, so that one these rules
+    /// refuse is refused without being copied in: a payload's length is the
+    /// sender's to choose up to the bound, and a header that claims more nodes
+    /// than any payload may hold is a refusal that should cost a 16-byte read,
+    /// not a 16 MiB one. It returns the node count, which `decode` then holds
+    /// the records to.
+    pub fn check_header(header: &[u8], len: usize) -> Result<usize, TreeError> {
+        if len > MAX_PAYLOAD_BYTES {
+            return Err(TreeError::TooLarge(len));
+        }
+        let mut r = Reader::new(&header[..header.len().min(len)]);
         if r.take(4)? != FULL_MAGIC {
             return Err(TreeError::BadMagic);
         }
@@ -479,6 +492,15 @@ impl Tree {
         if node_count > MAX_NODES {
             return Err(TreeError::TooManyNodes);
         }
+        Ok(node_count)
+    }
+
+    /// Reads a full `canonical_v1` payload, rejecting it unless every rule
+    /// of the page holds.
+    pub fn decode(bytes: &[u8]) -> Result<Self, TreeError> {
+        let node_count = Self::check_header(bytes, bytes.len())?;
+        let mut r = Reader::new(bytes);
+        r.at = 12;
         let root = r.u32()?;
         let mut nodes = BTreeMap::new();
         let mut last = 0;

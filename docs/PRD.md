@@ -491,7 +491,7 @@ sg  = conn.request_grant(realm="realm-3", resource="subtree:/backups",
 1. **Epoch granularity vs. animation-heavy UIs:** how coarse can node-epoch invalidation be before either false-rejecting valid actions or admitting stale ones? Needs empirical tuning on real apps.
 2. **Semantic node-addressing stability** across app-driven tree rebuilds (SPA-style full re-renders) — how much can the bridge do without app cooperation?
 3. **VLM fallback trust and cost:** the parser is out-of-TCB, but a wrong synthetic tree causes misclicks; how is its confidence surfaced to agents?
-4. **Grant delegation depth:** should attenuated sub-grants be bounded in chain length (the IETF AIMS "delegation-chain-depth" open problem)?
+4. **Grant delegation depth:** should attenuated sub-grants be bounded in chain length (the IETF AIMS "delegation-chain-depth" open problem)? **Decided 2026-12-18 — see decision log [D-052](plan/20-decision-log.md).** Bounded, at depth 1: a root grant may have children and a child is never a parent. The cap is normative in the `vitrin_grant` IDL description and structural in the reference core's grant table, fixed before `attenuate` exists so that the request arrives bound by it. Spec 1.0-candidate (P2.9.2) records a revisit; raising the cap later breaks no holder, lowering it would.
 5. **Portal-compat coverage:** how many real portal-using apps work unmodified inside a shim's proxied portal backend?
 6. **Network buffer codec:** which codec/latency profile for remote realms without a local GPU on the sink side?
 7. **Identity-standard churn:** agent-identity standards (IETF AIMS, MCP authorization at revision 2025-06-18 and beyond) are moving targets in 2026; how much to commit vs. abstract behind a pluggable verifier?

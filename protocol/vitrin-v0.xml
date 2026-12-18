@@ -776,6 +776,18 @@
       ever; refused remains the enforcement-bearing signal), attenuation
       (minting narrower child grants), and restore tokens.
 
+      Delegation depth is capped at 1 (decision D-052, closing the PRD's
+      open question 4). A grant is either a root, which request_grant
+      creates, or a child minted from a root by the attenuation seam once
+      that request lands; a child is never a parent. A server MUST NOT
+      create a grant whose parent itself has a parent, and a request that
+      would create one MUST create nothing. Every grant this version can
+      create is a root, so the cap constrains no message defined today.
+      It is fixed now so that attenuation arrives bound by it: a cap
+      lowered after deeper chains were on the wire would strand every
+      holder of one. Raising it is a change to this description, made by
+      a recorded decision, never a deployment setting.
+
       Version 2 also defines one event beside resolved and refused:
       stale, the epoch-staleness answer to a node-addressed actuation
       (vitrin_actuator_pointer.click_node, vitrin_actuator_text.type_into).

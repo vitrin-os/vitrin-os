@@ -86,6 +86,25 @@ petition is withdrawn if the connection closes — consent is in-context, so the
 prompt disappears with the petitioner. Neither version defines a **destructor**
 on this interface; see [Growth](#growth).
 
+### Delegation depth
+
+**Delegation depth is capped at 1** ([D-052](../plan/20-decision-log.md),
+closing the PRD's open question 4, the IETF AIMS "delegation-chain-depth"
+problem). A grant is either a **root**, which `vitrin_realm.request_grant`
+creates, or a **child** minted from a root by the attenuation seam once that
+request lands ([Growth](#growth)). **A child is never a parent.** A server
+MUST NOT create a grant whose parent itself has a parent, and a request that
+would create one MUST create nothing.
+
+Every grant versions 1 and 2 can create is a root, so the cap constrains no
+message defined today. It is fixed before attenuation exists because the other
+order cannot be undone: a cap lowered after deeper chains were on the wire would
+strand every holder of one, while a cap raised later breaks nobody. Raising it is
+a change to this page and to the IDL description, made by a recorded decision.
+It is never a deployment setting. The reference core enforces it in its grant
+table, at the one insert path that sets a row's parent (`MAX_DELEGATION_DEPTH`
+in `crates/vitrin-core/src/grants.rs`).
+
 ## Requests
 
 ### get_launcher
@@ -1325,7 +1344,8 @@ rules](00-conventions.md) guarantee.
   exactly once ever; `refused(revoked)` remains the enforcement-bearing signal,
   so there is no status double-fire.
 - **Attenuation.** A request minting narrower child grants from an existing
-  grant.
+  grant. It arrives bound by the [delegation-depth cap](#delegation-depth): its
+  parent must be a root.
 - **Restore tokens.** Durable grant persistence (the `until_revoked` and
   `always` rungs, already present in the [`persistence`](#persistence) enum)
   becomes usable once provenance verification lands.
@@ -1440,6 +1460,6 @@ rules](00-conventions.md) guarantee.
 | Version | Change |
 |---|---|
 | 1 | `resolved`, `refused`; no requests |
-| 2 | `get_launcher` (structural mint, request opcode 0), `get_layout_focus` (opcode 1), `get_layout_arrange` (opcode 2), `get_powerbox` (opcode 3) and `get_egress` (opcode 4); `verb` gains `realm_launch` = 512, `designate_file` = 64 and, at P2.7.2, `egress` = 128 (**defined, faceted, and served by no deployment** — see [the `net:` prefix](#the-net-resource-prefix)); `outcome` gains `layout_held` = 6; `refusal` gains `capacity` = 8; the `stale` event (event opcode 2, P2.3.2), answering `vitrin_actuator_pointer.click_node` and `vitrin_actuator_text.type_into` |
+| 2 | `get_launcher` (structural mint, request opcode 0), `get_layout_focus` (opcode 1), `get_layout_arrange` (opcode 2), `get_powerbox` (opcode 3) and `get_egress` (opcode 4); `verb` gains `realm_launch` = 512, `designate_file` = 64 and, at P2.7.2, `egress` = 128 (**defined, faceted, and served by no deployment** — see [the `net:` prefix](#the-net-resource-prefix)); `outcome` gains `layout_held` = 6; `refusal` gains `capacity` = 8; the `stale` event (event opcode 2, P2.3.2), answering `vitrin_actuator_pointer.click_node` and `vitrin_actuator_text.type_into`; the [delegation-depth cap](#delegation-depth) of 1 is stated normatively (P2.3.5, [D-052](../plan/20-decision-log.md)), changing no message |
 
 Neither version-1 event's signature changed, and no existing enum value moved.

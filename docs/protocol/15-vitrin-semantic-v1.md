@@ -247,8 +247,11 @@ tree of any other toplevel would describe pixels that are not.
 `vitrin_semantic_surface_v1`, its trees are the only trees the shim relays. The
 shim never merges them with, substitutes for them, or adds to them a tree from
 another source, its accessibility bridge included. "Zero accessibility-bridge
-involvement" (E2.5's exit criterion) is therefore a property of the protocol,
-and the core's source counter (P2.5.3) is how a test checks it.
+involvement" (E2.5's exit criterion) is therefore a property of the protocol.
+A test checks it with a core-side count of bridge-sourced nodes, which P2.5.5
+adds: `push_tree` does not yet say which producer a tree came from, and the
+payload must stay byte-equal between the two, so that count needs a field
+beside the payload rather than inside it.
 
 **At most once per commit.** The shim relays a tree at most once per `commit`
 of the surface, and it need not relay a tree byte-identical to the one it
@@ -318,17 +321,31 @@ connection. They do not replace the core's.
 
 ## Served status
 
-**Served by the shim; the core's half is P2.5.3.** This page and the XML are
-P2.5.1. The reference shim advertises `vitrin_semantic_manager_v1` to every app
-from P2.5.2 (`shim/src/semantic.c`), holds each payload to the rules above and
-relays the front toplevel's trees as `push_tree`. Its evidence is
-`shim/tests/acceptance/native_tree.sh`, a **component** test against the
+**Served by the shim and read by the core; the gate is P2.5.5.** This page and
+the XML are P2.5.1. The reference shim advertises `vitrin_semantic_manager_v1`
+to every app from P2.5.2 (`shim/src/semantic.c`), holds each payload to the
+rules above and relays the front toplevel's trees as `push_tree`. Its evidence
+is `shim/tests/acceptance/native_tree.sh`, a **component** test against the
 shim's mock core: one `push_tree` per commit whose tree changed, none for one
 that did not, each in its frame's order, and every malformed request a protocol
-error on the app's connection with nothing relayed. What the core does with a
-native tree (P2.5.3), the first app that binds the global (P2.5.4's
-`examples/native-demo/`) and the mock-free gate (P2.5.5) are still to land, so
-no claim on this page is yet proven against the shipped `vitrind`.
+error on the app's connection with nothing relayed.
+
+The core's half is P2.5.3. A relayed tree takes the path every `push_tree`
+takes: the core reads it whole, latches it at the commit, and serves it with
+`synthetic` clear, since the core sets that state on no node it is handed.
+P2.5.3 makes the read safe against the tree it cannot trust. The payload's
+16-byte header is checked against the bounds before the core allocates for the
+payload. The reader and the core's walks over a stored tree are iterative, so
+the deepest legal tree, a 65,536-node chain, is latched and served without
+recursion. A refused tree is journaled as `tree_refused` with its rule, before
+the `realm_died` its `invalid_tree` causes. Its evidence is component tests in
+`crates/vitrin-core/src/semantic/` and `crates/vitrin-core/src/session.rs`: a
+10^6-node tree and a 10^5-deep one are each refused for a measured peak-RSS
+delta under 8 MB, and a cycle in child links is refused rather than followed.
+There is also a fuzz target, `fuzz/fuzz_targets/tree_decode.rs`. The first app
+that binds the global (P2.5.4's `examples/native-demo/`) and the mock-free gate
+(P2.5.5) are still to land, so no claim on this page is yet proven against the
+shipped `vitrind`.
 
 ## Growth
 

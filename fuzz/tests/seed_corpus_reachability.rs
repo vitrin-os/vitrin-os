@@ -393,7 +393,7 @@ fn every_ipc_framing_seed_reaches_the_path_its_name_claims() {
 /// corpus looking alive.
 #[test]
 fn no_seed_duplicates_another() {
-    for target in ["protocol_decode", "ipc_framing"] {
+    for target in ["protocol_decode", "ipc_framing", "tree_decode"] {
         let mut seen: BTreeMap<Vec<u8>, String> = BTreeMap::new();
         for name in seed_names(target) {
             let data = seed(target, &name);
@@ -438,8 +438,67 @@ fn python_and_rust_claim_tables_cover_the_same_seeds() {
             "seed_corpus.py never mentions ipc_framing/{name}"
         );
     }
+    for &(name, claim) in TREE_DECODE_CLAIMS {
+        assert!(
+            text.contains(&format!("\"{name}\": \"{claim}\"")),
+            "seed_corpus.py's TREE_DECODE_CLAIMS does not say tree_decode/{name} is {claim}"
+        );
+    }
     assert!(
         Path::new(&script).is_file(),
         "the generator must live beside the corpus it generates"
     );
+}
+
+// ---------------------------------------------------------------------------
+// tree_decode (P2.5.3): the whole input is one payload for the tree reader.
+// The same table as `seed_corpus.py`'s TREE_DECODE_CLAIMS.
+// ---------------------------------------------------------------------------
+
+const TREE_DECODE_CLAIMS: &[(&str, &str)] = &[
+    ("empty_tree", "ok:0"),
+    ("window_three_nodes", "ok:3"),
+    ("chain_64_deep", "ok:64"),
+    ("unknown_property_skipped", "ok:1"),
+    ("cycle_cut_off", "Unreachable"),
+    ("header_over_node_bound", "TooManyNodes"),
+    ("delta_empty", "delta"),
+];
+
+fn tree_outcome(data: &[u8]) -> String {
+    use vitrin_protocol::tree::{Delta, Tree};
+    if data.starts_with(b"VTRD") {
+        return match Delta::decode(data) {
+            Ok(_) => "delta".to_string(),
+            Err(err) => format!("{err:?}"),
+        };
+    }
+    match Tree::decode(data) {
+        Ok(tree) => format!("ok:{}", tree.nodes.len()),
+        // The variant's name alone: the claims name the rule, not its ids.
+        Err(err) => format!("{err:?}")
+            .split([' ', '(', '{'])
+            .next()
+            .unwrap_or_default()
+            .to_string(),
+    }
+}
+
+#[test]
+fn every_tree_decode_seed_reaches_the_outcome_its_name_claims() {
+    for &(name, claim) in TREE_DECODE_CLAIMS {
+        let got = tree_outcome(&seed("tree_decode", name));
+        assert_eq!(
+            got, claim,
+            "{name}: this seed exists to reach {claim} in the tree reader, but the real reader \
+             answered {got}. Fix the seed in fuzz/seed_corpus.py and regenerate."
+        );
+    }
+    let claimed: Vec<&str> = TREE_DECODE_CLAIMS.iter().map(|c| c.0).collect();
+    for name in seed_names("tree_decode") {
+        assert!(
+            claimed.contains(&name.as_str()),
+            "fuzz/corpus/tree_decode/{name} is claimed by no row of TREE_DECODE_CLAIMS"
+        );
+    }
 }

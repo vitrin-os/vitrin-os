@@ -106,6 +106,17 @@
 //! `"frame": null` -- honest: nothing was delivered, so there is nothing to
 //! identify.
 //!
+//! **Trees too (P2.1.6).** An admitted `observe_tree` carries a `tree`
+//! object instead: `format` (`"canonical_v1"`), `bytes`, `version` (the
+//! `tree_ready.version` served), `digest_alg` and `digest`, the digest taken
+//! inside [`crate::semantic::render_tree`] over the exact bytes the sealed
+//! memfd carries, on the same terms as a frame's. Every other entry has
+//! `"tree": null`, and a tree entry has `"frame": null`: the two members say
+//! which kind of observation was delivered, and neither is overloaded with
+//! the other's meaning. `epoch.observed` stays `null` for a tree as well:
+//! the tree's version is in `tree.version`, and what an epoch is beyond
+//! that is E2.3's to define.
+//!
 //! **The cost, honestly.** One extra linear pass over the frame. Measured
 //! on the default 1280x800 headless view (4,096,000 bytes) on a 13th-gen
 //! Core i9: ~1.0 ms/frame at ~4 GB/s. For scale, that capture already pays
@@ -377,6 +388,10 @@ pub(crate) const DIGEST_ALG: &str = "blake3";
 /// to infer it.
 const FRAME_FORMAT: &str = "xrgb8888";
 
+/// The tree serialization written as `tree.format`: the only `tree_format`
+/// entry, and the only one a core serves before a second exists.
+const TREE_FORMAT: &str = "canonical_v1";
+
 /// [`Event::GrantRevoked::scope`] for a single named grant (panel/policy).
 pub(crate) const REVOKE_SCOPE_GRANT: &str = "grant";
 
@@ -474,6 +489,20 @@ pub(crate) struct ObservedFrame {
     pub digest: ObservationDigest,
 }
 
+/// Everything a `use_decision` entry states about a semantic tree that was
+/// actually delivered (P2.1.6): its size, the version it was served at, and
+/// its digest. Built by the chokepoint from the `tree_ready` it just sent,
+/// exactly as [`ObservedFrame`] is from a `frame_ready`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ObservedTree {
+    /// Size of the sealed memfd: `tree_ready.size`.
+    pub bytes: u64,
+    /// `tree_ready.version`: the view's version at which the tree was
+    /// current, 0 for the empty tree served when none is stored.
+    pub version: u32,
+    pub digest: ObservationDigest,
+}
+
 // ---------------------------------------------------------------------------
 // Actuation detail
 // ---------------------------------------------------------------------------
@@ -548,7 +577,12 @@ impl ActuationDetail {
             // say about an ask that was actually carried out -- including
             // that `request_connect`'s host is agent-chosen text, which
             // this module escapes but never parses or trusts.
+            //
+            // A **tree observation** (P2.1.6) has a `tree` instead, for the
+            // reason a capture has a `frame`: what an observation did is
+            // identified by what it delivered.
             UseKind::Capture
+            | UseKind::ObserveTree
             | UseKind::Launch
             | UseKind::LayoutFocus
             | UseKind::Designate(_)
@@ -1709,7 +1743,9 @@ impl Event<'_> {
                 field_u64(out, "grant_wire_id", u64::from(grant_wire_id));
                 field_str(out, "verb", verb_label(verb));
                 match *outcome {
-                    UseOutcome::Admitted { grant, frame, .. } => {
+                    UseOutcome::Admitted {
+                        grant, frame, tree, ..
+                    } => {
                         field_str(out, "decision", "allowed");
                         // The admitting row itself -- authoritative, and by
                         // construction the same row `grant_row` names.
@@ -1717,6 +1753,7 @@ impl Event<'_> {
                         field_null(out, "refusal");
                         field_null(out, "refusal_voiced");
                         write_frame(out, frame);
+                        write_tree(out, tree);
                     }
                     // **`owed`, never `allowed`** (issue #343). The authority
                     // chain said yes and the rung is spent, so this is an
@@ -1741,6 +1778,7 @@ impl Event<'_> {
                         // No frame: an admission whose terminal is owed has
                         // delivered no observation to identify.
                         write_frame(out, None);
+                        write_tree(out, None);
                     }
                     UseOutcome::Refused { code, voiced } => {
                         field_str(out, "decision", "refused");
@@ -1759,6 +1797,7 @@ impl Event<'_> {
                         // classification's MAY-bounds.
                         field_bool(out, "refusal_voiced", voiced);
                         write_frame(out, None);
+                        write_tree(out, None);
                     }
                 }
                 // What was actuated (or `null` for a capture, whose
@@ -2128,6 +2167,25 @@ fn write_frame(out: &mut String, frame: Option<ObservedFrame>) {
             close_object(out);
         }
         None => field_null(out, "frame"),
+    }
+}
+
+/// The `tree` member of a `use_decision` (P2.1.6): the delivered tree's
+/// identity (B1), or an explicit `null` when no tree was delivered. On every
+/// `use_decision`, like `frame`, so a reader never branches on the verb to
+/// find it.
+fn write_tree(out: &mut String, tree: Option<ObservedTree>) {
+    match tree {
+        Some(t) => {
+            open_object(out, "tree");
+            field_str(out, "format", TREE_FORMAT);
+            field_u64(out, "bytes", t.bytes);
+            field_u64(out, "version", u64::from(t.version));
+            field_str(out, "digest_alg", DIGEST_ALG);
+            field_str(out, "digest", &t.digest.to_hex());
+            close_object(out);
+        }
+        None => field_null(out, "tree"),
     }
 }
 
@@ -4341,6 +4399,7 @@ pub(crate) mod tests {
         };
         let delivered = UseOutcome::Admitted {
             grant: GrantId::from_u64_for_test(9),
+            tree: None,
             frame: None,
             spent_once: true,
             attention_claimed: false,
@@ -4390,6 +4449,7 @@ pub(crate) mod tests {
         let (mut rec, path) = scratch_recorder("epoch-fields");
         let admitted = UseOutcome::Admitted {
             grant: GrantId::from_u64_for_test(9),
+            tree: None,
             frame: Some(ObservedFrame {
                 width: 64,
                 height: 48,
@@ -5049,6 +5109,7 @@ pub(crate) mod tests {
         let (mut rec, path) = scratch_recorder("pointer-detail");
         let admitted = UseOutcome::Admitted {
             grant: GrantId::from_u64_for_test(1),
+            tree: None,
             frame: None,
             spent_once: false,
             attention_claimed: false,
@@ -5112,6 +5173,7 @@ pub(crate) mod tests {
         let (mut rec, path) = scratch_recorder("text-secrecy");
         let admitted = UseOutcome::Admitted {
             grant: GrantId::from_u64_for_test(1),
+            tree: None,
             frame: None,
             spent_once: false,
             attention_claimed: false,
@@ -5170,6 +5232,7 @@ pub(crate) mod tests {
         let (mut rec, path) = scratch_recorder("capture-no-input");
         let admitted = UseOutcome::Admitted {
             grant: GrantId::from_u64_for_test(1),
+            tree: None,
             frame: Some(ObservedFrame {
                 width: 4,
                 height: 2,
@@ -5317,6 +5380,7 @@ pub(crate) mod tests {
             digests.push(digest.to_hex());
             let admitted = UseOutcome::Admitted {
                 grant: GrantId::from_u64_for_test(1),
+                tree: None,
                 frame: Some(ObservedFrame {
                     width: 8,
                     height: 2,

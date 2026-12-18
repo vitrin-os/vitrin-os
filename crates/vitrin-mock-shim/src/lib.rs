@@ -32,7 +32,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsFd, OwnedFd};
 
-use rustix::fs::MemfdFlags;
+use rustix::fs::{MemfdFlags, SealFlags};
 use vitrin_ipc::{Connection, TransportError};
 use vitrin_protocol::error::DecodeError;
 use vitrin_protocol::generated::vitrin_actuator_pointer::{Axis, ButtonState};
@@ -40,7 +40,7 @@ use vitrin_protocol::generated::vitrin_shim_seat as shim_seat;
 use vitrin_protocol::generated::vitrin_shim_seat::{KeyState, Origin};
 use vitrin_protocol::generated::vitrin_shim_session as session;
 use vitrin_protocol::generated::vitrin_shim_surface as shim_surface;
-use vitrin_protocol::generated::vitrin_view::Format;
+use vitrin_protocol::generated::vitrin_view::{Format, TreeFormat};
 use vitrin_protocol::Fixed;
 
 /// The shim-session bootstrap object: implicit object 1 on a shim connection
@@ -207,6 +207,58 @@ pub fn memfd_with_bytes(bytes: &[u8]) -> io::Result<OwnedFd> {
     Ok(OwnedFd::from(file))
 }
 
+/// The canonical_v1 payload of a one-node tree: a button named `name` at
+/// (10, 20), 80 x 30, the shape of the second worked example in
+/// `docs/protocol/12-semantic-nodes.md` (which `button_tree("OK")`
+/// reproduces byte for byte). A **synthetic** tree (P2.1.6): the core
+/// stores and serves bytes without parsing them, so what its tests need
+/// is a valid payload whose bytes they can predict, not an app's tree.
+pub fn button_tree(name: &str) -> Vec<u8> {
+    let name = name.as_bytes();
+    let le = |v: u32| v.to_le_bytes();
+    let mut record = Vec::new();
+    for word in [1, 18, 1, 10, 20, 80, 30, 0, 0, 1, 1] {
+        // id 1, role button (18), has bounds, x, y, width, height, no
+        // states, no children, one property: name (1)
+        record.extend_from_slice(&le(word));
+    }
+    record.extend_from_slice(&le(name.len() as u32));
+    record.extend_from_slice(name);
+    let mut out = Vec::with_capacity(20 + record.len());
+    out.extend_from_slice(b"VTRE");
+    for word in [1, 1, 1] {
+        // format 1, one node, root 1
+        out.extend_from_slice(&le(word));
+    }
+    out.extend_from_slice(&le(record.len() as u32));
+    out.extend_from_slice(&record);
+    out
+}
+
+/// The synthetic tree the fixture pushes with frame `n` under `--tree`: a
+/// [`button_tree`] whose name carries the frame index, so two frames' trees
+/// differ and a test can tell which one it was served.
+pub fn synthetic_tree(n: u32) -> Vec<u8> {
+    button_tree(&format!("frame {n}"))
+}
+
+/// A memfd holding exactly `bytes`, **sealed** against shrinking, growing
+/// and writing (and against further sealing): what `push_tree` requires,
+/// unlike an attach's buffer.
+pub fn sealed_memfd_with_bytes(bytes: &[u8]) -> io::Result<OwnedFd> {
+    let fd = rustix::fs::memfd_create(
+        "vitrin-mock-shim-tree",
+        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+    )?;
+    let mut file = File::from(fd);
+    file.write_all(bytes)?;
+    rustix::fs::fcntl_add_seals(
+        &file,
+        SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL,
+    )?;
+    Ok(OwnedFd::from(file))
+}
+
 /// A compliant mock shim bound to one core connection.
 ///
 /// Construct with [`MockShim::start`], which performs the session bring-up
@@ -228,7 +280,13 @@ pub struct MockShim {
     pub surface_id: u32,
     /// The seat object id, once minted via [`get_seat`](Self::get_seat).
     pub seat_id: Option<u32>,
+    /// When set, [`run_paced_animation`](Self::run_paced_animation) pushes
+    /// [`synthetic_tree`]`(n)` before frame `n`'s commit (P2.1.6), so each
+    /// committed frame has a committed tree beside it.
+    pub push_trees: bool,
     next_buffer_id: u32,
+    /// The last `push_tree` serial sent; the next is one more.
+    tree_serial: u32,
 }
 
 impl MockShim {
@@ -259,7 +317,9 @@ impl MockShim {
             height: configure.height,
             surface_id,
             seat_id: None,
+            push_trees: false,
             next_buffer_id: 1,
+            tree_serial: 0,
         })
     }
 
@@ -413,6 +473,23 @@ impl MockShim {
         Ok(buffer_id)
     }
 
+    /// Stage `payload` as the surface's pending tree (`push_tree`, since
+    /// version 2): a sealed memfd and the next serial, which increases
+    /// strictly as the IDL requires. Latched by the next
+    /// [`commit`](Self::commit). Returns the serial sent.
+    pub fn push_tree(&mut self, payload: &[u8]) -> Result<u32, MockShimError> {
+        self.tree_serial += 1;
+        let push = shim_surface::requests::PushTree {
+            fd: sealed_memfd_with_bytes(payload)?,
+            size: payload.len() as u32,
+            version: self.tree_serial,
+            format: TreeFormat::CanonicalV1,
+        };
+        self.conn
+            .send_message(&push.encode(self.surface_id), Some(push.fd.as_fd()))?;
+        Ok(self.tree_serial)
+    }
+
     /// Send `commit`, atomically latching the pending attach + damage.
     pub fn commit(&mut self) -> Result<(), MockShimError> {
         let commit = shim_surface::requests::Commit {};
@@ -468,6 +545,9 @@ impl MockShim {
         let mut stats = AnimationStats::default();
         for n in 0..frames {
             let buffer_id = self.attach_frame(n)?;
+            if self.push_trees {
+                self.push_tree(&synthetic_tree(n))?;
+            }
             self.commit()?;
             let mut frame_done = false;
             let mut buffer_done = false;
@@ -513,6 +593,22 @@ mod tests {
         {
             assert_ne!(pa[0], pb[0], "R channel must depend on the frame index");
         }
+    }
+
+    #[test]
+    fn button_tree_is_the_schema_pages_worked_example() {
+        // docs/protocol/12-semantic-nodes.md, "one button named "OK" at
+        // (10, 20), 80 x 30 (70 bytes)".
+        let expected: [u8; 70] = [
+            0x56, 0x54, 0x52, 0x45, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, //
+            0x32, 0, 0, 0, //
+            1, 0, 0, 0, 0x12, 0, 0, 0, 1, 0, 0, 0, //
+            0x0a, 0, 0, 0, 0x14, 0, 0, 0, 0x50, 0, 0, 0, 0x1e, 0, 0, 0, //
+            0, 0, 0, 0, 0, 0, 0, 0, //
+            1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0x4f, 0x4b,
+        ];
+        assert_eq!(button_tree("OK"), expected);
+        assert_ne!(synthetic_tree(0), synthetic_tree(1));
     }
 
     #[test]

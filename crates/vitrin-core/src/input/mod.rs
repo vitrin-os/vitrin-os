@@ -5756,6 +5756,7 @@ pub(crate) mod tests {
                     registry,
                     UseEnv {
                         realm_view: Some(&frame),
+                        realm_tree: None,
                         presence: &presence,
                         attention: &std::cell::RefCell::new(
                             crate::attention::AttentionSignal::detached(),

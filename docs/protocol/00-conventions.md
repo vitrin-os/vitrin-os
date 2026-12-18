@@ -809,7 +809,7 @@ record of what an undispatched mint cost.
 | `vitrin_handshake.sync` | `vitrin_handshake.done` |
 | `vitrin_realm.request_grant` | `vitrin_grant.resolved` (delivered when the petition resolves — exempt from cross-request order, §4) |
 | `vitrin_view.capture_frame` | `vitrin_view.frame_ready` **or** `vitrin_grant.refused(observe, …)` |
-| `vitrin_view.observe_tree` *(since 2)* | `vitrin_view.tree_ready` **or** `vitrin_grant.refused(observe, …)` — not served before P2.1.6 ([`vitrin_view`](06-vitrin_view.md#observe_tree-since-2)) |
+| `vitrin_view.observe_tree` *(since 2)* | `vitrin_view.tree_ready` **or** `vitrin_grant.refused(observe, …)` — served since P2.1.6 ([`vitrin_view`](06-vitrin_view.md#observe_tree-since-2)) |
 | `vitrin_launcher.launch` *(since 2)* | `vitrin_launcher.launched` **or** `vitrin_grant.refused(realm_launch, …)` |
 | `vitrin_powerbox.request_file` *(since 2)* | `vitrin_powerbox.designated` **or** `vitrin_powerbox.refused` **or** `vitrin_grant.refused(designate_file, …)` |
 | `vitrin_powerbox.request_dir` *(since 2)* | the same three |

@@ -330,6 +330,11 @@ mod realm;
 #[cfg_attr(not(test), allow(dead_code))]
 mod recorder;
 mod scene;
+/// Semantic trees (P2.1.6, issue #328): one canonical tree per surface,
+/// staged by `vitrin_shim_surface.push_tree`, latched at commit beside the
+/// pixels it describes, and served by `vitrin_view.observe_tree` through the
+/// enforcement chokepoint as a sealed copy. Stores and serves; never parses.
+mod semantic;
 /// **The human's screenshot key** (WS-E.2.4, issue #216): a core-owned chord
 /// that writes one PNG of the focused realm's view into one
 /// `--screenshot-dir`, and touches no grant at any point — there is no facet,

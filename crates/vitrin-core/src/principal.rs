@@ -278,6 +278,7 @@ use crate::recorder::{
     self, auth_cause_class, ActuationDetail, Event, Recorder, RequestedAuthority,
     VERIFIER_UNAVAILABLE_CLASS,
 };
+use crate::semantic::TreeSnapshot;
 
 /// The handshake bootstrap object: implicit object 1 on a principal
 /// connection, never created by a message (conventions section 3).
@@ -924,6 +925,12 @@ pub(crate) struct ServerCtx<'a> {
     /// per message, and the embedder answers straight out of the per-realm
     /// cache it already holds.
     pub realm_view: &'a dyn Fn(&RealmId) -> Option<RealmViewFrame<'a>>,
+    /// **The realm's committed semantic tree** (P2.1.6), by id, beside
+    /// [`Self::realm_view`] and under the same rule: never read directly by
+    /// a use, gated by [`Self::realm_is_live`] in the one place that pairs
+    /// them. `None` when the realm has no scene; a scene with no tree
+    /// answers the empty tree at version 0 (`semantic::TreeSlot`).
+    pub realm_tree: &'a dyn Fn(&RealmId) -> Option<TreeSnapshot<'a>>,
     /// **Does this named realm have a live view?**
     ///
     /// `RealmLifecycle::view_is_live` for one realm, asked by id, and the
@@ -1318,6 +1325,26 @@ impl PrincipalServer {
                                             source,
                                         })?;
                                 self.serve_facet_use(object_id, grant, UseKind::Capture, ctx, send)
+                            }
+                            // P2.1.6: the same facet, the same verb, the same
+                            // funnel. `since_version` and `options` are
+                            // grammar here (an undefined options bit fails
+                            // the decode, fatal, like every bitfield) and
+                            // change nothing until E2.2 and E2.4.
+                            view::requests::ObserveTree::OPCODE => {
+                                let (_, _req) =
+                                    view::requests::ObserveTree::decode(&msg.bytes, msg.fd)
+                                        .map_err(|source| PrincipalViolation::Malformed {
+                                            object_id,
+                                            source,
+                                        })?;
+                                self.serve_facet_use(
+                                    object_id,
+                                    grant,
+                                    UseKind::ObserveTree,
+                                    ctx,
+                                    send,
+                                )
                             }
                             _ => {
                                 Err(PrincipalViolation::UnknownOpcode { object_id, opcode }.into())
@@ -1741,15 +1768,22 @@ impl PrincipalServer {
         } else {
             None
         };
-        let realm_view = grant_row
+        let live_realm = grant_row
             .and_then(|row| ctx.grants.realm_of(row))
             // The liveness gate and the selection, side by side: a dead realm
             // is never photographable whatever its siblings are doing, and a
             // live one is photographed through its own view and no other.
-            .filter(|realm| (ctx.realm_is_live)(realm))
-            .and_then(|realm| (ctx.realm_view)(realm));
+            .filter(|realm| (ctx.realm_is_live)(realm));
+        let realm_view = live_realm.and_then(|realm| (ctx.realm_view)(realm));
+        // The tree of the same realm, behind the same gate (P2.1.6): the two
+        // halves of "what this grant may observe" come from one `live_realm`,
+        // so a tree cannot be served for a realm whose pixels would not be.
+        // A borrow, never a copy: the copy is the chokepoint's, after
+        // admission.
+        let realm_tree = live_realm.and_then(|realm| (ctx.realm_tree)(realm));
         let env = UseEnv {
             realm_view: realm_view.as_ref(),
+            realm_tree,
             presence: ctx.presence,
             attention: ctx.attention,
             physical_realm: ctx.physical_realm,
@@ -3040,6 +3074,15 @@ pub(crate) mod tests {
                 // Resolved by realm id, exactly as `session::dispatch_principal`
                 // resolves it from `Runtime::view_cache` (WS-E.1.3).
                 realm_view: &realm_view,
+                // Every realm with a view has a scene and, in this harness,
+                // no shim to push a tree: the empty tree at version 0, which
+                // is what a scene that committed none answers.
+                realm_tree: &|realm: &RealmId| {
+                    views.get(realm).map(|_| TreeSnapshot {
+                        bytes: &crate::semantic::EMPTY_TREE,
+                        version: 0,
+                    })
+                },
                 realm_is_live: &realm_is_live,
                 physical_realm: physical_realm.as_ref(),
                 presence,

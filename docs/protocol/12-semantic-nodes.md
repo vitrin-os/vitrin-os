@@ -163,9 +163,13 @@ two's complement. There is no padding anywhere.
 | `property_count` | `u32` | then that many properties in **strictly ascending id**: `id` (`u32`), `len` (`u32`), `len` bytes |
 
 Bounds are in the surface's buffer coordinates, the space of `attach` and
-`damage`. Mapping them into the realm view's coordinates, the space of
-`frame_ready` and of actuation, is P2.1.6's. This page promises nothing about
-view coordinates until P2.1.6 states how.
+`damage`, and they are served that way. P2.1.6 states how they reach the
+realm view's coordinates, the space of `frame_ready` and of actuation: in
+E2.1 they do not. The core stores and serves the payload without parsing it,
+so it cannot translate a record it never reads, and `tree_ready` carries the
+bounds exactly as the shim pushed them. The translation belongs to the first
+core work that reads records, E2.2. Until then this page promises nothing
+about view coordinates.
 
 **Properties**, `node_property`:
 

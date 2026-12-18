@@ -62,11 +62,19 @@ add_project_arguments('-DWLR_USE_UNSTABLE', language: 'c')
 # deps are present and falls back to its own nested wraps otherwise, so the
 # build never hard-fails on a missing optional dep. These options are ignored
 # when a system wlroots-0.19 is used.
+#
+# `werror=false` is scoped to the vendored wlroots and to nothing else: its
+# warnings are about a pinned third-party tree meeting newer system headers,
+# not about the shim. libinput 1.33 added LIBINPUT_SWITCH_CAMERA_LENS_COVER,
+# which wlroots 0.19.3's backend/libinput/switch.c does not handle, so on a
+# host with that libinput the `-Werror=switch` this project would otherwise
+# pass down fails the build before a line of the shim compiles. The shim's
+# own sources keep `werror=true` from project() above.
 wlroots = dependency(
   'wlroots-0.19',
   version: ['>=0.19', '<0.20'],
   fallback: ['wlroots', 'wlroots'],
-  default_options: ['examples=false', 'xwayland=disabled'],
+  default_options: ['examples=false', 'xwayland=disabled', 'werror=false'],
 )
 
 wayland_server = dependency('wayland-server')

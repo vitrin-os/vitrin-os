@@ -1435,9 +1435,10 @@ fn golden_vectors() -> String {
 #[test]
 fn golden_delta_vectors() {
     let built = golden_vectors();
+    // Regeneration rewrites the file and then asserts like any run, as every
+    // golden here does: a test body that returns early is a skip.
     if std::env::var_os("VITRIN_REGEN_GOLDEN").is_some() {
         std::fs::write(VECTORS, &built).expect("write the vectors");
-        return;
     }
     let on_disk = std::fs::read_to_string(VECTORS).expect(
         "sdk/python/tests/golden/tree_deltas.txt is missing; \

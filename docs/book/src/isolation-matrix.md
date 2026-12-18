@@ -2,7 +2,8 @@
 
 Produced by `cargo xtask isolation-matrix` from the corpus in
 crates/xtask/src/isolation_matrix.rs, the Landlock ladder parsed out of
-crates/vitrin-realm-init/src/landlock.rs, and the floor and ceiling read
+crates/vitrin-realm-init/src/landlock.rs, the app domain's mask parsed out
+of shim/src/app_landlock.c, and the floor and ceiling read
 from crates/vitrin-realm-init/src/lib.rs. `cargo xtask isolation-matrix
 --check` re-renders and compares byte-for-byte, and CI runs it, so a hand
 edit to this file is a red build -- and so is moving a right to another
@@ -186,6 +187,49 @@ realm's denials past the shim's `execve`. It changes what the kernel writes down
 never what it permits, and it cannot be reached from `realm.toml` or a command
 line — so under it rungs 6 and 7 stop being one domain **in the log flags only**.
 
+## The app's second domain
+
+A realm runs two Landlock domains. The first is the one every table above
+describes: `vitrin-realm-init` enters it before the shim's `execve`, so it cannot tell
+the shim from the app, and it grants `/run/vitrin` the whole writable set because the
+shim must bind its sockets there. The second is the **shim's** (P2.6.11, issue #335):
+built after the shim has bound `wayland-0` and `designation.sock`, entered by the app
+the shim forks and never by the shim. It handles the rights below and grants them on
+the realm's other writable hierarchies (`vitrin_realm_init::APP_DOMAIN_KEEPS`), so
+beneath `/run/vitrin` the app loses them and cannot unlink, rename or rebind the
+sockets there. Nested domains intersect, so it only subtracts.
+
+Its rung is the session's own — the same `highest`, or the same `--landlock=abi:N`
+cap — and under `--landlock=off` there is none. `--app-landlock=off` switches it off
+alone, as the positive control of the gate that measures it.
+
+The mask is parsed out of `vitrin_app_landlock_handled` in
+`shim/src/app_landlock.c`, each right it names is checked against the bit of the same
+name in `landlock.rs`, and the generator refuses to emit when a rung drops one, when
+a rung stops withholding `REMOVE_FILE` or `MAKE_SOCK`, or when it asks for a bit the
+realm's own rung does not handle. **Its nine rung numbers name two distinct
+masks** — counted, not asserted.
+
+| ABI | `handled_access_fs` | withheld beneath `/run/vitrin` | what changes at this rung | vs. this build's floor |
+|---|---|---|---|---|
+| 1 | `0x220` | `REMOVE_FILE`, `MAKE_SOCK` | the base rights; `REFER` is not handled, and a domain that does not handle it refuses every cross-directory rename and link everywhere — stricter, as the realm's own rung 1 is | below the floor — reachable only through `--landlock=abi:1` |
+| 2 | `0x2220` | `REMOVE_FILE`, `MAKE_SOCK`, `REFER` | adds `REFER` | below the floor — reachable only through `--landlock=abi:2` |
+| 3 | `0x2220` | `REMOVE_FILE`, `MAKE_SOCK`, `REFER` | nothing — the same mask as rung 2 | below the floor — reachable only through `--landlock=abi:3` |
+| 4 | `0x2220` | `REMOVE_FILE`, `MAKE_SOCK`, `REFER` | nothing — the same mask as rung 3 | below the floor — reachable only through `--landlock=abi:4` |
+| 5 | `0x2220` | `REMOVE_FILE`, `MAKE_SOCK`, `REFER` | nothing — the same mask as rung 4 | below the floor — reachable only through `--landlock=abi:5` |
+| 6 | `0x2220` | `REMOVE_FILE`, `MAKE_SOCK`, `REFER` | nothing — the same mask as rung 5 | at or above the floor — a shipped session runs here |
+| 7 | `0x2220` | `REMOVE_FILE`, `MAKE_SOCK`, `REFER` | nothing — the same mask as rung 6 | at or above the floor — a shipped session runs here |
+| 8 | `0x2220` | `REMOVE_FILE`, `MAKE_SOCK`, `REFER` | nothing — the same mask as rung 7 | at or above the floor — a shipped session runs here |
+| 9 | `0x2220` | `REMOVE_FILE`, `MAKE_SOCK`, `REFER` | nothing — the same mask as rung 8 | at or above the floor — a shipped session runs here |
+
+What it costs the app is on [the limits page](limits.md): beneath its own
+`$XDG_RUNTIME_DIR` the app can no longer delete, rename or bind anything. It still
+connects to every socket there, because `RESOLVE_UNIX` is not handled by this domain.
+The denials are measured from inside a realm, with this domain switched off in the
+same run as the positive control, by `RealConfinementRuntimeDirSockets` in
+`tests/integration/test_real_confinement.py` — at the rung the machine running it
+reports, and at no other.
+
 ## What the ruleset denies that the realm's mount table does not
 
 A realm is confined by a mount table *and* a Landlock domain, and most of what
@@ -285,7 +329,10 @@ The generator refuses to emit anything when:
 4. a rung row names no published claim, or a published claim is named by no row;
 5. a claim's needle is no longer on the surface it cites;
 6. a domain has no tier statement, or a tier statement is not on the limits page
-   verbatim.
+   verbatim;
+7. the app domain in `shim/src/app_landlock.c` cannot be parsed, names a bit that
+   differs from `landlock.rs`, drops a right at a higher rung, stops withholding
+   `REMOVE_FILE` or `MAKE_SOCK` at any rung, or its cost is gone from the limits page.
 
 Adding a rung is therefore not an edit to this page: move the right in
 `landlock.rs`, publish what the rung is worth, add the row and its claim to

@@ -357,6 +357,16 @@ void vitrin_ledger_designation_relay(struct vitrin_shim *s, uint32_t designation
 	bool directory, bool read_write, uint32_t name_len,
 	enum vitrin_ledger_designation_outcome outcome, int err);
 
+/* `app-domain: ...`, once, from `vitrin_app_landlock_prepare` (P2.6.11): the
+ * second Landlock domain the app will enter, or `none` when the core asked for
+ * none. `withheld` NULL means none; otherwise the resolved directory the three
+ * rights are withheld from and the comma-joined kept hierarchies, with the
+ * rung, the kernel's ABI and the mask read from `s->app_domain`. Recorded
+ * beside the globals because it is a fact about what this app was given, and
+ * because a realm's log should say which of the two runs it was without the
+ * reader having to know which flags the core was started with. */
+void vitrin_ledger_app_domain(struct vitrin_shim *s, const char *withheld, const char *keeps);
+
 /* The symbolic name of an errno (`EAGAIN`, `EPIPE`, ...), for `errno=NAME`
  * fields and for the shim log's send-failure suffix. Never NULL: an errno
  * without a known name renders as `E<number>`, which is still greppable and

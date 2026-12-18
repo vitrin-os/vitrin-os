@@ -2909,14 +2909,50 @@ Concretely, and this is the whole list rather than a sample:
   half [#160](https://github.com/vitrin-os/vitrin-os/issues/160) (E2.6/E2.7)
   named, delivered by the kernel — with the same residual the portals entry
   names, since an operator who binds the host's runtime directory in with
-  `binds` puts the socket back at `--isolation=default` too. That closure is
-  *derived from the mount table rather than measured*: **no test asserts the
-  absence of `/run/user`**, and the test that would *prove* it — P2.1.10's
-  adversarial probe, which attempts every route from inside a realm to the host's
-  accessibility bus — **does not exist yet**. What *is* measured is the
-  environment: `shim/tests/acceptance/a11y_private_bus.sh` execs a probe as the
-  shim's app with a decoy host bus named three ways in the shim's own
-  environment, and the probe reaches the realm's bus and never the decoy.
+  `binds` puts the socket back at `--isolation=default` too.
+
+  **That closure is measured, not derived**, since P2.1.10
+  ([#332](https://github.com/vitrin-os/vitrin-os/issues/332)):
+  `tests/integration/test_real_a11y_isolation.py` runs a hostile probe as a
+  realm's app under the shipped `vitrind` and the real shim, and attempts six
+  routes to a host accessibility stack the harness stands up for the run out of
+  real `dbus-daemon`s — a session bus at the core's `$XDG_RUNTIME_DIR/bus` with
+  `org.a11y.Bus` activatable on it, an accessibility bus on an abstract name and
+  at `at-spi/bus`, and a registry owner on it — with both host addresses in the
+  core's environment **and** allow-listed in `realm.toml`, which is the worst an
+  operator can do short of `binds`. At `--isolation=default`, and again with
+  `--landlock=off` so the closure is shown to be the namespaces' and not the
+  ruleset's, **no route reaches any bus but the realm's own**, and nothing is
+  activated on the host bus (counted on the host). At `--isolation=off` the same
+  app with byte-identical argv **reaches the host through five of the six** in
+  the same run, which is what makes the zero mean something. The claim is in two
+  tiers (R2.6), because they are different claims:
+
+  - **Structural** — closed by the realm's mount, network and pid namespaces,
+    open at `--isolation=off`: every other process's `/proc/<pid>/environ`; the
+    well-known runtime-directory paths (`$XDG_RUNTIME_DIR/bus`,
+    `/run/user/*/bus`, `at-spi/bus*`, the system bus) and a walk of the
+    runtime-shaped trees; the abstract-socket namespace; `org.a11y.Bus`
+    activation on any bus the app can reach; and a registry owned by anything
+    but the shim.
+  - **Environment hygiene** — closed by the shim, at every isolation level: the
+    composed environment. **Hygiene does not hold on its own**, and the gate
+    shows why rather than asserting it: at `--isolation=off` the address the
+    shim dropped is still in the core's own `/proc/<pid>/environ`, and the app
+    reaches the host bus through it. Inside a realm the shim's environment
+    still carries both host addresses when `realm.toml` allow-lists them;
+    at the shipped default the app cannot read it (`EACCES`, a Landlock refusal:
+    readable at `--landlock=off`), and where it can, neither address connects.
+
+  Measured 2026-12-18 on one machine (an Ubuntu 24.04 container on a
+  7.0.0-48-generic kernel, the core unprivileged) and run by CI's `integration`
+  job; the gate was watched failing on six constructed breakages before it was
+  cited, listed in its own docstring — among them the residual above, an
+  operator binding the host's `at-spi/` directory into the realm. The
+  environment half is also measured at component level:
+  `shim/tests/acceptance/a11y_private_bus.sh` execs a probe as the shim's app
+  with a decoy host bus named three ways in the shim's own environment, and the
+  probe reaches the realm's bus and never the decoy.
 
 **The semantic tree does not make Orca work, and reading it as accessibility is
 the misreading this section exists to prevent.** The AccessKit/AT-SPI2 bridge

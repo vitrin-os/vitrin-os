@@ -288,8 +288,11 @@ is a different promise from one that is scheduled.
   [#160](https://github.com/vitrin-os/vitrin-os/issues/160) named, delivered by
   the kernel; the *designated-egress* half — reachability as a granted,
   host:port-scoped capability rather than as nothing at all — is still P13's and
-  unbuilt. It is read off the mount table rather than measured, and the
-  adversarial probe that would prove it (Phase 2's P2.1.10) does not exist yet.
+  unbuilt. Since P2.1.10 ([#332](https://github.com/vitrin-os/vitrin-os/issues/332))
+  it is measured rather than read off the mount table:
+  `tests/integration/test_real_a11y_isolation.py` attempts six routes from
+  inside a realm to a host accessibility stack and reaches none, while the same
+  app at `--isolation=off` reaches it through five in the same run.
   The semantic tree Phase 2 builds
   ([#175](https://github.com/vitrin-os/vitrin-os/issues/175)) is derived
   from accessibility technology and is **not a substitute for it**: it serves an

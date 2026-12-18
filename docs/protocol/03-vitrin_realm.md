@@ -131,7 +131,7 @@ grant handle, its consent observer, and the three authority facets.
 | `view` | `new_id` → [`vitrin_view`](./06-vitrin_view.md) | observation facet, inert until granted with `observe` |
 | `pointer` | `new_id` → [`vitrin_actuator_pointer`](./07-vitrin_actuator_pointer.md) | pointer facet, inert until granted with `actuate_pointer` |
 | `text` | `new_id` → [`vitrin_actuator_text`](./08-vitrin_actuator_text.md) | text facet, inert until granted with `actuate_text` |
-| `resource` | `string` (nullable, max 256 bytes) | resource selector within the realm; **null or empty** = the whole realm (the only granularity version 1 serves). Vocabulary is type-prefixed (`surface:…`, `node:…`, `file:…`, `dir:…`, `net:HOST:PORT`) and grows by version. |
+| `resource` | `string` (nullable, max 256 bytes) | resource selector within the realm; **null or empty** = the whole realm (the only granularity served before P2.2.6 served `node:`). Vocabulary is type-prefixed (`surface:…`, `node:…`, `file:…`, `dir:…`, `net:HOST:PORT`) and grows by version. |
 | `verbs` | `uint` — bitfield [`vitrin_grant.verb`](./04-vitrin_grant.md#verb) | requested verb set; **MUST be non-zero** |
 | `expiry_ms` | `uint` | requested lifetime in milliseconds; `0` = bounded only by the persistence rung |
 | `max_event_rate` | `uint` | requested ceiling in **events per second**, governing observation and actuation alike; `0` = server default ceiling, **never** unlimited |
@@ -195,6 +195,14 @@ death.
   is shown and approves, a path is a secret the picker chooses. Unlike the
   powerbox's two since P2.6.6, it resolves `unsupported` in every deployment
   today, since none serves `egress` yet.
+- **`node:ID` is the second normative grammar** *(served since P2.2.6)*. It
+  names one node of the realm view's semantic tree, by the id the view serves,
+  **and its subtree**, for `observe`, `actuate_pointer` and `actuate_text` only;
+  a `node:` petition naming any other verb, or a selector that does not parse,
+  resolves `unsupported`. What it covers is read from the view's tree at each
+  use: captures are redacted outside it, trees are served as its subtree, and
+  an actuation outside it is refused `not_granted`. See
+  [the `node:` prefix](./04-vitrin_grant.md#the-node-resource-prefix).
 - `verbs` is the requested verb bitfield. It MUST be non-zero — a petition for
   nothing is a client bug, not a world change (see failure modes below).
 - `expiry_ms` of `0` defers the lifetime to the persistence rung.
@@ -360,9 +368,11 @@ additive-safety appendix on the [conventions page](./00-conventions.md)):
   signature.
 - **Additional resource granularities.** The type-prefixed `resource`
   vocabulary (`surface:…`, `node:…`, `net:…`) grows by version without a new
-  request; unserved prefixes resolve `unsupported` today, `net:` included —
-  its grammar is defined ([`egress`](./04-vitrin_grant.md#the-net-resource-prefix))
-  but no deployment serves the verb it belongs to yet.
+  request; unserved prefixes resolve `unsupported` today, `surface:` and
+  `net:` included — `net:`'s grammar is defined
+  ([`egress`](./04-vitrin_grant.md#the-net-resource-prefix)) but no deployment
+  serves the verb it belongs to yet. `node:` is the first to be served
+  ([P2.2.6](./04-vitrin_grant.md#the-node-resource-prefix)).
 - **New facets, minted elsewhere.** A verb added after version 1 cannot get a
   co-minted facet, because `request_grant`'s five `new_id` arguments are
   frozen. It arrives as a `since`-gated structural mint on

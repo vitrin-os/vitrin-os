@@ -234,7 +234,8 @@ use vitrin_protocol::generated::vitrin_grant::{Outcome, Persistence as WirePersi
 
 use crate::consent::{Choice, PromptContent};
 use crate::grants::{
-    GrantId, GrantSpec, GrantTable, InsertError, Issuer, PersistenceRung, RealmId, ResourceRef,
+    GrantId, GrantSpec, GrantTable, InsertError, Issuer, NodeSelector, PersistenceRung, RealmId,
+    ResourceRef, NODE_SCOPABLE_VERBS,
 };
 use crate::identity::PrincipalIdentity;
 use crate::realm::RealmRegistry;
@@ -390,6 +391,9 @@ struct PendingPetition {
     grant_wire_id: u32,
     consent_wire_id: u32,
     requested: Requested,
+    /// What within the realm the petition asks for, as admission parsed it
+    /// (P2.2.6): carried unchanged to the row, never re-read from the wire.
+    resource: ResourceRef,
     /// `admitted_at + consent_timeout`; expired (fail-closed, half-open)
     /// once `now >= deadline`.
     deadline: Instant,
@@ -447,8 +451,39 @@ pub(crate) struct ApprovedGrant {
     /// What the consent decision actually chose (possibly narrower than
     /// requested): echoed by `resolved` and stated on the row.
     pub effective: EffectiveAuthority,
+    /// What within the realm the row covers: the resource the petition
+    /// named, as admission parsed it (P2.2.6). A consent decision narrows
+    /// verbs, rung, expiry and rate; it never widens or changes this.
+    pub resource: ResourceRef,
     /// Which consent path decided: the row's provenance column.
     pub issuer: Issuer,
+}
+
+/// The resource a petition's `resource` selector names, when this core
+/// serves it; `None` resolves the petition `unsupported` whole.
+///
+/// - null or empty: the whole realm, as in version 1;
+/// - `node:ID` (P2.2.6): one node of the realm view's semantic tree and its
+///   subtree, **only when every requested verb is one a node can scope**
+///   ([`NODE_SCOPABLE_VERBS`]). A `node:` petition that also asks to arrange
+///   the realm, launch it, designate a file to it or open a connection would
+///   hold authority the selector cannot narrow, so it is refused rather than
+///   granted wider than it reads.
+///
+/// Everything else is `None`: `surface:` and `net:` (no deployment serves
+/// either), a `file:` or `dir:` named here (the powerbox's selectors name a
+/// kind, chosen at the picker, never a petition's resource), and any
+/// selector that does not parse. Whether a `node:` id is in the view's tree
+/// is **not** asked here: admission must not answer which ids exist to a
+/// petitioner that holds nothing yet, and the answer would be stale by the
+/// first use anyway. A grant over an id the tree no longer has covers
+/// nothing, which the chokepoint enforces at every use.
+fn served_resource(selector: &str, verbs: Verb) -> Option<ResourceRef> {
+    if selector.is_empty() {
+        return Some(ResourceRef::WholeRealm);
+    }
+    let node = NodeSelector::parse(selector).ok()?;
+    (verbs.bits() & !NODE_SCOPABLE_VERBS == 0).then_some(ResourceRef::Node(node))
 }
 
 impl ApprovedGrant {
@@ -471,7 +506,7 @@ impl ApprovedGrant {
             GrantSpec {
                 principal_id: self.identity.clone(),
                 realm_id: self.realm.clone(),
-                resource_ref: ResourceRef::WholeRealm,
+                resource_ref: self.resource.clone(),
                 verbs: self.effective.verbs,
                 expiry,
                 max_event_rate: self.effective.max_event_rate,
@@ -690,8 +725,8 @@ impl PetitionRegistry {
 
         // Policy refusals, each "honest refusal rather than
         // accepted-and-unenforced" (IDL): a set reserved flag bit, a
-        // durable rung without provenance, a resource granularity finer
-        // than this core serves, a defined verb this core does not serve.
+        // durable rung without provenance, a resource selector this core
+        // does not serve, a defined verb this core does not serve.
         if req.flags != 0 {
             return declined(Outcome::Unsupported);
         }
@@ -726,9 +761,12 @@ impl PetitionRegistry {
         let Ok(rung) = PersistenceRung::try_from(req.persistence) else {
             return declined(Outcome::Unsupported);
         };
-        if !req.resource.is_empty() {
+        // The resource selector (P2.2.6): the whole realm, or a `node:` the
+        // requested verbs can all be scoped to. Every other selector is
+        // refused whole, like an unserved verb bit.
+        let Some(resource) = served_resource(&req.resource, req.verbs) else {
             return declined(Outcome::Unsupported);
-        }
+        };
 
         // D-018(4)'s single-holder rule: at most one live grant carries
         // `layout_arrange` per output, and there is exactly one output.
@@ -812,6 +850,7 @@ impl PetitionRegistry {
                             identity: req.identity,
                             realm,
                             effective,
+                            resource,
                             issuer: Issuer::AutoApprovePolicy,
                         },
                     },
@@ -846,6 +885,7 @@ impl PetitionRegistry {
                         grant_wire_id: req.grant_wire_id,
                         consent_wire_id: req.consent_wire_id,
                         requested,
+                        resource,
                         deadline,
                         // Born queued; the renderer (P1.7.2) flips this
                         // when the prompt actually reaches the screen.
@@ -1151,6 +1191,7 @@ impl PetitionRegistry {
                     identity: p.identity,
                     realm: p.realm,
                     effective,
+                    resource: p.resource,
                     issuer,
                 },
             },
@@ -1529,12 +1570,11 @@ mod tests {
         assert!(matches!(res.verdict, Verdict::Granted { .. }));
 
         // A `net:` selector does not rescue it either, and for a second,
-        // independent reason: this core serves no resource granularity finer
-        // than the whole realm, so any non-empty selector is `unsupported`
-        // here. `ResourceRef::Net` exists and parses (`grants.rs`), and
-        // **nothing in this admission path calls it yet** -- wiring it in is
-        // P2.7.3/P2.7.4's. Asserted so that stays true by test rather than by
-        // memory.
+        // independent reason: the only selector this core serves is `node:`
+        // (P2.2.6), so a `net:` is `unsupported` here. `ResourceRef::Net`
+        // exists and parses (`grants.rs`), and **nothing in this admission
+        // path calls its parser yet** -- wiring it in is P2.7.3/P2.7.4's.
+        // Asserted so that stays true by test rather than by memory.
         let mut req = request(DEMO, conn, 40);
         req.verbs = Verb::EGRESS;
         req.resource = "net:example.com:443".into();
@@ -1549,7 +1589,7 @@ mod tests {
         //
         // **Today this holds by accident of a coarser rule**, and that is
         // worth stating rather than letting the green tick imply otherwise:
-        // admission refuses every non-empty selector, so it never reaches the
+        // admission serves no `net:` selector, so it never reaches the `net:`
         // parser. The case is pinned here anyway, because P2.7.3/P2.7.4 wire
         // the parser in, and when they do this assertion stops being
         // incidental and starts being the thing that catches a parse failure
@@ -1571,6 +1611,96 @@ mod tests {
         }
 
         assert_eq!(reg.pending_total(), 0);
+    }
+
+    /// **P2.2.6: `node:` is served, and only as narrow as it reads.** A
+    /// `node:` petition for the verbs a node can scope is granted and its row
+    /// holds the selector the petition named; one that also names a verb a
+    /// node cannot scope, a malformed id, or any other prefix resolves
+    /// `unsupported` whole, never narrowed and never widened.
+    #[test]
+    fn a_node_petition_is_served_only_for_the_verbs_a_node_can_scope() {
+        let t0 = t0();
+        let mut reg = registry(ConsentPolicy::AutoApprove);
+        let conn = reg.register_connection();
+        let node = NodeSelector::parse("node:42").unwrap();
+
+        for verbs in [
+            Verb::OBSERVE,
+            Verb::ACTUATE_POINTER | Verb::ACTUATE_TEXT,
+            Verb::OBSERVE | Verb::ACTUATE_POINTER | Verb::ACTUATE_TEXT,
+        ] {
+            let mut req = request(DEMO, conn, 10);
+            req.verbs = verbs;
+            req.resource = "node:42".into();
+            let Admission::Resolved(res) = reg.admit(req, t0, &realms(), false) else {
+                panic!("auto-approve resolves a served petition at once");
+            };
+            let Verdict::Granted { grant } = res.verdict else {
+                panic!(
+                    "a node: petition for {verbs:?} is served, got {:?}",
+                    res.verdict
+                );
+            };
+            assert_eq!(grant.resource, ResourceRef::Node(node));
+            let mut grants = GrantTable::new();
+            let row = grant.insert_row(&mut grants, t0).unwrap();
+            let (row, _) = grants.get(row, t0).unwrap();
+            assert_eq!(
+                row.resource_ref,
+                ResourceRef::Node(node),
+                "the row holds what was named"
+            );
+        }
+
+        // A verb a node cannot scope, beside the ones it can: refused whole.
+        for extra in [
+            Verb::LAYOUT_ARRANGE,
+            Verb::LAYOUT_FOCUS,
+            Verb::REALM_LAUNCH,
+            Verb::DESIGNATE_FILE,
+            Verb::EGRESS,
+            Verb::OBSERVE_CURSOR,
+        ] {
+            let mut req = request(DEMO, conn, 20);
+            req.verbs = Verb::OBSERVE | extra;
+            req.resource = "node:42".into();
+            expect_declined(reg.admit(req, t0, &realms(), false), Outcome::Unsupported);
+        }
+
+        // Selectors that are not a served `node:`: refused, never read as
+        // the whole realm and never as a nearby id.
+        for selector in [
+            "node:",
+            "node:0",
+            "node:042",
+            "node:+42",
+            "node:-1",
+            "node: 42",
+            "node:42 ",
+            "node:4294967296",
+            "node:42,43",
+            "node:0x2a",
+            "NODE:42",
+            "surface:main",
+            "file:",
+            "dir:",
+            "node",
+        ] {
+            let mut req = request(DEMO, conn, 30);
+            req.resource = selector.into();
+            expect_declined(reg.admit(req, t0, &realms(), false), Outcome::Unsupported);
+        }
+
+        // The empty selector is still the whole realm.
+        let req = request(DEMO, conn, 40);
+        let Admission::Resolved(res) = reg.admit(req, t0, &realms(), false) else {
+            panic!("auto-approve resolves a served petition at once");
+        };
+        let Verdict::Granted { grant } = res.verdict else {
+            panic!("a whole-realm petition is served");
+        };
+        assert_eq!(grant.resource, ResourceRef::WholeRealm);
     }
 
     #[test]

@@ -684,6 +684,8 @@ pub(crate) fn capture_to_file(
         rgba,
         width,
         height,
+        surface: None,
+        current: true,
     };
     let (png, digest) = crate::capture::render_screenshot(&view, HumanGesture::of(gesture))
         .map_err(|err| {

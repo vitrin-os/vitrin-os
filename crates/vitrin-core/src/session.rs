@@ -117,6 +117,7 @@ use crate::principal::{PrincipalServer, ServerCtx};
 use crate::realm::RealmRegistry;
 use crate::recorder::Recorder;
 use crate::scene::Scene;
+use crate::semantic::PlacedSurface;
 use crate::shim::ShimServer;
 use crate::spawn::{self, SpawnPaths};
 
@@ -3890,11 +3891,40 @@ fn dispatch_principal<H: RuntimeHost>(
                 //
                 // The cache itself is refreshed at redraw time, never here,
                 // so capture stays a pure read of the last completed frame.
+                //
+                // Two more facts ride with the frame for a `node:` grant
+                // (P2.2.6), both read from the realm's own scene on the same
+                // line: where its surface sits in the view now (the
+                // placement the compositor and the router share), and
+                // whether the cached bytes are a composition of the content
+                // the scene holds now. The tree a node grant is judged
+                // against latched at the commit the scene holds, so a frame
+                // from an earlier commit is one the tree does not describe.
+                let geom = view.view_geometry();
                 let realm_view = |realm_id: &RealmId| {
-                    view_cache.get(realm_id).map(|cached| RealmViewFrame {
-                        rgba: cached.rgba.as_slice(),
-                        width,
-                        height,
+                    view_cache.get(realm_id).map(|cached| {
+                        let scene = view.scene(realm_id);
+                        RealmViewFrame {
+                            rgba: cached.rgba.as_slice(),
+                            width,
+                            height,
+                            surface: scene.and_then(Scene::surface_size).map(|size| {
+                                let placed = geom.place(size);
+                                PlacedSurface {
+                                    x: placed.x,
+                                    y: placed.y,
+                                    width: size.0,
+                                    height: size.1,
+                                }
+                            }),
+                            current: scene.is_some_and(|scene| {
+                                cached.key
+                                    == ViewKey {
+                                        generation: scene.generation(),
+                                        size: (width, height),
+                                    }
+                            }),
+                        }
                     })
                 };
                 // **The same realm's semantic tree** (P2.1.6), also a function

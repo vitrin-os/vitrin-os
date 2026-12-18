@@ -1534,7 +1534,9 @@ Version 0 is intentionally narrow. The following are **out of scope** and are
 named here so their absence is understood as a decision, not an omission:
 
 - **Semantic trees** — no accessibility/DOM-like node graph; observation is
-  pixels only (`node:` resource prefixes are reserved but unserved).
+  pixels only (`node:` resource prefixes are reserved but unserved). Version 2
+  carries the tree (`observe_tree`), and the reference core serves `node:`
+  since P2.2.6 ([04-vitrin_grant.md](04-vitrin_grant.md#the-node-resource-prefix)).
 - **Streaming capture** — observation is poll-only: one `capture_frame`, one
   frame. A push/subscription model is a later version's sibling messages on
   `vitrin_view` (see Appendix A), never a change to the poll pair.

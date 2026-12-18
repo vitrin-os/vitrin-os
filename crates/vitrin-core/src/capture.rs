@@ -112,7 +112,46 @@ pub(crate) struct RealmViewFrame<'a> {
     pub rgba: &'a [u8],
     pub width: u32,
     pub height: u32,
+    /// Where the realm's surface sits in this view **now** (the same
+    /// [`crate::view::ViewGeometry::place`] the compositor and the input
+    /// router use) and its size, `None` when no surface is committed. What a
+    /// `node:` grant maps the tree's buffer-coordinate bounds through
+    /// (P2.2.6, [`crate::semantic::NodeScope`]).
+    pub surface: Option<crate::semantic::PlacedSurface>,
+    /// Whether `rgba` is a composition of the surface content the scene
+    /// holds now. The view is refreshed at redraw, so inside one dispatch
+    /// round it can still show the previous commit while the tree (latched
+    /// at that commit) is already the next one. A `node:` grant's capture of
+    /// a frame that is not current is redacted whole, never redacted by a
+    /// tree that does not describe it.
+    pub current: bool,
 }
+
+/// One rectangle of a realm view, in view pixels, already clipped to the
+/// view: what a `node:` grant may see of a capture (P2.2.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ViewRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ViewRect {
+    /// Whether view pixel `(x, y)` lies inside.
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        x >= f64::from(self.x)
+            && y >= f64::from(self.y)
+            && x < f64::from(self.x) + f64::from(self.width)
+            && y < f64::from(self.y) + f64::from(self.height)
+    }
+}
+
+/// The value every redacted pixel of a capture carries: opaque black,
+/// `00 00 00 ff` in `xrgb8888`'s byte order (the padding byte pinned as it
+/// is everywhere else). One constant, so "every pixel outside the granted
+/// subtree is redacted" is a per-pixel equality an agent can check.
+pub(crate) const REDACTED_XRGB8888: [u8; BYTES_PER_PIXEL] = [0x00, 0x00, 0x00, 0xff];
 
 /// Why [`render_frame`] could not produce a frame. Every case is a
 /// server-side condition (never the agent's fault) that the chokepoint
@@ -160,8 +199,15 @@ impl fmt::Display for CaptureError {
 /// the bytes the memfd carries — computed before sealing, from the same
 /// buffer that is written, so the digest and the delivered frame cannot
 /// disagree (module docs).
+///
+/// `keep` is a `node:` grant's view of the frame (P2.2.6): `None` serves
+/// every pixel; `Some(rects)` replaces every pixel outside the union of
+/// `rects` with [`REDACTED_XRGB8888`], before the digest and the copy, so
+/// the frame keeps its size and coordinate space and what is outside the
+/// grant never reaches the memfd. `Some(&[])` redacts the whole frame.
 pub(crate) fn render_frame(
     view: &RealmViewFrame<'_>,
+    keep: Option<&[ViewRect]>,
 ) -> Result<(FrameReady, ObservationDigest), CaptureError> {
     if view.width == 0 || view.height == 0 {
         return Err(CaptureError::DegenerateView {
@@ -176,7 +222,10 @@ pub(crate) fn render_frame(
             expected,
         });
     }
-    let pixels = rgba_to_xrgb8888(view.rgba);
+    let mut pixels = rgba_to_xrgb8888(view.rgba);
+    if let Some(rects) = keep {
+        redact_outside(&mut pixels, view.width, rects);
+    }
     let digest = ObservationDigest::of(&pixels);
     let fd = sealed_frame_memfd(&pixels).map_err(CaptureError::Memfd)?;
     Ok((
@@ -193,6 +242,29 @@ pub(crate) fn render_frame(
         },
         digest,
     ))
+}
+
+/// Replace every pixel of a `width`-wide `xrgb8888` frame that lies outside
+/// all of `rects` with [`REDACTED_XRGB8888`]. Row by row: a row's kept
+/// spans are the rects that cross it, and everything else in the row is
+/// written over.
+fn redact_outside(pixels: &mut [u8], width: u32, rects: &[ViewRect]) {
+    let row_bytes = width as usize * BYTES_PER_PIXEL;
+    for (y, row) in pixels.chunks_exact_mut(row_bytes).enumerate() {
+        let y = y as u32;
+        let mut keep = vec![false; width as usize];
+        for r in rects.iter().filter(|r| y >= r.y && y - r.y < r.height) {
+            let end = (r.x.saturating_add(r.width)).min(width) as usize;
+            for k in keep.iter_mut().take(end).skip(r.x as usize) {
+                *k = true;
+            }
+        }
+        for (px, kept) in row.chunks_exact_mut(BYTES_PER_PIXEL).zip(keep) {
+            if !kept {
+                px.copy_from_slice(&REDACTED_XRGB8888);
+            }
+        }
+    }
 }
 
 /// Encode one **human screenshot** from the same realm view [`render_frame`]
@@ -498,11 +570,16 @@ pub(crate) mod tests {
         width: u32,
         height: u32,
     ) -> Message {
-        let (frame, digest) = render_frame(&RealmViewFrame {
-            rgba,
-            width,
-            height,
-        })
+        let (frame, digest) = render_frame(
+            &RealmViewFrame {
+                rgba,
+                width,
+                height,
+                surface: None,
+                current: true,
+            },
+            None,
+        )
         .expect("render_frame must succeed on a well-formed view");
         // B1's core promise, asserted at the mechanics layer: the digest is
         // over exactly the bytes that go into the memfd.
@@ -541,6 +618,81 @@ pub(crate) mod tests {
         file.read_exact_at(&mut buf, 0)
             .expect("memfd contents must be readable at offset 0");
         buf
+    }
+
+    /// **P2.2.6, per pixel:** a capture kept to some rectangles is the whole
+    /// frame at its full size, every pixel inside a rectangle the source's
+    /// and every other pixel [`REDACTED_XRGB8888`]; the digest is over the
+    /// redacted bytes, the ones delivered; and keeping nothing redacts all.
+    #[test]
+    fn a_kept_capture_redacts_every_pixel_outside_its_rects() {
+        let _fd = fd_lock();
+        const W: u32 = 40;
+        const H: u32 = 24;
+        // No source pixel is black, so a pixel that was not redacted cannot
+        // pass for one that was.
+        let rgba: Vec<u8> = (0..H)
+            .flat_map(|y| (0..W).flat_map(move |x| [x as u8 | 0x40, y as u8 | 0x40, 0x99, 0xff]))
+            .collect();
+        let keep = [
+            ViewRect {
+                x: 3,
+                y: 2,
+                width: 10,
+                height: 5,
+            },
+            ViewRect {
+                x: 8,
+                y: 6,
+                width: 30,
+                height: 4,
+            },
+            // Past the frame's corner: clipped, never a panic.
+            ViewRect {
+                x: 35,
+                y: 20,
+                width: 20,
+                height: 20,
+            },
+        ];
+        let view = RealmViewFrame {
+            rgba: &rgba,
+            width: W,
+            height: H,
+            surface: None,
+            current: true,
+        };
+        let (frame, digest) = render_frame(&view, Some(&keep)).unwrap();
+        assert_eq!(
+            (frame.width, frame.height),
+            (W, H),
+            "full size, same coordinates"
+        );
+        let len = frame.stride as usize * H as usize;
+        let bytes = read_memfd(frame.fd, len);
+        assert_eq!(digest, ObservationDigest::of(&bytes));
+        let whole = rgba_to_xrgb8888(&rgba);
+        let (mut kept, mut redacted) = (0, 0);
+        for y in 0..H {
+            for x in 0..W {
+                let i = (y * W + x) as usize * BYTES_PER_PIXEL;
+                let px = &bytes[i..i + BYTES_PER_PIXEL];
+                if keep.iter().any(|r| r.contains(f64::from(x), f64::from(y))) {
+                    assert_eq!(px, &whole[i..i + BYTES_PER_PIXEL], "kept pixel ({x},{y})");
+                    kept += 1;
+                } else {
+                    assert_eq!(px, REDACTED_XRGB8888, "redacted pixel ({x},{y})");
+                    redacted += 1;
+                }
+            }
+        }
+        assert!(kept > 0 && redacted > 0, "both halves were exercised");
+
+        let (frame, _) = render_frame(&view, Some(&[])).unwrap();
+        let bytes = read_memfd(frame.fd, len);
+        assert!(bytes
+            .chunks_exact(BYTES_PER_PIXEL)
+            .all(|px| px == REDACTED_XRGB8888));
     }
 
     /// M1.1 golden: a rendered capture is byte-for-byte the xrgb8888
@@ -834,11 +986,16 @@ pub(crate) mod tests {
                 let rgba = test_pattern::render(16, 16);
                 let baseline = open_fd_count();
 
-                let mis_sized = render_frame(&RealmViewFrame {
-                    rgba: &rgba,
-                    width: 32, // claims more pixels than the buffer holds
-                    height: 32,
-                });
+                let mis_sized = render_frame(
+                    &RealmViewFrame {
+                        rgba: &rgba,
+                        width: 32, // claims more pixels than the buffer holds
+                        height: 32,
+                        surface: None,
+                        current: true,
+                    },
+                    None,
+                );
                 assert!(matches!(
                     mis_sized,
                     Err(CaptureError::MisSizedReadback {
@@ -847,11 +1004,16 @@ pub(crate) mod tests {
                     }) if got == rgba.len() && expected == 32 * 32 * 4
                 ));
 
-                let degenerate = render_frame(&RealmViewFrame {
-                    rgba: &[],
-                    width: 0,
-                    height: 0,
-                });
+                let degenerate = render_frame(
+                    &RealmViewFrame {
+                        rgba: &[],
+                        width: 0,
+                        height: 0,
+                        surface: None,
+                        current: true,
+                    },
+                    None,
+                );
                 assert!(matches!(
                     degenerate,
                     Err(CaptureError::DegenerateView {

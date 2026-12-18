@@ -527,7 +527,7 @@ static inline bool vitrin_grant_outcome_is_valid(uint32_t v) {
  *
  * Plain enum: a wire value MUST exactly equal one defined entry. */
 typedef enum {
-    /* the grant is not (or not yet) active, or the verb is outside its effective set: use while pending, through an ungranted facet, or after any non-granted resolution (denied, timed_out, unavailable, unsupported, busy) */
+    /* the grant is not (or not yet) active, or the verb is outside its effective set, or the use is outside its resource: use while pending, through an ungranted facet, after any non-granted resolution (denied, timed_out, unavailable, unsupported, busy), or an actuation outside a node: grant's subtree */
     VITRIN_GRANT_REFUSAL_NOT_GRANTED = 0,
     /* the grant's expiry passed; checked on use and by a proactive timer */
     VITRIN_GRANT_REFUSAL_EXPIRED = 1,

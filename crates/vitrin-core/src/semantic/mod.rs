@@ -109,15 +109,18 @@ use rustix::fs::SealFlags;
 use vitrin_protocol::generated::vitrin_view::{events::TreeReady, TreeFlags};
 use vitrin_protocol::tree::{Tree, TreeError};
 
+use crate::grants::NodeSelector;
 use crate::recorder::ObservationDigest;
 
 mod delta;
 mod epoch;
+mod scope;
 
 pub(crate) use delta::{AheadOfView, Answer, ServedVersions};
 #[cfg(test)]
 pub(crate) use epoch::TreeSnapshot;
 pub(crate) use epoch::{EpochCause, TreeSlot};
+pub(crate) use scope::{NodeScope, PlacedSurface};
 
 /// The payload bound (`docs/protocol/12-semantic-nodes.md`, "Bounds that
 /// hold the core's memory"): 16 MiB. Checked first and on its own, before
@@ -313,21 +316,46 @@ pub(crate) enum ServeTreeError {
 ///
 /// `served` is updated only once the copy exists, so a request that
 /// delivered nothing leaves the object's record as it was.
+///
+/// `scope` is a `node:` grant's node (P2.2.6): the answer is then over that
+/// node's subtree in every tree, and nothing outside it is served, whole or
+/// as a delta ([`TreeSlot::answer_scoped`]).
 pub(crate) fn render_tree(
     slot: &TreeSlot,
     since_version: u32,
     served: &mut ServedVersions,
+    scope: Option<NodeSelector>,
 ) -> Result<ServedTree, ServeTreeError> {
-    let answer = slot
-        .answer(since_version, served)
-        .map_err(ServeTreeError::Ahead)?;
-    let version = answer.version();
-    let (bytes, flags, base): (&[u8], TreeFlags, Option<u32>) = match &answer {
-        Answer::Full { bytes, why, .. } => {
-            tracing::trace!(since_version, version, ?why, "observe_tree: full tree");
-            (bytes, TreeFlags::default(), None)
+    let whole;
+    let scoped;
+    let (bytes, flags, base, version): (&[u8], TreeFlags, Option<u32>, u32) = match scope {
+        None => {
+            whole = slot
+                .answer(since_version, served)
+                .map_err(ServeTreeError::Ahead)?;
+            let version = whole.version();
+            match &whole {
+                Answer::Full { bytes, why, .. } => {
+                    tracing::trace!(since_version, version, ?why, "observe_tree: full tree");
+                    (bytes, TreeFlags::default(), None, version)
+                }
+                Answer::Delta { bytes, base, .. } => {
+                    (bytes, TreeFlags::DELTA, Some(*base), version)
+                }
+            }
         }
-        Answer::Delta { bytes, base, .. } => (bytes, TreeFlags::DELTA, Some(*base)),
+        Some(node) => {
+            scoped = slot
+                .answer_scoped(since_version, served, node)
+                .map_err(ServeTreeError::Ahead)?;
+            let flags = if scoped.base.is_some() {
+                TreeFlags::DELTA
+            } else {
+                tracing::trace!(since_version, scoped.version, why = ?scoped.why, "observe_tree: full subtree");
+                TreeFlags::default()
+            };
+            (&scoped.bytes, flags, scoped.base, scoped.version)
+        }
     };
     let size = u32::try_from(bytes.len()).map_err(|_| {
         ServeTreeError::Io(io::Error::new(
@@ -535,7 +563,7 @@ mod tests {
         let version = slot.latch(one.clone()).unwrap();
 
         // A full tree: flag clear, the stored bytes, the version remembered.
-        let full = render_tree(&slot, 0, &mut served).unwrap();
+        let full = render_tree(&slot, 0, &mut served, None).unwrap();
         assert_eq!(full.base, None);
         assert_eq!(full.ready.version, version);
         assert_eq!(full.ready.flags, TreeFlags::default());
@@ -550,7 +578,7 @@ mod tests {
         // A delta: flag set, a VTRD payload against the held version.
         let two = ReadTree::read(tree_bytes("two").into_boxed_slice()).unwrap();
         let now = slot.latch(two.clone()).unwrap();
-        let delta = render_tree(&slot, version, &mut served).unwrap();
+        let delta = render_tree(&slot, version, &mut served, None).unwrap();
         assert_eq!(delta.base, Some(version));
         assert_eq!(delta.ready.version, now);
         assert_eq!(delta.ready.flags, TreeFlags::DELTA);
@@ -568,7 +596,7 @@ mod tests {
         let version = slot
             .latch(ReadTree::read(tree_bytes("one").into_boxed_slice()).unwrap())
             .unwrap();
-        match render_tree(&slot, version + 1, &mut served) {
+        match render_tree(&slot, version + 1, &mut served, None) {
             Err(ServeTreeError::Ahead(ahead)) => assert_eq!(
                 ahead,
                 AheadOfView {

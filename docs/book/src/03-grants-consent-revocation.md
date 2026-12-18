@@ -29,7 +29,10 @@ A row in the core's grant table:
 
 - **principal** — who. Authenticated at handshake, never asserted by the
   requester afterwards.
-- **resource** — what. A realm, or a specific surface within it.
+- **resource** — what. A realm, or one element of its view and what that
+  element contains (`node:ID`, served since P2.2.6): outside the element a
+  capture is blacked out, the tree stops at it, and a click or keystroke is
+  refused.
 <!-- vitrin-verb-set: unserved-verbs = observe_cursor, egress | count: two -->
 - **verbs** — which actions. `observe`, `actuate.pointer`, `actuate.text`, the
   two `layout.*` verbs, `realm.launch` (added at wire version 2) and

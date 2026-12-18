@@ -2529,11 +2529,16 @@ mod tests {
         // admitted capture_frame) read the same retained frame and deliver
         // its xrgb8888 form.
         let (mut server, mut client) = Connection::pair().expect("socketpair");
-        let (rendered, _digest) = render_frame(&RealmViewFrame {
-            rgba: &retained,
-            width: VW,
-            height: VH,
-        })
+        let (rendered, _digest) = render_frame(
+            &RealmViewFrame {
+                rgba: &retained,
+                width: VW,
+                height: VH,
+                surface: None,
+                current: true,
+            },
+            None,
+        )
         .expect("render the retained view");
         server
             .send_message(
@@ -2744,11 +2749,16 @@ mod tests {
         // the real capture mechanics yields identical wire frames (format,
         // shape, and every byte).
         let render = |rgba: &[u8]| {
-            render_frame(&RealmViewFrame {
-                rgba,
-                width: VW,
-                height: VH,
-            })
+            render_frame(
+                &RealmViewFrame {
+                    rgba,
+                    width: VW,
+                    height: VH,
+                    surface: None,
+                    current: true,
+                },
+                None,
+            )
             .expect("render capture")
             .0
         };
@@ -2905,11 +2915,16 @@ mod tests {
 
         // The delivered artifact, not just the retained image: what a
         // `capture_frame` would seal into a memfd carries no overlay pixel.
-        let (frame, _digest) = render_frame(&RealmViewFrame {
-            rgba: &view,
-            width: VW,
-            height: VH,
-        })
+        let (frame, _digest) = render_frame(
+            &RealmViewFrame {
+                rgba: &view,
+                width: VW,
+                height: VH,
+                surface: None,
+                current: true,
+            },
+            None,
+        )
         .expect("render the retained view");
         let served = {
             use std::os::unix::fs::FileExt;
@@ -3056,11 +3071,16 @@ mod tests {
         assert_ne!(view, output, "...and the two really do differ now");
 
         // The delivered artifact, not just the retained image.
-        let (frame, _digest) = render_frame(&RealmViewFrame {
-            rgba: &view,
-            width: VW,
-            height: VH,
-        })
+        let (frame, _digest) = render_frame(
+            &RealmViewFrame {
+                rgba: &view,
+                width: VW,
+                height: VH,
+                surface: None,
+                current: true,
+            },
+            None,
+        )
         .expect("render the retained view");
         let served = {
             use std::os::unix::fs::FileExt;
@@ -3256,11 +3276,16 @@ mod tests {
         // `capture_frame` would seal into a memfd carries no sprite pixel. The
         // wire frame is XRGB, so the sprite's colours are compared swizzled —
         // otherwise "absent" would be true of bytes nobody was looking for.
-        let (frame, _digest) = render_frame(&RealmViewFrame {
-            rgba: &view,
-            width: VW,
-            height: VH,
-        })
+        let (frame, _digest) = render_frame(
+            &RealmViewFrame {
+                rgba: &view,
+                width: VW,
+                height: VH,
+                surface: None,
+                current: true,
+            },
+            None,
+        )
         .expect("render the retained view");
         let served = {
             use std::os::unix::fs::FileExt;
@@ -3412,11 +3437,16 @@ mod tests {
         // The delivered artifact, not just the retained image. The wire frame
         // is XRGB, so the ground colour is compared swizzled -- otherwise
         // "absent" would be true of bytes nobody was looking for.
-        let (frame, _digest) = render_frame(&RealmViewFrame {
-            rgba: &view,
-            width: VW,
-            height: VH,
-        })
+        let (frame, _digest) = render_frame(
+            &RealmViewFrame {
+                rgba: &view,
+                width: VW,
+                height: VH,
+                surface: None,
+                current: true,
+            },
+            None,
+        )
         .expect("render the retained view");
         let served = {
             use std::os::unix::fs::FileExt;

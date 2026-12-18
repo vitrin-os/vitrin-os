@@ -1856,9 +1856,10 @@ def capture_dump_path(base, realm: str = "realm-0"):
 def whole_realm_grant(conn, verbs=ALL_VERBS, realm="realm-0"):
     """Petition for the MVP's one grant shape and wait it out.
 
-    `resource` is left empty deliberately: version 0 serves whole-realm grants
-    only and refuses any finer granularity as `Unsupported` — an honest refusal
-    rather than accepted-and-unenforced.
+    `resource` is left empty deliberately: the whole realm. The one finer
+    granularity served is `node:ID` (P2.2.6), which a test asks for by name
+    (`test_real_semantic_firefox.py`); every other selector is refused as
+    `Unsupported` — an honest refusal rather than accepted-and-unenforced.
 
     `realm` defaults to the well-known one, so every existing caller is
     unchanged; a multi-realm test names another (WS-E.1.2). The realm the

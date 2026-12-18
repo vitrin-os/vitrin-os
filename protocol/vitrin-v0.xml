@@ -591,7 +591,8 @@
         hold.
 
         resource selects what within the realm; null or empty means the
-        whole realm (the only granularity version 1 serves). The string
+        whole realm (the only granularity the reference core served before
+        P2.2.6 (#161) served "node:"). The string
         vocabulary is type-prefixed ("surface:...", "node:...",
         "file:...", "dir:...", "net:HOST:PORT") and grows
         by version without a new request (max 256 bytes). "file:" and "dir:"
@@ -613,6 +614,37 @@
         are not in tension: a host:port is a public name the human is shown
         and approves, while a path is a secret the picker chooses and the
         wire never carries.
+        The node: prefix is the second whose grammar is normative: "node:"
+        followed by one node id as the realm's view serves it
+        (vitrin_view.tree_ready), in decimal, nonzero, with no sign, no
+        leading zero and nothing after it, so the selector the human
+        approves is the selector the grant holds, byte for byte. It names
+        that node AND ITS SUBTREE, and a node: grant carries observe,
+        actuate_pointer and actuate_text only: a node: petition naming any
+        other verb resolves "unsupported" whole rather than holding
+        authority the selector cannot narrow. Admission does not ask
+        whether the node exists, so a petition cannot probe the tree.
+        WHAT THE NODE COVERS IS READ AT EACH USE, from the tree the view
+        holds then, never fixed at the grant: the node and its
+        descendants, each at its bounds placed in the realm view and
+        clipped to the realm's surface. A capture_frame under it is the
+        whole realm view at its full size with every pixel outside those
+        rectangles redacted to opaque black (frame bytes 00 00 00 ff); an
+        observe_tree serves the subtree rooted at the node and nothing
+        outside it, whole or as a delta; a pointer move outside those
+        rectangles, a button or scroll unless the grant's own last
+        admitted move is inside them now, and a type unless the tree's one
+        focused node is in the subtree each refuse "not_granted" and
+        deliver nothing. An admitted button or scroll is delivered at that
+        last admitted move. A node the view's tree no longer holds covers
+        nothing, and because a view never reissues a node id it never
+        covers anything again: every capture is wholly redacted, every
+        tree read is the empty tree, every actuation refuses. The coverage
+        is the app's own statement through its tree (bounds, children,
+        focus), as accurate as that statement and never wider than the
+        app's own surface; another element the app draws inside the
+        rectangles is visible there, and text lands where the app's focus
+        is when it arrives, which may have moved since the app's last tree.
         Adding a prefix breaks no client at any version, because an
         unserved prefix already resolves "unsupported" recoverably - which
         is what "net:" resolves to in every deployment today, since no
@@ -1391,7 +1423,7 @@
         agent reading only its own journal can no longer reconstruct why one
         landed and one did not.
       </description>
-      <entry name="not_granted" value="0" summary="the grant is not (or not yet) active, or the verb is outside its effective set: use while pending, through an ungranted facet, or after any non-granted resolution (denied, timed_out, unavailable, unsupported, busy)"/>
+      <entry name="not_granted" value="0" summary="the grant is not (or not yet) active, or the verb is outside its effective set, or the use is outside its resource: use while pending, through an ungranted facet, after any non-granted resolution (denied, timed_out, unavailable, unsupported, busy), or an actuation outside a node: grant's subtree"/>
       <entry name="expired" value="1" summary="the grant's expiry passed; checked on use and by a proactive timer"/>
       <entry name="revoked" value="2" summary="revoked by hold-Esc, panel, or policy; effective on the very next request"/>
       <entry name="rate_limited" value="3" summary="the token bucket is empty; retry_after_ms hints the refill"/>
@@ -1526,7 +1558,9 @@
         delivered frame always describes a live realm view.
 
         The request deliberately carries no arguments: a capture is
-        always the whole realm view, and the pixel format is
+        always the whole realm view (under a node: grant, with every pixel
+        outside the node's subtree redacted - see request_grant), and the
+        pixel format is
         server-chosen, announced per-frame by frame_ready. Region
         selection, format negotiation, or a streaming subscription would
         arrive as sibling messages in a later version, never as changes

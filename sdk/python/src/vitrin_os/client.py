@@ -906,6 +906,15 @@ class Realm(_Proxy):
     ) -> Grant:
         """Petition for authority; mints grant + consent + three facets.
 
+        ``resource`` is ``None`` for the whole realm, or ``"node:ID"`` for
+        one node of the realm view's tree and its subtree, by the id
+        ``observe_tree`` serves (P2.2.6): captures under it are blacked out
+        outside the subtree, ``observe_tree`` serves only the subtree, and a
+        pointer or text actuation outside it raises ``NotGranted`` at the
+        barrier. A ``node:`` petition may name ``observe``,
+        ``actuate.pointer`` and ``actuate.text`` only; any other verb, or any
+        other selector, resolves ``Unsupported``.
+
         The five new ids follow the multi-new_id rule by construction:
         allocated contiguously from the strictly-increasing watermark
         allocator, so they are distinct, increasing in argument order, and

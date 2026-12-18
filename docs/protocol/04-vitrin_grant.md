@@ -595,6 +595,90 @@ One more, which is about the grammar rather than about an implementation:
   human, and P2.7.3, which is the first task to render one of these strings on
   a consent card, owns deciding the host charset before it does.
 
+#### The `node:` resource prefix
+
+*Served by the reference core since P2.2.6 ([#161](https://github.com/vitrin-os/vitrin-os/issues/161)).*
+A grant over the whole realm lets an agent see and touch everything the realm
+shows. A `node:` grant narrows that to **one element and what it contains**:
+one node of the realm view's [semantic tree](12-semantic-nodes.md) and its
+subtree, named in [`request_grant`'s `resource` selector](03-vitrin_realm.md#request_grant)
+as:
+
+```
+node:ID
+```
+
+The grammar is the second normative one, after `net:`:
+
+| element | admitted | refused |
+|---|---|---|
+| `ID` | one node id as the view serves it in [`tree_ready`](06-vitrin_view.md#tree_ready-since-2), in decimal, `1`–`4294967295`, canonical spelling | `0`, an empty id, a sign, a leading zero, whitespace, anything after the digits, an id past `u32` |
+
+A selector that does not parse resolves `unsupported`, never
+`invalid_argument`, as `net:` does, and the canonical spelling is required for
+the same reason: the row holds the string the human approved, byte for byte.
+
+**Which verbs.** A `node:` grant carries `observe`, `actuate_pointer` and
+`actuate_text` and nothing else: those are the three whose every use has a
+place in the tree to be judged against. A `node:` petition naming any other
+verb resolves `unsupported` whole, so a narrower selector never carries
+authority it cannot narrow: arranging, focusing or launching the realm,
+designating a file to it and opening a connection all act on the realm, not on
+an element of it.
+
+**Admission does not look the id up.** Whether the node exists is not asked at
+admission, so a petition is no probe of the tree, and the answer would be stale
+by the first use in any case.
+
+**What the node covers is read at each use**, from the tree the view holds
+then, never fixed at the grant: the node and its descendants, each at its
+`bounds` placed in the realm view (the surface's placement, the one the
+compositor draws with and a pointer is routed through) and clipped to the
+realm's surface.
+
+| use | under a `node:` grant |
+|---|---|
+| `capture_frame` | the whole realm view at its full size, with **every pixel outside those rectangles redacted** to opaque black (frame bytes `00 00 00 ff`); a frame the tree does not yet describe is redacted whole |
+| `observe_tree` | the subtree rooted at the node; nothing outside it is served, whole or as a delta, and a delta is the difference between two subtrees |
+| pointer `move` | delivered if the point (after clamping) is in those rectangles; otherwise refused `not_granted` and nothing is delivered |
+| pointer `button`, `scroll` | delivered at **this grant's own last admitted move**, re-asserted first, if that point is in those rectangles now; otherwise (or before any move) refused `not_granted` and nothing is delivered |
+| text `type` | delivered if the tree has exactly one focused node and it is in the subtree; otherwise refused `not_granted` and nothing is delivered |
+
+The scope check sits right after `no_surface` in the chokepoint's chain, so a
+vacant realm still answers `no_surface`, and before `consent_held`,
+`preempted` and the rate bucket: whether the grant reaches the target is the
+grant's own judgement, and a refused out-of-scope use spends no token.
+
+**A node that is gone covers nothing, forever.** The core's ids
+([P2.2.1](12-semantic-nodes.md)) stay on one element for as long as the core
+can tell it is the same element, and an element it cannot tell is invalidated:
+its id is in no later tree and is **never reissued** within the view. So a grant
+whose node is gone does not follow a guess to a look-alike; every capture is
+wholly redacted, every tree read is the empty tree, every actuation refuses
+`not_granted`, from then on. A wrong re-identification would be authority
+redirection, so the reading is fail-closed.
+
+Consequences worth stating rather than deriving:
+
+- **Whole-realm authority covers every node; a node covers no wider.** A
+  null-or-empty `resource` covers any `node:`; a `node:` covers itself and its
+  descendants, never the whole realm, never a `net:` endpoint, never a sibling.
+- **The coverage is the app's own statement.** Bounds, children and focus come
+  from the app through its shim. A node whose bounds understate what it draws
+  is redacted down to them; one whose bounds overstate it uncovers pixels the
+  app drew there itself. Nothing an app states reaches past its own surface:
+  not the trusted band, not the letterbox, never another realm.
+- **Rectangles, not masks.** Another element the app draws inside the granted
+  rectangles (a popup, an overlapping sibling) is visible there, and a pointer
+  there reaches it.
+- **Focus is as of the app's last tree.** Text is admitted against the focused
+  node the app last stated; if the app moved focus since, the text lands where
+  focus is when it arrives. The window is one tree push.
+- **The consent card does not name the node.** It names the principal, the
+  realm and the verbs, so what the human approves reads as the whole realm and
+  the grant is narrower than the card: the safe direction, and still a card
+  that says less than the grant means.
+
 #### Defined but unserved
 
 A verb may be defined on the wire ahead of being served and **refused
@@ -877,7 +961,7 @@ NoSurface, OperationFailed, AtCapacity).
 
 | entry | value | meaning |
 |---|---|---|
-| `not_granted` | 0 | the grant is not (or not yet) active, or the verb is outside its effective set: use while pending, through an ungranted facet, or after any non-`granted` resolution (`denied`, `timed_out`, `unavailable`, `unsupported`, `busy`) |
+| `not_granted` | 0 | the grant is not (or not yet) active, or the verb is outside its effective set, or the use is outside its resource: use while pending, through an ungranted facet, after any non-`granted` resolution (`denied`, `timed_out`, `unavailable`, `unsupported`, `busy`), or an actuation outside a [`node:` grant's subtree](#the-node-resource-prefix) |
 | `expired` | 1 | the grant's expiry passed; checked on use and by a proactive timer |
 | `revoked` | 2 | revoked by hold-Esc, panel, or policy; effective on the very next request |
 | `rate_limited` | 3 | the token bucket is empty; `retry_after_ms` hints the refill |

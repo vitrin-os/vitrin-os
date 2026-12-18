@@ -11,6 +11,12 @@ into generated code: it asserts the two agree, it does not produce one from
 the other.
 
 Skipped when the IDL is not on disk (an installed sdist, not a repo tree).
+
+**That the check can go red is demonstrated, not asserted** (P2.1.7, #329):
+`test_an_appended_verb_bit_turns_every_parity_check_red` hands the same
+checks a copy of the IDL with one more `vitrin_grant.verb` entry and requires
+each of them to fail. A parity test that passes on any IDL would pass here
+too, and that test is what would notice.
 """
 
 from __future__ import annotations
@@ -40,8 +46,9 @@ pytestmark = [
 UNSERVED_MARKER = "refused unsupported in version 1"
 
 
-def _verb_entries() -> list[ET.Element]:
-    root = ET.parse(IDL).getroot()
+def _verb_entries(root: ET.Element | None = None) -> list[ET.Element]:
+    if root is None:
+        root = ET.parse(IDL).getroot()
     path = ".//interface[@name='vitrin_grant']/enum[@name='verb']/entry"
     entries = root.findall(path)
     assert entries, "no vitrin_grant.verb entries found in the IDL"
@@ -60,18 +67,33 @@ def _dotted(wire_name: str) -> str:
     return wire_name.replace("_", ".", 1)
 
 
-def test_verb_members_match_the_idl() -> None:
-    """Every IDL entry is a Verb member with the same value, and vice versa."""
-    from_idl = {e.get("name").upper(): int(e.get("value")) for e in _verb_entries()}
+def _check_members(root: ET.Element | None = None) -> None:
+    from_idl = {e.get("name").upper(): int(e.get("value"), 0) for e in _verb_entries(root)}
     from_sdk = {member.name: int(member.value) for member in protocol.Verb}
     assert from_sdk == from_idl
 
 
-def test_dotted_names_match_the_idl() -> None:
-    """VERB_BY_DOTTED_NAME spells every entry the way the IDL fixes it."""
-    from_idl = {_dotted(e.get("name")): int(e.get("value")) for e in _verb_entries()}
+def _check_dotted_names(root: ET.Element | None = None) -> None:
+    from_idl = {_dotted(e.get("name")): int(e.get("value"), 0) for e in _verb_entries(root)}
     from_sdk = {name: int(bit) for name, bit in protocol.VERB_BY_DOTTED_NAME.items()}
     assert from_sdk == from_idl
+
+
+def _check_mask(root: ET.Element | None = None) -> None:
+    defined = 0
+    for entry in _verb_entries(root):
+        defined |= int(entry.get("value"), 0)
+    assert protocol.VERB_MASK == defined
+
+
+def test_verb_members_match_the_idl() -> None:
+    """Every IDL entry is a Verb member with the same value, and vice versa."""
+    _check_members()
+
+
+def test_dotted_names_match_the_idl() -> None:
+    """VERB_BY_DOTTED_NAME spells every entry the way the IDL fixes it."""
+    _check_dotted_names()
 
 
 def test_verb_mask_covers_exactly_the_defined_bits() -> None:
@@ -81,10 +103,40 @@ def test_verb_mask_covers_exactly_the_defined_bits() -> None:
     outside it is fatal `invalid_argument`. A stale mask would make the SDK
     reject, client-side, a petition the core would have answered.
     """
-    defined = 0
-    for entry in _verb_entries():
-        defined |= int(entry.get("value"))
-    assert protocol.VERB_MASK == defined
+    _check_mask()
+
+
+def _idl_with_one_more_verb() -> ET.Element:
+    """The real IDL, with a verb bit appended that the SDK does not mirror.
+
+    The bit is the next free one after the IDL's highest, so the entry is
+    exactly what the next verb-adding change will look like: an append, with
+    a value no existing entry has.
+    """
+    root = ET.parse(IDL).getroot()
+    verb = root.find(".//interface[@name='vitrin_grant']/enum[@name='verb']")
+    highest = max(int(e.get("value"), 0) for e in verb.findall("entry"))
+    ET.SubElement(
+        verb,
+        "entry",
+        name="parity_probe",
+        value=hex(highest << 1),
+        summary="appended by test_verb_parity.py; never in the real IDL",
+    )
+    return root
+
+
+@pytest.mark.parametrize("check", [_check_members, _check_dotted_names, _check_mask])
+def test_an_appended_verb_bit_turns_every_parity_check_red(check) -> None:
+    """The acceptance criterion of P2.1.7 (#329), run rather than claimed.
+
+    The same check that is green on the real IDL must go red on an IDL that
+    gained a bit the SDK does not mirror. If this test ever passes the check
+    under the mutated IDL, the parity check has stopped discriminating.
+    """
+    check()  # green on the real IDL first, or the red below means nothing
+    with pytest.raises(AssertionError):
+        check(_idl_with_one_more_verb())
 
 
 # vitrin-verb-set: unserved-verbs = observe_cursor, egress

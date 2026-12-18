@@ -809,7 +809,7 @@ record of what an undispatched mint cost.
 | `vitrin_handshake.sync` | `vitrin_handshake.done` |
 | `vitrin_realm.request_grant` | `vitrin_grant.resolved` (delivered when the petition resolves — exempt from cross-request order, §4) |
 | `vitrin_view.capture_frame` | `vitrin_view.frame_ready` **or** `vitrin_grant.refused(observe, …)` |
-| `vitrin_view.observe_tree` *(since 2)* | `vitrin_view.tree_ready` **or** `vitrin_grant.refused(observe, …)` — not served before P2.1.6 ([`vitrin_view`](06-vitrin_view.md#observe_tree-since-2)) |
+| `vitrin_view.observe_tree` *(since 2)* | `vitrin_view.tree_ready` **or** `vitrin_grant.refused(observe, …)` — served since P2.1.6 ([`vitrin_view`](06-vitrin_view.md#observe_tree-since-2)) |
 | `vitrin_launcher.launch` *(since 2)* | `vitrin_launcher.launched` **or** `vitrin_grant.refused(realm_launch, …)` |
 | `vitrin_powerbox.request_file` *(since 2)* | `vitrin_powerbox.designated` **or** `vitrin_powerbox.refused` **or** `vitrin_grant.refused(designate_file, …)` |
 | `vitrin_powerbox.request_dir` *(since 2)* | the same three |
@@ -1467,7 +1467,13 @@ deployment and lives in the reference core, not on the wire.
 Beyond schema validation, the CI scanner enforces:
 
 - **append-only opcodes** (document order is the opcode; reordering or
-  inserting a message is a breaking change and is rejected);
+  inserting a message is a breaking change). The scanner rejects the part a
+  single document can show: within each interface, its requests and,
+  separately, its events must carry a non-decreasing `since` in document
+  order, so a later version's message can only be appended. A swap or an
+  insertion among messages of the *same* `since` needs the previous release
+  as a baseline, which the scanner does not have; the golden wire vectors and
+  the regenerated-code diff are where that shows;
 - signatures expressible in both Rust and the generated C header (no exotic
   types);
 - the round-trip property `encode(decode(bytes)) == bytes` (canonical encoding:

@@ -308,13 +308,16 @@ fn rgba_to_xrgb8888(rgba: &[u8]) -> Vec<u8> {
 /// write happens through `write(2)`, never a writable mapping, so the
 /// write seal cannot fail with `EBUSY`.
 ///
-/// `pub(crate)` for exactly one further caller: the `consent-injector`
+/// `pub(crate)` for exactly two further callers: the `consent-injector`
 /// build's [`crate::backend::headless::HeadlessView::consent_occlusion_window`]
 /// (issue #138), which exports the consent card's own footprint of the
-/// human-visible framebuffer. Sharing this rather than growing a second
-/// exporter keeps the invariant worth having — **there is exactly one way
-/// pixels leave this process, and it is a sealed copy** — true of the
-/// instrumented build as well as the shipping one.
+/// human-visible framebuffer, and [`crate::semantic::render_tree`] (P2.1.6),
+/// which serves an admitted `observe_tree`. Sharing this rather than growing
+/// a second exporter keeps the invariant worth having — **there is exactly
+/// one way an observation leaves this process, and it is a sealed copy** —
+/// true of trees as well as pixels, and of the instrumented build as well as
+/// the shipping one. The memfd's name still says "capture-frame" for a tree;
+/// it is diagnostic only (see [`MEMFD_NAME`]).
 pub(crate) fn sealed_frame_memfd(frame: &[u8]) -> io::Result<OwnedFd> {
     let fd = rustix::fs::memfd_create(MEMFD_NAME, MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)?;
     let mut file = File::from(fd);

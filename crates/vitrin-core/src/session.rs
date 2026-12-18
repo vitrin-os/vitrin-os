@@ -3897,6 +3897,14 @@ fn dispatch_principal<H: RuntimeHost>(
                         height,
                     })
                 };
+                // **The same realm's semantic tree** (P2.1.6), also a function
+                // of the id and for the same reason: there is no "the tree"
+                // to hand over by mistake. Read from the realm's scene, where
+                // the shim's commit latched it, and only ever behind
+                // `realm_is_live` (`serve_facet_use` pairs them), so a dead
+                // shim's tree is unreachable even inside the round it died in;
+                // its scene was cleared by the same teardown anyway.
+                let realm_tree = |realm_id: &RealmId| view.scene(realm_id).map(Scene::tree);
                 // **Where the human's own hand currently is** — the realm
                 // physical input follows, which a `layout_focus` holder moves.
                 // The chokepoint consults it for one judgement only:
@@ -4040,6 +4048,7 @@ fn dispatch_principal<H: RuntimeHost>(
                     grants: &mut kernel.grants,
                     now,
                     realm_view: &realm_view,
+                    realm_tree: &realm_tree,
                     realm_is_live: &realm_is_live,
                     physical_realm,
                     presence: &presence,
@@ -12900,11 +12909,12 @@ mod tests {
         // than skipped: the three messages are `vitrin_view.observe_tree`,
         // its `tree_ready` event and `vitrin_shim_surface.push_tree`. None is
         // a request on either layout interface, so invariant 2 is not at
-        // stake. The served-status question they do raise is #322's, one
-        // interface over: `observe_tree` has no dispatch arm until P2.1.6
-        // (#328) decides which use of the view facet authorizes a tree, and
-        // both pages say so. No client can send it before then: version 2 is
-        // unreleased (D-032(6)) and the SDK encodes it only from P2.1.7 (#329).
+        // stake. The served-status question they did raise was #322's, one
+        // interface over, and P2.1.6 (#328) answered it without changing this
+        // number: `observe_tree` reaches its dispatch arm as a use of the
+        // `observe` verb through the same chokepoint as `capture_frame`, and
+        // `push_tree` is served on the shim connection. Neither arranges,
+        // stacks or routes anything, so invariant 2 stays where it was.
         assert_eq!(
             vitrin_protocol::generated::MESSAGE_COUNT,
             61,
@@ -14990,5 +15000,350 @@ mod tests {
         rebind_output_after_death(&mut rig.host);
         reconcile_pointer_constraints(&mut rig.host);
         assert!(!constraint_active(&rig, &realm));
+    }
+
+    // -- P2.1.6: a tree, stored and served at the chokepoint ---------------
+    //
+    // COMPONENT tests, never milestone evidence (CLAUDE.md): the tree comes
+    // from `vitrin-mock-shim --tree`, a synthetic producer, which is the only
+    // producer the M2.1 rung has. What they do prove is the core half end to
+    // end -- the real mock-shim binary through the production spawn path,
+    // `push_tree` over a real socketpair, latched at commit, served over the
+    // real agent socket through `serve_facet_use` and the chokepoint.
+
+    /// The view facet the rig's petition mints (`send_petition`'s `view`).
+    const TREE_VIEW_ID: u32 = 6;
+
+    /// A rig whose one realm has committed exactly one frame with a tree
+    /// beside it, and whose view is live -- pumped until the scene holds
+    /// the tree and the view cache holds the frame, so the `no_surface`
+    /// gate cannot be what a test below is reading.
+    fn tree_rig(label: &str) -> Rig {
+        let mut rig = Rig::new(
+            label,
+            ConsentPolicyArg {
+                policy: crate::petitions::ConsentPolicy::AutoApprove,
+                config: PetitionConfig::default(),
+            },
+        );
+        rig.start_realm(&["--serve", "--tree", "--animate", "1"]);
+        let realm = RealmId::new(crate::realm::WELL_KNOWN_REALM_ID);
+        rig.pump_until(Duration::from_secs(10), |host| {
+            host.view
+                .scene(&realm)
+                .is_some_and(|scene| scene.tree().version > 0)
+                && host.runtime.view_cache.contains_key(&realm)
+        });
+        assert_eq!(
+            rig.host
+                .view
+                .scene(&realm)
+                .map(|scene| scene.tree().version),
+            Some(1),
+            "fixture check: the mock shim's one commit latched one tree"
+        );
+        rig
+    }
+
+    /// A petition for `observe` alone at `max_event_rate` (0 = no ceiling),
+    /// minting the grant at [`GRANT_ID`] and the view at [`TREE_VIEW_ID`].
+    fn send_observe_petition(client: &mut Connection, max_event_rate: u32) {
+        let req = vitrin_realm::requests::RequestGrant {
+            grant: GRANT_ID,
+            consent: 5,
+            view: TREE_VIEW_ID,
+            pointer: 7,
+            text: 8,
+            resource: String::new(),
+            verbs: Verb::OBSERVE,
+            expiry_ms: 0,
+            max_event_rate,
+            persistence: Persistence::WhileRunning,
+            flags: 0,
+        };
+        client
+            .send_message(&req.encode(3), None)
+            .expect("request_grant");
+    }
+
+    fn observe_tree(client: &mut Connection) {
+        let req = vitrin_protocol::generated::vitrin_view::requests::ObserveTree {
+            since_version: 0,
+            options: vitrin_protocol::generated::vitrin_view::ObserveOptions::default(),
+        };
+        client
+            .send_message(&req.encode(TREE_VIEW_ID), None)
+            .expect("observe_tree");
+    }
+
+    /// The terminal one `observe_tree` produced, as the client saw it.
+    #[derive(Debug, PartialEq, Eq)]
+    enum TreeTerminal {
+        /// `tree_ready`: the bytes read back out of its sealed memfd, and
+        /// its version.
+        Tree { bytes: Vec<u8>, version: u32 },
+        /// `vitrin_grant.refused` on the grant handle.
+        Refused {
+            verb: Verb,
+            code: vitrin_grant::Refusal,
+            retry_after_ms: u32,
+        },
+    }
+
+    /// Read events until the next terminal on the view facet or the grant
+    /// handle, decoding whichever it is. A `tree_ready`'s memfd is checked
+    /// sealed before it is read: an unsealed fd would be a live buffer, not
+    /// the copy the IDL promises.
+    fn next_tree_terminal(client: &mut Connection) -> TreeTerminal {
+        use std::os::unix::fs::FileExt;
+        use vitrin_protocol::generated::vitrin_view::events::TreeReady;
+        for _ in 0..32 {
+            let msg = client
+                .recv_message()
+                .expect("client receive")
+                .expect("the core must not have hung up");
+            match (msg.header.object_id, msg.header.opcode) {
+                (TREE_VIEW_ID, TreeReady::OPCODE) => {
+                    let (_, ready) =
+                        TreeReady::decode(&msg.bytes, msg.fd).expect("a well-formed tree_ready");
+                    let seals = rustix::fs::fcntl_get_seals(&ready.fd).expect("a memfd");
+                    assert!(
+                        seals.contains(
+                            rustix::fs::SealFlags::SHRINK
+                                | rustix::fs::SealFlags::GROW
+                                | rustix::fs::SealFlags::WRITE
+                        ),
+                        "tree_ready's memfd must be sealed exactly as frame_ready's is"
+                    );
+                    let mut bytes = vec![0u8; ready.size as usize];
+                    std::fs::File::from(ready.fd)
+                        .read_exact_at(&mut bytes, 0)
+                        .expect("the sealed memfd must be readable");
+                    return TreeTerminal::Tree {
+                        bytes,
+                        version: ready.version,
+                    };
+                }
+                (GRANT_ID, op) if op == vitrin_grant::events::Refused::OPCODE => {
+                    let (_, refused) = vitrin_grant::events::Refused::decode(&msg.bytes, msg.fd)
+                        .expect("a well-formed refused");
+                    return TreeTerminal::Refused {
+                        verb: refused.verb,
+                        code: refused.code,
+                        retry_after_ms: refused.retry_after_ms,
+                    };
+                }
+                _ => continue,
+            }
+        }
+        panic!("no observe_tree terminal arrived");
+    }
+
+    /// **Acceptance, live grant:** `observe_tree` returns the tree the shim
+    /// pushed, byte for byte, at the version the view stamped.
+    #[test]
+    fn observe_tree_under_a_live_grant_returns_the_pushed_tree_byte_identically() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = tree_rig("tree-live");
+        let mut client = agent(&rig.socket);
+        send_preamble(&mut client);
+        send_observe_petition(&mut client, 0);
+        rig.pump(Duration::from_millis(400));
+        assert_eq!(await_resolution(&mut client), Outcome::Granted);
+
+        observe_tree(&mut client);
+        rig.pump(Duration::from_millis(200));
+        assert_eq!(
+            next_tree_terminal(&mut client),
+            TreeTerminal::Tree {
+                bytes: vitrin_mock_shim::synthetic_tree(0),
+                version: 1,
+            },
+            "the served tree must be exactly the bytes the shim pushed, at the view's \
+             version and not the shim's serial"
+        );
+        // Served from the store, not consumed by the serve: a second
+        // observer of the same tree gets the same bytes.
+        observe_tree(&mut client);
+        rig.pump(Duration::from_millis(200));
+        assert_eq!(
+            next_tree_terminal(&mut client),
+            TreeTerminal::Tree {
+                bytes: vitrin_mock_shim::synthetic_tree(0),
+                version: 1,
+            }
+        );
+    }
+
+    /// **Acceptance, revoked grant:** `refused(observe, revoked)`, and never
+    /// a stale tree -- the refusal is the request's one terminal, and no
+    /// `tree_ready` arrives before or after it.
+    #[test]
+    fn observe_tree_under_a_revoked_grant_is_refused_and_never_served_a_stale_tree() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = tree_rig("tree-revoked");
+        let mut client = agent(&rig.socket);
+        send_preamble(&mut client);
+        send_observe_petition(&mut client, 0);
+        rig.pump(Duration::from_millis(400));
+        assert_eq!(await_resolution(&mut client), Outcome::Granted);
+
+        // Control: the same grant was serving the tree a moment ago, so the
+        // refusal below is the revocation's doing and nothing else's.
+        observe_tree(&mut client);
+        rig.pump(Duration::from_millis(200));
+        assert!(matches!(
+            next_tree_terminal(&mut client),
+            TreeTerminal::Tree { version: 1, .. }
+        ));
+
+        let who = PrincipalIdentity::parse(DEMO_IDENTITY).unwrap();
+        assert_eq!(
+            rig.host.runtime.kernel.grants.revoke_principal(&who).len(),
+            1,
+            "fixture check: exactly the one grant is revoked"
+        );
+        observe_tree(&mut client);
+        observe_tree(&mut client);
+        rig.pump(Duration::from_millis(200));
+        for _ in 0..2 {
+            assert_eq!(
+                next_tree_terminal(&mut client),
+                TreeTerminal::Refused {
+                    verb: Verb::OBSERVE,
+                    code: vitrin_grant::Refusal::Revoked,
+                    retry_after_ms: 0,
+                },
+                "a revoked grant's observe_tree is refused, one terminal per request, and \
+                 the stored tree is not served in its place"
+            );
+        }
+        // The store still holds the tree: what stopped it reaching this
+        // principal was the chokepoint, not an emptied store.
+        let realm = RealmId::new(crate::realm::WELL_KNOWN_REALM_ID);
+        assert_eq!(
+            rig.host
+                .view
+                .scene(&realm)
+                .map(|scene| scene.tree().version),
+            Some(1)
+        );
+    }
+
+    /// **Acceptance, rate-limited grant:** past the grant's ceiling,
+    /// `refused(observe, rate_limited)` with `retry_after_ms` > 0 -- the
+    /// same bucket a capture draws on, because it is the same verb.
+    #[test]
+    fn observe_tree_past_the_rate_ceiling_is_refused_rate_limited_with_a_retry_hint() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = tree_rig("tree-rate");
+        let mut client = agent(&rig.socket);
+        send_preamble(&mut client);
+        send_observe_petition(&mut client, 1);
+        rig.pump(Duration::from_millis(400));
+        assert_eq!(await_resolution(&mut client), Outcome::Granted);
+
+        // One token at 1/s: the first is served, the burst behind it is not.
+        for _ in 0..3 {
+            observe_tree(&mut client);
+        }
+        rig.pump(Duration::from_millis(200));
+        assert_eq!(
+            next_tree_terminal(&mut client),
+            TreeTerminal::Tree {
+                bytes: vitrin_mock_shim::synthetic_tree(0),
+                version: 1,
+            }
+        );
+        for _ in 0..2 {
+            match next_tree_terminal(&mut client) {
+                TreeTerminal::Refused {
+                    verb,
+                    code,
+                    retry_after_ms,
+                } => {
+                    assert_eq!(verb, Verb::OBSERVE);
+                    assert_eq!(code, vitrin_grant::Refusal::RateLimited);
+                    assert!(
+                        retry_after_ms > 0,
+                        "rate_limited must say when the next token accrues"
+                    );
+                }
+                other => panic!("a tree past the ceiling was served: {other:?}"),
+            }
+        }
+    }
+
+    /// **The tree goes with its shim.** A realm whose shim died is refused
+    /// `no_surface` -- the same gate a capture meets -- and its scene no
+    /// longer holds the tree, so nothing stale is left to serve.
+    #[test]
+    fn a_dead_shims_tree_is_neither_served_nor_kept() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = tree_rig("tree-dead");
+        let mut client = agent(&rig.socket);
+        send_preamble(&mut client);
+        send_observe_petition(&mut client, 0);
+        rig.pump(Duration::from_millis(400));
+        assert_eq!(await_resolution(&mut client), Outcome::Granted);
+
+        let realm = RealmId::new(crate::realm::WELL_KNOWN_REALM_ID);
+        close_realm(&mut rig.host, &realm, DeathCause::ConnectionClosed);
+        assert_eq!(
+            rig.host.view.scene(&realm).map(|scene| scene.tree()),
+            Some(crate::semantic::TreeSnapshot {
+                bytes: &crate::semantic::EMPTY_TREE,
+                version: 0,
+            }),
+            "the teardown that drops the pixels drops the tree with them"
+        );
+        observe_tree(&mut client);
+        rig.pump(Duration::from_millis(200));
+        assert_eq!(
+            next_tree_terminal(&mut client),
+            TreeTerminal::Refused {
+                verb: Verb::OBSERVE,
+                code: vitrin_grant::Refusal::NoSurface,
+                retry_after_ms: 0,
+            }
+        );
+    }
+
+    /// **B1 for trees:** the admitted `observe_tree`'s `use_decision` entry
+    /// carries a `tree` object whose digest is over exactly the bytes the
+    /// observer received, and `"frame": null` beside it.
+    #[test]
+    fn an_admitted_observe_tree_is_recorded_with_the_digest_of_what_was_served() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = tree_rig("tree-b1");
+        let mut client = agent(&rig.socket);
+        send_preamble(&mut client);
+        send_observe_petition(&mut client, 0);
+        rig.pump(Duration::from_millis(400));
+        assert_eq!(await_resolution(&mut client), Outcome::Granted);
+        observe_tree(&mut client);
+        rig.pump(Duration::from_millis(200));
+        let TreeTerminal::Tree { bytes, .. } = next_tree_terminal(&mut client) else {
+            panic!("the live grant must be served");
+        };
+
+        let entries = rig.entries();
+        let decisions = crate::recorder::tests::of_kind(&entries, "use_decision");
+        let entry = *decisions
+            .last()
+            .expect("the admitted observe_tree must be journaled");
+        assert_eq!(entry.str("decision"), "allowed");
+        assert!(entry.is_null("frame"), "a tree is not a frame");
+        let tree = entry
+            .path("tree")
+            .expect("an admitted tree has a tree member");
+        assert_eq!(tree.str("format"), "canonical_v1");
+        assert_eq!(tree.u64("bytes"), bytes.len() as u64);
+        assert_eq!(tree.u64("version"), 1);
+        assert_eq!(tree.str("digest_alg"), "blake3");
+        assert_eq!(
+            tree.str("digest"),
+            crate::recorder::ObservationDigest::of(&bytes).to_hex()
+        );
     }
 }

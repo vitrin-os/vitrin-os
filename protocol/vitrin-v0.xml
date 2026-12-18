@@ -1618,12 +1618,13 @@
         there is reserved and MUST be zero (a set unknown bit is a decode
         failure, fatal invalid_argument, as for every bitfield).
 
-        Served status: this request is not served before P2.1.6 (#328),
-        which stores and serves trees. Until then a core answers it as an
-        unknown opcode. That is the conformance gap D-047 records for
-        vocabulary landed ahead of its server; it is open from this
-        landing until #328, and no client outside this repository speaks
-        version 2 (D-032(6)).
+        Served status: served since P2.1.6 (#328), which closed the
+        conformance gap D-047 recorded for this request. The reference
+        core admits it at the same chokepoint, under the same grant
+        bucket, as capture_frame, and serves the tree the realm's shim
+        last committed, or the empty tree at version 0 when it has
+        committed none. A realm with no live view is refused no_surface,
+        exactly as a capture is, never served a stale tree.
       </description>
       <arg name="since_version" type="uint" summary="the tree version this observer holds, or 0 for none"/>
       <arg name="options" type="uint" enum="observe_options" summary="observe_options bits; undefined bits MUST be zero"/>
@@ -2861,10 +2862,11 @@
         out-of-range enum value does, and closes the connection as a
         malformed message.
 
-        Served status: this request is not served before P2.1.6 (#328),
-        which stores the tree. Until then a core treats it as an unknown
-        opcode. P2.1.5 (#327), the first shim that sends it, lands with
-        #328.
+        Served status: served since P2.1.6 (#328). The reference core
+        checks the envelope above, copies the payload in, latches it at
+        the next commit, and drops it with the surface when the shim
+        connection dies. P2.1.5 (#327), the first shim that sends it,
+        lands with #328, so no shipped shim met a core that did not.
       </description>
       <arg name="fd" type="fd" summary="sealed memfd holding the tree payload"/>
       <arg name="size" type="uint" summary="payload length in bytes"/>

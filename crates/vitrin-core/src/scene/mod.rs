@@ -258,6 +258,12 @@ pub(crate) struct Scene {
     /// bookkeeping [`Self::take_damage_view`] drains and
     /// [`Self::commit`]/[`Self::clear_surface`] feed.
     pending_damage: PendingDamage,
+    /// The surface's committed semantic tree and this view's version clock
+    /// (P2.1.6, [`crate::semantic`]). Here, beside the pixels, because one
+    /// surface has one tree and the two latch at the same `commit` and are
+    /// dropped by the same [`Self::clear_surface`]. Not part of
+    /// [`Self::generation`]: a tree changes no composed pixel.
+    tree: crate::semantic::TreeSlot,
 }
 
 impl Scene {
@@ -267,7 +273,21 @@ impl Scene {
             surface: None,
             generation: 0,
             pending_damage: PendingDamage::Clean,
+            tree: crate::semantic::TreeSlot::default(),
         }
+    }
+
+    /// Latch a committed semantic tree (the shim server's `commit`, when a
+    /// `push_tree` was staged). Returns the version it is served at; `None`
+    /// only when the view's clock is spent ([`crate::semantic::TreeSlot::latch`]).
+    pub fn commit_tree(&mut self, tree: Box<[u8]>) -> Option<u32> {
+        self.tree.latch(tree)
+    }
+
+    /// What `observe_tree` serves for this realm: the committed tree, or
+    /// the empty tree at version 0 when none is stored.
+    pub fn tree(&self) -> crate::semantic::TreeSnapshot<'_> {
+        self.tree.snapshot()
     }
 
     /// Commit new surface content with no damage hint — every change is
@@ -316,6 +336,9 @@ impl Scene {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear_surface(&mut self) {
         self.surface = None;
+        // The tree describes the surface that just went away; serving it
+        // would be serving a stale view. The version clock is kept.
+        self.tree.clear();
         self.generation = self.generation.wrapping_add(1);
         // The whole view changes (background replaces whatever was there),
         // which no surface-local rectangle from before this call could name.

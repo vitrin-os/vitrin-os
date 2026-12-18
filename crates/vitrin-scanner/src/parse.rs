@@ -6,7 +6,8 @@
 //! It does not re-validate schema structure; it does perform the semantic
 //! checks the RNG schema cannot express -- string-arg max-byte tokens,
 //! enum/interface reference resolution, name uniqueness, the one-fd-per-message
-//! framing invariant, the u8 opcode space, and the u16 frame-size budget --
+//! framing invariant, the u8 opcode space, the u16 frame-size budget, and the
+//! append-only order of `since` within each request and event list --
 //! because those are exactly the facts a codegen backend needs and cannot
 //! safely default or guess at. Every one of these must fail loudly *here*:
 //! the alternative is a confusing compile error deep inside generated code,
@@ -84,6 +85,7 @@ pub fn parse(xml: &str) -> Result<Protocol> {
     validate_enum_refs(&protocol)?;
     validate_interface_refs(&protocol)?;
     validate_since(&protocol)?;
+    validate_since_order(&protocol)?;
 
     Ok(protocol)
 }
@@ -111,6 +113,56 @@ fn validate_since(protocol: &Protocol) -> Result<()> {
                     msg.since,
                     protocol.version
                 );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The append-only opcode lint (`docs/protocol/00-conventions.md` 8.3): within
+/// each interface, its requests and its events -- two lists, numbered
+/// separately -- must carry a non-decreasing `since` in document order.
+///
+/// Opcode *is* document order, so a `since="2"` message placed ahead of a
+/// `since="1"` one moves that older message to a different opcode, and a
+/// peer generated from the earlier document dispatches it as something
+/// else. Nothing else catches that: the round-trip tests encode and decode
+/// with the same generated tables, so they agree with themselves after the
+/// shift, and only the handful of messages with golden wire bytes would go
+/// red. The rule's other half -- a newly appended message is never older
+/// than the ones above it -- is the same inequality read from the other end.
+///
+/// What the document alone cannot show is whether two messages of the same
+/// `since` swapped places, or a message was inserted among others of its own
+/// version; that needs the previously released document as a baseline, and
+/// the golden wire vectors and the regenerated-code diff are where it shows.
+fn validate_since_order(protocol: &Protocol) -> Result<()> {
+    for iface in &protocol.interfaces {
+        for (list, kind) in [(&iface.requests, "request"), (&iface.events, "event")] {
+            // The first message carrying the highest `since` seen so far: the
+            // one an out-of-order message has to move ahead of (or it behind).
+            let mut newest: Option<&Message> = None;
+            for msg in list {
+                match newest {
+                    Some(n) if msg.since < n.since => bail!(
+                        "interface '{}': {kind} '{}' (opcode {}, since=\"{}\") comes after \
+                         {kind} '{}' (opcode {}, since=\"{}\") -- opcodes are document order, \
+                         so a message from a later version ahead of an earlier one renumbers \
+                         it on the wire; append every since=\"{}\" {kind} after the last \
+                         since=\"{}\" one (requests and events are numbered separately)",
+                        iface.name,
+                        msg.name,
+                        msg.opcode,
+                        msg.since,
+                        n.name,
+                        n.opcode,
+                        n.since,
+                        n.since,
+                        msg.since,
+                    ),
+                    Some(n) if msg.since == n.since => {}
+                    _ => newest = Some(msg),
+                }
             }
         }
     }
@@ -637,4 +689,85 @@ fn validate_interface_refs(protocol: &Protocol) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A one-interface, version-2 document whose requests and events are
+    /// `(name, since)` pairs in document order.
+    fn doc(requests: &[(&str, u32)], events: &[(&str, u32)]) -> String {
+        let msgs = |tag: &str, list: &[(&str, u32)]| {
+            list.iter()
+                .map(|(name, since)| {
+                    format!(
+                        r#"<{tag} name="{name}" since="{since}"><description summary="{name}"/></{tag}>"#
+                    )
+                })
+                .collect::<String>()
+        };
+        format!(
+            r#"<protocol name="t" version="2"><interface name="t_iface" version="1"><description summary="t"/>{}{}</interface></protocol>"#,
+            msgs("request", requests),
+            msgs("event", events)
+        )
+    }
+
+    fn order_error(xml: &str) -> String {
+        format!(
+            "{:#}",
+            parse(xml).expect_err("the out-of-order message must be rejected")
+        )
+    }
+
+    #[test]
+    fn appended_since_2_messages_pass() {
+        parse(&doc(
+            &[("a", 1), ("b", 1), ("c", 2), ("d", 2)],
+            &[("e", 1), ("f", 2)],
+        ))
+        .expect("every since=2 message comes after the since=1 ones");
+    }
+
+    #[test]
+    fn request_inserted_ahead_of_an_older_one_is_rejected() {
+        let err = order_error(&doc(&[("a", 1), ("inserted", 2), ("b", 1)], &[]));
+        assert!(
+            err.contains("request 'b' (opcode 2, since=\"1\") comes after request 'inserted' (opcode 1, since=\"2\")"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn event_inserted_ahead_of_an_older_one_is_rejected() {
+        let err = order_error(&doc(&[("a", 1)], &[("e", 1), ("inserted", 2), ("f", 1)]));
+        assert!(
+            err.contains("event 'f' (opcode 2, since=\"1\") comes after event 'inserted'"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn the_first_newest_message_is_named_not_the_nearest() {
+        let err = order_error(&doc(&[("a", 1), ("n", 2), ("m", 2), ("b", 1)], &[]));
+        assert!(
+            err.contains("request 'b' (opcode 3, since=\"1\") comes after request 'n' (opcode 1"),
+            "{err}"
+        );
+    }
+
+    /// Requests and events are numbered separately, so the lint compares
+    /// each list only with itself: a since=2 request does not make a later
+    /// since=1 event out of order.
+    #[test]
+    fn requests_and_events_are_ordered_separately() {
+        parse(&doc(&[("r", 2)], &[("e", 1)])).expect("the two lists are independent");
+    }
+
+    #[test]
+    fn the_shipped_idl_passes() {
+        parse(include_str!("../../../protocol/vitrin-v0.xml"))
+            .expect("protocol/vitrin-v0.xml parses");
+    }
 }

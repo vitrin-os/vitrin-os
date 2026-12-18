@@ -1,0 +1,66 @@
+# The pinned toolkit fixtures of the accessibility coverage matrix
+# (P2.1.11, issue #333).
+#
+# Shell-sourceable on purpose, like shim/tests/firefox/firefox-esr.pin:
+# fetch.sh sources it, CI caches on its hash, shim/tests/a11y_toolkits.py
+# parses it, and a human reads it. Each version lives here and nowhere else.
+#
+# A matrix cell names software a reader can reproduce, so each fixture is
+# pinned as exactly as its source allows. The three sources differ, and the
+# pins differ with them:
+#
+#   GTK 4     The distribution's build. No upstream GTK binary exists to
+#             download, and building GTK from source in CI would pin our
+#             build, not the one apps run on. The pin is the distribution
+#             image (the a11y-toolkits CI job runs in the container named by
+#             VITRIN_TOOLKITS_RUNNER, never in whatever ubuntu-latest is)
+#             plus the upstream version the library reports at run time
+#             (Gtk.get_{major,minor,micro}_version). An Ubuntu security
+#             update that keeps 4.22.4 changes only the packaging revision,
+#             which the matrix records beside the pin but does not compare.
+#             A runner moving to a different GTK fails the run. The fixture
+#             does not degrade to "not tested".
+#
+#   Qt 6      PyPI's PyQt6 wheels, which carry their own Qt build
+#             (PyQt6-Qt6). The distribution's Qt was tried first, in P2.1.5:
+#             Ubuntu 24.04's Qt 6.4.2 never registered its tree. Each wheel is
+#             pinned by the sha256 PyPI publishes for that file, and fetch.sh
+#             installs with `pip --require-hashes`. The sip wheel's hash is
+#             the cp314 build, because Ubuntu 26.04's python3 is 3.14. Any
+#             other Python finds no wheel with that hash, and the fetch fails.
+#
+#   Chromium  Chrome for Testing: Google's version-exact Chromium builds for
+#             automation, which never update themselves (the failure #298
+#             names for Firefox). Chrome for Testing publishes no checksums.
+#             The sha256 below was computed from the downloaded zip when this
+#             pin was made, so it pins those bytes but is not a vendor
+#             attestation. Chromium has accessibility off by default; the
+#             flags that turn it on are in a11y_toolkits.py, beside the
+#             command they belong to.
+#
+# UPGRADING IS A DELIBERATE ACT. Change the values below, run fetch.sh and
+# a11y_toolkits.py, and read the counts it prints against the previous run's.
+
+# Where fetch.sh puts what it downloads. Gitignored (the repo root
+# .gitignore): no toolkit is ever committed.
+VITRIN_TOOLKITS_DIR=shim/.toolkits
+
+# GTK 4: the distribution image and the library's own version.
+VITRIN_TOOLKITS_RUNNER=ubuntu:26.04
+VITRIN_GTK4_VERSION=4.22.4
+
+# Qt 6: PyQt6 and its Qt build, from PyPI.
+VITRIN_QT6_VERSION=6.12.1
+VITRIN_PYQT6_VERSION=6.12.1
+VITRIN_PYQT6_SIP_VERSION=13.13.1
+# pyqt6-6.12.1-cp310-abi3-manylinux_2_34_x86_64.whl
+VITRIN_PYQT6_SHA256=b432aa5ffbdaf90a0b909fd47cb1aa908808ae20928561beed0db9fe2ac6347e
+# pyqt6_qt6-6.12.1-py3-none-manylinux_2_34_x86_64.whl
+VITRIN_PYQT6_QT6_SHA256=33208952342131e0477a461e31c654b679fa71b2b32af96422587ed0ea3e47ca
+# pyqt6_sip-13.13.1-cp314-cp314-manylinux1_x86_64.manylinux_2_5_x86_64.whl
+VITRIN_PYQT6_SIP_SHA256=c3bbc6d119c581d3f90a5c3cfc97025e6ae2ccc5bfc87a2fa68fe3d72ec2e631
+
+# Chromium: Chrome for Testing, linux64.
+VITRIN_CHROME_VERSION=159.0.8154.112
+VITRIN_CHROME_URL=https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/linux64/chrome-linux64.zip
+VITRIN_CHROME_SHA256=6b10f4a9d82f26bff4c2ad4884f3ff955245de7cd8c9ec0745eee485fdd2f4eb

@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: MPL-2.0
+"""The Qt 6 app of the accessibility coverage matrix (P2.1.11, issue #333).
+
+The same form as shim/tests/a11y_gtk4_app.py and
+shim/tests/firefox/pages/a11y-form.html, built from Qt Widgets, so the
+matrix's columns name the same things through each toolkit. Nothing in it
+changes over time, so a walk settles.
+
+Qt speaks AT-SPI itself. It registers its tree only once accessibility is on:
+it reads org.a11y.Status.IsEnabled from its session bus, where the shim
+answers true, and QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 (set by
+a11y_toolkits.py) turns it on without that lookup.
+"""
+import sys
+
+from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QFormLayout,
+    QGroupBox,
+    QLabel,
+    QLineEdit,
+    QPlainTextEdit,
+    QPushButton,
+    QRadioButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("Vitrin form")
+    win = QWidget()
+    win.setWindowTitle("Vitrin form")
+    box = QVBoxLayout(win)
+    box.addWidget(QLabel("Sign in"))
+    help_link = QLabel('<a href="https://example.invalid/help">Help</a>')
+    help_link.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+    box.addWidget(help_link)
+
+    form = QFormLayout()
+    form.addRow("User", QLineEdit("ayse"))
+    password = QLineEdit("secret")
+    password.setEchoMode(QLineEdit.EchoMode.Password)
+    form.addRow("Password", password)
+    search = QLineEdit()
+    search.setPlaceholderText("Find")
+    form.addRow("Search", search)
+    box.addLayout(form)
+
+    remember = QCheckBox("Remember me")
+    remember.setChecked(True)
+    box.addWidget(remember)
+    some = QCheckBox("Some")
+    some.setTristate(True)
+    some.setCheckState(Qt.CheckState.PartiallyChecked)
+    box.addWidget(some)
+
+    plan = QGroupBox("Plan")
+    plan_box = QVBoxLayout(plan)
+    group = QButtonGroup(plan)
+    free = QRadioButton("Free")
+    free.setChecked(True)
+    paid = QRadioButton("Paid")
+    for radio in (free, paid):
+        group.addButton(radio)
+        plan_box.addWidget(radio)
+    box.addWidget(plan)
+
+    lower = QFormLayout()
+    country = QComboBox()
+    country.addItems(["TR", "DE"])
+    country.setCurrentIndex(1)
+    lower.addRow("Country", country)
+    notes = QPlainTextEdit("a\nb")
+    lower.addRow("Notes", notes)
+    box.addLayout(lower)
+
+    bold = QPushButton("Bold")
+    bold.setCheckable(True)
+    bold.setChecked(True)
+    box.addWidget(bold)
+    send = QPushButton("Send")
+    send.setEnabled(False)
+    box.addWidget(send)
+
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

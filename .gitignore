@@ -19,6 +19,8 @@ __pycache__/
 # reproducible from shim/tests/firefox/firefox-esr.pin -- so the PIN is
 # checked in and the browser never is.
 /shim/.firefox/
+# The pinned toolkit fixtures (P2.1.11): shim/tests/toolkits/fetch.sh.
+/shim/.toolkits/
 
 # mdBook build output
 docs/book/book/

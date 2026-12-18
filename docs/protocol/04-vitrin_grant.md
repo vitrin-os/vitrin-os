@@ -392,7 +392,7 @@ it never escalates to a fatal error.
 | `verb` | uint (enum [`verb`](#verb)) | the verb of the node-addressed actuation not performed: `actuate_pointer` or `actuate_text` |
 | `node_id` | uint | the request's `node_id` |
 | `current_epoch` | uint | the view's epoch when the use was judged; at least the request's `expected_epoch` |
-| `retry_after_epoch` | uint | `0`; reserved for a node in transition, where it names the epoch the core expects it to settle at |
+| `retry_after_epoch` | uint | `0`, or for a node in transition the epoch the core expects it to settle at; above `current_epoch` |
 
 The compare-and-swap answer. Sent for one node-addressed actuation under this
 grant — [`vitrin_actuator_pointer.click_node`](07-vitrin_actuator_pointer.md#click_node-since-2)
@@ -402,11 +402,15 @@ target is not as an act at the request's `expected_epoch` requires:
 
 - the tree no longer holds the node; or
 - the node's epoch is later than `expected_epoch`; or
+- the node is **in transition** — its states carry
+  [`node_state`](12-semantic-nodes.md) `in_transition`, so its bounds are a
+  reading of a move, not where it will be — whatever its epoch (P2.3.4); or
 - the node offers the act nothing — for `click_node`, no point of it in the
   view; for `type_into`, it is not the tree's one focused node.
 
 Nothing of the actuation was delivered: never part of a click, never part of
-the text.
+the text. The core never holds an actuation until a node settles: it refuses,
+and says when to come back (`retry_after_epoch`, below).
 
 **Recoverable, and not a refusal.** The connection stays alive. `stale` is
 deliberately **not** a [`refusal`](#refusal) code, and that is not a second
@@ -430,16 +434,29 @@ performed is answered, in request order, so an agent that issues a
 [`observe_tree`](06-vitrin_view.md#observe_tree-since-2) at that moment would
 serve, so observing again shows why the act was not performed. It is at least
 `expected_epoch`, and equals it only when nothing in the view moved since the
-agent's observation and the node offered the act nothing then too. A holder of
-`observe` on the realm reads the same number from
-[`tree_ready.version`](06-vitrin_view.md#tree_ready-since-2). A grant without
-`observe` learns the counter's value from it and nothing of what moved it —
-this event's one disclosure, and inherent to telling an agent what to observe.
+agent's observation and the node offered the act nothing, or was in
+transition, then too. A holder of `observe` on the realm reads the same number
+from [`tree_ready.version`](06-vitrin_view.md#tree_ready-since-2). A grant
+without `observe` learns the counter's value from it and nothing of what moved
+it, and, through `retry_after_epoch`, whether the node it aimed at is in
+transition — this event's disclosure, and inherent to telling an agent what to
+observe and when.
 
-**`retry_after_epoch`** is `0`. It is reserved for a node in transition
-(P2.3.4), where it will name the epoch at which the core expects the node to
-settle; a core that does not track transition always sends `0`, and `0` always
-means *"observe again, then decide"*.
+**`retry_after_epoch`** is `0` unless the node is in transition. For a node in
+transition it names the epoch at which the core expects the node to settle, and
+is always above `current_epoch`. It is an **estimate, not a promise**: the core
+cannot know how long a move lasts, so it measures. It names the epoch one
+measured span after the node's transition began — the span, in epochs, of that
+node's last transition, or else of the last transition in the view to settle —
+and never less than the view's next epoch, which is all the first transition a
+view sees gets. Epochs are not time, but a moving node is drawn, and every
+frame moves the counter, so a span in epochs follows a span in frames. An agent
+observes again once the view's epoch has reached it, and acts if the node is no
+longer in transition there; how often that first retry succeeds is measured
+against real Firefox, not assumed
+([`docs/benchmarks/epoch-transition.md`](../benchmarks/epoch-transition.md)).
+A core that does not track transition always sends `0`, and `0` always means
+*"observe again, then decide"*.
 
 ## Enums
 
@@ -1360,8 +1377,9 @@ rules](00-conventions.md) guarantee.
   deliberately not a refusal: `refused` answers whether the grant authorizes a
   use, `stale` answers a use it did authorize. The clamping primitives
   (`move`, `button`, `scroll`, `type`) are unchanged and still detect no stale
-  observation. `retry_after_epoch` is reserved in the landed signature for
-  P2.3.4's nodes in transition, so that half arrives with no further message.
+  observation. `retry_after_epoch` was reserved in the landed signature for
+  P2.3.4's nodes in transition, and that half arrived with no further message:
+  it is nonzero exactly for a node in transition.
 - **New verbs.** Appended [`verb`](#verb) bits (for example key actuation,
   credential presentation, subtree reads) extend the bitfield without touching
   existing bits. Bit *values* come from the repo-wide allocation registry, not

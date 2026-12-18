@@ -1570,7 +1570,7 @@ pub enum NodeState {
     InvalidGrammar = 17,
     /// its input or text has a spelling error
     InvalidSpelling = 18,
-    /// reserved for E2.3: mid-transition, geometry not final
+    /// mid-transition, geometry not final; node-addressed actuation on it is answered stale (E2.3)
     InTransition = 32768,
     /// reserved for E2.4: inferred from pixels, not reported by the app
     Synthetic = 32769,

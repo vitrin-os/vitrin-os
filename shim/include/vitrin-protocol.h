@@ -1369,7 +1369,7 @@ typedef enum {
     VITRIN_VIEW_NODE_STATE_INVALID_GRAMMAR = 17,
     /* its input or text has a spelling error */
     VITRIN_VIEW_NODE_STATE_INVALID_SPELLING = 18,
-    /* reserved for E2.3: mid-transition, geometry not final */
+    /* mid-transition, geometry not final; node-addressed actuation on it is answered stale (E2.3) */
     VITRIN_VIEW_NODE_STATE_IN_TRANSITION = 32768,
     /* reserved for E2.4: inferred from pixels, not reported by the app */
     VITRIN_VIEW_NODE_STATE_SYNTHETIC = 32769,
@@ -3521,7 +3521,7 @@ typedef struct {
     uint32_t node_id;
     /* the view's epoch when the use was judged; at least the request's expected_epoch */
     uint32_t current_epoch;
-    /* 0; reserved for a node in transition, where it names the epoch the core expects it to settle at */
+    /* 0, or for a node in transition the epoch the core expects it to settle at; above current_epoch */
     uint32_t retry_after_epoch;
 } vitrin_grant_evt_stale_t;
 

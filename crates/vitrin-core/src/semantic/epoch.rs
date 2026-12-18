@@ -107,6 +107,33 @@
 //! sets a floor under every node's epoch: [`TreeSlot::node_epoch`] is the
 //! later of the node's own epoch and the last layout change.
 //!
+//! # Nodes in transition (P2.3.4)
+//!
+//! A node the shim pushes with the `in_transition` state is mid-move: its
+//! bounds are a reading of an animation, not where it will be. The state is
+//! the collector's to set (its relayout sweep found the node moved while the
+//! app drew, `shim/include/a11y.h`, IN TRANSITION), and setting or clearing
+//! it moves no node epoch: it is not on PRD Doc 2 §7's list, and it needs no
+//! place there, because the compare-and-swap refuses an act aimed at such a
+//! node whatever its epoch. v0 **refuses** rather than waits (plan 02,
+//! P2.3.4): holding an actuation inside the core until a node settles would
+//! hold it on the compositor loop for an interval the app chooses.
+//!
+//! What the refusal names is when to come back: the epoch at which the core
+//! expects the node to settle ([`TreeSlot::settle_epoch`]). The core cannot
+//! know an animation's length, so it measures. Every node in transition
+//! carries the epoch its transition began at; when a later latch carries it
+//! settled, the span from the one to the other is remembered for that node,
+//! and as the view's last span. A node in transition is then expected to
+//! settle one such span after its own began: its own last span when it has
+//! one, which is what an animation that repeats has, and else the view's.
+//! The estimate is never earlier than the view's next epoch, which is all a
+//! first transition in a view gets. Epochs are not time, but while a node
+//! moves the app draws, and each frame moves the counter, so a span in
+//! epochs follows a span in frames. How often the first retry at the named
+//! epoch finds the node settled is P2.3.4's measurement, not this module's
+//! claim.
+//!
 //! **The counters** ([`InvalidationCounts`]) count every latch's work by
 //! class: which nodes moved and why, which were inserted or removed, and
 //! which changed in ways the list does not name. With them a measured false
@@ -274,6 +301,11 @@ pub(crate) struct InvalidationCounts {
     pub removed: u64,
     /// Geometry and stacking changes, each of which moved every node.
     pub layout: u64,
+    /// Nodes a latch carried into transition (P2.3.4): `in_transition` set
+    /// where the tree before did not have it.
+    pub transitions: u64,
+    /// Nodes a latch carried out of transition, still in the tree.
+    pub settled: u64,
 }
 
 impl InvalidationCounts {
@@ -298,6 +330,8 @@ impl InvalidationCounts {
         self.inserted += other.inserted;
         self.removed += other.removed;
         self.layout += other.layout;
+        self.transitions += other.transitions;
+        self.settled += other.settled;
     }
 }
 
@@ -391,6 +425,11 @@ pub(crate) struct TreeSlot {
     layout_floor: u32,
     /// Everything per-node invalidation has done in this view.
     counts: InvalidationCounts,
+    /// The span, in epochs, of each node's last transition (P2.3.4), by core
+    /// id: only nodes the stored tree holds.
+    spans: BTreeMap<u32, u32>,
+    /// The span of the last transition any node of the view completed.
+    view_span: u32,
 }
 
 /// The stored tree, and the first version it was current at: it stays
@@ -401,6 +440,44 @@ struct Current {
     since: u32,
     /// Every node's own epoch, by core id (P2.3.1).
     node_epochs: BTreeMap<u32, u32>,
+    /// Every node in transition, by core id, and the version its transition
+    /// began at (P2.3.4).
+    transitions: BTreeMap<u32, u32>,
+}
+
+/// The nodes of `new`, latched at `version`, that carry `in_transition`, each
+/// with the version its transition began at: kept from `prev` for a node that
+/// was already in transition, `version` for one that just entered it.
+/// Returns them, and each node `prev` held in transition that `new` still
+/// holds settled, with its span.
+fn transitions(
+    prev: Option<&BTreeMap<u32, u32>>,
+    new: &Tree,
+    version: u32,
+    counts: &mut InvalidationCounts,
+) -> (BTreeMap<u32, u32>, Vec<(u32, u32)>) {
+    let flag = NodeState::InTransition as u32;
+    let mut now = BTreeMap::new();
+    for (&id, node) in &new.nodes {
+        if node.states.binary_search(&flag).is_ok() {
+            let began = match prev.and_then(|p| p.get(&id)) {
+                Some(&began) => began,
+                None => {
+                    counts.transitions += 1;
+                    version
+                }
+            };
+            now.insert(id, began);
+        }
+    }
+    let mut settled = Vec::new();
+    for (&id, &began) in prev.into_iter().flatten() {
+        if new.nodes.contains_key(&id) && !now.contains_key(&id) {
+            counts.settled += 1;
+            settled.push((id, version - began));
+        }
+    }
+    (now, settled)
 }
 
 impl TreeSlot {
@@ -453,6 +530,17 @@ impl TreeSlot {
             version,
             &mut counts,
         );
+        let (in_transition, settled) = transitions(
+            self.current.as_ref().map(|c| &c.transitions),
+            &rebound.tree,
+            version,
+            &mut counts,
+        );
+        for (id, span) in settled {
+            self.spans.insert(id, span);
+            self.view_span = span;
+        }
+        self.spans.retain(|id, _| rebound.tree.nodes.contains_key(id));
         tracing::trace!(version, ?counts, "node epochs");
         self.counts.add(&counts);
         let tree = ReadTree {
@@ -463,6 +551,7 @@ impl TreeSlot {
             tree,
             since: version,
             node_epochs,
+            transitions: in_transition,
         }) {
             // Current from its latch until the step before this one.
             self.history.retire(old.since, version - 1, old.tree.bytes);
@@ -503,6 +592,22 @@ impl TreeSlot {
         Some(own.max(self.layout_floor))
     }
 
+    /// The epoch at which node `id` is expected to settle, iff the stored
+    /// tree holds it in transition (P2.3.4): one span after its transition
+    /// began, the node's own last span or else the view's, and never earlier
+    /// than the view's next epoch. `None` for a node not in transition. A
+    /// counter at `u32::MAX` has no next epoch, and names `u32::MAX`, which
+    /// it will not reach again: an act there is refused all the same.
+    // Read by the chokepoint's compare-and-swap, its one caller outside
+    // this module (`enforcement::compare_and_swap`), which refuses an act
+    // aimed at such a node whatever its epoch.
+    pub fn settle_epoch(&self, id: u32) -> Option<u32> {
+        let began = *self.current.as_ref()?.transitions.get(&id)?;
+        let span = self.spans.get(&id).copied().unwrap_or(self.view_span);
+        let next = self.epoch.current().saturating_add(1);
+        Some(began.saturating_add(span).max(next))
+    }
+
     /// What per-node invalidation has done in this view, by class.
     // Read by tests until P2.3.7 reads it for its attribution.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -531,6 +636,7 @@ impl TreeSlot {
     fn empty(&mut self) {
         self.current = None;
         self.history.clear();
+        self.spans.clear();
     }
 
     /// The stored tree and the first version it was current at, `None` when
@@ -1349,5 +1455,86 @@ mod tests {
         let again = core_id(&slot, "target");
         assert_ne!(again, id, "the next shim's nodes carry no old id");
         assert_eq!(slot.node_epoch(again), Some(next));
+    }
+
+    // -- nodes in transition (P2.3.4) --------------------------------------
+
+    /// The base tree with the target at `x`, in transition or not.
+    fn target_at(x: i32, moving: bool) -> Tree {
+        let mut t = base();
+        let target = t.nodes.get_mut(&3).unwrap();
+        target.bounds.as_mut().unwrap().x = x;
+        if moving {
+            target.states = vec![NodeState::InTransition as u32];
+        }
+        t
+    }
+
+    #[test]
+    fn a_node_in_transition_names_when_it_is_expected_to_settle() {
+        let mut slot = TreeSlot::default();
+        slot.latch(read(&base())).unwrap();
+        let id = core_id(&slot, "target");
+        assert_eq!(slot.settle_epoch(id), None, "still: no transition");
+
+        // The first transition the view sees: nothing measured, so the
+        // estimate is the view's next epoch, and it follows the counter.
+        let began = slot.latch(read(&target_at(5, true))).unwrap();
+        assert_eq!(slot.settle_epoch(id), Some(began + 1));
+        for _ in 0..3 {
+            slot.bump(EpochCause::Frame).unwrap();
+        }
+        assert_eq!(slot.settle_epoch(id), Some(slot.epoch() + 1));
+        // Still moving at the next push: the transition keeps its start.
+        slot.latch(read(&target_at(10, true))).unwrap();
+        assert_eq!(slot.settle_epoch(id), Some(slot.epoch() + 1));
+        let settled = slot.latch(read(&target_at(15, false))).unwrap();
+        assert_eq!(slot.settle_epoch(id), None, "settled");
+        let span = settled - began;
+
+        // The next one is expected one measured span after it begins.
+        let again = slot.latch(read(&target_at(20, true))).unwrap();
+        assert_eq!(slot.settle_epoch(id), Some(again + span));
+        let counts = slot.invalidation_counts();
+        assert_eq!((counts.transitions, counts.settled), (2, 1));
+        // A sibling that starts moving takes the view's last span.
+        let mut t = target_at(20, true);
+        let sib = t.nodes.get_mut(&4).unwrap();
+        sib.bounds.as_mut().unwrap().x += 3;
+        sib.states = vec![NodeState::InTransition as u32];
+        let sib_began = slot.latch(read(&t)).unwrap();
+        assert_eq!(slot.settle_epoch(core_id(&slot, "sibling")), Some(sib_began + span));
+        assert_eq!(slot.settle_epoch(id), Some(again + span), "its own start kept");
+    }
+
+    #[test]
+    fn entering_or_leaving_transition_moves_no_node_epoch() {
+        // The state is not on PRD Doc 2 §7's list: the comparison refuses a
+        // node in transition by the state, so its epoch needs no move.
+        let mut slot = TreeSlot::default();
+        let first = slot.latch(read(&base())).unwrap();
+        let id = core_id(&slot, "target");
+        slot.latch(read(&target_at(0, true))).unwrap();
+        assert_eq!(slot.node_epoch(id), Some(first));
+        slot.latch(read(&target_at(0, false))).unwrap();
+        assert_eq!(slot.node_epoch(id), Some(first));
+        assert_eq!(slot.settle_epoch(id), None);
+    }
+
+    #[test]
+    fn a_removed_node_takes_its_transition_and_its_span_with_it() {
+        let mut slot = TreeSlot::default();
+        slot.latch(read(&target_at(0, true))).unwrap();
+        let id = core_id(&slot, "target");
+        slot.latch(read(&target_at(0, false))).unwrap();
+        assert!(slot.spans.contains_key(&id));
+        let mut gone = base();
+        gone.nodes.remove(&3);
+        gone.nodes.get_mut(&2).unwrap().children = vec![4, 5];
+        slot.latch(read(&gone)).unwrap();
+        assert_eq!(slot.settle_epoch(id), None);
+        assert!(!slot.spans.contains_key(&id), "no span kept for a node the tree lost");
+        slot.clear();
+        assert!(slot.spans.is_empty());
     }
 }

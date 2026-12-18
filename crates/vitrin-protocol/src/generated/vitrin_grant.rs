@@ -731,7 +731,7 @@ pub mod events {
         pub node_id: u32,
         /// the view's epoch when the use was judged; at least the request's expected_epoch
         pub current_epoch: u32,
-        /// 0; reserved for a node in transition, where it names the epoch the core expects it to settle at
+        /// 0, or for a node in transition the epoch the core expects it to settle at; above current_epoch
         pub retry_after_epoch: u32,
     }
 

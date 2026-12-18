@@ -230,6 +230,8 @@ SUPPORTING_MODULES=(
                                 # (the component half of #108's ladder)
   test_consent_injector.py      # the scripted-consent channel itself, the
                                 # instrument #138's gate rides on
+  test_tree_walking_skeleton.py # M2.1's walking skeleton: the mock shim's tree,
+                                # served by the core, found by the SDK (#329)
 )
 missing=()
 for gate in "${MILESTONE_GATES[@]}" "${PROPERTY_GATES[@]}" "${SUPPORTING_MODULES[@]}"; do

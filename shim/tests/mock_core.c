@@ -313,6 +313,11 @@ struct core {
 	bool smuggle_fd;
 	bool smuggled;
 
+	/* push_tree (P2.1.5): the envelope the real core checks, checked here
+	 * the same way so a shim that sends a bad one is a named FAIL. */
+	uint32_t tree_version;
+	uint64_t trees;
+
 	/* accounting the acceptance script asserts on */
 	uint64_t commits;
 	uint64_t frame_dones;
@@ -1355,6 +1360,49 @@ static void handle_commit(struct core *c, const uint8_t *f, size_t len) {
 	}
 }
 
+/* push_tree (P2.1.5): the shim stages its semantic tree. The mock checks
+ * the envelope push_tree's IDL makes the log-and-close condition
+ * invalid_tree -- sealed, long enough, within 16 MiB, a strictly increasing
+ * serial -- plus the payload's magic, and traces it. It stores nothing:
+ * storing and serving trees is the real core's (P2.1.6). */
+static void handle_push_tree(struct core *c, const uint8_t *f, size_t len, int fd) {
+	uint32_t oid = 0;
+	vitrin_shim_surface_req_push_tree_t req;
+	vitrin_decode_status_t st = vitrin_shim_surface_req_push_tree_decode(f, len, fd, &oid, &req);
+	if (st != VITRIN_DECODE_OK) {
+		if (fd >= 0) {
+			close(fd);
+		}
+		fail(c, "push_tree decode: %s", vitrin_decode_status_string(st));
+		return;
+	}
+	int seals = fcntl(fd, F_GET_SEALS);
+	int need = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
+	struct stat sb;
+	uint8_t magic[4] = {0};
+	if (seals < 0 || (seals & need) != need) {
+		fail(c, "invalid_tree: the tree's memfd is not sealed (seals=%#x)", seals);
+	} else if (fstat(fd, &sb) != 0 || (uint64_t)sb.st_size < req.size) {
+		fail(c, "invalid_tree: the memfd is shorter than size=%u", req.size);
+	} else if (req.size > 16u * 1024u * 1024u) {
+		fail(c, "invalid_tree: size=%u is over the 16 MiB bound", req.size);
+	} else if (req.version <= c->tree_version) {
+		fail(c, "invalid_tree: version=%u does not increase (last %u)", req.version,
+			c->tree_version);
+	} else if (req.size < 16 || pread(fd, magic, 4, 0) != 4 || memcmp(magic, "VTRE", 4) != 0) {
+		fail(c, "push_tree: the payload is not canonical_v1 (no VTRE header)");
+	} else {
+		uint8_t count[4] = {0};
+		(void)!pread(fd, count, 4, 8);
+		c->tree_version = req.version;
+		c->trees++;
+		trace("EV push_tree version=%u size=%u nodes=%u", req.version, req.size,
+			(unsigned)count[0] | (unsigned)count[1] << 8 | (unsigned)count[2] << 16 |
+				(unsigned)count[3] << 24);
+	}
+	close(fd);
+}
+
 static void dispatch(struct core *c, const uint8_t *f, size_t len, int fd) {
 	vitrin_frame_header_t hdr;
 	if (vitrin_frame_header_decode(f, len, &hdr) != VITRIN_DECODE_OK) {
@@ -1381,6 +1429,10 @@ static void dispatch(struct core *c, const uint8_t *f, size_t len, int fd) {
 		if (hdr.opcode == VITRIN_SHIM_SURFACE_REQ_ATTACH_OPCODE) {
 			handle_attach(c, f, len, fd);
 			return; /* attach owns the fd */
+		}
+		if (hdr.opcode == VITRIN_SHIM_SURFACE_REQ_PUSH_TREE_OPCODE) {
+			handle_push_tree(c, f, len, fd);
+			return; /* push_tree owns the fd */
 		}
 		if (fd >= 0) {
 			close(fd);

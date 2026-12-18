@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+<!-- The page of the Firefox golden normalization fixture (P2.1.5, #327):
+     one of each kind of node the schema's roles and states have to carry,
+     and nothing that changes over time, so a recording settles. -->
+<html lang="en">
+<head><meta charset="utf-8"><title>Vitrin form</title></head>
+<body>
+<main>
+<h1>Sign in</h1>
+<p>Fill in the form. <a href="#help">Help</a></p>
+<form>
+<label>User <input type="text" value="ayse" required></label>
+<label>Password <input type="password" value="secret"></label>
+<label>Search <input type="search" placeholder="Find"></label>
+<label><input type="checkbox" checked> Remember me</label>
+<label><input type="checkbox" id="mixed"> Some</label>
+<fieldset><legend>Plan</legend>
+<label><input type="radio" name="p" checked> Free</label>
+<label><input type="radio" name="p"> Paid</label>
+</fieldset>
+<label>Country <select><option>TR</option><option selected>DE</option></select></label>
+<label>Notes <textarea>a
+b</textarea></label>
+<button type="button" aria-pressed="true">Bold</button>
+<button type="submit" disabled>Send</button>
+</form>
+<ul><li>One</li><li>Two</li></ul>
+<details open><summary>More</summary><p>Details text.</p></details>
+</main>
+<script>document.getElementById("mixed").indeterminate = true;</script>
+</body>
+</html>

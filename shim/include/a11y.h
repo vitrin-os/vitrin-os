@@ -82,8 +82,9 @@
  * bus -- the point at which vitrin_a11y_bus_pump has drained everything the
  * socket held -- and never while a read is outstanding, so a half-walked
  * tree is never pushed. A storm of a thousand signals in one round is one
- * push. Until P2.1.5 adds the wire message, a push is a counter and, when
- * asked for, a dump.
+ * push. A push normalizes the mirror (a11y_norm.h, P2.1.5) and stages it
+ * as `push_tree` for the next commit the shim sends (upstream.h); when
+ * asked for, it also writes a dump.
  *
  * THE DUMP (`--a11y-mirror PATH`, or VITRIN_SHIM_A11Y_MIRROR on the same
  * terms as the globals ledger's environment fallback in main.c): a
@@ -142,7 +143,7 @@ struct vitrin_a11y {
 	unsigned pending;  /* reads queued or on the bus, not yet answered */
 	unsigned inflight; /* ... of them on the bus: at most VITRIN_A11Y_MAX_INFLIGHT */
 	struct a11y_read *queue_head, *queue_tail; /* the rest, oldest first */
-	bool cap_logged, trunc_logged;
+	bool cap_logged, trunc_logged, tree_cut_logged;
 
 	/* Counters, all in the dump's header line. */
 	uint64_t gen;       /* changes applied to the mirror, from any source */
@@ -154,6 +155,7 @@ struct vitrin_a11y {
 	size_t settling;    /* nodes that still owe one */
 	uint64_t walks;     /* root walks started: one per root per embed */
 	uint64_t pushes;    /* coalesced pushes */
+	uint64_t trees;     /* ... normalized and staged as push_tree (P2.1.5) */
 	uint64_t errors;    /* reads the app answered with an error */
 	uint64_t retries;   /* reads the daemon refused and the collector re-queued */
 	unsigned climbs;    /* climbs under way: at most VITRIN_A11Y_MAX_CLIMBS */

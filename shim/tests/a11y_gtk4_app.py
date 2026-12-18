@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: MPL-2.0
+"""The GTK 4 app of the golden normalization fixtures (P2.1.5, issue #327).
+
+The same form as shim/tests/firefox/pages/a11y-form.html, built from GTK 4's
+own widgets, so the four fixtures name the same things through four
+toolkits. Nothing in it changes over time, so a recording settles. GTK 4
+speaks AT-SPI itself (no ATK bridge), which is what this fixture is for.
+"""
+import gi
+
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gtk  # noqa: E402
+
+
+def row(box, label, widget):
+    h = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    lab = Gtk.Label(label=label)
+    lab.set_mnemonic_widget(widget)
+    widget.update_relation([Gtk.AccessibleRelation.LABELLED_BY], [lab])
+    h.append(lab)
+    h.append(widget)
+    box.append(h)
+
+
+def build(app):
+    win = Gtk.ApplicationWindow(application=app, title="Vitrin form")
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    head = Gtk.Label(label="Sign in")
+    box.append(head)
+    box.append(Gtk.LinkButton(uri="https://example.invalid/help", label="Help"))
+    user = Gtk.Entry(text="ayse")
+    user.update_property([Gtk.AccessibleProperty.REQUIRED], [True])
+    row(box, "User", user)
+    row(box, "Password", Gtk.PasswordEntry(text="secret"))
+    row(box, "Search", Gtk.SearchEntry())
+    remember = Gtk.CheckButton(label="Remember me", active=True)
+    box.append(remember)
+    some = Gtk.CheckButton(label="Some", inconsistent=True)
+    box.append(some)
+    free = Gtk.CheckButton(label="Free", active=True)
+    paid = Gtk.CheckButton(label="Paid", group=free)
+    box.append(free)
+    box.append(paid)
+    country = Gtk.DropDown.new_from_strings(["TR", "DE"])
+    country.set_selected(1)
+    row(box, "Country", country)
+    notes = Gtk.TextView()
+    notes.get_buffer().set_text("a\nb")
+    row(box, "Notes", notes)
+    box.append(Gtk.ToggleButton(label="Bold", active=True))
+    send = Gtk.Button(label="Send", sensitive=False)
+    box.append(send)
+    exp = Gtk.Expander(label="More", expanded=True)
+    exp.set_child(Gtk.Label(label="Details text."))
+    box.append(exp)
+    win.set_child(box)
+    win.present()
+
+
+app = Gtk.Application(application_id="org.vitrin.A11yFixtureGtk4")
+app.connect("activate", build)
+app.run(None)

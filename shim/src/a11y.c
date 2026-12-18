@@ -20,18 +20,22 @@
 #define _GNU_SOURCE
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include VITRIN_SD_BUS_H
 
 #include <wlr/util/log.h>
 
 #include "a11y.h"
+#include "a11y_norm.h"
 #include "server.h"
 
 #define ATSPI_NULL_PATH "/org/a11y/atspi/null"
@@ -1259,6 +1263,146 @@ static void write_dump(struct vitrin_shim *s) {
 
 /* ---- part 4: the push ----------------------------------------------------- */
 
+/* THE SNAPSHOT (P2.1.5): the mirror flattened into depth-first preorder,
+ * the shape a11y_norm.h serializes. The rules match the dump's (part 5)
+ * and tests/a11y_normalize.c's reading of a dump, so a recorded dump
+ * replays to the bytes the shim pushed:
+ *
+ *   - the roots are the embedded roots the mirror holds, in (bus, path)
+ *     byte order; one root is the tree's root, and several are the
+ *     children of a synthetic `application` node, the one root a payload
+ *     may have;
+ *   - a node reached a second time (an app can name one child twice, or
+ *     loop) is kept where it was first reached and dropped after, since a
+ *     payload is a tree; so is anything deeper than A11Y_MAX_DEPTH. */
+struct snap {
+	struct vitrin_a11y *a;
+	struct vitrin_atspi_node *nodes;
+	uint32_t *kids;
+	size_t n, kp;
+};
+
+static uint32_t snap_visit(struct snap *sn, struct vitrin_a11y_node *m, int depth) {
+	uint32_t idx = (uint32_t)sn->n++;
+	m->mark = true;
+	struct vitrin_atspi_node *out = &sn->nodes[idx];
+	out->role = (m->have & HAVE_ROLE) ? m->role : 0;
+	out->states[0] = m->states[0];
+	out->states[1] = m->states[1];
+	out->name = m->name;
+	out->desc = m->desc;
+	out->text = m->text_iface ? (m->text != NULL ? m->text : "") : NULL;
+	uint32_t *kids = &sn->kids[sn->kp];
+	sn->kp += m->n_kids;
+	size_t nk = 0;
+	for (size_t i = 0; i < m->n_kids && depth < A11Y_MAX_DEPTH; i++) {
+		struct vitrin_a11y_node *c = lookup(sn->a, m->kids[i].bus, m->kids[i].path);
+		if (c != NULL && !c->mark) {
+			kids[nk++] = snap_visit(sn, c, depth + 1);
+		}
+	}
+	sn->nodes[idx].kids = kids;
+	sn->nodes[idx].n_kids = nk;
+	return idx;
+}
+
+/* A sealed memfd holding `len` bytes of `data`, or -1. Sealed against
+ * shrinking, growing and writing before it is sent, as push_tree's IDL
+ * requires, so the bytes the core reads cannot change under it. */
+static int sealed_memfd(const uint8_t *data, size_t len) {
+	int fd = memfd_create("vitrin-tree", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+	if (fd < 0) {
+		return -1;
+	}
+	size_t off = 0;
+	while (off < len) {
+		ssize_t w = write(fd, data + off, len - off);
+		if (w < 0 && errno == EINTR) {
+			continue;
+		}
+		if (w <= 0) {
+			close(fd);
+			return -1;
+		}
+		off += (size_t)w;
+	}
+	if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL) != 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+/* Normalize the mirror and stage it for the next commit (upstream.c). */
+static void push_tree(struct vitrin_shim *s) {
+	struct vitrin_a11y *a = &s->a11y;
+	const struct vitrin_a11y_bus *b = &s->a11y_bus;
+	struct vitrin_a11y_plug roots[VITRIN_A11Y_MAX_PLUGS];
+	size_t n_roots = 0;
+	for (size_t i = 0; i < b->n_plugs; i++) {
+		if (lookup(a, b->plugs[i].bus_name, b->plugs[i].path) != NULL) {
+			roots[n_roots++] = b->plugs[i];
+		}
+	}
+	qsort(roots, n_roots, sizeof(roots[0]), cmp_plug);
+
+	size_t total_kids = n_roots;
+	for (size_t i = 0; i < a->cap; i++) {
+		struct vitrin_a11y_node *m = a->slots[i];
+		if (m != NULL && m != TOMB) {
+			m->mark = false;
+			total_kids += m->n_kids;
+		}
+	}
+	struct snap sn = {
+		.a = a,
+		.nodes = calloc(a->len + 1, sizeof(*sn.nodes)),
+		.kids = calloc(total_kids + 1, sizeof(*sn.kids)),
+	};
+	uint8_t *payload = NULL;
+	size_t len = 0, kept = 0;
+	bool ok = sn.nodes != NULL && sn.kids != NULL;
+	if (ok && n_roots > 1) {
+		/* The synthetic root: AT-SPI's own `application`, which maps to the
+		 * schema's and, like every application object, carries no states. */
+		sn.n = 1;
+		sn.nodes[0].role = 75; /* ATSPI_ROLE_APPLICATION */
+		sn.nodes[0].kids = sn.kids;
+		sn.kp = n_roots;
+		for (size_t i = 0; i < n_roots; i++) {
+			struct vitrin_a11y_node *r = lookup(a, roots[i].bus_name, roots[i].path);
+			if (!r->mark) {
+				sn.kids[sn.nodes[0].n_kids++] = snap_visit(&sn, r, 0);
+			}
+		}
+	} else if (ok && n_roots == 1) {
+		snap_visit(&sn, lookup(a, roots[0].bus_name, roots[0].path), 0);
+	}
+	ok = ok && vitrin_a11y_serialize(sn.nodes, sn.n, &payload, &len, &kept);
+	free(sn.nodes);
+	free(sn.kids);
+	if (!ok) {
+		a->errors++;
+		wlr_log(WLR_ERROR, "a11y: out of memory normalizing the tree; not pushed");
+		return;
+	}
+	if (kept < sn.n && !a->tree_cut_logged) {
+		wlr_log(WLR_ERROR, "a11y: the tree is past the payload's bounds; pushing its "
+				   "first %zu of %zu nodes",
+			kept, sn.n);
+		a->tree_cut_logged = true;
+	}
+	int fd = sealed_memfd(payload, len);
+	free(payload);
+	if (fd < 0) {
+		a->errors++;
+		wlr_log(WLR_ERROR, "a11y: cannot put the tree in a sealed memfd: %s", strerror(errno));
+		return;
+	}
+	a->trees++;
+	vitrin_upstream_stage_tree(s, fd, (uint32_t)len);
+}
+
 void vitrin_a11y_round_end(struct vitrin_shim *s) {
 	struct vitrin_a11y *a = &s->a11y;
 	if (!a->dirty || a->pending > 0) {
@@ -1266,7 +1410,7 @@ void vitrin_a11y_round_end(struct vitrin_shim *s) {
 	}
 	a->dirty = false;
 	a->pushes++;
-	/* P2.1.5 normalizes the mirror here and emits push_tree. */
+	push_tree(s);
 	if (a->dump_path != NULL) {
 		write_dump(s);
 	}

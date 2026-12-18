@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MPL-2.0
+/*
+ * a11y_norm.h -- normalize an AT-SPI2 tree onto Vitrin's node schema and
+ * serialize it as `canonical_v1` (P2.1.5, issue #327).
+ *
+ * WHERE THIS SITS. The collector (a11y.h, P2.1.4) keeps a live mirror of the
+ * app's accessible tree in AT-SPI's own vocabulary: AtspiRole numbers, the
+ * two-word AtspiStateSet, the Name, Description and Text strings. This file
+ * is the other half of E2.1's normalization split: it turns that vocabulary
+ * into P2.1.1's schema (docs/protocol/12-semantic-nodes.md) and writes the
+ * payload `vitrin_shim_surface.push_tree` carries. The core receives bytes
+ * in `canonical_v1` and nothing else: no AtspiRole, no D-Bus type and no
+ * parser crosses the TCB boundary (plan risk R7).
+ *
+ * PURE ON PURPOSE. Nothing here touches sd-bus, wlroots or the shim's state,
+ * so the same code runs inside the shim and inside the golden-fixture tool
+ * (tests/a11y_normalize.c), which replays a recorded AT-SPI dump through it.
+ * A golden fixture is therefore a test of the code the shim runs, not of a
+ * copy of it.
+ *
+ * THE MAPPING, in three parts (a11y_norm.c has the tables and their
+ * reasons):
+ *
+ *   - roles: one AtspiRole to one `node_role`. AccessKit's own AT-SPI
+ *     adapter maps many of its roles onto one AT-SPI role (every landmark
+ *     to `landmark`, every text input to `entry`), so the inverse cannot
+ *     recover what AT-SPI never carried; each AT-SPI role maps to the
+ *     AccessKit role the adapter would have produced it from, and where
+ *     several would, to the most general of them. Two roles are refined by
+ *     a state: `entry`/`text` with MULTI_LINE is `multiline_text_input`.
+ *   - states: the AT-SPI states that name a `node_state` directly, the
+ *     implied states the schema page requires (checked implies checkable,
+ *     and so on), and the two that AT-SPI expresses by absence (disabled,
+ *     hidden).
+ *   - properties: Name to `name`, Description to `description`, and the
+ *     Text interface's content to `value`. Each is valid UTF-8 cut to at
+ *     most 4096 bytes at a character boundary, with U+FFFC (AT-SPI's
+ *     embedded-object placeholder) removed; an empty string is absent.
+ *
+ * Bounds are not carried yet: the collector does not read the Component
+ * interface, so every record has `record_flags` bit 0 clear.
+ */
+#ifndef VITRIN_A11Y_NORM_H
+#define VITRIN_A11Y_NORM_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* The payload's bounds (docs/protocol/12-semantic-nodes.md). */
+#define VITRIN_TREE_MAX_BYTES (16u * 1024u * 1024u)
+#define VITRIN_TREE_MAX_NODES 65536u
+#define VITRIN_TREE_MAX_STATES 64u
+#define VITRIN_TREE_MAX_STRING 4096u
+#define VITRIN_TREE_HEADER_LEN 16u
+
+/* One node as AT-SPI reported it: the raw values the mirror holds. */
+struct vitrin_atspi_node {
+	uint32_t role;        /* an AtspiRole value */
+	uint32_t states[2];   /* the AtspiStateSet, as GetState returns it */
+	const char *name;     /* NULL or "" when the node has none */
+	const char *desc;
+	const char *text;     /* NULL when the node has no Text interface */
+	const uint32_t *kids; /* indices into the same array */
+	size_t n_kids;
+};
+
+/* One node in the schema's terms, ready to encode. Strings are counted,
+ * already valid UTF-8 within VITRIN_TREE_MAX_STRING; NULL means absent. */
+struct vitrin_tree_node {
+	uint32_t id;
+	uint32_t role; /* a node_role value */
+	bool has_bounds;
+	int32_t x, y;
+	uint32_t width, height;
+	const uint32_t *states; /* strictly ascending */
+	size_t n_states;
+	const uint32_t *kids; /* child ids, in document order */
+	size_t n_kids;
+	const char *name, *description, *value;
+	size_t name_len, description_len, value_len;
+};
+
+/* A growable output buffer. `failed` latches on allocation failure. */
+struct vitrin_tree_buf {
+	uint8_t *data;
+	size_t len, cap;
+	bool failed;
+};
+
+/* The encoder, for nodes already in the schema's terms. The caller writes
+ * the header, then exactly `node_count` records in strictly ascending id.
+ * It checks nothing about the tree's shape: that is the caller's to hold. */
+void vitrin_tree_begin(struct vitrin_tree_buf *b, uint32_t node_count, uint32_t root);
+void vitrin_tree_put(struct vitrin_tree_buf *b, const struct vitrin_tree_node *n);
+/* Bytes `vitrin_tree_put` appends for `n`, its record_len field included. */
+size_t vitrin_tree_record_size(const struct vitrin_tree_node *n);
+
+/* The role and the states of one AT-SPI node in the schema's terms.
+ * `states` receives at most VITRIN_TREE_MAX_STATES values, ascending; the
+ * count is returned. */
+uint32_t vitrin_a11y_map_role(uint32_t atspi_role, const uint32_t atspi_states[2]);
+size_t vitrin_a11y_map_states(uint32_t atspi_role, const uint32_t atspi_states[2],
+	uint32_t states[VITRIN_TREE_MAX_STATES]);
+
+/* Copy `in` into `out` (VITRIN_TREE_MAX_STRING + 1 bytes) the way a
+ * property is carried: U+FFFC removed, cut at the first invalid UTF-8
+ * sequence and at VITRIN_TREE_MAX_STRING bytes on a character boundary.
+ * Returns the length; 0 means the property is absent. */
+size_t vitrin_a11y_clean_string(const char *in, char out[VITRIN_TREE_MAX_STRING + 1]);
+
+/* Normalize and serialize a whole tree.
+ *
+ * `nodes` is in DEPTH-FIRST PREORDER: nodes[0] is the root, and every other
+ * node appears in exactly one `kids` list, after its parent. The id of
+ * nodes[i] is i + 1, so ids ascend in record order and the encoding is the
+ * one canonical encoding of this tree. `n` = 0 is the empty tree.
+ *
+ * The payload is held within the schema's bounds by keeping a PREORDER
+ * PREFIX of the nodes: a prefix of a preorder is always a tree containing
+ * the root, so cutting it costs the tail of the document and never its
+ * shape. The cut is reported in `*kept`.
+ *
+ * Returns a malloc'd payload in `*out` and its length in `*len`, or false
+ * when memory ran out (nothing is returned then). */
+bool vitrin_a11y_serialize(const struct vitrin_atspi_node *nodes, size_t n, uint8_t **out,
+	size_t *len, size_t *kept);
+
+#endif /* VITRIN_A11Y_NORM_H */

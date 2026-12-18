@@ -1,0 +1,65 @@
+# AT-SPI dump: a golden normalization fixture (P2.1.5, issue #327).
+# app: GTK 4.14.5+ds-0ubuntu0.10 (Ubuntu 24.04 libgtk-4-1) running shim/tests/a11y_gtk4_app.py
+# recorded by shim/tests/a11y_record.sh: a fresh walk (a11y_walk.py) of the shim's
+# private bus, equal to the walk 5s before it. Format: write_dump in
+# shim/src/a11y.c. Expected tree: the .vtree beside this, made only by
+# `cargo xtask bless`.
+:1.2 /org/a11y/atspi/accessible/root role=75 states=00000000.00000000 name="python3" desc="python3" text=-
+  :1.2 /org/vitrin/A11yFixtureGtk4/a11y/5cf5cc29_b8f8_4a0f_93b3_c1a4af4a07a7 role=23 states=43000002.00000000 name="Vitrin form" desc="" text=-
+    :1.2 /org/vitrin/A11yFixtureGtk4/a11y/0c082903_f0fa_4b11_b217_a8183d22da80 role=39 states=63000000.00000000 name="" desc="" text=-
+      :1.2 /org/vitrin/A11yFixtureGtk4/a11y/1001a3eb_2c7a_4cc4_89b7_50ac6003c26d role=29 states=43000000.00000000 name="Sign in" desc="" text="Sign in"
+      :1.2 /org/vitrin/A11yFixtureGtk4/a11y/75dcfd79_ed72_4a7c_8ada_99a8cf93bea4 role=88 states=43001800.00000000 name="Help" desc="" text=-
+        :1.2 /org/vitrin/A11yFixtureGtk4/a11y/c89ad487_3050_4767_987c_d02b0f1e5aa1 role=29 states=43000000.00000000 name="Help" desc="" text="Help"
+      :1.2 /org/vitrin/A11yFixtureGtk4/a11y/98861d60_750b_4639_8169_9a50c0e78ba3 role=39 states=43004000.00000000 name="" desc="" text=-
+        :1.2 /org/vitrin/A11yFixtureGtk4/a11y/addd2cc6_0ade_4520_9c43_2392dcbe7b4d role=29 states=43000000.00000000 name="User" desc="" text="User"
+        :1.2 /org/vitrin/A11yFixtureGtk4/a11y/2c54dc00_10a9_4318_b6f4_8ff70532dd56 role=61 states=43000880.00000402 name="" desc="" text=""
+      :1.2 /org/vitrin/A11yFixtureGtk4/a11y/b6e7f9a7_5563_4488_bb0c_2f7e32a3ec52 role=39 states=43004000.00000000 name="" desc="" text=-
+        :1.2 /org/vitrin/A11yFixtureGtk4/a11y/25e4f7e0_77c5_4cf5_9578_07341c7cfdfa role=29 states=43000000.00000000 name="Password" desc="" text="Password"
+        :1.2 /org/vitrin/A11yFixtureGtk4/a11y/0de5d040_2da6_42fd_a371_f6354fdade64 role=40 states=43000880.00000400 name="" desc="" text=""
+      :1.2 /org/vitrin/A11yFixtureGtk4/a11y/f86b7c08_3a6a_4ef0_994e_7138fdb772c1 role=39 states=43004000.00000000 name="" desc="" text=-
+        :1.2 /org/vitrin/A11yFixtureGtk4/a11y/81b6d948_6cc4_4a0f_b231_0445154507ec role=29 states=43000000.00000000 name="Search" desc="" text="Search"
+        :1.2 /org/vitrin/A11yFixtureGtk4/a11y/82035c97_225c_4bfe_8b52_78ea4744f6fa role=79 states=43000880.00000400 name="" desc="" text=""
+      :1.2 /org/vitrin/A11yFixtureGtk4/a11y/304ba130_5fa0_4721_bfbf_596da0695070 role=7 states=43000810.00000200 name="Remember me" desc="" text=-
+        :1.2 /org/vitrin/A11yFixtureGtk4/a11y/fa1c0504_a9f0_4a55_ad7e_efff6943a739 role=39 states=43000000.00000000 name="" desc="" text=-
+        :1.2 /org/vitrin/A11yFixtureGtk4/a11y/e4880a69_7de1_4843_9e41_8c9861e8646a role=29 states=43000000.00000000 name="Remember me" desc="" text="Remember me"
+      :1.2 /org/vitrin/A11yFixtureGtk4/a11y/618754e0_49aa_484c_b32c_ac02d5a9739b role=7 states=43000800.00000201 name="Some" desc="" text=-
+        :1.2 /org/vitrin/A11yFixtureGtk4/a11y/d86bfbf3_d128_42bd_b941_b7388ed02dc8 role=39 states=43000000.00000000 name="" desc="" text=-
+        :1.2 /org/vitrin/A11yFixtureGtk4/a11y/6c217f16_7f18_43ae_b0f7_3e5cba929c7a role=29 states=43000000.00000000 name="Some" desc="" text="Some"
+      :1.2 /org/vitrin/A11yFixtureGtk4/a11y/bda48371_1833_4863_ae6e_05e4c5b47a9a role=7 states=43000810.00000200 name="Free" desc="" text=-
+        :1.2 /org/vitrin/A11yFixtureGtk4/a11y/71043d51_1c68_4653_b985_560cfa6f0722 role=39 states=43000000.00000000 name="" desc="" text=-
+        :1.2 /org/vitrin/A11yFixtureGtk4/a11y/13a81f5e_1b29_46a1_a89e_2704e5416af5 role=29 states=43000000.00000000 name="Free" desc="" text="Free"
+      :1.2 /org/vitrin/A11yFixtureGtk4/a11y/fa839628_9fc2_4172_8f36_78c013a2d6ce role=7 states=43000800.00000200 name="Paid" desc="" text=-
+        :1.2 /org/vitrin/A11yFixtureGtk4/a11y/6665b106_a8ea_4a37_bb0e_1e9feefec208 role=39 states=43000000.00000000 name="" desc="" text=-
+        :1.2 /org/vitrin/A11yFixtureGtk4/a11y/f98b05fe_3ae5_4852_82cc_5cc32222c061 role=29 states=43000000.00000000 name="Paid" desc="" text="Paid"
+      :1.2 /org/vitrin/A11yFixtureGtk4/a11y/c47ab661_9c35_4823_a316_634fde10fbac role=39 states=43004000.00000000 name="" desc="" text=-
+        :1.2 /org/vitrin/A11yFixtureGtk4/a11y/5d8f308b_1948_4010_a0f9_785937d4ee9a role=29 states=43000000.00000000 name="Country" desc="" text="Country"
+        :1.2 /org/vitrin/A11yFixtureGtk4/a11y/2cabafc0_4305_4ab7_9d91_27999bf93cb5 role=11 states=43000200.00000400 name="" desc="" text=-
+          :1.2 /org/vitrin/A11yFixtureGtk4/a11y/219476af_5623_48e1_bebb_66a69257d577 role=62 states=43000800.00000000 name="" desc="" text=-
+            :1.2 /org/vitrin/A11yFixtureGtk4/a11y/722596c8_bd46_445b_a020_fd232d510d2a role=39 states=43004000.00000000 name="" desc="" text=-
+              :1.2 /org/vitrin/A11yFixtureGtk4/a11y/d9312da2_1dc4_4fc1_89a9_bf6a5367c55e role=39 states=43000000.00000000 name="" desc="" text=-
+                :1.2 /org/vitrin/A11yFixtureGtk4/a11y/27aeccb1_4b3d_4b94_8fb1_b37814d02e98 role=39 states=43000000.00000000 name="" desc="" text=-
+                :1.2 /org/vitrin/A11yFixtureGtk4/a11y/18eac75e_5448_4663_810a_927a94698fb9 role=39 states=43000000.00000000 name="" desc="" text=-
+                  :1.2 /org/vitrin/A11yFixtureGtk4/a11y/09a4e5e6_32e6_40cf_8943_ae63d1f16417 role=39 states=43000800.00000000 name="" desc="" text=-
+                    :1.2 /org/vitrin/A11yFixtureGtk4/a11y/2933e2be_8fdb_470b_b712_124bd4577be6 role=39 states=43004000.00000000 name="" desc="" text=-
+                      :1.2 /org/vitrin/A11yFixtureGtk4/a11y/10543a3b_a229_4d74_9a99_5a5ecadd2f02 role=29 states=43000000.00000000 name="DE" desc="" text="DE"
+      :1.2 /org/vitrin/A11yFixtureGtk4/a11y/9ad5c746_bd55_44ff_bea9_458e36e7d533 role=39 states=43004000.00000000 name="" desc="" text=-
+        :1.2 /org/vitrin/A11yFixtureGtk4/a11y/55efdd20_432c_425b_9f67_2db7382719b3 role=29 states=43000000.00000000 name="Notes" desc="" text="Notes"
+        :1.2 /org/vitrin/A11yFixtureGtk4/a11y/a9adabcd_2541_415a_83d4_c008dae992b1 role=61 states=43020880.00000400 name="" desc="" text="a\u000ab"
+      :1.2 /org/vitrin/A11yFixtureGtk4/a11y/7b2140c1_906d_4c22_9e48_4b1413751225 role=62 states=43100800.00000000 name="Bold" desc="" text=-
+        :1.2 /org/vitrin/A11yFixtureGtk4/a11y/2be37497_cbf8_41ee_829e_efa72f3887c3 role=29 states=43000000.00000000 name="Bold" desc="" text="Bold"
+      :1.2 /org/vitrin/A11yFixtureGtk4/a11y/cae1590f_8f05_43e9_baff_98519e03a73a role=43 states=42000800.00000000 name="Send" desc="" text=-
+        :1.2 /org/vitrin/A11yFixtureGtk4/a11y/25c8c851_b021_4f1b_957f_7da220e3f592 role=29 states=43000000.00000000 name="Send" desc="" text="Send"
+      :1.2 /org/vitrin/A11yFixtureGtk4/a11y/c4ca2df6_ea6c_4d58_af32_0c445881baab role=43 states=43000e00.00000000 name="More Details text." desc="" text=-
+        :1.2 /org/vitrin/A11yFixtureGtk4/a11y/0ec55349_d579_4a76_9974_8854405f73f8 role=39 states=63000000.00000000 name="" desc="" text=-
+          :1.2 /org/vitrin/A11yFixtureGtk4/a11y/7026edce_5eff_4c68_9782_dc47b815ce86 role=39 states=43004000.00000000 name="" desc="" text=-
+            :1.2 /org/vitrin/A11yFixtureGtk4/a11y/d4b00742_bd6f_45f5_8646_c92c91065d03 role=39 states=43000000.00000000 name="" desc="" text=-
+            :1.2 /org/vitrin/A11yFixtureGtk4/a11y/89d74c01_1b7d_4298_8c7d_c7ca3a60deb8 role=29 states=43000000.00000000 name="More" desc="" text="More"
+          :1.2 /org/vitrin/A11yFixtureGtk4/a11y/17c45abe_dd63_4c29_86e2_1bbf6922e367 role=29 states=43000000.00000000 name="Details text." desc="" text="Details text."
+    :1.2 /org/vitrin/A11yFixtureGtk4/a11y/e85c6ce8_83a8_4fc6_9e85_3997b51a00f7 role=39 states=43000000.00000000 name="" desc="" text=-
+      :1.2 /org/vitrin/A11yFixtureGtk4/a11y/15f45804_8a58_4f3e_8ba3_cdb8b6864e96 role=39 states=43000000.00000000 name="" desc="" text=-
+        :1.2 /org/vitrin/A11yFixtureGtk4/a11y/4e199a87_948d_4617_ab4d_074ef4132204 role=39 states=43000000.00000000 name="" desc="" text=-
+          :1.2 /org/vitrin/A11yFixtureGtk4/a11y/3b3f7919_6bd3_42a2_9a94_89ca83b67801 role=39 states=43004000.00000000 name="" desc="" text=-
+          :1.2 /org/vitrin/A11yFixtureGtk4/a11y/66c030d9_e8e5_4493_a65c_fda95e4b9315 role=29 states=43000000.00000000 name="Vitrin form" desc="" text="Vitrin form"
+          :1.2 /org/vitrin/A11yFixtureGtk4/a11y/fb71f38e_11c9_4a69_8e9f_7055611f5797 role=39 states=43004000.00000000 name="" desc="" text=-
+            :1.2 /org/vitrin/A11yFixtureGtk4/a11y/ca2dd4e6_f83b_4e77_8995_45262eb8d9da role=39 states=43000000.00000000 name="" desc="" text=-
+              :1.2 /org/vitrin/A11yFixtureGtk4/a11y/2b29ea0f_b83c_470a_b24f_2c2d1c7352ac role=43 states=43000800.00000000 name="Close" desc="Close the window" text=-

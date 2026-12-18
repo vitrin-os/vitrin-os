@@ -1,0 +1,526 @@
+/* a11y_norm.c -- AT-SPI2 onto Vitrin's node schema, and the canonical_v1
+ * encoder (P2.1.5, issue #327). See a11y_norm.h for where this sits.
+ *
+ * SPDX-License-Identifier: MPL-2.0
+ */
+#include <stdlib.h>
+#include <string.h>
+
+#include "a11y_norm.h"
+#include "vitrin-protocol.h"
+
+/* ---- the encoder ---------------------------------------------------------- */
+
+static void reserve(struct vitrin_tree_buf *b, size_t more) {
+	if (b->failed || b->len + more <= b->cap) {
+		return;
+	}
+	size_t cap = b->cap == 0 ? 4096 : b->cap;
+	while (cap < b->len + more) {
+		cap *= 2;
+	}
+	uint8_t *grown = realloc(b->data, cap);
+	if (grown == NULL) {
+		b->failed = true;
+		return;
+	}
+	b->data = grown;
+	b->cap = cap;
+}
+
+static void put_u32(struct vitrin_tree_buf *b, uint32_t v) {
+	reserve(b, 4);
+	if (b->failed) {
+		return;
+	}
+	b->data[b->len++] = (uint8_t)v;
+	b->data[b->len++] = (uint8_t)(v >> 8);
+	b->data[b->len++] = (uint8_t)(v >> 16);
+	b->data[b->len++] = (uint8_t)(v >> 24);
+}
+
+static void put_bytes(struct vitrin_tree_buf *b, const void *p, size_t n) {
+	reserve(b, n);
+	if (b->failed || n == 0) {
+		return;
+	}
+	memcpy(b->data + b->len, p, n);
+	b->len += n;
+}
+
+void vitrin_tree_begin(struct vitrin_tree_buf *b, uint32_t node_count, uint32_t root) {
+	put_bytes(b, "VTRE", 4);
+	put_u32(b, VITRIN_VIEW_TREE_FORMAT_CANONICAL_V1);
+	put_u32(b, node_count);
+	put_u32(b, root);
+}
+
+static size_t n_props(const struct vitrin_tree_node *n) {
+	return (n->name != NULL) + (n->description != NULL) + (n->value != NULL);
+}
+
+size_t vitrin_tree_record_size(const struct vitrin_tree_node *n) {
+	size_t size = 4 /* record_len */ + 4 * 4 /* id role flags x */ + 4 * 3 /* y w h */ +
+		      4 + 4 * n->n_states + 4 + 4 * n->n_kids + 4 + 8 * n_props(n);
+	size += n->name != NULL ? n->name_len : 0;
+	size += n->description != NULL ? n->description_len : 0;
+	size += n->value != NULL ? n->value_len : 0;
+	return size;
+}
+
+static void put_prop(struct vitrin_tree_buf *b, uint32_t id, const char *v, size_t len) {
+	if (v == NULL) {
+		return;
+	}
+	put_u32(b, id);
+	put_u32(b, (uint32_t)len);
+	put_bytes(b, v, len);
+}
+
+void vitrin_tree_put(struct vitrin_tree_buf *b, const struct vitrin_tree_node *n) {
+	put_u32(b, (uint32_t)(vitrin_tree_record_size(n) - 4));
+	put_u32(b, n->id);
+	put_u32(b, n->role);
+	put_u32(b, n->has_bounds ? 1u : 0u);
+	put_u32(b, n->has_bounds ? (uint32_t)n->x : 0u);
+	put_u32(b, n->has_bounds ? (uint32_t)n->y : 0u);
+	put_u32(b, n->has_bounds ? n->width : 0u);
+	put_u32(b, n->has_bounds ? n->height : 0u);
+	put_u32(b, (uint32_t)n->n_states);
+	for (size_t i = 0; i < n->n_states; i++) {
+		put_u32(b, n->states[i]);
+	}
+	put_u32(b, (uint32_t)n->n_kids);
+	for (size_t i = 0; i < n->n_kids; i++) {
+		put_u32(b, n->kids[i]);
+	}
+	/* Strictly ascending property id: name (1), description (2), value (3). */
+	put_u32(b, (uint32_t)n_props(n));
+	put_prop(b, VITRIN_VIEW_NODE_PROPERTY_NAME, n->name, n->name_len);
+	put_prop(b, VITRIN_VIEW_NODE_PROPERTY_DESCRIPTION, n->description, n->description_len);
+	put_prop(b, VITRIN_VIEW_NODE_PROPERTY_VALUE, n->value, n->value_len);
+}
+
+/* ---- roles ----------------------------------------------------------------- */
+
+/* AtspiRole (at-spi2-core's atspi-constants.h; the values are AT-SPI's wire
+ * values and have never moved) to node_role.
+ *
+ * HOW EACH LINE WAS CHOSEN. AccessKit's AT-SPI adapter
+ * (accesskit_atspi_common, the one AccessKit 0.25 ships with) maps
+ * AccessKit roles onto AT-SPI roles, many to one. This table is that map
+ * read backwards: each AT-SPI role goes to the AccessKit role the adapter
+ * produces it from, and where several produce it, to the most general one
+ * (`panel` comes from Group, Pane, ScrollView, Figure, RadioGroup and five
+ * more; it is `group`). An AT-SPI role the adapter never produces goes to
+ * the role that names the same thing (`calendar` is a `grid` of days,
+ * `separator` is ARIA's separator, which AccessKit calls `splitter`), and
+ * to `unknown` when nothing does. What the adapter collapsed, this cannot
+ * split again: an AT-SPI `landmark` is a `region`, whichever landmark it
+ * was. */
+static const uint32_t role_map[] = {
+	[0] = VITRIN_VIEW_NODE_ROLE_UNKNOWN, /* invalid */
+	[1] = VITRIN_VIEW_NODE_ROLE_LABEL, /* accelerator_label */
+	[2] = VITRIN_VIEW_NODE_ROLE_ALERT_DIALOG, /* alert */
+	[3] = VITRIN_VIEW_NODE_ROLE_IMAGE, /* animation */
+	[4] = VITRIN_VIEW_NODE_ROLE_IMAGE, /* arrow */
+	[5] = VITRIN_VIEW_NODE_ROLE_GRID, /* calendar */
+	[6] = VITRIN_VIEW_NODE_ROLE_CANVAS, /* canvas */
+	[7] = VITRIN_VIEW_NODE_ROLE_CHECK_BOX, /* check_box */
+	[8] = VITRIN_VIEW_NODE_ROLE_MENU_ITEM_CHECK_BOX, /* check_menu_item */
+	[9] = VITRIN_VIEW_NODE_ROLE_COLOR_WELL, /* color_chooser */
+	[10] = VITRIN_VIEW_NODE_ROLE_COLUMN_HEADER, /* column_header */
+	[11] = VITRIN_VIEW_NODE_ROLE_COMBO_BOX, /* combo_box */
+	[12] = VITRIN_VIEW_NODE_ROLE_DATE_INPUT, /* date_editor */
+	[13] = VITRIN_VIEW_NODE_ROLE_IMAGE, /* desktop_icon */
+	[14] = VITRIN_VIEW_NODE_ROLE_PANE, /* desktop_frame */
+	[15] = VITRIN_VIEW_NODE_ROLE_SLIDER, /* dial */
+	[16] = VITRIN_VIEW_NODE_ROLE_DIALOG, /* dialog */
+	[17] = VITRIN_VIEW_NODE_ROLE_PANE, /* directory_pane */
+	[18] = VITRIN_VIEW_NODE_ROLE_CANVAS, /* drawing_area */
+	[19] = VITRIN_VIEW_NODE_ROLE_PANE, /* file_chooser */
+	[20] = VITRIN_VIEW_NODE_ROLE_GENERIC_CONTAINER, /* filler */
+	[21] = VITRIN_VIEW_NODE_ROLE_GENERIC_CONTAINER, /* focus_traversable */
+	[22] = VITRIN_VIEW_NODE_ROLE_PANE, /* font_chooser */
+	[23] = VITRIN_VIEW_NODE_ROLE_WINDOW, /* frame */
+	[24] = VITRIN_VIEW_NODE_ROLE_PANE, /* glass_pane */
+	[25] = VITRIN_VIEW_NODE_ROLE_GENERIC_CONTAINER, /* html_container */
+	[26] = VITRIN_VIEW_NODE_ROLE_IMAGE, /* icon */
+	[27] = VITRIN_VIEW_NODE_ROLE_IMAGE, /* image */
+	[28] = VITRIN_VIEW_NODE_ROLE_IFRAME, /* internal_frame */
+	[29] = VITRIN_VIEW_NODE_ROLE_LABEL, /* label */
+	[30] = VITRIN_VIEW_NODE_ROLE_PANE, /* layered_pane */
+	[31] = VITRIN_VIEW_NODE_ROLE_LIST, /* list */
+	[32] = VITRIN_VIEW_NODE_ROLE_LIST_ITEM, /* list_item */
+	[33] = VITRIN_VIEW_NODE_ROLE_MENU, /* menu */
+	[34] = VITRIN_VIEW_NODE_ROLE_MENU_BAR, /* menu_bar */
+	[35] = VITRIN_VIEW_NODE_ROLE_MENU_ITEM, /* menu_item */
+	[36] = VITRIN_VIEW_NODE_ROLE_PANE, /* option_pane */
+	[37] = VITRIN_VIEW_NODE_ROLE_TAB, /* page_tab */
+	[38] = VITRIN_VIEW_NODE_ROLE_TAB_LIST, /* page_tab_list */
+	[39] = VITRIN_VIEW_NODE_ROLE_GROUP, /* panel */
+	[40] = VITRIN_VIEW_NODE_ROLE_PASSWORD_INPUT, /* password_text */
+	[41] = VITRIN_VIEW_NODE_ROLE_MENU, /* popup_menu */
+	[42] = VITRIN_VIEW_NODE_ROLE_PROGRESS_INDICATOR, /* progress_bar */
+	[43] = VITRIN_VIEW_NODE_ROLE_BUTTON, /* button */
+	[44] = VITRIN_VIEW_NODE_ROLE_RADIO_BUTTON, /* radio_button */
+	[45] = VITRIN_VIEW_NODE_ROLE_MENU_ITEM_RADIO, /* radio_menu_item */
+	[46] = VITRIN_VIEW_NODE_ROLE_PANE, /* root_pane */
+	[47] = VITRIN_VIEW_NODE_ROLE_ROW_HEADER, /* row_header */
+	[48] = VITRIN_VIEW_NODE_ROLE_SCROLL_BAR, /* scroll_bar */
+	[49] = VITRIN_VIEW_NODE_ROLE_SCROLL_VIEW, /* scroll_pane */
+	[50] = VITRIN_VIEW_NODE_ROLE_SPLITTER, /* separator */
+	[51] = VITRIN_VIEW_NODE_ROLE_SLIDER, /* slider */
+	[52] = VITRIN_VIEW_NODE_ROLE_SPIN_BUTTON, /* spin_button */
+	[53] = VITRIN_VIEW_NODE_ROLE_PANE, /* split_pane */
+	[54] = VITRIN_VIEW_NODE_ROLE_STATUS, /* status_bar */
+	[55] = VITRIN_VIEW_NODE_ROLE_TABLE, /* table */
+	[56] = VITRIN_VIEW_NODE_ROLE_CELL, /* table_cell */
+	[57] = VITRIN_VIEW_NODE_ROLE_COLUMN_HEADER, /* table_column_header */
+	[58] = VITRIN_VIEW_NODE_ROLE_ROW_HEADER, /* table_row_header */
+	[59] = VITRIN_VIEW_NODE_ROLE_MENU_ITEM, /* tearoff_menu_item */
+	[60] = VITRIN_VIEW_NODE_ROLE_TERMINAL, /* terminal */
+	[61] = VITRIN_VIEW_NODE_ROLE_TEXT_INPUT, /* text */
+	[62] = VITRIN_VIEW_NODE_ROLE_BUTTON, /* toggle_button */
+	[63] = VITRIN_VIEW_NODE_ROLE_TOOLBAR, /* tool_bar */
+	[64] = VITRIN_VIEW_NODE_ROLE_TOOLTIP, /* tool_tip */
+	[65] = VITRIN_VIEW_NODE_ROLE_TREE, /* tree */
+	[66] = VITRIN_VIEW_NODE_ROLE_TREE_GRID, /* tree_table */
+	[67] = VITRIN_VIEW_NODE_ROLE_UNKNOWN, /* unknown */
+	[68] = VITRIN_VIEW_NODE_ROLE_SCROLL_VIEW, /* viewport */
+	[69] = VITRIN_VIEW_NODE_ROLE_WINDOW, /* window */
+	[70] = VITRIN_VIEW_NODE_ROLE_UNKNOWN, /* extended */
+	[71] = VITRIN_VIEW_NODE_ROLE_SECTION_HEADER, /* header */
+	[72] = VITRIN_VIEW_NODE_ROLE_SECTION_FOOTER, /* footer */
+	[73] = VITRIN_VIEW_NODE_ROLE_PARAGRAPH, /* paragraph */
+	[74] = VITRIN_VIEW_NODE_ROLE_UNKNOWN, /* ruler */
+	[75] = VITRIN_VIEW_NODE_ROLE_APPLICATION, /* application */
+	[76] = VITRIN_VIEW_NODE_ROLE_COMBO_BOX, /* autocomplete */
+	[77] = VITRIN_VIEW_NODE_ROLE_TEXT_INPUT, /* editbar */
+	[78] = VITRIN_VIEW_NODE_ROLE_EMBEDDED_OBJECT, /* embedded */
+	[79] = VITRIN_VIEW_NODE_ROLE_TEXT_INPUT, /* entry */
+	[80] = VITRIN_VIEW_NODE_ROLE_FIGURE, /* chart */
+	[81] = VITRIN_VIEW_NODE_ROLE_CAPTION, /* caption */
+	[82] = VITRIN_VIEW_NODE_ROLE_DOCUMENT, /* document_frame */
+	[83] = VITRIN_VIEW_NODE_ROLE_HEADING, /* heading */
+	[84] = VITRIN_VIEW_NODE_ROLE_SECTION, /* page */
+	[85] = VITRIN_VIEW_NODE_ROLE_SECTION, /* section */
+	[86] = VITRIN_VIEW_NODE_ROLE_UNKNOWN, /* redundant_object */
+	[87] = VITRIN_VIEW_NODE_ROLE_FORM, /* form */
+	[88] = VITRIN_VIEW_NODE_ROLE_LINK, /* link */
+	[89] = VITRIN_VIEW_NODE_ROLE_WINDOW, /* input_method_window */
+	[90] = VITRIN_VIEW_NODE_ROLE_ROW, /* table_row */
+	[91] = VITRIN_VIEW_NODE_ROLE_TREE_ITEM, /* tree_item */
+	[92] = VITRIN_VIEW_NODE_ROLE_DOCUMENT, /* document_spreadsheet */
+	[93] = VITRIN_VIEW_NODE_ROLE_DOCUMENT, /* document_presentation */
+	[94] = VITRIN_VIEW_NODE_ROLE_DOCUMENT, /* document_text */
+	[95] = VITRIN_VIEW_NODE_ROLE_ROOT_WEB_AREA, /* document_web */
+	[96] = VITRIN_VIEW_NODE_ROLE_DOCUMENT, /* document_email */
+	[97] = VITRIN_VIEW_NODE_ROLE_COMMENT, /* comment */
+	[98] = VITRIN_VIEW_NODE_ROLE_LIST_BOX, /* list_box */
+	[99] = VITRIN_VIEW_NODE_ROLE_GROUP, /* grouping */
+	[100] = VITRIN_VIEW_NODE_ROLE_IMAGE, /* image_map */
+	[101] = VITRIN_VIEW_NODE_ROLE_ALERT, /* notification */
+	[102] = VITRIN_VIEW_NODE_ROLE_STATUS, /* info_bar */
+	[103] = VITRIN_VIEW_NODE_ROLE_METER, /* level_bar */
+	[104] = VITRIN_VIEW_NODE_ROLE_TITLE_BAR, /* title_bar */
+	[105] = VITRIN_VIEW_NODE_ROLE_BLOCKQUOTE, /* block_quote */
+	[106] = VITRIN_VIEW_NODE_ROLE_AUDIO, /* audio */
+	[107] = VITRIN_VIEW_NODE_ROLE_VIDEO, /* video */
+	[108] = VITRIN_VIEW_NODE_ROLE_DEFINITION, /* definition */
+	[109] = VITRIN_VIEW_NODE_ROLE_ARTICLE, /* article */
+	[110] = VITRIN_VIEW_NODE_ROLE_REGION, /* landmark */
+	[111] = VITRIN_VIEW_NODE_ROLE_LOG, /* log */
+	[112] = VITRIN_VIEW_NODE_ROLE_MARQUEE, /* marquee */
+	[113] = VITRIN_VIEW_NODE_ROLE_MATH, /* math */
+	[114] = VITRIN_VIEW_NODE_ROLE_SLIDER, /* rating */
+	[115] = VITRIN_VIEW_NODE_ROLE_TIMER, /* timer */
+	[116] = VITRIN_VIEW_NODE_ROLE_TEXT_RUN, /* static */
+	[117] = VITRIN_VIEW_NODE_ROLE_MATH, /* math_fraction */
+	[118] = VITRIN_VIEW_NODE_ROLE_MATH, /* math_root */
+	[119] = VITRIN_VIEW_NODE_ROLE_GENERIC_CONTAINER, /* subscript */
+	[120] = VITRIN_VIEW_NODE_ROLE_GENERIC_CONTAINER, /* superscript */
+	[121] = VITRIN_VIEW_NODE_ROLE_DESCRIPTION_LIST, /* description_list */
+	[122] = VITRIN_VIEW_NODE_ROLE_TERM, /* description_term */
+	[123] = VITRIN_VIEW_NODE_ROLE_DEFINITION, /* description_value */
+	[124] = VITRIN_VIEW_NODE_ROLE_DOC_FOOTNOTE, /* footnote */
+	[125] = VITRIN_VIEW_NODE_ROLE_CONTENT_DELETION, /* content_deletion */
+	[126] = VITRIN_VIEW_NODE_ROLE_CONTENT_INSERTION, /* content_insertion */
+	[127] = VITRIN_VIEW_NODE_ROLE_MARK, /* mark */
+	[128] = VITRIN_VIEW_NODE_ROLE_SUGGESTION, /* suggestion */
+	[129] = VITRIN_VIEW_NODE_ROLE_BUTTON, /* push_button_menu */
+	[130] = VITRIN_VIEW_NODE_ROLE_SWITCH, /* switch */
+};
+
+/* AtspiStateType bit indices (the same table a11y.c spells by name). */
+enum {
+	S_BUSY = 3,
+	S_CHECKED = 4,
+	S_ENABLED = 8,
+	S_EXPANDABLE = 9,
+	S_EXPANDED = 10,
+	S_FOCUSED = 12,
+	S_MODAL = 16,
+	S_MULTI_LINE = 17,
+	S_MULTISELECTABLE = 18,
+	S_PRESSED = 20,
+	S_SELECTABLE = 22,
+	S_SELECTED = 23,
+	S_SENSITIVE = 24,
+	S_VISIBLE = 30,
+	S_INDETERMINATE = 32,
+	S_REQUIRED = 33,
+	S_INVALID_ENTRY = 36,
+	S_VISITED = 40,
+	S_CHECKABLE = 41,
+	S_READ_ONLY = 43,
+};
+
+/* AtspiRole values this file refines by role. */
+enum {
+	R_APPLICATION = 75,
+	R_CHECK_BOX = 7,
+	R_CHECK_MENU_ITEM = 8,
+	R_ENTRY = 79,
+	R_RADIO_BUTTON = 44,
+	R_RADIO_MENU_ITEM = 45,
+	R_SWITCH = 130,
+	R_TEXT = 61,
+	R_TOGGLE_BUTTON = 62,
+};
+
+static bool has(const uint32_t st[2], unsigned bit) {
+	return (st[bit / 32] >> (bit % 32)) & 1u;
+}
+
+uint32_t vitrin_a11y_map_role(uint32_t atspi_role, const uint32_t atspi_states[2]) {
+	if (atspi_role >= sizeof(role_map) / sizeof(role_map[0])) {
+		return VITRIN_VIEW_NODE_ROLE_UNKNOWN; /* a role newer than this table */
+	}
+	if ((atspi_role == R_ENTRY || atspi_role == R_TEXT) && has(atspi_states, S_MULTI_LINE)) {
+		return VITRIN_VIEW_NODE_ROLE_MULTILINE_TEXT_INPUT;
+	}
+	return role_map[atspi_role];
+}
+
+/* ---- states ---------------------------------------------------------------- */
+
+/* The AT-SPI states that name a node_state outright. */
+static const struct {
+	unsigned bit;
+	uint32_t state;
+} direct[] = {
+	{S_FOCUSED, VITRIN_VIEW_NODE_STATE_FOCUSED},
+	{S_READ_ONLY, VITRIN_VIEW_NODE_STATE_READ_ONLY},
+	{S_REQUIRED, VITRIN_VIEW_NODE_STATE_REQUIRED},
+	{S_MODAL, VITRIN_VIEW_NODE_STATE_MODAL},
+	{S_BUSY, VITRIN_VIEW_NODE_STATE_BUSY},
+	{S_VISITED, VITRIN_VIEW_NODE_STATE_VISITED},
+	{S_MULTISELECTABLE, VITRIN_VIEW_NODE_STATE_MULTISELECTABLE},
+	{S_CHECKABLE, VITRIN_VIEW_NODE_STATE_CHECKABLE},
+	{S_EXPANDABLE, VITRIN_VIEW_NODE_STATE_EXPANDABLE},
+	{S_SELECTABLE, VITRIN_VIEW_NODE_STATE_SELECTABLE},
+	{S_SELECTED, VITRIN_VIEW_NODE_STATE_SELECTED},
+	{S_EXPANDED, VITRIN_VIEW_NODE_STATE_EXPANDED},
+	{S_INVALID_ENTRY, VITRIN_VIEW_NODE_STATE_INVALID},
+};
+
+static bool is_toggle_role(uint32_t r) {
+	return r == R_CHECK_BOX || r == R_CHECK_MENU_ITEM || r == R_RADIO_BUTTON ||
+	       r == R_RADIO_MENU_ITEM || r == R_SWITCH || r == R_TOGGLE_BUTTON;
+}
+
+static int cmp_u32(const void *a, const void *b) {
+	uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+	return x < y ? -1 : x > y;
+}
+
+size_t vitrin_a11y_map_states(uint32_t role, const uint32_t st[2],
+		uint32_t out[VITRIN_TREE_MAX_STATES]) {
+	bool set[VITRIN_VIEW_NODE_STATE_INVALID_SPELLING + 1] = {0};
+	for (size_t i = 0; i < sizeof(direct) / sizeof(direct[0]); i++) {
+		if (has(st, direct[i].bit)) {
+			set[direct[i].state] = true;
+		}
+	}
+	/* A toggle is checkable whatever its value (the schema's "find by
+	 * checkable finds every toggle"); AT-SPI says so by role more often
+	 * than by CHECKABLE. A toggle button says "on" with PRESSED, which is
+	 * what AccessKit's adapter turns Toggled::True into for one. */
+	bool toggle = is_toggle_role(role) || has(st, S_CHECKABLE);
+	if (toggle) {
+		set[VITRIN_VIEW_NODE_STATE_CHECKABLE] = true;
+		if (has(st, S_CHECKED) || (role == R_TOGGLE_BUTTON && has(st, S_PRESSED))) {
+			set[VITRIN_VIEW_NODE_STATE_CHECKED] = true;
+		}
+		/* INDETERMINATE is mixed only on a toggle: on a progress bar it
+		 * means "no known value", which is no state of the schema's. */
+		if (has(st, S_INDETERMINATE)) {
+			set[VITRIN_VIEW_NODE_STATE_MIXED] = true;
+		}
+	}
+	/* The implied states 12-semantic-nodes.md requires a normalizer to
+	 * emit with the state that implies them. */
+	if (set[VITRIN_VIEW_NODE_STATE_EXPANDED]) {
+		set[VITRIN_VIEW_NODE_STATE_EXPANDABLE] = true;
+	}
+	if (set[VITRIN_VIEW_NODE_STATE_SELECTED]) {
+		set[VITRIN_VIEW_NODE_STATE_SELECTABLE] = true;
+	}
+	/* AT-SPI says disabled and hidden by ABSENCE: AccessKit's adapter sets
+	 * ENABLED and SENSITIVE on every node that is not disabled, and VISIBLE
+	 * on every node that is not hidden. The application object is the one
+	 * node no toolkit gives those states to -- it is not a widget -- so it
+	 * is never read as disabled or hidden. */
+	if (role != R_APPLICATION) {
+		if (!has(st, S_ENABLED) && !has(st, S_SENSITIVE)) {
+			set[VITRIN_VIEW_NODE_STATE_DISABLED] = true;
+		}
+		if (!has(st, S_VISIBLE)) {
+			set[VITRIN_VIEW_NODE_STATE_HIDDEN] = true;
+		}
+	}
+	size_t n = 0;
+	for (uint32_t v = 0; v < sizeof(set) / sizeof(set[0]); v++) {
+		if (set[v]) {
+			out[n++] = v;
+		}
+	}
+	qsort(out, n, sizeof(out[0]), cmp_u32); /* already ascending; kept for the contract */
+	return n;
+}
+
+/* ---- properties ------------------------------------------------------------ */
+
+/* Length of the valid UTF-8 sequence at `p` (RFC 3629: no overlongs, no
+ * surrogates, nothing past U+10FFFF), or 0 when it is not one. */
+static size_t utf8_seq(const unsigned char *p) {
+	unsigned char c = p[0];
+	if (c < 0x80) {
+		return 1;
+	}
+	if (c >= 0xC2 && c <= 0xDF) {
+		return (p[1] & 0xC0) == 0x80 ? 2 : 0;
+	}
+	if (c >= 0xE0 && c <= 0xEF) {
+		unsigned char lo = c == 0xE0 ? 0xA0 : 0x80, hi = c == 0xED ? 0x9F : 0xBF;
+		return p[1] >= lo && p[1] <= hi && (p[2] & 0xC0) == 0x80 ? 3 : 0;
+	}
+	if (c >= 0xF0 && c <= 0xF4) {
+		unsigned char lo = c == 0xF0 ? 0x90 : 0x80, hi = c == 0xF4 ? 0x8F : 0xBF;
+		return p[1] >= lo && p[1] <= hi && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80
+			       ? 4
+			       : 0;
+	}
+	return 0;
+}
+
+size_t vitrin_a11y_clean_string(const char *in, char out[VITRIN_TREE_MAX_STRING + 1]) {
+	size_t n = 0;
+	const unsigned char *p = (const unsigned char *)(in != NULL ? in : "");
+	while (*p != '\0') {
+		size_t k = utf8_seq(p);
+		if (k == 0) {
+			break; /* the rest is not text: stop rather than guess */
+		}
+		if (k == 3 && p[0] == 0xEF && p[1] == 0xBF && p[2] == 0xBC) {
+			p += 3; /* U+FFFC OBJECT REPLACEMENT CHARACTER: a child's place */
+			continue;
+		}
+		if (n + k > VITRIN_TREE_MAX_STRING) {
+			break;
+		}
+		memcpy(out + n, p, k);
+		n += k;
+		p += k;
+	}
+	out[n] = '\0';
+	return n;
+}
+
+/* ---- the whole tree -------------------------------------------------------- */
+
+struct scratch {
+	uint32_t states[VITRIN_TREE_MAX_STATES];
+	char name[VITRIN_TREE_MAX_STRING + 1];
+	char desc[VITRIN_TREE_MAX_STRING + 1];
+	char value[VITRIN_TREE_MAX_STRING + 1];
+};
+
+/* Fill `t` (which points into `sc`) for nodes[i], with kids filtered to
+ * ids at most `kept`. `kids` has room for nodes[i].n_kids ids. */
+static void normalize(const struct vitrin_atspi_node *nodes, size_t i, size_t kept,
+		struct scratch *sc, uint32_t *kids, struct vitrin_tree_node *t) {
+	const struct vitrin_atspi_node *a = &nodes[i];
+	memset(t, 0, sizeof(*t));
+	t->id = (uint32_t)i + 1;
+	t->role = vitrin_a11y_map_role(a->role, a->states);
+	t->n_states = vitrin_a11y_map_states(a->role, a->states, sc->states);
+	t->states = sc->states;
+	size_t nk = 0;
+	for (size_t k = 0; k < a->n_kids; k++) {
+		if (a->kids[k] < kept) {
+			kids[nk++] = a->kids[k] + 1;
+		}
+	}
+	t->kids = kids;
+	t->n_kids = nk;
+	t->name_len = vitrin_a11y_clean_string(a->name, sc->name);
+	t->name = t->name_len > 0 ? sc->name : NULL;
+	t->description_len = vitrin_a11y_clean_string(a->desc, sc->desc);
+	t->description = t->description_len > 0 ? sc->desc : NULL;
+	t->value_len = a->text != NULL ? vitrin_a11y_clean_string(a->text, sc->value) : 0;
+	t->value = t->value_len > 0 ? sc->value : NULL;
+}
+
+bool vitrin_a11y_serialize(const struct vitrin_atspi_node *nodes, size_t n, uint8_t **out,
+		size_t *len, size_t *kept_out) {
+	*out = NULL;
+	*len = 0;
+	struct scratch *sc = malloc(sizeof(*sc));
+	size_t max_kids = 0;
+	for (size_t i = 0; i < n; i++) {
+		max_kids = nodes[i].n_kids > max_kids ? nodes[i].n_kids : max_kids;
+	}
+	uint32_t *kids = malloc((max_kids > 0 ? max_kids : 1) * sizeof(*kids));
+	if (sc == NULL || kids == NULL) {
+		free(sc);
+		free(kids);
+		return false;
+	}
+
+	/* Pass 1: the longest preorder prefix within the bounds. Each record is
+	 * sized with its FULL child list, which filtering can only shorten, so
+	 * the kept prefix fits whatever the filter removes. */
+	size_t kept = 0, total = VITRIN_TREE_HEADER_LEN;
+	struct vitrin_tree_node t;
+	while (kept < n && kept < VITRIN_TREE_MAX_NODES) {
+		normalize(nodes, kept, n, sc, kids, &t);
+		size_t rec = vitrin_tree_record_size(&t);
+		if (total + rec > VITRIN_TREE_MAX_BYTES) {
+			break;
+		}
+		total += rec;
+		kept++;
+	}
+
+	/* Pass 2: write it. */
+	struct vitrin_tree_buf b = {0};
+	vitrin_tree_begin(&b, (uint32_t)kept, kept > 0 ? 1u : 0u);
+	for (size_t i = 0; i < kept; i++) {
+		normalize(nodes, i, kept, sc, kids, &t);
+		vitrin_tree_put(&b, &t);
+	}
+	free(sc);
+	free(kids);
+	if (b.failed) {
+		free(b.data);
+		return false;
+	}
+	*out = b.data;
+	*len = b.len;
+	if (kept_out != NULL) {
+		*kept_out = kept;
+	}
+	return true;
+}

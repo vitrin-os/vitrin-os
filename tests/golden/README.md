@@ -61,10 +61,24 @@ commit the regenerated files together with the change that motivated them.
 | `crates/vitrin-core/tests/golden/picker_card.txt` | `consent::tests::picker_card_golden` | Deterministic ink map (one character per 8×8 block) + blake3 — the ink map is a luminance reduction and cannot witness a tint; the blake3 line is what pins the picker's run colours (P2.6.6, #190) |
 | `crates/vitrin-core/tests/golden/consent_prompt_designate.txt` | `consent::tests::consent_prompt_designate_golden` | Deterministic ink map (one character per 8×8 block) + blake3 — a `designate_file`-only card at the `once` rung, pinning the considered consent copy as drawn (P2.6.8, #192); regenerate with `cargo xtask bless --filter designate` |
 
+| `tests/golden/a11y/*.vtree` | the shim's `a11y-normalize-golden` (`meson test`, `shim/tests/a11y_normalize.c`) | **Exact**, `canonical_v1` bytes: each recorded AT-SPI dump `NAME.atspi` beside it, replayed through the shim's own normalizer (`shim/src/a11y_norm.c`); P2.1.5, #327. `bless` runs it when the filter matches its name and needs the shim built at `shim/build` |
+
 The consent-UI golden is deterministic across CI runs because the font is
 vendored and embedded and fontdue's architecture-dependent SIMD is disabled
 (see `crates/vitrin-core/Cargo.toml`), so the same anti-aliased bytes are
 produced on every machine.
+
+## The AT-SPI normalization fixtures (P2.1.5)
+
+`tests/golden/a11y/` holds one pair per real app: `NAME.atspi`, an AT-SPI dump
+recorded by `shim/tests/a11y_record.sh` (the app runs as the real shim's app;
+the dump is a fresh walk of the shim's private bus by `shim/tests/a11y_walk.py`,
+in the collector's own dump format, and its `#` header names the app and its
+version), and `NAME.vtree`, the `canonical_v1` payload it normalizes to. The
+`.atspi` is the recorded input and is re-recorded, never edited; the `.vtree`
+is the expected output and is made only by `cargo xtask bless`. Fixtures today:
+Firefox ESR (the pinned 140.12.0esr) and GTK 4. Qt 6 and Chromium are P2.1.11's
+to pin and record (#333).
 
 ## Acceptance (P1.9.2)
 

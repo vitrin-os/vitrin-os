@@ -337,7 +337,7 @@ meson test -C build          # header-compiles, loader-independence, idle-inhibi
                              # xdg-conformance, focus-succession, wire-designation,
                              # designation-receive, designation-relay, inventories,
                              # a11y-private-bus, a11y-mirror-convergence,
-                             # a11y-mirror-gtk4
+                             # a11y-normalize-golden, a11y-mirror-gtk4
 
 # Build the vendored wlroots from source (e.g. CI, or no system wlroots-0.19),
 # taking wlroots' own dependencies from the system:
@@ -479,9 +479,11 @@ client. Two of its steps are there for what a real app did to the collector:
 one child list grows by 30 at once, more reads than the bus daemon keeps
 pending for one connection, and some children are packed so that GTK 3 never
 announces them, which the collector finds by climbing from their own signals
-(both in [`include/a11y.h`](include/a11y.h)). A repo-authored fixture under
-the mock core makes it a component test; the gate for unmodified apps is
-P2.1.9's.
+(both in [`include/a11y.h`](include/a11y.h)). Since P2.1.5 it also requires
+every push to reach the mock core as a `push_tree` whose envelope the mock
+accepts, and the last tree to carry one node per node of the converged mirror.
+A repo-authored fixture under the mock core makes it a component test; the
+gate for unmodified apps is P2.1.9's.
 
 `a11y-mirror-gtk4` (P2.1.4) is
 [`tests/a11y_gtk4_converge.py`](tests/a11y_gtk4_converge.py): the same
@@ -492,6 +494,16 @@ window only once its Embed is answered. It is Python, so it is declared on
 every build and reports SKIP without `python3-gi` or GTK 4's typelib, which
 CI's runners do not install today; it is a component test for the same
 reason as the one above.
+
+`a11y-normalize-golden` (P2.1.5) is not a script either: it is
+[`tests/a11y_normalize.c`](tests/a11y_normalize.c) linked with
+[`src/a11y_norm.c`](src/a11y_norm.c), the normalizer the shim runs. Each
+`tests/golden/a11y/NAME.atspi` at the repository root is an AT-SPI dump recorded
+from a real app in the real shim by
+[`tests/a11y_record.sh`](tests/a11y_record.sh); the test replays it and requires
+the `canonical_v1` payload to equal `NAME.vtree` byte for byte, and checks the
+two worked examples of `docs/protocol/12-semantic-nodes.md`. It needs no bus and
+no compositor. The `.vtree` files are regenerated only by `cargo xtask bless`.
 That number and that list are the only ones stated anywhere in this file, and
 neither is typed twice: `meson test inventories`
 ([`tests/inventories.sh`](tests/inventories.sh)) derives both from

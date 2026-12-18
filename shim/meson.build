@@ -448,6 +448,7 @@ shim_exe = executable(
     'src/app_landlock.c',
     'src/a11y_bus.c',
     'src/a11y.c',
+    'src/a11y_norm.c',
   ),
   protocol_sources,
   protocol_headers,
@@ -568,6 +569,7 @@ if wlcs_opt.enabled() or (wlcs_opt.auto() and wlcs_dep.found())
       'src/app_landlock.c',
       'src/a11y_bus.c',
       'src/a11y.c',
+      'src/a11y_norm.c',
     ),
     protocol_sources,
     protocol_headers,
@@ -593,6 +595,23 @@ header_test = executable(
   include_directories: inc,
 )
 test('header-compiles', header_test)
+
+# --- P2.1.5 (#327): the golden normalization fixtures -----------------------
+# Each tests/golden/a11y/NAME.atspi is an AT-SPI dump recorded from a real app
+# in the real shim; it must normalize, through src/a11y_norm.c itself, to the
+# checked-in NAME.vtree byte for byte. Pure C, no bus and no compositor, so it
+# runs wherever the shim builds. `cargo xtask bless` is the one way to
+# regenerate the .vtree files: it runs this test with VITRIN_REGEN_GOLDEN=1.
+a11y_normalize = executable(
+  'a11y-normalize',
+  files('tests/a11y_normalize.c', 'src/a11y_norm.c'),
+  include_directories: inc,
+)
+test(
+  'a11y-normalize-golden',
+  a11y_normalize,
+  args: ['--check', meson.current_source_dir() / '..' / 'tests' / 'golden' / 'a11y'],
+)
 
 # --- P2.6.5 (#189): the transport's receive side for a descriptor --------
 # `vitrin_shim_session.designation` is the first core -> shim event that

@@ -43,7 +43,35 @@ and that was false. Read from `crates/vitrin-realm-init/src/landlock.rs`'s
 
 - **Full write authority — create, delete, rename, truncate — on exactly the
   four hierarchies the mount table publishes as writable**: `/run/vitrin`,
-  `/vitrin/home`, `/tmp` and `/dev/shm`.
+  `/vitrin/home`, `/tmp` and `/dev/shm`. **For the shim.** The app gets less
+  on the first of the four, and that is a second domain rather than a row of
+  this one: the realm's ruleset is entered before the shim exists and cannot
+  tell the shim from the app, so the shim builds its own around the app it
+  forks (P2.6.11, `shim/src/app_landlock.c`). It withholds `REMOVE_FILE`,
+  `MAKE_SOCK` and `REFER` beneath `/run/vitrin` and keeps them on the other
+  three, which is what stops the app replacing `wayland-0`,
+  `designation.sock` or the accessibility-bus path with sockets of its own.
+  What that costs is stated rather than implied: beneath its own
+  `$XDG_RUNTIME_DIR` the app can no longer delete, rename or bind anything. It
+  can still connect to every socket there and still create and write
+  directories, regular files, FIFOs and symlinks. A toolkit that keeps a
+  private socket or renames a file into place there — AT-SPI's peer-to-peer
+  socket under `$XDG_RUNTIME_DIR/at-spi2-*` is the known one — now fails at
+  that step. Measured once by hand with P2.1.3's bus live (2026-12-18, Arch
+  kernel 7.3.9, Landlock ABI 11, a GTK 3 app on `at-spi2-atk`, not held by a
+  test): asked for its peer-to-peer address the way a screen reader asks
+  (`GetApplicationBusAddress`), the app answers an empty string, logs that it
+  could not bind `/run/vitrin/at-spi2-*/socket` (`EACCES`) and leaves the
+  empty directory behind; under `--app-landlock=off` the same app answers the
+  socket's address. The bridge opens that socket only when a client asks for
+  it, and nothing else in the app failed: what is lost is the private channel
+  an assistive tool may ask for, which is then left with the bus. The shim's
+  own accessibility collector (P2.1.4) reads over the bus and was unaffected:
+  in the same measurement its mirror of the app's tree was the same with the
+  domain and without it (10 nodes, equal to a fresh walk). The domain's
+  per-rung mask is a generated table on
+  [the matrix page](isolation-matrix.md); `vitrind --app-landlock=off` turns it
+  off alone, warns at startup, and journals `app_domain: false` per realm.
 - **`WRITE_FILE` and nothing else on four more**: `/proc` (real software writes
   its own `/proc/self/*`), `/dev` and `/dev/pts` (writing *through* a device
   node, never creating one — `/dev` is a read-only mount by the time the
@@ -1586,12 +1614,14 @@ and this is **what a shell realm may reach that an app realm may not**:
   mints it and passes it down the spawn path as an inherited file descriptor —
   so nothing is mounted, no path is opened, no Landlock rule is added, and the
   realm's mount table stays closed. A measured walk of a realm's whole
-  filesystem finds exactly the shim's two sockets (`wayland-0` and
-  `designation.sock`, both its own — the second since P2.6.7,
-  [#191](https://github.com/vitrin-os/vitrin-os/issues/191)), and that stays
+  filesystem finds exactly the shim's three sockets (`wayland-0`,
+  `designation.sock` and `a11y-bus`, all its own — the second since P2.6.7,
+  [#191](https://github.com/vitrin-os/vitrin-os/issues/191), the third, its
+  private accessibility bus, since P2.1.3,
+  [#325](https://github.com/vitrin-os/vitrin-os/issues/325)), and that stays
   true after this. Everything else about a shell realm — its mount table, its
   Landlock domain, its namespaces, its retained supplementary groups — is the
-  confinement every realm gets. **An app realm is handed its own shim's two
+  confinement every realm gets. **An app realm is handed its own shim's three
   sockets, and nothing else.**
 - **What the connection buys is fenced.** It may petition, and it may hold
   `layout_focus`, `layout_arrange` and `realm_launch` over *other* realms — the

@@ -337,7 +337,7 @@ meson test -C build          # header-compiles, loader-independence, idle-inhibi
                              # xdg-conformance, focus-succession, wire-designation,
                              # designation-receive, designation-relay, inventories,
                              # a11y-private-bus, a11y-mirror-convergence,
-                             # a11y-normalize-golden
+                             # a11y-normalize-golden, a11y-mirror-gtk4
 
 # Build the vendored wlroots from source (e.g. CI, or no system wlroots-0.19),
 # taking wlroots' own dependencies from the system:
@@ -390,7 +390,18 @@ than silent.
 ```bash
 ./build/vitrin-shim [--socket NAME] [--dmabuf] [--no-upstream] [--width W] [--height H]
                     [--globals-log PATH] [--probe-globals[=IFACE,IFACE,...]]
+                    [--app-landlock=MODE --app-landlock-keep=PATH...]
 ```
+
+`--app-landlock=highest|abi:N` with one `--app-landlock-keep=PATH` per kept
+hierarchy puts a second Landlock domain around the app the shim forks, and
+never around the shim (`src/app_landlock.c`, P2.6.11). It withholds
+`REMOVE_FILE`, `MAKE_SOCK` and `REFER` beneath the directory the shim's own
+sockets live in and keeps them on the paths named, so the app cannot unlink,
+rename or rebind `wayland-0`, `designation.sock` or the accessibility-bus path.
+Only the core passes these, for a confined realm; the two flags travel
+together or not at all, and a domain that cannot be built is an app that is
+not spawned.
 
 `--globals-log PATH` additionally writes the globals ledger to a bare file,
 one record per line with no log prefix — what CI archives and what the
@@ -464,10 +475,25 @@ own accessible tree on command, as its app, scripts 240 seeded mutations across
 the four signal classes the collector subscribes to, and after each one
 compares the collector's mirror (`--a11y-mirror`) with a fresh full walk of the
 same bus by [`tests/a11y_walk.py`](tests/a11y_walk.py), an independent GDBus
-client. Since P2.1.5 it also requires every push to reach the mock core as a
-`push_tree` whose envelope the mock accepts, and the last tree to carry one node
-per node of the converged mirror. A repo-authored fixture under the mock core makes it a component test;
-the gate for unmodified apps is P2.1.9's.
+client. Two of its steps are there for what a real app did to the collector:
+one child list grows by 30 at once, more reads than the bus daemon keeps
+pending for one connection, and some children are packed so that GTK 3 never
+announces them, which the collector finds by climbing from their own signals
+(both in [`include/a11y.h`](include/a11y.h)). Since P2.1.5 it also requires
+every push to reach the mock core as a `push_tree` whose envelope the mock
+accepts, and the last tree to carry one node per node of the converged mirror.
+A repo-authored fixture under the mock core makes it a component test; the
+gate for unmodified apps is P2.1.9's.
+
+`a11y-mirror-gtk4` (P2.1.4) is
+[`tests/a11y_gtk4_converge.py`](tests/a11y_gtk4_converge.py): the same
+comparison, three times, against
+[`tests/a11y_gtk4_fixture.py`](tests/a11y_gtk4_fixture.py), a GTK 4 app with
+one box of 40 labels. GTK 4 speaks AT-SPI itself, without ATK, and lists its
+window only once its Embed is answered. It is Python, so it is declared on
+every build and reports SKIP without `python3-gi` or GTK 4's typelib, which
+CI's runners do not install today; it is a component test for the same
+reason as the one above.
 
 `a11y-normalize-golden` (P2.1.5) is not a script either: it is
 [`tests/a11y_normalize.c`](tests/a11y_normalize.c) linked with

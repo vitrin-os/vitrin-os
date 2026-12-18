@@ -31,6 +31,8 @@
  *   add-check TEXT | add-label TEXT | remove I | toggle I | sensitive I
  *   name I TEXT | desc I TEXT | insert POS TEXT | delete START END
  *   burst N   (N entry inserts and N entry name changes, in one go)
+ *   pack-check TEXT  (a check button the bridge never announces: below)
+ *   add-many N  (N labels in one go: one child list grows by N at once)
  *   quit
  */
 #define _GNU_SOURCE
@@ -73,11 +75,20 @@ static void prime(GtkWidget *w, const char *name) {
 /* gtk_container_add, never gtk_box_pack_start: GtkContainerAccessible
  * turns the container's "add" signal into children-changed:add, and
  * gtk_box_pack_start parents the child without emitting it, so a child
- * packed that way is never announced. Also a property of real GTK 3 apps,
- * and published in a11y.h beside the silent first name. */
+ * packed that way is not announced. Also a property of real GTK 3 apps,
+ * published in a11y.h, and used on purpose by pack_child below. */
 static void add_child(GtkWidget *w, const char *name) {
 	prime(w, name);
 	gtk_container_add(GTK_CONTAINER(inner), w);
+	gtk_widget_show(w);
+}
+
+/* gtk_box_pack_start, on purpose: the child is parented with no
+ * children-changed (add_child says why), so the collector learns of it only
+ * from the signals it sends itself once shown -- the climb in a11y.c. */
+static void pack_child(GtkWidget *w, const char *name) {
+	prime(w, name);
+	gtk_box_pack_start(GTK_BOX(inner), w, FALSE, FALSE, 0);
 	gtk_widget_show(w);
 }
 
@@ -102,6 +113,22 @@ static gboolean apply(char *line) {
 	}
 	if (strcmp(cmd, "add-label") == 0) {
 		add_child(gtk_label_new(arg), arg);
+		return TRUE;
+	}
+	if (strcmp(cmd, "pack-check") == 0) {
+		pack_child(gtk_check_button_new_with_label(arg), arg);
+		return TRUE;
+	}
+	if (strcmp(cmd, "add-many") == 0) {
+		int n = atoi(arg);
+		if (n <= 0) {
+			return FALSE;
+		}
+		for (int k = 0; k < n; k++) {
+			char name[32];
+			snprintf(name, sizeof(name), "many-%lu-%d", seq, k);
+			add_child(gtk_label_new(name), name);
+		}
 		return TRUE;
 	}
 	if (strcmp(cmd, "insert") == 0 || strcmp(cmd, "name") == 0 || strcmp(cmd, "desc") == 0) {

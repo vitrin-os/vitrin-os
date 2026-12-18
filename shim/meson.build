@@ -1081,6 +1081,23 @@ else
   message('GTK 3 not found: the a11y-mirror-convergence test is not built')
 endif
 
+# The collector's SILENT REMOVALS (a11y.h), replayed: a Python AT-SPI app
+# that drops nodes the way Firefox's chrome does (measured), under
+# mock_core.c. A COMPONENT test, never gate evidence; SKIP (exit 77) where
+# python3-gi is missing.
+test(
+  'a11y-silent-removals',
+  find_program('python3'),
+  args: [
+    files('tests/a11y_silent.py'),
+    shim_exe,
+    mock_core,
+    solid_client,
+  ],
+  depends: [shim_exe, mock_core, solid_client],
+  timeout: 120,
+)
+
 # The same collector against GTK 4, which speaks AT-SPI itself with no ATK
 # bridge (a11y.h says what that changes). Also a COMPONENT test, of a
 # repo-authored app under mock_core.c. Nothing here is compiled: the app is

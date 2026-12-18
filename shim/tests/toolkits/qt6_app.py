@@ -10,10 +10,18 @@ Qt speaks AT-SPI itself. It registers its tree only once accessibility is on:
 it reads org.a11y.Status.IsEnabled from its session bus, where the shim
 answers true, and QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 (set by
 a11y_toolkits.py) turns it on without that lookup.
-"""
-import sys
 
-from PyQt6.QtCore import Qt
+VITRIN_A11Y_TICK_MS=N makes the heading's text `tick <ms since the epoch>`
+every N ms, as every column's app does under that variable: the coverage
+matrix (tests/integration/test_semantic_coverage.py) reads the time back out
+of the tree to measure how long a change takes to reach an agent. Unset,
+nothing changes.
+"""
+import os
+import sys
+import time
+
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -37,7 +45,13 @@ def main():
     win = QWidget()
     win.setWindowTitle("Vitrin form")
     box = QVBoxLayout(win)
-    box.addWidget(QLabel("Sign in"))
+    head = QLabel("Sign in")
+    box.addWidget(head)
+    tick_ms = int(os.environ.get("VITRIN_A11Y_TICK_MS") or 0)
+    if tick_ms > 0:
+        tick = QTimer(win)
+        tick.timeout.connect(lambda: head.setText("tick %d" % (time.time_ns() // 1000000)))
+        tick.start(tick_ms)
     help_link = QLabel('<a href="https://example.invalid/help">Help</a>')
     help_link.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
     box.addWidget(help_link)

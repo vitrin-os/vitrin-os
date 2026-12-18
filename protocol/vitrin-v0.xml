@@ -1609,10 +1609,27 @@
         consent_held apply to trees with no authority of their own.
 
         since_version names the last tree version this observer holds, or
-        0 for none. Until E2.2 lands deltas, the reply is always a full
-        tree, whatever since_version says; from E2.2 a reply may be a
-        delta against since_version, and tree_flags says which. The
-        argument exists now because a signature is immutable forever.
+        0 for none. The reply is a full tree (tree_flags delta clear) or a
+        delta against since_version (delta set), each in the payload
+        docs/protocol/12-semantic-nodes.md specifies (P2.2.2). A core MUST
+        serve a full tree when, and only when, one of these resync
+        triggers holds, and a delta otherwise:
+
+        1. since_version is 0;
+        2. since_version is not a version this vitrin_view object was
+           served, or the core no longer retains the tree it served this
+           object at that version (the core states its retained history's
+           bounds, a version count and a byte budget, and exceeding either
+           drops the oldest rather than growing);
+        3. the tree served at since_version describes another surface
+           than the one the view shows now, so no node id carries over;
+        4. the delta has at least one op and its encoding is not smaller
+           than the current tree's full encoding.
+
+        A since_version equal to the current version is answered with the
+        empty delta, never with a full tree. A since_version greater than
+        the view's current version names a version the view never had,
+        which a client could have known: fatal invalid_argument.
 
         options is a word of observe_options bits. Every bit not defined
         there is reserved and MUST be zero (a set unknown bit is a decode
@@ -1624,7 +1641,10 @@
         bucket, as capture_frame, and serves the tree the realm's shim
         last committed, or the empty tree at version 0 when it has
         committed none. A realm with no live view is refused no_surface,
-        exactly as a capture is, never served a stale tree.
+        exactly as a capture is, never served a stale tree. Deltas are not
+        served yet: until P2.2.4 the reference core answers every
+        observe_tree with a full tree and does not compare since_version
+        with its clock, a conformance gap stated here rather than hidden.
       </description>
       <arg name="since_version" type="uint" summary="the tree version this observer holds, or 0 for none"/>
       <arg name="options" type="uint" enum="observe_options" summary="observe_options bits; undefined bits MUST be zero"/>
@@ -1648,13 +1668,18 @@
         empty tree.
 
         flags says how to read the payload: whether it is a full tree or a
-        delta (E2.2), and whether it carries synthetic nodes (E2.4). Before
-        those epics every flag is zero and every payload is a full tree.
+        delta (E2.2), and whether it carries synthetic nodes (E2.4). With
+        delta clear the payload is a full tree (magic VTRE); with it set,
+        a delta (magic VTRD) whose base_version is the request's
+        since_version and whose version is this event's. A reader MUST
+        reject a payload whose magic disagrees with the flag, and MUST NOT
+        apply a delta to any tree but the one it holds at base_version: it
+        rejects the delta whole and asks again with since_version 0.
       </description>
       <arg name="fd" type="fd" summary="fresh sealed memfd holding the tree payload; ownership transfers to the receiver"/>
       <arg name="size" type="uint" summary="payload length in bytes"/>
       <arg name="version" type="uint" summary="the view's epoch value at which this tree was current; 0 for no tree stored"/>
-      <arg name="flags" type="uint" enum="tree_flags" summary="how to read the payload; zero before E2.2 and E2.4"/>
+      <arg name="flags" type="uint" enum="tree_flags" summary="how to read the payload: a full tree or a delta, and whether it carries synthetic nodes"/>
     </event>
 
     <enum name="format">
@@ -1718,12 +1743,14 @@
 
     <enum name="tree_flags" bitfield="true">
       <description summary="how to read a tree_ready payload">
-        Bits of tree_ready.flags. Both are reserved now so that the epics
-        that set them change no signature. Before E2.2 and E2.4 no core
-        sets either, and every payload is a full, app-reported tree.
-        Future bits append as new entries with immutable values.
+        Bits of tree_ready.flags, reserved at P2.1.2 so that the epics
+        that set them change no signature. delta is defined (P2.2.2): clear
+        means a full tree, which is what a core that predates deltas always
+        sends, so its zero word stays correct. synthetic is still reserved
+        for E2.4, and until then no core sets it. Future bits append as new
+        entries with immutable values.
       </description>
-      <entry name="delta" value="1" summary="reserved for E2.2: the payload is a delta against observe_tree.since_version, not a full tree"/>
+      <entry name="delta" value="1" summary="the payload is a delta against observe_tree.since_version (magic VTRD), not a full tree (magic VTRE)"/>
       <entry name="synthetic" value="2" summary="reserved for E2.4: the tree carries nodes inferred from pixels (node_state synthetic)"/>
     </enum>
 

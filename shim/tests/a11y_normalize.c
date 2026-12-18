@@ -30,6 +30,7 @@
 #define _GNU_SOURCE
 
 #include <dirent.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -165,8 +166,20 @@ static size_t parse_dump(const char *path, struct pnode **out) {
 		s = expect(s, " text=", line);
 		if (*s == '-') {
 			p->text = NULL;
+			s++;
 		} else {
 			p->text = parse_quoted(&s, line);
+		}
+		s = expect(s, " ext=", line);
+		if (*s == '-') {
+			p->n.has_extents = false;
+		} else {
+			int32_t *e = p->n.extents;
+			if (sscanf(s, "%" SCNd32 ",%" SCNd32 ",%" SCNd32 ",%" SCNd32, &e[0], &e[1], &e[2],
+					&e[3]) != 4) {
+				die("bad ext", line);
+			}
+			p->n.has_extents = true;
 		}
 		p->n.name = p->name;
 		p->n.desc = p->desc;
@@ -395,6 +408,54 @@ static int check_edges(void) {
 	return bad;
 }
 
+/* Bounds: GetExtents is carried as given, and "no extents" in any of its
+ * three forms (no Component interface, an error, AT-SPI's -1 size) is a
+ * record with bit 0 clear and four zeros, as the schema page requires. */
+static int check_bounds(void) {
+	static const uint32_t kids[] = {1, 2};
+	struct vitrin_atspi_node nodes[3] = {
+		{.role = 41 /* push button */, .kids = kids, .n_kids = 2, .has_extents = true,
+			.extents = {10, 20, 80, 30}},
+		{.role = 41, .has_extents = true, .extents = {-1, -1, -1, -1}},
+		{.role = 41, .has_extents = false, .extents = {5, 5, 5, 5}},
+	};
+	static const int32_t want[3][5] = {
+		{1, 10, 20, 80, 30},
+		{0, 0, 0, 0, 0},
+		{0, 0, 0, 0, 0},
+	};
+	uint8_t *p = NULL;
+	size_t len = 0, kept = 0;
+	int bad = 0;
+	if (!vitrin_a11y_serialize(nodes, 3, &p, &len, &kept) || kept != 3) {
+		fprintf(stderr, "FAIL: a three-node tree did not serialize\n");
+		free(p);
+		return 1;
+	}
+	size_t off = VITRIN_TREE_HEADER_LEN;
+	for (size_t i = 0; i < 3; i++) {
+		int32_t got[5];
+		for (size_t k = 0; k < 5; k++) {
+			const uint8_t *q = p + off + 12 + 4 * k; /* record_len, id, role, then these */
+			got[k] = (int32_t)((uint32_t)q[0] | (uint32_t)q[1] << 8 | (uint32_t)q[2] << 16 |
+					   (uint32_t)q[3] << 24);
+		}
+		if (memcmp(got, want[i], sizeof(got)) != 0) {
+			fprintf(stderr, "FAIL: node %zu carries bounds flag=%d %d,%d %dx%d\n", i + 1, got[0],
+				got[1], got[2], got[3], got[4]);
+			bad++;
+		}
+		uint32_t rl = (uint32_t)p[off] | (uint32_t)p[off + 1] << 8 |
+			      (uint32_t)p[off + 2] << 16 | (uint32_t)p[off + 3] << 24;
+		off += 4 + rl;
+	}
+	free(p);
+	if (bad == 0) {
+		printf("ok: bounds carried from GetExtents; no Component, an error and -1 are none\n");
+	}
+	return bad;
+}
+
 static int cmp_str(const void *a, const void *b) {
 	return strcmp(*(char *const *)a, *(char *const *)b);
 }
@@ -402,7 +463,7 @@ static int cmp_str(const void *a, const void *b) {
 static int check_dir(const char *dir) {
 	bool regen = getenv("VITRIN_REGEN_GOLDEN") != NULL &&
 		     strcmp(getenv("VITRIN_REGEN_GOLDEN"), "1") == 0;
-	int bad = check_worked_examples() + check_edges();
+	int bad = check_worked_examples() + check_edges() + check_bounds();
 	DIR *d = opendir(dir);
 	if (d == NULL) {
 		die("cannot open the fixture directory", dir);

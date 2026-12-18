@@ -17,6 +17,9 @@ ROOT_PATH = "/org/a11y/atspi/accessible/root"
 NULL_PATH = "/org/a11y/atspi/null"
 ACCESSIBLE = "org.a11y.atspi.Accessible"
 TEXT = "org.a11y.atspi.Text"
+COMPONENT = "org.a11y.atspi.Component"
+#: AtspiCoordType WINDOW: the collector reads the same (shim/src/a11y.c).
+COORD_TYPE_WINDOW = 1
 MAX_DEPTH = 256
 
 
@@ -76,6 +79,14 @@ def _node(conn, bus, path, depth, out):
         line += b" text=" + quote(text[0] if text else "")
     else:
         line += b" text=-"
+    ext = None
+    if ifaces and COMPONENT in ifaces[0]:
+        ext = _call(conn, bus, path, COMPONENT, "GetExtents",
+                    GLib.Variant("(u)", (COORD_TYPE_WINDOW,)), "((iiii))")
+    if ext:
+        line += b" ext=%d,%d,%d,%d" % tuple(ext[0])
+    else:
+        line += b" ext=-"
     out.append(line)
     for kbus, kpath in (kids[0] if kids else []):
         if kpath != NULL_PATH:

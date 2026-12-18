@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include VITRIN_SD_BUS_H
@@ -41,8 +42,12 @@
 #define ATSPI_NULL_PATH "/org/a11y/atspi/null"
 #define ATSPI_IFACE_ACCESSIBLE "org.a11y.atspi.Accessible"
 #define ATSPI_IFACE_TEXT "org.a11y.atspi.Text"
+#define ATSPI_IFACE_COMPONENT "org.a11y.atspi.Component"
 #define ATSPI_IFACE_EVENT_OBJECT "org.a11y.atspi.Event.Object"
 #define DBUS_IFACE_PROPERTIES "org.freedesktop.DBus.Properties"
+/* AtspiCoordType: relative to the toplevel window (a11y_norm.h says why
+ * that is the surface's buffer space here). */
+#define ATSPI_COORD_TYPE_WINDOW 1u
 
 /* A tree deeper than this is cut there, in the sweep and in the dump: an
  * app can hand back a cycle, and nothing here may recurse without end. */
@@ -56,6 +61,7 @@ enum {
 	HAVE_IFACES = 1u << 4,
 	HAVE_TEXT = 1u << 5,
 	HAVE_KIDS = 1u << 6,
+	HAVE_EXTENTS = 1u << 7,
 };
 
 struct a11y_ref {
@@ -71,10 +77,15 @@ struct vitrin_a11y_node {
 	char *name, *desc;
 	bool text_iface; /* implements org.a11y.atspi.Text */
 	char *text;      /* NULL when !text_iface */
+	bool component;  /* implements org.a11y.atspi.Component */
+	bool extents_ok; /* GetExtents answered: implements Component, no error */
+	int32_t ext[4];  /* x, y, width, height in window coordinates */
 	struct a11y_ref *kids;
 	size_t n_kids;
 	bool mark;
 	bool settle;     /* owes one state re-read after the next frame (a11y.h) */
+	bool late;       /* owes the late re-read (a11y.h, LATE RE-READ) */
+	uint64_t late_at; /* ... due then (CLOCK_MONOTONIC ms); 0 until first read */
 	bool refreshing; /* a climb is re-reading it whole; cleared at its child list */
 };
 
@@ -241,11 +252,11 @@ static void sweep(struct vitrin_shim *s) {
 
 /* ---- part 2: reads -------------------------------------------------------- */
 
-enum read_kind { R_ROLE, R_STATES, R_NAME, R_DESC, R_IFACES, R_TEXT, R_KIDS, R_PARENT };
+enum read_kind { R_ROLE, R_STATES, R_NAME, R_DESC, R_IFACES, R_TEXT, R_KIDS, R_PARENT, R_EXTENTS };
 
 static const char *const read_names[] = {
 	"GetRole", "GetState", "Name", "Description", "GetInterfaces", "GetText", "GetChildren",
-	"Parent",
+	"Parent", "GetExtents",
 };
 
 struct a11y_read {
@@ -303,6 +314,13 @@ static void send_read(struct vitrin_shim *s, struct a11y_read *c) {
 		r = sd_bus_message_new_method_call(conn, &m, bus, path, ATSPI_IFACE_TEXT, "GetText");
 		if (r >= 0) {
 			r = sd_bus_message_append(m, "ii", 0, -1);
+		}
+		break;
+	case R_EXTENTS:
+		r = sd_bus_message_new_method_call(conn, &m, bus, path, ATSPI_IFACE_COMPONENT,
+			"GetExtents");
+		if (r >= 0) {
+			r = sd_bus_message_append(m, "u", ATSPI_COORD_TYPE_WINDOW);
 		}
 		break;
 	default:
@@ -459,6 +477,7 @@ static void adopt(struct vitrin_shim *s, const char *bus, const char *path) {
 		fetch_node(s, n);
 		n->settle = true;
 		a->settling++;
+		n->late = true;
 	}
 }
 
@@ -523,6 +542,60 @@ static int read_kids(struct vitrin_shim *s, struct vitrin_a11y_node *n, sd_bus_m
 	return 0;
 }
 
+/* ---- the late re-read (a11y.h, LATE RE-READ) ---- */
+
+static uint64_t now_ms(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+/* A node that owes the late re-read starts its clock once its states and
+ * its extents (or the absence of Component) have been read the first time:
+ * the late re-read is VITRIN_A11Y_LATE_MS after the app's first answer, so
+ * it is never spent before the app was even asked. */
+static void late_arm(struct vitrin_shim *s, struct vitrin_a11y_node *n) {
+	struct vitrin_a11y *a = &s->a11y;
+	unsigned need = HAVE_STATES | HAVE_IFACES | HAVE_EXTENTS;
+	if (!n->late || n->late_at != 0 || (n->have & need) != need) {
+		return;
+	}
+	n->late_at = now_ms() + VITRIN_A11Y_LATE_MS;
+	if (!a->late_armed && a->late_timer != NULL) {
+		wl_event_source_timer_update(a->late_timer, VITRIN_A11Y_LATE_MS);
+		a->late_armed = true;
+	}
+}
+
+static int on_late_timer(void *data) {
+	struct vitrin_shim *s = data;
+	struct vitrin_a11y *a = &s->a11y;
+	a->late_armed = false;
+	uint64_t now = now_ms(), next = UINT64_MAX;
+	for (size_t i = 0; i < a->cap; i++) {
+		struct vitrin_a11y_node *n = a->slots[i];
+		if (n == NULL || n == TOMB || !n->late || n->late_at == 0) {
+			continue;
+		}
+		if (n->late_at > now) {
+			next = n->late_at < next ? n->late_at : next;
+			continue;
+		}
+		n->late = false;
+		a->lates++;
+		issue(s, n->bus, n->path, R_STATES);
+		if (n->component) {
+			issue(s, n->bus, n->path, R_EXTENTS);
+		}
+	}
+	if (next != UINT64_MAX && a->late_timer != NULL) {
+		wl_event_source_timer_update(a->late_timer, (int)(next - now));
+		a->late_armed = true;
+	}
+	vitrin_a11y_bus_pump(s);
+	return 0;
+}
+
 static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_message *m) {
 	struct vitrin_a11y *a = &s->a11y;
 	struct vitrin_a11y_node *n = lookup(a, c->bus, c->path);
@@ -555,8 +628,17 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 		case R_TEXT:
 			n->have |= HAVE_TEXT;
 			break;
+		case R_EXTENTS:
+			/* No extents to report: the walker prints the same `ext=-`. */
+			if (n->extents_ok) {
+				n->extents_ok = false;
+				a->gen++;
+			}
+			n->have |= HAVE_EXTENTS;
+			break;
 		case R_IFACES:
-			n->have |= HAVE_IFACES | HAVE_TEXT;
+			n->component = false;
+			n->have |= HAVE_IFACES | HAVE_TEXT | HAVE_EXTENTS;
 			break;
 		case R_KIDS:
 			n->have |= HAVE_KIDS;
@@ -576,6 +658,7 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 		case R_PARENT:
 			break; /* climb_reply's, never here */
 		}
+		late_arm(s, n);
 		a->dirty = true;
 		return;
 	}
@@ -621,22 +704,45 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 		break;
 	}
 	case R_IFACES: {
-		bool text = false;
+		bool text = false, component = false;
 		r = sd_bus_message_enter_container(m, 'a', "s");
 		while (r > 0) {
 			const char *iface = NULL;
 			r = sd_bus_message_read(m, "s", &iface);
 			if (r > 0 && strcmp(iface, ATSPI_IFACE_TEXT) == 0) {
 				text = true;
+			} else if (r > 0 && strcmp(iface, ATSPI_IFACE_COMPONENT) == 0) {
+				component = true;
 			}
 		}
 		n->text_iface = text;
+		n->component = component;
 		n->have |= HAVE_IFACES;
 		if (text) {
 			issue(s, n->bus, n->path, R_TEXT);
 		} else {
 			n->have |= HAVE_TEXT;
 		}
+		if (component) {
+			issue(s, n->bus, n->path, R_EXTENTS);
+		} else {
+			if (n->extents_ok) {
+				n->extents_ok = false;
+				a->gen++;
+			}
+			n->have |= HAVE_EXTENTS;
+		}
+		break;
+	}
+	case R_EXTENTS: {
+		int32_t e[4] = {0, 0, 0, 0};
+		r = sd_bus_message_read(m, "(iiii)", &e[0], &e[1], &e[2], &e[3]);
+		if (r > 0 && (!n->extents_ok || memcmp(e, n->ext, sizeof(e)) != 0)) {
+			memcpy(n->ext, e, sizeof(e));
+			n->extents_ok = true;
+			a->gen++;
+		}
+		n->have |= HAVE_EXTENTS;
 		break;
 	}
 	case R_TEXT: {
@@ -660,6 +766,7 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 				   "not parse (%s)",
 			c->bus, c->path, strerror(-r));
 	}
+	late_arm(s, n);
 	a->dirty = true;
 }
 
@@ -1032,6 +1139,15 @@ static int on_event(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) 
 		if (!applied) {
 			refetch(s, n, R_TEXT);
 		}
+	} else if (strcmp(member, "BoundsChanged") == 0) {
+		/* The payload's rectangle is in whatever coordinates the bridge
+		 * chose (at-spi2-atk: the screen's), so it never fits the mirror:
+		 * the signal is a cue to re-read the extents in the window's. */
+		if (!(n->have & HAVE_EXTENTS) || !n->component) {
+			a->ignored++;
+			return 0;
+		}
+		refetch(s, n, R_EXTENTS);
 	} else if (strcmp(member, "PropertyChange") == 0) {
 		bool name = strcmp(kind, "accessible-name") == 0;
 		bool desc = strcmp(kind, "accessible-description") == 0;
@@ -1082,6 +1198,7 @@ static const char *const event_members[] = {
 	"StateChanged",
 	"TextChanged",
 	"PropertyChange",
+	"BoundsChanged",
 };
 
 bool vitrin_a11y_init(struct vitrin_shim *s) {
@@ -1100,9 +1217,14 @@ bool vitrin_a11y_init(struct vitrin_shim *s) {
 			return false;
 		}
 	}
+	a->late_timer = wl_event_loop_add_timer(s->loop, on_late_timer, s);
+	if (a->late_timer == NULL) {
+		wlr_log(WLR_ERROR, "a11y: cannot add the late re-read's timer to the event loop");
+		return false;
+	}
 	a->active = true;
 	wlr_log(WLR_INFO, "a11y: collector subscribed to children-changed, state-changed, "
-			  "text-changed, property-change; mirror dump %s",
+			  "text-changed, property-change, bounds-changed; mirror dump %s",
 		a->dump_path != NULL ? a->dump_path : "off");
 	return true;
 }
@@ -1149,14 +1271,17 @@ void vitrin_a11y_surface_mapped(struct vitrin_shim *s) {
  * there independently:
  *
  *   # a11y-mirror gen=.. pending=.. signals=.. applied=.. ignored=..
- *     refetches=.. settles=.. walks=.. pushes=.. errors=..   (one line)
+ *     refetches=.. settles=.. lates=.. walks=.. pushes=.. errors=..   (one line)
  *   then, for each embedded root in (bus, path) byte order, its subtree in
  *   child order, one node per line, indented two spaces per level:
  *   <bus> <path> role=<u> states=<8 hex>.<8 hex> name=<q> desc=<q> text=<q|->
+ *     ext=<x>,<y>,<w>,<h>|-
  *
  * <q> is the string in double quotes with `"` and `\` backslash-escaped and
  * every byte below 0x20 written \u00XX; every other byte is copied as is.
- * `text=-` means the node has no Text interface. A field the mirror has no
+ * `text=-` means the node has no Text interface. `ext` is GetExtents in
+ * window coordinates, four decimal integers; `ext=-` means the node has no
+ * Component interface or answered GetExtents with an error. A field the mirror has no
  * value for prints `?` -- which never matches a walk, and cannot appear in a
  * dump written at a push, because a push waits for every read. */
 static void put_quoted(FILE *f, const char *v) {
@@ -1214,6 +1339,14 @@ static void dump_node(FILE *f, struct vitrin_a11y *a, const char *bus, const cha
 	} else {
 		put_quoted(f, n->text != NULL ? n->text : "");
 	}
+	fputs(" ext=", f);
+	if (!(n->have & HAVE_EXTENTS)) {
+		fputc('?', f);
+	} else if (!n->extents_ok) {
+		fputc('-', f);
+	} else {
+		fprintf(f, "%d,%d,%d,%d", n->ext[0], n->ext[1], n->ext[2], n->ext[3]);
+	}
 	fputc('\n', f);
 	for (size_t i = 0; i < n->n_kids; i++) {
 		dump_node(f, a, n->kids[i].bus, n->kids[i].path, depth + 1);
@@ -1240,10 +1373,11 @@ static void write_dump(struct vitrin_shim *s) {
 	}
 	fprintf(f,
 		"# a11y-mirror gen=%llu pending=%u signals=%llu applied=%llu ignored=%llu "
-		"refetches=%llu settles=%llu walks=%llu pushes=%llu errors=%llu\n",
+		"refetches=%llu settles=%llu lates=%llu walks=%llu pushes=%llu errors=%llu\n",
 		(unsigned long long)a->gen, a->pending, (unsigned long long)a->signals,
 		(unsigned long long)a->applied, (unsigned long long)a->ignored,
 		(unsigned long long)a->refetches, (unsigned long long)a->settles,
+		(unsigned long long)a->lates,
 		(unsigned long long)a->walks,
 		(unsigned long long)a->pushes, (unsigned long long)a->errors);
 	struct vitrin_a11y_plug roots[VITRIN_A11Y_MAX_PLUGS];
@@ -1292,6 +1426,8 @@ static uint32_t snap_visit(struct snap *sn, struct vitrin_a11y_node *m, int dept
 	out->name = m->name;
 	out->desc = m->desc;
 	out->text = m->text_iface ? (m->text != NULL ? m->text : "") : NULL;
+	out->has_extents = m->extents_ok;
+	memcpy(out->extents, m->ext, sizeof(out->extents));
 	uint32_t *kids = &sn->kids[sn->kp];
 	sn->kp += m->n_kids;
 	size_t nk = 0;
@@ -1432,6 +1568,11 @@ void vitrin_a11y_finish(struct vitrin_shim *s) {
 		read_call_free(c);
 	}
 	a->queue_tail = NULL;
+	if (a->late_timer != NULL) {
+		wl_event_source_remove(a->late_timer);
+		a->late_timer = NULL;
+	}
+	a->late_armed = false;
 	a->active = false;
 	a->pending = 0;
 	a->inflight = 0;
@@ -1450,6 +1591,11 @@ void vitrin_a11y_frame_committed(struct vitrin_shim *s) {
 			n->settle = false;
 			a->settles++;
 			issue(s, n->bus, n->path, R_STATES);
+			/* Its place is layout's too. A node whose interfaces are
+			 * still being read asks for its extents when they arrive. */
+			if ((n->have & HAVE_EXTENTS) && n->component) {
+				issue(s, n->bus, n->path, R_EXTENTS);
+			}
 		}
 	}
 	a->settling = 0;

@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+<!--
+  The page of the semantic gate, ★P2.1.9 (#331):
+  tests/integration/test_real_semantic_firefox.py.
+
+  Five solid rectangles on a grey field, each an element an agent can find by
+  role and name: four buttons and one link. The link shares the name
+  "Charlie" with a button, so a lookup by name alone is ambiguous and only
+  the role tells them apart. Each paints one colour, and its text is drawn in
+  that same colour, so its rectangle is one colour edge to edge while the
+  text still gives the element its accessible name. No border, outline,
+  shadow, rounding or native appearance, so nothing but the fill is inside
+  the rectangle.
+
+  A click on an element repaints THAT element, and nothing else, in #ff00ff,
+  which no element starts as. That is the visible response only that element
+  produces, which the gate reads back from its own capture.
+
+  `?frozen` is the receipt-frozen breakage (R2.7) in the gate's
+  watched-failing list: the page takes the click and paints nothing, as a
+  page that lies by not updating would. `?swap` is another: it swaps the
+  names of Bravo and Charlie, so the button named "Charlie" is the blue one.
+  The gate never loads either on its own.
+
+  Every colour has channels that are multiples of 0x11, the gate's and
+  harness.dominant_colour's convention. No network, fonts or images: opened
+  as file://, everything it needs is in it.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Vitrin semantic gate</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
+  body { background: #444444; }
+  .t {
+    position: absolute; display: block; box-sizing: border-box;
+    width: 160px; height: 96px; margin: 0; padding: 0;
+    border: 0; border-radius: 0; outline: none; box-shadow: none;
+    appearance: none; -moz-appearance: none;
+    font: 16px/96px sans-serif; text-align: center; text-decoration: none;
+    cursor: default;
+  }
+  #alpha   { left: 40px;  top: 40px;  background: #00ff00; color: #00ff00; }
+  #bravo   { left: 280px; top: 40px;  background: #0000ff; color: #0000ff; }
+  #charlie { left: 520px; top: 40px;  background: #ffff00; color: #ffff00; }
+  #delta   { left: 40px;  top: 216px; background: #00ffff; color: #00ffff; }
+  #link    { left: 520px; top: 216px; background: #ff8800; color: #ff8800; }
+</style>
+</head>
+<body>
+<button class="t" id="alpha" type="button">Alpha</button>
+<button class="t" id="bravo" type="button">Bravo</button>
+<button class="t" id="charlie" type="button">Charlie</button>
+<button class="t" id="delta" type="button">Delta</button>
+<a class="t" id="link" href="#">Charlie</a>
+<script>
+  "use strict";
+  const HIT = "#ff00ff";
+  const query = new URLSearchParams(location.search);
+  if (query.has("swap")) {
+    document.getElementById("bravo").textContent = "Charlie";
+    document.getElementById("charlie").textContent = "Bravo";
+  }
+  const frozen = query.has("frozen");
+  for (const el of document.querySelectorAll(".t")) {
+    el.addEventListener("click", (event) => {
+      event.preventDefault();
+      if (!frozen) {
+        el.style.background = HIT;
+        el.style.color = HIT;
+      }
+    });
+  }
+</script>
+</body>
+</html>

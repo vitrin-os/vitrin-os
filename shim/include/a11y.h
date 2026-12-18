@@ -89,22 +89,27 @@
  * place for up to VITRIN_A11Y_RELAYOUT_MS after the app's last frame, plus
  * one sweep's round trips.
  *
- * LATE RE-READ. Every adopted node also owes one more re-read of its states
- * and extents VITRIN_A11Y_LATE_MS after the app first answered for it, on a
- * timer: bounded (one per new node), started by the adoption the app caused,
- * never by an observer. The post-frame re-read is not enough for Firefox,
- * which answers it too early or never: measured 2026-12-18 on ESR 140.12
- * with the semantic gate's page (shim/tests/firefox/pages/semantic-gate.html),
- * Firefox answered GetExtents for every node of the page with -1,-1,-1,-1
- * and left SHOWING clear the first time it was asked, held the real values
- * a moment later (a fresh walk read the button "Charlie" at 520,125
- * 160x96), and sent no signal and committed no frame in between: the
- * mirror kept -1 with settles=0. That fits Firefox computing its
- * accessibility cache's bounds only once a client has asked for them (its
- * pref accessibility.enable_all_cache_domains computes them all from the
- * start), so the late re-read asks again after the first answer, not after
- * adoption. A value that changes later without a signal stays stale, as
- * below.
+ * LATE RE-READ. Every adopted node also owes one more re-read of its states,
+ * extents and text VITRIN_A11Y_LATE_MS after the app first answered for it,
+ * on a timer: bounded (one per new node), started by the adoption the app
+ * caused, never by an observer. The post-frame re-read is not enough for
+ * Firefox, which answers it too early or never: measured 2026-12-18 on ESR
+ * 140.12 with the semantic gate's page
+ * (shim/tests/firefox/pages/semantic-gate.html), Firefox answered GetExtents
+ * for every node of the page with -1,-1,-1,-1 and left SHOWING clear the
+ * first time it was asked, held the real values a moment later (a fresh walk
+ * read the button "Charlie" at 520,125 160x96), and sent no signal and
+ * committed no frame in between: the mirror kept -1 with settles=0. That
+ * fits Firefox computing its accessibility cache's bounds only once a client
+ * has asked for them (its pref accessibility.enable_all_cache_domains
+ * computes them all from the start), so the late re-read asks again after
+ * the first answer, not after adoption. The text joined it on 2026-12-19: in
+ * one realm boot in three of the delta-size session's article page
+ * (browse-article.html), Firefox answered GetText with "" for four nodes --
+ * three toolbar buttons and the page's marker paragraph, whose names it
+ * answered right -- and never sent text-changed for them, so the mirror kept
+ * "" for as long as the session ran. A value that changes later without a
+ * signal stays stale, as below.
  *
  * UNANNOUNCED CHILDREN. A child no children-changed announced does not stay
  * unseen: once shown it sends signals of its own (state-changed,

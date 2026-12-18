@@ -23,6 +23,12 @@ neighbour's text that grew -- and sends no bounds-changed for any of them:
   move   every toolbar button answers GetExtents with a new place, and
          nothing is sent; only the app's frames go on.
 
+The replayed chrome also has a paragraph whose first GetText is answered
+with "" and every later one with its text, and nothing is sent between:
+what Firefox did, in a realm, to the article page's marker paragraph and
+three toolbar buttons (a11y.h, LATE RE-READ). The initial walk converges
+only once the collector reads it again.
+
 This script's app (`--app`, run by the shim as its app) is a minimal AT-SPI
 app written here, on GDBus. It exports a small tree shaped like that chrome,
 embeds it in the shim's registry, maps a Wayland surface (solid-client) so
@@ -112,6 +118,8 @@ class App:
         self.icon = self.add(self.site, None, 27, "", desc="Connection is not secure")
         self.add(self.site, None, 29, "Not Secure")
         self.add(self.box, None, 43, "Bookmark this page")
+        self.late = self.add(frame, None, 73, "", text="browse:load:0")
+        self.late_told = False
 
     def add(self, parent, name, role, label, text=None, desc="", ext=None):
         if name is None:
@@ -159,7 +167,11 @@ class App:
         elif method == "GetChildren":
             inv.return_value(GLib.Variant("(a(so))", ([(self.me, k) for k in n["kids"]],)))
         elif method == "GetText":
-            inv.return_value(GLib.Variant("(s)", (n["text"],)))
+            text = n["text"]
+            if path == self.late and not self.late_told:
+                self.late_told = True
+                text = ""  # answered too early, and never signalled
+            inv.return_value(GLib.Variant("(s)", (text,)))
         elif method == "GetExtents":
             inv.return_value(GLib.Variant("((iiii))", (tuple(n["ext"]),)))
         else:

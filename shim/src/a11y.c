@@ -672,6 +672,9 @@ static int on_late_timer(void *data) {
 		if (n->component) {
 			issue(s, n->bus, n->path, R_EXTENTS);
 		}
+		if (n->text_iface) {
+			issue(s, n->bus, n->path, R_TEXT);
+		}
 	}
 	if (next != UINT64_MAX && a->late_timer != NULL) {
 		wl_event_source_timer_update(a->late_timer, (int)(next - now));

@@ -117,7 +117,7 @@ static const char bus_config[] =
 /* The events the registry reports as wanted. A toolkit bridge emits an
  * AT-SPI signal only when some listener registered for it (at-spi2-atk's
  * `signal_is_needed`), and the listener on this bus is the shim: these are
- * exactly the four classes P2.1.4's collector (a11y.c) subscribes to, so a
+ * exactly the five classes P2.1.4's collector (a11y.c) subscribes to, so a
  * bridge that has read the list sends the collector what it applies and
  * nothing else. P2.1.3 shipped the list empty, with no consumer. */
 static const char *const registered_events[] = {
@@ -125,6 +125,7 @@ static const char *const registered_events[] = {
 	"object:state-changed",
 	"object:text-changed",
 	"object:property-change",
+	"object:bounds-changed",
 	NULL,
 };
 

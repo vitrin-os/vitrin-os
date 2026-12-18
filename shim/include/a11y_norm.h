@@ -18,7 +18,7 @@
  * A golden fixture is therefore a test of the code the shim runs, not of a
  * copy of it.
  *
- * THE MAPPING, in three parts (a11y_norm.c has the tables and their
+ * THE MAPPING, in four parts (a11y_norm.c has the tables and their
  * reasons):
  *
  *   - roles: one AtspiRole to one `node_role`. AccessKit's own AT-SPI
@@ -37,8 +37,17 @@
  *     most 4096 bytes at a character boundary, with U+FFFC (AT-SPI's
  *     embedded-object placeholder) removed; an empty string is absent.
  *
- * Bounds are not carried yet: the collector does not read the Component
- * interface, so every record has `record_flags` bit 0 clear.
+ *   - bounds: the Component interface's GetExtents in ATSPI_COORD_TYPE_WINDOW,
+ *     the toplevel window's own coordinates. The shim's one layout rule
+ *     (xdg.c) is a single maximized toplevel at the origin, with no
+ *     decorations and an output scale of 1, so for a toolkit whose window
+ *     origin is its surface's origin they are the surface's buffer
+ *     coordinates, the space the schema page names. A node without the
+ *     Component interface, whose app could not answer GetExtents, or whose
+ *     width or height is negative (AT-SPI's "no extents") has no bounds:
+ *     `record_flags` bit 0 is clear. The translation from buffer to realm
+ *     view coordinates is the core's (12-semantic-nodes.md), never the
+ *     shim's: the shim does not know where the core places the surface.
  */
 #ifndef VITRIN_A11Y_NORM_H
 #define VITRIN_A11Y_NORM_H
@@ -61,6 +70,8 @@ struct vitrin_atspi_node {
 	const char *name;     /* NULL or "" when the node has none */
 	const char *desc;
 	const char *text;     /* NULL when the node has no Text interface */
+	bool has_extents;     /* GetExtents answered (the node implements Component) */
+	int32_t extents[4];   /* x, y, width, height in window coordinates */
 	const uint32_t *kids; /* indices into the same array */
 	size_t n_kids;
 };

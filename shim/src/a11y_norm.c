@@ -455,6 +455,13 @@ static void normalize(const struct vitrin_atspi_node *nodes, size_t i, size_t ke
 	memset(t, 0, sizeof(*t));
 	t->id = (uint32_t)i + 1;
 	t->role = vitrin_a11y_map_role(a->role, a->states);
+	if (a->has_extents && a->extents[2] >= 0 && a->extents[3] >= 0) {
+		t->has_bounds = true;
+		t->x = a->extents[0];
+		t->y = a->extents[1];
+		t->width = (uint32_t)a->extents[2];
+		t->height = (uint32_t)a->extents[3];
+	}
 	t->n_states = vitrin_a11y_map_states(a->role, a->states, sc->states);
 	t->states = sc->states;
 	size_t nk = 0;

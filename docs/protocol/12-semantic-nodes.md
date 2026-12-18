@@ -332,7 +332,9 @@ apply none of it, and hold on to its old tree unless every one of these holds:
    `0`. `version` is at least `base_version`, and is equal to it only when
    there are no ops.
 3. Ops are in canonical order, and no key is `0`.
-4. A splice names a node of the base tree that is still present.
+4. A splice names a node of the base tree. Splices run first, so that node
+   is present when the splice runs, and it may be one this delta then
+   removes: that is how a node is rescued from a removed subtree.
    `index + delete_count` is at most the length of its list. It deletes or
    inserts at least one id, and inserts no `0`.
 5. A remove names a node that is present and is no present node's child.

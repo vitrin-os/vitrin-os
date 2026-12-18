@@ -337,7 +337,8 @@ meson test -C build          # header-compiles, loader-independence, idle-inhibi
                              # xdg-conformance, focus-succession, wire-designation,
                              # designation-receive, designation-relay, inventories,
                              # a11y-private-bus, a11y-mirror-convergence,
-                             # a11y-normalize-golden, a11y-mirror-gtk4
+                             # a11y-normalize-golden, a11y-mirror-gtk4,
+                             # a11y-toolkits
 
 # Build the vendored wlroots from source (e.g. CI, or no system wlroots-0.19),
 # taking wlroots' own dependencies from the system:
@@ -509,6 +510,44 @@ neither is typed twice: `meson test inventories`
 ([`tests/inventories.sh`](tests/inventories.sh)) derives both from
 `meson.build`, checks the test names in the `meson test -C build` recipe above
 against the same source, and fails if a second paragraph starts counting.
+
+`a11y-toolkits` (P2.1.11) is declared in that list but left out of a plain
+`meson test`: the default test setup excludes its suite, because it needs about
+300 MB of toolkits fetched first. Naming the project's suite
+(`--suite vitrin-shim`) selects it again, so such a run adds
+`--no-suite a11y-toolkits`. It is
+[`tests/a11y_toolkits.py`](tests/a11y_toolkits.py), the fixture stage of the
+accessibility coverage matrix. Each fixture is pinned in
+[`tests/toolkits/toolkits.pin`](tests/toolkits/toolkits.pin), which says how
+each source is pinned:
+
+- **GTK 4**: the distribution's build, checked by the version the library
+  reports, in the distribution image the pin names.
+- **Qt 6**: PyPI's PyQt6 wheels, pinned by their sha256.
+- **Chromium**: a Chrome for Testing build, pinned by version and sha256.
+
+[`tests/toolkits/fetch.sh`](tests/toolkits/fetch.sh) fetches and verifies the
+fixtures. Each one runs the same form
+([`tests/a11y_gtk4_app.py`](tests/a11y_gtk4_app.py),
+[`tests/toolkits/qt6_app.py`](tests/toolkits/qt6_app.py), and the Firefox
+fixtures' `a11y-form.html` for Chromium) as the real shim's app under the mock
+core, with the toolkit's accessibility switched on. Each fixture has to pass
+four checks:
+
+1. The build reports the pinned version.
+2. The shim pushes a non-empty tree.
+3. A fresh walk of the private bus settles.
+4. The settled walk, normalized by the shim's own normalizer, maps to a tree
+   with the form's check boxes and buttons.
+
+A fixture that is missing, reports another version or fails a check fails the
+test, which writes no `a11y-toolkits.json` (the matrix's input). There is no
+"not tested" outcome. Run it with
+`shim/tests/toolkits/install-deps.sh` (as root), `shim/tests/toolkits/fetch.sh`,
+then `meson test -C build --setup toolkits --suite a11y-toolkits`. CI's
+`a11y-toolkits` job does exactly that, in the pinned image. The test is a
+component test because of the mock core. The gate for unmodified apps through
+the real core is P2.1.9's.
 
 Each of the three xdg-shell facts was measured failing before the
 code that makes it pass:

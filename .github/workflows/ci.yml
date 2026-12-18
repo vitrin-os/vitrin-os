@@ -1319,6 +1319,92 @@ jobs:
           path: ${{ runner.temp }}/shim-build/a11y-toolkits.json
           if-no-files-found: ignore
 
+  semantic-coverage:
+    # P2.1.8 (#330): docs/book/src/semantic-coverage.md is generated, never
+    # written. This job boots the five apps (Firefox ESR, Chromium, GTK 4,
+    # Qt 6, GPUI) each in a realm under the shipped vitrind and the real
+    # shim, renders the page from what it measured, and diffs it against the
+    # published copy: any drift fails. It runs in the image the toolkit pins
+    # name (VITRIN_TOOLKITS_RUNNER), and the container is allowed to make the
+    # namespaces a realm is.
+    name: semantic-coverage (the five-toolkit matrix, regenerated and diffed)
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:26.04
+      options: >-
+        --cap-add SYS_ADMIN
+        --security-opt seccomp=unconfined
+        --security-opt apparmor=unconfined
+        --security-opt systempaths=unconfined
+    timeout-minutes: 90
+    steps:
+      - name: Install C toolchain and git
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc git ca-certificates curl xz-utils util-linux
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Meson + wlroots subproject build dependencies
+        run: bash shim/ci/install-deps.sh
+
+      - name: Install the toolkit fixtures' distribution packages
+        run: bash shim/tests/toolkits/install-deps.sh
+
+      - name: Install Rust (pinned toolchain from rust-toolchain.toml)
+        run: rustup toolchain install && rustup show active-toolchain
+
+      - name: Cache the pinned toolkits (the a11y-toolkits job's key)
+        uses: actions/cache@v4
+        with:
+          path: shim/.toolkits
+          key: a11y-toolkits-${{ hashFiles('shim/tests/toolkits/toolkits.pin', 'shim/tests/toolkits/fetch.sh', 'shim/tests/toolkits/gpui_form/**') }}
+
+      - name: Fetch and verify the pinned toolkits and Firefox ESR
+        run: |
+          bash shim/tests/toolkits/fetch.sh
+          bash shim/tests/firefox/fetch-esr.sh
+
+      - name: Build the shim
+        run: |
+          meson setup "${RUNNER_TEMP}/shim-build" shim
+          meson compile -C "${RUNNER_TEMP}/shim-build"
+
+      - name: Build vitrind and its realm helper (release)
+        # Release: the latency row measures how long a change takes to reach
+        # an agent, and a debug core composites about 50x slower. The suite's
+        # VITRIN_CORE_BIN points the harness at these.
+        run: cargo build --release --locked -p vitrin-core -p vitrin-realm-init --bins && cargo build --locked -p vitrin-mock-shim
+
+      - name: Regenerate the matrix in realms
+        working-directory: tests/integration
+        run: |
+          # $GITHUB_WORKSPACE and $RUNNER_TEMP, not their ${{ }} forms: in a
+          # container job those name the host's paths, not the container's.
+          export VITRIN_CORE_BIN="${GITHUB_WORKSPACE}/target/release/vitrind"
+          export VITRIN_C_SHIM_BIN="${RUNNER_TEMP}/shim-build/vitrin-shim"
+          export VITRIN_SEMANTIC_COVERAGE="${RUNNER_TEMP}/semantic-coverage.md"
+          export PYTHONPATH="${GITHUB_WORKSPACE}/sdk/python/src"
+          mkdir -p /run/user/0
+          # Docker bind-mounts three files under /etc, and a realm's bind of
+          # /etc cannot carry locked submounts (EINVAL). Unmount them, then
+          # drop SYS_ADMIN so the suite runs with what a host user would have.
+          umount /etc/hosts /etc/hostname /etc/resolv.conf || true
+          setpriv --bounding-set -sys_admin --inh-caps -sys_admin \
+            python3 -m unittest -v test_semantic_coverage
+
+      - name: The published page is the regenerated page
+        run: diff -u docs/book/src/semantic-coverage.md "${RUNNER_TEMP}/semantic-coverage.md"
+
+      - name: Upload the regenerated page
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semantic-coverage
+          path: ${{ runner.temp }}/semantic-coverage.md
+          if-no-files-found: ignore
+
   wlcs-advisory:
     name: "wlcs-advisory (xdg-shell + seat, ADVISORY: never blocks a PR)"
     runs-on: ubuntu-latest

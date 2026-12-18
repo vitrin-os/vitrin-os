@@ -91,7 +91,8 @@ struct vitrin_a11y_node {
 	uint64_t late_at; /* ... due then (CLOCK_MONOTONIC ms); 0 until first read */
 	bool refreshing; /* a climb is re-reading it whole; cleared at its child list */
 	bool rechecking; /* its child list is being re-read (a11y.h, SILENT REMOVALS) */
-	bool moving;     /* in transition: a busy sweep found it moved (a11y.h, IN TRANSITION) */
+	bool moving;     /* in transition: a sweep found it moved (a11y.h, IN TRANSITION) */
+	unsigned still;  /* ... and sweeps since, in a row, that found it where it was */
 };
 
 #define TOMB ((struct vitrin_a11y_node *)1)
@@ -696,7 +697,6 @@ static void relayout_arm(struct vitrin_shim *s) {
 		return;
 	}
 	uint64_t now = now_ms();
-	a->relayout_last = now;
 	if (a->relayout_first == 0) {
 		a->relayout_first = now;
 	}
@@ -726,8 +726,6 @@ static int on_relayout_timer(void *data) {
 	a->relayout_first = 0;
 	a->settle_at = 0;
 	a->relayouts++;
-	uint64_t now = now_ms();
-	a->sweep_busy = a->relayout_last != 0 && now - a->relayout_last < VITRIN_A11Y_RELAYOUT_MS;
 	for (size_t i = 0; i < a->cap; i++) {
 		struct vitrin_a11y_node *n = a->slots[i];
 		if (n != NULL && n != TOMB && (n->have & HAVE_EXTENTS) && n->component) {
@@ -924,17 +922,22 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 		n->have |= HAVE_EXTENTS;
 		bool marked = false;
 		if (c->sweep && r > 0) {
-			/* IN TRANSITION (a11y.h): moved while the app drew. */
-			bool moving = moved && a->sweep_busy;
-			if (moving != n->moving) {
-				n->moving = moving;
-				marked = true;
-				a->gen++;
-				if (moving) {
+			/* IN TRANSITION (a11y.h): marked by a move, settled by
+			 * VITRIN_A11Y_SETTLE_READS still reads in a row. */
+			if (moved) {
+				n->still = 0;
+				if (!n->moving) {
+					n->moving = marked = true;
 					a->transitions++;
-				} else {
-					a->settled++;
 				}
+			} else if (n->moving && ++n->still >= VITRIN_A11Y_SETTLE_READS) {
+				n->moving = false;
+				n->still = 0;
+				marked = true;
+				a->settled++;
+			}
+			if (marked) {
+				a->gen++;
 			}
 		}
 		if (c->sweep && r > 0 && !moved && !marked) {
@@ -1800,9 +1803,7 @@ void vitrin_a11y_finish(struct vitrin_shim *s) {
 	a->relayout_first = 0;
 	a->relayout_again = false;
 	a->sweeping = 0;
-	a->relayout_last = 0;
 	a->settle_at = 0;
-	a->sweep_busy = false;
 	a->active = false;
 	a->pending = 0;
 	a->inflight = 0;

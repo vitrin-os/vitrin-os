@@ -91,27 +91,29 @@
  *
  * IN TRANSITION (P2.3.4). A node is in transition -- `in_transition` in the
  * pushed tree (12-semantic-nodes.md), mid-animation and with bounds that are
- * not final -- when a relayout sweep that ran while the app was still
- * drawing found it moved. "Still drawing" is read at the sweep's start: the
- * app's last frame is less than VITRIN_A11Y_RELAYOUT_MS old, which is how a
- * sweep forced by VITRIN_A11Y_RELAYOUT_MAX_MS differs from one that waited
- * out a pause. A sweep that finds the node where it was, or that ran after a
- * pause, clears the mark: the node has settled. AT-SPI has no animation
- * state and Firefox sends nothing while a node moves (above), so motion
- * between two reads while frames keep coming is the one evidence there is.
- * So that no mark outlives the motion that set it, a sweep that ends with
+ * not final -- from the relayout sweep that finds it moved until
+ * VITRIN_A11Y_SETTLE_READS sweeps in a row find it where it was. AT-SPI has
+ * no animation state and Firefox sends nothing while a node moves (above),
+ * so motion between two reads is the one evidence there is, and stillness
+ * across reads the one evidence it ended. One still read is not enough:
+ * measured 2026-12-19 on the transition gate's page
+ * (shim/tests/firefox/pages/in-transition.html, a 1.2 s slide), a rule that
+ * cleared the mark on one quiet read cleared it mid-slide in 11 of 100
+ * slides, and in one of them the act the core then performed landed off the
+ * button. Software-rendered Firefox stalls for longer than
+ * VITRIN_A11Y_RELAYOUT_MS mid-animation, and two reads inside one stall
+ * agree. So that no mark outlives its motion either, a sweep that ends with
  * any node in transition owes one more VITRIN_A11Y_RELAYOUT_MS later,
  * whether or not the app draws again and however many frames it draws
- * meanwhile: an animation that ends just as a forced sweep reads it is
- * cleared by the next one, and a node that jumped once, under an app that
- * never stops drawing (a spinner, a caret), is marked for one such interval
- * and not for VITRIN_A11Y_RELAYOUT_MAX_MS. While a node moves, the sweep
- * runs on that clock, so the marked tree follows it every
- * VITRIN_A11Y_RELAYOUT_MS plus one sweep's round trips. What it cannot see: a node
- * that started moving after the last sweep, until the next one (at most
- * VITRIN_A11Y_RELAYOUT_MAX_MS while frames come); and a motion so short that
- * no forced sweep falls inside it, which reads as a plain move. The core,
- * not this file, says what an actuation aimed at a node in transition gets.
+ * meanwhile (the settle clock): while a node moves the marked tree follows
+ * it every VITRIN_A11Y_RELAYOUT_MS plus one sweep's round trips, and a node
+ * that stopped is cleared about VITRIN_A11Y_SETTLE_READS such intervals
+ * later. A node that jumped once (a scroll, a reflow) is marked for that
+ * long too: a jump is a move the collector cannot tell from the first step
+ * of an animation. What it cannot see: a node that started moving after the
+ * last sweep, until the next one (at most VITRIN_A11Y_RELAYOUT_MAX_MS while
+ * frames come). The core, not this file, says what an actuation aimed at a
+ * node in transition gets.
  *
  * LATE RE-READ. Every adopted node also owes one more re-read of its states,
  * extents and text VITRIN_A11Y_LATE_MS after the app first answered for it,
@@ -264,6 +266,9 @@ struct a11y_read;        /* a11y.c */
  * first frame it waits for. */
 #define VITRIN_A11Y_RELAYOUT_MS 100
 #define VITRIN_A11Y_RELAYOUT_MAX_MS 500
+/* IN TRANSITION, above: sweeps in a row that must find a node in transition
+ * where it was before it is settled. */
+#define VITRIN_A11Y_SETTLE_READS 2
 
 struct vitrin_a11y {
 	bool active;   /* the five signal matches are installed */
@@ -297,8 +302,6 @@ struct vitrin_a11y {
 	uint64_t relayout_first; /* CLOCK_MONOTONIC ms of the first frame it waits for; 0: none */
 	bool relayout_again; /* a frame came while a sweep was on the bus */
 	unsigned sweeping;   /* the sweep's reads not yet freed: one sweep at a time */
-	uint64_t relayout_last; /* CLOCK_MONOTONIC ms of the app's last frame; 0: none */
-	bool sweep_busy;     /* the sweep on the bus started while the app drew (IN TRANSITION) */
 	uint64_t settle_at;  /* CLOCK_MONOTONIC ms a node in transition is re-read by; 0: none */
 	uint64_t transitions; /* nodes a sweep marked in transition (IN TRANSITION) */
 	uint64_t settled;    /* ... and nodes a sweep found settled again */

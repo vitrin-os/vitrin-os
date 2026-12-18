@@ -277,7 +277,7 @@ def settle(ctx, pre, want, what, timeout=5.0):
         if marked > want:
             conv.fail("%s: %d node(s) marked in transition, not %d" % (what, marked, want), ctx)
         if marked == want and settled == want:
-            print("OK: %s: %d marked in transition while the app drew, %d settled"
+            print("OK: %s: %d marked in transition, %d settled"
                   % (what, marked, settled))
             return header
         if time.monotonic() > deadline:
@@ -345,10 +345,9 @@ def main():
                 conv.fail("%s: a sweep found %d node(s) moved, not 3" % (what, got), ctx)
             print("OK: %s: converged, %d moved (relayouts=%d)"
                   % (what, got, header["relayouts"]))
-            # IN TRANSITION (a11y.h): solid-client draws on every frame
-            # callback, so the sweep that found the buttons moved ran while
-            # the app drew, and marked each in transition; the sweep due
-            # VITRIN_A11Y_RELAYOUT_MS after it found each still, and cleared
+            # IN TRANSITION (a11y.h): the sweep that found the buttons moved
+            # marked each in transition, and the settle clock's sweeps found
+            # each still VITRIN_A11Y_SETTLE_READS times in a row and cleared
             # it. A mark that outlived the move would never settle here.
             header = settle(ctx, pre, 3, what)
 

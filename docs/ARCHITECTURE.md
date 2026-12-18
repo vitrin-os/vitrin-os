@@ -148,6 +148,7 @@ implementation of the wire protocol, not a binding to the Rust one).
 | `src/vitrin_os/client.py` | The blocking, synchronous client API: `connect` → `request_grant` → `grant.observe()` → `grant.actuate_pointer`/`actuate_text` (Doc 2 §18's pseudocode, made real). |
 | `src/vitrin_os/errors.py` | Typed grant-error exceptions (`GrantExpired`, `Revoked`, `RateLimited`, …) mapped from the wire's `refused` codes. |
 | `src/vitrin_os/png.py` | Capture ergonomics: `.to_png()` on an observed frame (Pillow optional; the raw path stays dependency-free). |
+| `src/vitrin_os/tree.py` | The semantic tree (P2.1.7): a `canonical_v1` deserializer written from `docs/protocol/12-semantic-nodes.md` alone, the second implementation D8 asks for beside the shim's serializer, and `Tree.find`/`find_all` (no match is `None`, ambiguity raises). `grant.observe_tree()` in `client.py` returns it as `obs.tree`. |
 | `tests/` | Unit tests against a scripted mock server built from protocol test vectors — no `vitrind` involved; the live pairing is `tests/integration/`'s job. |
 
 ## 5. `tests/` and `examples/` — what proves the above wired together

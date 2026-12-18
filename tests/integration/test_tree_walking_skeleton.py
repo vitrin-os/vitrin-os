@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: Apache-2.0
+"""M2.1's walking skeleton, end to end: a tree the agent can find a node in.
+
+**Component test, not a gate.** The shipped `vitrind` serves the tree, but
+the tree comes from `vitrin-mock-shim --tree`, which pushes a synthetic
+one-button payload with every frame it commits. That is exactly the seam
+M2.1 describes ("a hand-authored tree pushed over `push_tree`") and the plan
+gives M2.1 no gate on purpose (docs/plan/02-phase-2-semantic-epochs.md §4).
+What it proves is the wiring between three independently written pieces:
+the mock shim's serializer, the core's store-and-serve path (P2.1.6) and
+the Python SDK's own deserializer and `find` (P2.1.7, #329), over a real
+socket and a real sealed memfd. That a real app's tree is found, and that
+the node found is the element named, is ★P2.1.9's to prove, against real
+Firefox.
+"""
+
+from __future__ import annotations
+
+import time
+import unittest
+
+from harness import (  # noqa: E402
+    ANIMATE_FRAMES,
+    MOCK_SHIM,
+    IntegrationTest,
+    require_binaries,
+    whole_realm_grant,
+)
+
+require_binaries()
+
+from vitrin_os import NodeRole, errors  # noqa: E402  (needs PYTHONPATH, which run.sh sets)
+
+
+def tree_when_ready(grant, timeout=5.0, poll=0.02):
+    """The first tree of a freshly served realm, tolerating the startup race.
+
+    `observe_tree` is refused `NoSurface` until the realm has a view, exactly
+    as a capture is (see `harness.capture_when_ready`), so the first one is
+    retried until the deadline.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return grant.observe_tree()
+        except errors.NoSurface:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(poll)
+
+
+class TreeOnTheWire(IntegrationTest):
+    def test_the_agent_finds_the_pushed_node_by_role_and_name(self):
+        core = self.core(
+            command=MOCK_SHIM,
+            args=["--serve", "--animate", str(ANIMATE_FRAMES), "--tree"],
+        )
+        conn = core.connect()
+        grant = whole_realm_grant(conn, verbs=("observe",))
+
+        first = tree_when_ready(grant)
+        root = first.tree.root
+        self.assertIsNotNone(root, "a shim pushing trees served the empty tree")
+        self.assertEqual(len(first.tree), 1)
+        # The mock's tree for frame n is a button named "frame n" at the
+        # schema page's worked-example geometry.
+        self.assertRegex(root.name, r"^frame \d+$")
+        node = first.tree.find(role="button", name=root.name)
+        self.assertIs(node, root)
+        self.assertEqual(node.role, NodeRole.BUTTON)
+        self.assertEqual(
+            (node.bounds.x, node.bounds.y, node.bounds.width, node.bounds.height),
+            (10, 20, 80, 30),
+        )
+        # Before E2.3 the view's clock moves once per committed tree, and the
+        # mock pushes one before every frame's commit from frame 0: frame n's
+        # tree is the (n+1)th, so the version names the frame.
+        self.assertEqual(first.version, int(root.name.split()[1]) + 1)
+
+        # A lookup that finds nothing is a value, not an exception.
+        self.assertIsNone(first.tree.find("button", "frame -1"))
+        self.assertIsNone(first.tree.find("text_input"))
+
+        # The mock animates, so a later tree is a later commit: a stale tree
+        # re-served would keep both the version and the name.
+        deadline = time.monotonic() + 5.0
+        later = grant.observe_tree()
+        while later.version == first.version and time.monotonic() < deadline:
+            time.sleep(0.02)
+            later = grant.observe_tree()
+        self.assertGreater(later.version, first.version)
+        self.assertNotEqual(later.tree.root.name, root.name)
+        self.assertIsNotNone(later.tree.find("button", later.tree.root.name))
+
+        # A tree and a frame are two uses of the one observe verb, side by side.
+        frame = grant.observe()
+        self.assertEqual((frame.width, frame.height), (320, 200))
+        conn.close()
+
+    def test_a_realm_that_pushed_no_tree_serves_the_empty_tree_at_version_0(self):
+        core = self.core()  # the mock shim without --tree
+        conn = core.connect()
+        grant = whole_realm_grant(conn, verbs=("observe",))
+        obs = tree_when_ready(grant)
+        self.assertEqual(obs.version, 0)
+        self.assertEqual(len(obs.tree), 0)
+        self.assertIsNone(obs.tree.root)
+        self.assertIsNone(obs.tree.find("button"))
+        conn.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

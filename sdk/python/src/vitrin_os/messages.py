@@ -14,8 +14,7 @@ Request opcodes (document order):
                              get_layout_arrange=2, get_powerbox=3,
                              get_egress=4           (all since=2)
     vitrin_view:             capture_frame=0, observe_tree=1
-                                                    (observe_tree since=2;
-                                                    not encoded yet, see below)
+                                                    (observe_tree since=2)
     vitrin_actuator_pointer: move=0, button=1, scroll=2
     vitrin_actuator_text:    type=0
     vitrin_launcher:         launch=0               (since=2)
@@ -37,10 +36,10 @@ messages are left out of both tables entirely rather than listed and disowned,
 because it is not reachable without its mint.
 
 `vitrin_view.observe_tree` (request opcode 1) and its `tree_ready` event
-(event opcode 1) are not encoded either, on the same argument: no deployment
-serves them before P2.1.6 (#328). P2.1.7 (#329) adds both codecs together with
-the tree payload's deserializer, and asserts them against the golden bytes
-already in tests/vectors.py.
+(event opcode 1) were in that paragraph too, on the same argument, until
+P2.1.6 (#328) made the reference core serve them. P2.1.7 (#329) added both
+codecs here, the payload's deserializer in `vitrin_os.tree`, and the
+assertions against the golden bytes in tests/vectors.py.
 
 `vitrin_grant.get_powerbox` and `vitrin_powerbox` were in that paragraph too,
 on the same argument, until P2.6.6 landed the core-drawn picker and the
@@ -58,7 +57,7 @@ Event opcodes (document order):
     vitrin_grant:            resolved=0, refused=1
     vitrin_consent:          state=0
     vitrin_view:             frame_ready=0 (fd_count=1), tree_ready=1
-                             (fd_count=1; since=2; not decoded yet)
+                             (fd_count=1; since=2)
     vitrin_launcher:         launched=0                  (since=2)
     vitrin_powerbox:         designated=0 (fd_count=1), refused=1
                                                         (both since=2)
@@ -84,6 +83,7 @@ OP_SYNC = 1
 OP_GET_REALM = 0
 OP_REQUEST_GRANT = 0
 OP_CAPTURE_FRAME = 0
+OP_OBSERVE_TREE = 1
 OP_MOVE = 0
 OP_BUTTON = 1
 OP_SCROLL = 2
@@ -167,6 +167,27 @@ def encode_request_grant(
 def encode_capture_frame(view_oid: int) -> bytes:
     # The request deliberately carries no arguments.
     return MessageEncoder().finish(view_oid, OP_CAPTURE_FRAME)
+
+
+def encode_observe_tree(view_oid: int, *, since_version: int, options: int) -> bytes:
+    """`vitrin_view.observe_tree` — ask for the view's semantic tree (since=2).
+
+    Reply-bearing exactly like ``capture_frame``: one ``tree_ready`` or one
+    ``refused(observe, ...)``. ``options`` is a word of
+    :class:`~vitrin_os.protocol.ObserveOptions` bits; an undefined bit is
+    fatal ``invalid_argument`` server-side, so it is refused here rather than
+    sent — a client-side bug must not cost the caller its connection.
+    """
+    if options & ~protocol.OBSERVE_OPTIONS_MASK:
+        raise ValueError(
+            f"observe_tree options {options:#x} set bits outside vitrin_view.observe_options"
+        )
+    return (
+        MessageEncoder()
+        .put_uint(since_version)
+        .put_uint(options)
+        .finish(view_oid, OP_OBSERVE_TREE)
+    )
 
 
 def encode_get_launcher(grant_oid: int, *, facet_id: int) -> bytes:
@@ -528,6 +549,21 @@ class FrameReadyEvent:
     flags: int
 
 
+@dataclass(frozen=True)
+class TreeReadyEvent:
+    """vitrin_view.tree_ready — one semantic tree; owns the received fd.
+
+    ``version`` is the view's epoch value at which the tree was current, 0
+    when no tree has been stored (and the payload is then the empty tree).
+    ``flags`` is a word of :class:`~vitrin_os.protocol.TreeFlags`.
+    """
+
+    fd: int
+    size: int
+    version: int
+    flags: int
+
+
 Event = (
     ErrorEvent
     | DoneEvent
@@ -537,6 +573,7 @@ Event = (
     | RefusedEvent
     | ConsentStateEvent
     | FrameReadyEvent
+    | TreeReadyEvent
     | LaunchedEvent
     | DesignatedEvent
     | PowerboxRefusedEvent
@@ -596,6 +633,11 @@ def _decode_frame_ready(dec: MessageDecoder, fd: int | None) -> FrameReadyEvent:
     )
 
 
+def _decode_tree_ready(dec: MessageDecoder, fd: int | None) -> TreeReadyEvent:
+    assert fd is not None  # guaranteed by the fd_expected check in decode_event
+    return TreeReadyEvent(fd=fd, size=dec.uint(), version=dec.uint(), flags=dec.uint())
+
+
 def _decode_designated(dec: MessageDecoder, fd: int | None) -> DesignatedEvent:
     assert fd is not None  # guaranteed by the fd_expected check in decode_event
     return DesignatedEvent(
@@ -622,7 +664,7 @@ _EVENT_DECODERS: dict[
     },
     "vitrin_grant": {0: (False, _decode_resolved), 1: (False, _decode_refused)},
     "vitrin_consent": {0: (False, _decode_consent_state)},
-    "vitrin_view": {0: (True, _decode_frame_ready)},
+    "vitrin_view": {0: (True, _decode_frame_ready), 1: (True, _decode_tree_ready)},
     "vitrin_launcher": {0: (False, _decode_launched)},
     # `designated` is the second fd-bearing event this SDK decodes, and the
     # only one whose fd is handed on to the caller rather than consumed.

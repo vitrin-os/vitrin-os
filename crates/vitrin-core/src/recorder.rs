@@ -2584,6 +2584,17 @@ fn write_isolation(out: &mut String, facts: &crate::spawn::IsolationFacts) {
     // selection. The rung side is kept in the test anyway (`rung > 0`), so a
     // future path that reports a real rung without an ABI still gets labelled
     // rather than silently losing its provenance.
+    // The app's second domain (P2.6.11, #335): whether this core told the shim
+    // to build it. A parent fact about the shim's argv, written beside the
+    // request because it is the other half of the session's selection --
+    // `--app-landlock=off` with `--landlock=highest` is the positive control,
+    // and without this key its journal would read exactly like a shipped
+    // session's. `null` at `--isolation=off`, where there is no realm.
+    out.push_str(",\"app_domain\":");
+    match facts.landlock_app_domain {
+        Some(requested) => out.push_str(if requested { "true" } else { "false" }),
+        None => out.push_str("null"),
+    }
     let rung_evidence =
         facts.landlock_kernel_abi.is_some() || facts.landlock_rung.is_some_and(|rung| rung > 0);
     out.push_str(",\"rung_evidence\":");
@@ -3991,6 +4002,7 @@ pub(crate) mod tests {
             mount_fingerprint: Some(0xdead_beef_cafe_f00d),
             landlock_rung: Some(9),
             landlock_kernel_abi: Some(9),
+            landlock_app_domain: Some(true),
             seccomp_rows: Some(13),
             seccomp_instructions: Some(38),
         }

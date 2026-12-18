@@ -830,6 +830,26 @@ USAGE:
                                 whose ladder fell below either is warned about
                                 at spawn -- a pinned-low session cannot read as
                                 a full-strength one.
+    vitrind [--app-landlock on|off]
+                                The app's SECOND Landlock domain (P2.6.11),
+                                which the shim enters around the app it forks
+                                and never around itself. The realm's own
+                                ruleset is applied before the shim exists, so
+                                it cannot tell the shim from the app, and
+                                inside one realm the two are one uid. This
+                                domain withholds REMOVE_FILE, MAKE_SOCK and
+                                REFER beneath /run/vitrin and keeps them
+                                everywhere else the realm may write, so the app
+                                cannot unlink, rename or rebind wayland-0,
+                                designation.sock or the accessibility-bus path
+                                -- and also cannot delete, rename or bind
+                                anything else in its own $XDG_RUNTIME_DIR.
+                                Its rung follows --landlock; under
+                                --landlock=off there is none. `on` is the
+                                default. `off` is the positive control for the
+                                gate that measures it, warns at startup, and
+                                journals `isolation.landlock.app_domain:
+                                false` per realm.
     vitrind [--realm-init PATH] The helper binary the core execs to build a
                                 realm's namespaces at --isolation=default.
                                 Default: a sibling `vitrin-realm-init` beside
@@ -1248,6 +1268,11 @@ struct IsolationOptions {
     /// `--landlock`: the cap on the ABI rung the helper may build (P2.6.3,
     /// #187). Inert at `--isolation=off`, where no helper runs at all.
     landlock: vitrin_realm_init::LandlockRequest,
+    /// `--app-landlock`: whether the shim puts the app's second Landlock
+    /// domain around the app it forks (P2.6.11, #335). `true` unless the
+    /// operator typed `off`; inert at `--isolation=off` and at
+    /// `--landlock=off`, where there is no ruleset at either layer.
+    app_landlock: bool,
     /// `None` means "a sibling `vitrin-realm-init` beside this `vitrind`",
     /// resolved at startup exactly like `--shim`'s default.
     realm_init: Option<PathBuf>,
@@ -1273,6 +1298,7 @@ impl Default for IsolationOptions {
         IsolationOptions {
             isolation: spawn::isolation::Isolation::Default,
             landlock: vitrin_realm_init::LandlockRequest::Highest,
+            app_landlock: true,
             realm_init: None,
         }
     }
@@ -1325,6 +1351,7 @@ fn parse_args<'a, I: IntoIterator<Item = &'a str>>(args: I) -> Result<Action, St
     // refused, on `set_consent`'s precedent.
     let mut isolation_mode: Option<spawn::isolation::Isolation> = None;
     let mut landlock_mode: Option<vitrin_realm_init::LandlockRequest> = None;
+    let mut app_landlock_mode: Option<bool> = None;
     let mut realm_init: Option<PathBuf> = None;
     let mut capture_dump: Option<PathBuf> = None;
     let mut chord: Option<deadman::Chord> = None;
@@ -1566,6 +1593,12 @@ fn parse_args<'a, I: IntoIterator<Item = &'a str>>(args: I) -> Result<Action, St
                     vitrin_realm_init::LandlockRequest::parse(value)?,
                 )?;
             }
+            "--app-landlock" => {
+                let value = args
+                    .next()
+                    .ok_or("`--app-landlock` requires a mode (`on` or `off`)")?;
+                set_app_landlock(&mut app_landlock_mode, value)?;
+            }
             "--realm-init" => {
                 let value = args.next().ok_or(
                     "`--realm-init` requires a helper binary path \
@@ -1622,6 +1655,8 @@ fn parse_args<'a, I: IntoIterator<Item = &'a str>>(args: I) -> Result<Action, St
                         &mut landlock_mode,
                         vitrin_realm_init::LandlockRequest::parse(value)?,
                     )?;
+                } else if let Some(value) = other.strip_prefix("--app-landlock=") {
+                    set_app_landlock(&mut app_landlock_mode, value)?;
                 } else if let Some(value) = other.strip_prefix("--realm-init=") {
                     set_path(&mut realm_init, "--realm-init", "realm-init path", value)?;
                 } else if let Some(value) = other.strip_prefix("--shim=") {
@@ -2198,6 +2233,8 @@ fn parse_args<'a, I: IntoIterator<Item = &'a str>>(args: I) -> Result<Action, St
         // Same rule, same reason: omitting `--landlock` asks for the highest
         // rung, and the weaker values have to be typed.
         landlock: landlock_mode.unwrap_or(vitrin_realm_init::LandlockRequest::Highest),
+        // And again: the second domain is on unless `off` is typed.
+        app_landlock: app_landlock_mode.unwrap_or(true),
         realm_init,
     };
 
@@ -2686,6 +2723,30 @@ fn set_consent(slot: &mut Option<ConsentPolicy>, policy: ConsentPolicy) -> Resul
 /// security-relevant mode twice is a command line whose author disagrees with
 /// themselves, and quietly taking the last one is how a session ends up
 /// confining less than the operator believes.
+/// `--app-landlock` (P2.6.11), on [`set_landlock`]'s rule: given twice is a
+/// refusal. Only `on` and `off` -- the rung is `--landlock`'s, so the two
+/// layers cannot be asked for at two different rungs.
+fn set_app_landlock(slot: &mut Option<bool>, value: &str) -> Result<(), String> {
+    let on = match value {
+        "on" => true,
+        "off" => false,
+        other => {
+            return Err(format!(
+                "`--app-landlock` takes `on` or `off`, not `{other}`. It switches the app's \
+                 second Landlock domain (the one that stops the app replacing the sockets in \
+                 /run/vitrin); the rung follows `--landlock`."
+            ))
+        }
+    };
+    match slot {
+        None => {
+            *slot = Some(on);
+            Ok(())
+        }
+        Some(_) => Err("`--app-landlock` given more than once".into()),
+    }
+}
+
 /// `--landlock`, on `set_isolation`'s rule: given twice is a refusal, never a
 /// last-one-wins. Two spellings of the confinement on one command line is a
 /// command line whose author disagreed with themselves, and picking either
@@ -3571,6 +3632,7 @@ where
                 render_nodes,
                 tmpfs: vitrin_realm_init::TmpfsCaps::DEFAULT,
                 landlock: isolation_applied.landlock(),
+                app_landlock: isolation.app_landlock,
             })
         }
     };
@@ -3963,6 +4025,22 @@ fn admit_isolation(
                         );
                     }
                 }
+            }
+            // The app's second domain (P2.6.11), off by name. Only said when
+            // it changes something: under `--landlock=off` there is no
+            // ruleset at either layer and the warning above already says so.
+            if !options.app_landlock
+                && applied.landlock() != vitrin_realm_init::LandlockRequest::Off
+            {
+                tracing::warn!(
+                    "THE APP'S SECOND LANDLOCK DOMAIN IS OFF (--app-landlock=off): the app in \
+                     every realm this session spawns can unlink, rename and rebind the sockets \
+                     in its own /run/vitrin -- wayland-0, designation.sock and the \
+                     accessibility-bus path -- because the realm's own ruleset cannot tell the \
+                     shim from the app. Every realm journals `isolation.landlock.app_domain: \
+                     false`. This exists as the positive control for the gate that proves that \
+                     domain's denials, not as an operating mode."
+                );
             }
             if let Some(forecast) = spawn::isolation::forecast(&report) {
                 tracing::warn!("{forecast}");
@@ -5260,6 +5338,22 @@ mod tests {
         }
     }
 
+    /// `--app-landlock` (P2.6.11): on by default, `off` only when typed, both
+    /// spellings parse, an unknown mode and a second copy are refusals.
+    #[test]
+    fn the_app_domain_is_on_unless_off_is_typed_once() {
+        assert!(isolation_of(&parse_args(["--nested"]).unwrap()).app_landlock);
+        assert!(
+            !isolation_of(&parse_args(["--nested", "--app-landlock=off"]).unwrap()).app_landlock
+        );
+        assert!(
+            !isolation_of(&parse_args(["--nested", "--app-landlock", "off"]).unwrap()).app_landlock
+        );
+        assert!(isolation_of(&parse_args(["--nested", "--app-landlock=on"]).unwrap()).app_landlock);
+        assert!(parse_args(["--nested", "--app-landlock=none"]).is_err());
+        assert!(parse_args(["--nested", "--app-landlock=off", "--app-landlock=on"]).is_err());
+    }
+
     /// **The reservation does not reach the other two backends** — the control
     /// that stops the test above passing against a blanket refusal.
     ///
@@ -6137,6 +6231,7 @@ mod tests {
             IsolationOptions {
                 isolation: spawn::isolation::Isolation::Off,
                 landlock: vitrin_realm_init::LandlockRequest::Highest,
+                app_landlock: true,
                 realm_init: None,
             },
             // Not an instrumented run: `--consent-injector-fd` is a headless
@@ -6188,6 +6283,7 @@ mod tests {
             IsolationOptions {
                 isolation: spawn::isolation::Isolation::Off,
                 landlock: vitrin_realm_init::LandlockRequest::Highest,
+                app_landlock: true,
                 realm_init: None,
             },
             false,

@@ -613,7 +613,10 @@ the bullet below states in full.
   `execve` and inherited by every
   descendant. Full write authority — create, delete, rename, truncate — on the
   four hierarchies the mount table publishes as writable (`/run/vitrin`,
-  `/vitrin/home`, `/tmp`, `/dev/shm`); `WRITE_FILE` alone on four more
+  `/vitrin/home`, `/tmp`, `/dev/shm`) — for the shim: P2.6.11 puts a second
+  domain around the app it forks that withholds delete, rename and socket
+  creation beneath `/run/vitrin`, so the app cannot replace the sockets the
+  shim owns there ([limits page](docs/book/src/limits.md)); `WRITE_FILE` alone on four more
   (`/proc`, `/dev`, `/dev/pts` and each render node — writing *through* a node,
   never creating one), so eight hierarchies carry a write right rather than
   four — eight on a one-GPU host, one more per additional render node; an **enumerated** read set, with a narrower execute half inside it

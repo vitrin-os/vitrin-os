@@ -373,6 +373,40 @@ check_rejected tree-format-entry-without-value \
 check_rejected node-role-entry-without-value \
   's|<entry name="unknown" value="0" summary="AccessKit Role::Unknown"/>|<entry name="unknown" summary="AccessKit Role::Unknown"/>|'
 
+# --- P2.2.2: the delta format ---------------------------------------------------
+#
+# P2.2.2 defined `tree_flags.delta` and made the resync triggers normative in
+# observe_tree's description; no signature changed. These cases pin the
+# surfaces that carry that meaning. The payload's own rules (op order, id
+# reuse, cycles) are bytes inside an fd, which the dialect cannot see. They
+# live in crates/vitrin-protocol/tests/tree_delta.rs, against the reference
+# reader.
+
+# The delta bit's wire value is what a full tree's zero word is read against:
+# it may not be left to document order.
+check_rejected tree-flags-delta-entry-without-value \
+  's|<entry name="delta" value="1" |<entry name="delta" |'
+
+# Every entry carries a summary, and the delta bit's names the magic.
+check_rejected tree-flags-delta-entry-without-summary \
+  's|<entry name="delta" value="1" summary="[^"]*"/>|<entry name="delta" value="1"/>|'
+
+# tree_flags is a bitfield (delta and synthetic compose); the attribute is a
+# boolean, not a free word.
+check_rejected tree-flags-bitfield-not-boolean \
+  's|<enum name="tree_flags" bitfield="true">|<enum name="tree_flags" bitfield="yes">|'
+
+# since_version is a uint, and 0 already means "none": there is no null
+# version for allow-null to add, and the dialect admits it only on string and
+# object arguments.
+check_rejected observe-tree-since-version-allow-null \
+  's|<arg name="since_version" type="uint" |<arg name="since_version" type="uint" allow-null="true" |'
+
+# The resync triggers are normative text in observe_tree's description; the
+# request may not lose its description.
+check_rejected observe-tree-without-description \
+  '/<request name="observe_tree" since="2">/,/<\/request>/{/<description summary="request the view.s semantic tree">/,/<\/description>/d}'
+
 if [ "$fail" -ne 0 ]; then
   echo "test-mutations: FAILURES"
   exit 1

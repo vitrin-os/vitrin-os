@@ -3,7 +3,8 @@
 **Not an interface page.** This page is normative for the vocabulary of a
 surface's semantic tree: what a node's role and states may be, how their values
 are allocated, which external schema they are pinned to (P2.1.1), and the
-**payload**: the serialization a tree travels in over an fd (P2.1.2). Its enums
+**payload**: the serialization a tree travels in over an fd (P2.1.2), whole or
+as a delta against a tree the reader holds (P2.2.2). Its enums
 live on [`vitrin_view`](./06-vitrin_view.md) (`node_role`, `node_state`,
 `node_property`, `tree_format`). The messages that carry a payload are on the
 interface pages that own them:
@@ -153,7 +154,7 @@ two's complement. There is no padding anywhere.
 | Field | Type | Meaning |
 |---|---|---|
 | `record_len` | `u32` | bytes in this record after this field |
-| `id` | `u32` | nonzero, unique within this payload; no meaning across payloads (identity across trees is E2.2's, and it is core-owned) |
+| `id` | `u32` | nonzero, unique within this payload. Identity across trees is E2.2's, and it is core-owned: in what a core serves, the same id in two versions of a view's tree is the same node, which is what [a delta](#the-delta-payload) rests on |
 | `role` | `u32` | a `node_role` value |
 | `record_flags` | `u32` | bit 0: the node has bounds; every other bit MUST be zero |
 | `x`, `y` | `i32` × 2 | bounds origin; both `0` when bit 0 is clear |
@@ -264,6 +265,201 @@ one button named "OK" at (10, 20), 80 x 30 (70 bytes)
 01 00 00 00  01 00 00 00  02 00 00 00  4f 4b           1 property: name (1), 2 bytes, "OK"
 ```
 
+## The delta payload
+
+What an observer that already holds a tree is sent instead of the whole tree
+again (P2.2.2): the changes between the tree it holds and the current one.
+[`tree_ready`](./06-vitrin_view.md#tree_ready-since-2) sets
+[`tree_flags`](./06-vitrin_view.md#tree_flags) `delta` when the payload is one,
+and [`observe_tree`](./06-vitrin_view.md#observe_tree-since-2) states when a core
+sends one and when it sends a full tree instead (the resync triggers, restated
+below). A delta is part of `canonical_v1`, not a second serialization: its
+inserted nodes are `canonical_v1` node records, and the same reader rules bind
+them.
+
+**Hybrid by design.** A delta has two kinds of content: **structural ops**,
+which attach, detach, reorder, reparent, insert and remove nodes, and
+**per-node patches**, which change one node's role, bounds, states or single
+properties. The structural ops are there for the single-page-app re-render. A
+re-render rebuilds a subtree, and sending it as one property patch per
+affected node is how a "KB-scale deltas" claim turns into MB-scale traffic
+([PRD](../PRD.md) Doc 2 §6.2; [risk R2.2](../plan/02-phase-2-semantic-epochs.md)).
+With ops, a removed subtree costs one op whatever its size, a moved one costs
+the two edits to the child lists, and only nodes that are really new are sent
+whole.
+
+**Ids are the core's.** A delta names nodes by the ids of the trees it joins,
+and those ids are the core's stable identities (E2.2, P2.2.1). A node with the
+same id in the base and in the result **is** the same node. An id the core has
+issued is never issued again within the session. So a delta MUST NOT give a
+new node an id the base tree has, not even the id of a node that the same
+delta removes. Handing a removed node's id to a new node is how a held
+reference re-binds silently, and under a `node:` grant that is an authority
+redirection, not just a stale reference.
+
+All integers are little-endian `u32` unless the table says `i32`. There is no
+padding anywhere.
+
+**Header**, 24 bytes:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `magic` | 4 bytes | ASCII `VTRD` (`56 54 52 44`); a full tree's is `VTRE` |
+| `format` | `u32` | `1`, `canonical_v1` |
+| `base_version` | `u32` | the version the delta applies to: the request's `since_version`; never `0` |
+| `version` | `u32` | the version of the result: `tree_ready.version`; at least `base_version` |
+| `root` | `u32` | the result's root id; `0` if and only if the result is the empty tree |
+| `op_count` | `u32` | number of ops that follow |
+
+**Ops**, `op_count` of them. Each is framed as `op_len` (`u32`, the bytes after
+this field), then `kind` (`u32`), then the kind's fields:
+
+| `kind` | Op | Fields | Effect |
+|---|---|---|---|
+| `1` | `splice` | `parent`, `index`, `delete_count`, `insert_count`, then `insert_count` × `u32` ids | replace `delete_count` children of `parent`, from position `index`, with the listed ids |
+| `2` | `remove` | `id` | remove a detached node and its whole subtree |
+| `3` | `insert` | `id`, then a node record's fields from `role` to the end of its properties, exactly as above | add a node the base tree does not have |
+| `4` | `patch` | `id`, `fields`, then the fields it names, then the property edits | change a node of the base tree in place |
+
+A `patch`'s `fields` word has three bits: bit 0 means a `role` (`u32`)
+follows, bit 1 means bounds follow (`record_flags`, `x`, `y`, `width`,
+`height`, exactly as in a record), and bit 2 means the node's whole new state
+set follows (`state_count`, then the states, strictly ascending). Every other
+bit MUST be zero. The property edits come last: `set_count`, then that many
+`id`, `len` and `len` bytes in strictly ascending id (the new values), then
+`unset_count`, then that many property ids in strictly ascending order (the
+properties removed).
+
+**One encoding per delta.** Ops are in **canonical order**: by `kind`
+(splices, then removes, then inserts, then patches), and within a kind by
+strictly ascending key, the key being `parent` for a splice and `id` for the
+rest. So a node has at most one op of each kind, and a list at most one
+splice. A delta's order is its order of application.
+
+**Applying a delta.** A reader applies a delta to a copy of the tree it holds,
+and keeps the result only if every rule below held. The ops run in their
+canonical order:
+
+1. **Splices** edit child lists of base-tree nodes. Every structural move is
+   a splice. A reorder is one splice on one list. A reparent is two splices,
+   one that detaches the node from its old parent and one that attaches it to
+   the new one. Attaching a new subtree is a splice on the node that receives
+   it. Ids a splice inserts may be nodes this delta inserts later.
+2. **Removes** each take a node that is present and is no present node's
+   child, because a splice detached it or because it was the root. The node
+   goes with its whole subtree, followed through the child lists as the
+   splices left them. So a node detached from a removed subtree before the
+   remove survives it.
+3. **Inserts** add nodes whose ids the base tree does not have.
+4. **Patches** change base-tree nodes that are still present. A patch
+   replaces the fields it names, sets and removes the properties it lists,
+   and keeps everything else.
+
+Then the header's `root` becomes the root.
+
+**What makes a delta well-formed.** A reader MUST reject the whole delta,
+apply none of it, and hold on to its old tree unless every one of these holds:
+
+1. `magic` and `format` are as above, `tree_ready`'s `delta` bit is set, and
+   the payload's length is exactly what the header and the `op_len` fields
+   account for. An op `kind` not in the table is a rejection, **never**
+   skipped: skipping a structural op is a mis-application. (Unknown
+   *property* ids inside an insert or a patch are kept, as everywhere.)
+2. `base_version` is the version of the tree the reader holds, and it is not
+   `0`. `version` is at least `base_version`, and is equal to it only when
+   there are no ops.
+3. Ops are in canonical order, and no key is `0`.
+4. A splice names a node of the base tree. Splices run first, so that node
+   is present when the splice runs, and it may be one this delta then
+   removes: that is how a node is rescued from a removed subtree.
+   `index + delete_count` is at most the length of its list. It deletes or
+   inserts at least one id, and inserts no `0`.
+5. A remove names a node that is present and is no present node's child.
+6. An insert's id is not the id of any node of the base tree, and its record
+   passes every record rule of a full tree.
+7. A patch names a node of the base tree that is still present and that this
+   delta did not insert. It changes at least one thing. It sets no property
+   it also unsets. It unsets only properties the node has. Its role, states
+   and property values pass the same rules as a record's.
+8. The result passes every rule of a full tree (the list above), with its
+   bounds: one root, every other node in exactly one child list, no child id
+   that names no node, no cycle, all of it reachable from `root`.
+
+Rules 4, 5 and 7 are what bind a delta to its base beyond the version number.
+A delta computed against a different tree unsets a property that is not
+there, removes a node that is still attached, or splices past the end of a
+list, and is refused, not applied. A refused delta costs the reader one more
+round trip: it asks again with `since_version` `0` and gets the full tree.
+Nothing is lost except the bytes the delta saved.
+
+**When a full tree is sent instead: the resync triggers.** `observe_tree` is
+normative for these, and this page restates them. A core MUST serve a full
+tree when, and only when, one of them holds, and a delta otherwise:
+
+1. `since_version` is `0`;
+2. `since_version` is not a version this `vitrin_view` object was served, or
+   the core no longer retains the tree it served at that version. The core
+   states its retained history's two bounds, a version count and a byte
+   budget, and when either is exceeded it drops the oldest version rather
+   than growing (P2.2.4);
+3. the tree served at `since_version` describes another surface than the one
+   the view shows now, so no node id carries over;
+4. the delta has at least one op and its encoding is not smaller than the
+   current tree's full encoding.
+
+The list is closed: a core does not resync on a heuristic. `since_version`
+equal to the current version is answered with the **empty delta** (the header
+alone, no ops), never with a full tree, even when the full tree is smaller
+(the empty tree is 16 bytes, the empty delta 24). `since_version` greater than
+the view's current version names a version the view never had, and it is
+fatal `invalid_argument`.
+
+**The bit's name.** The Phase-2 plan's P2.2.2 row calls the
+distinguishing bit `full_tree`. P2.1.2 reserved it with the opposite sense, as
+`delta`, and that is the sense specified here. A core that predates deltas
+sends a zero `flags` word, and a zero word has to mean "full tree" for that
+core to stay correct.
+
+**What a delta does not carry: a digest of its result.** A reader cannot
+compare the tree it rebuilt with the core's tree byte for byte, and it does
+not need to on any path this page has a rule for: rules 1–8 reject every
+delta computed against a different base that they can observe. A digest
+would also catch a bug in the differ or the applier. That needs the same hash
+function on both sides: the core's journal uses BLAKE3, and the Python SDK
+takes no non-stdlib dependency (D8). It is recorded as an open question, not
+decided here. Adding a digest later changes the header, so it would be a new
+`tree_format` entry, not a change to `canonical_v1`.
+
+**The reference implementation** is `crates/vitrin-protocol/src/tree.rs`: a
+strict reader and a canonical writer for both payloads, an applier, and the
+reference differ. Its property test
+(`crates/vitrin-protocol/tests/tree_delta.rs`) holds
+apply(diff(old, new), old) == new over 10 000 fuzzed tree pairs covering
+every structural event above. Beside it is a hand-built adversarial set,
+each case refused by the rule it breaks: an id-reuse attempt, cycle attempts
+(a node under its own descendant, a node listing itself, the root under a
+descendant), a reparent that only attaches or only detaches, a remove of an
+attached node, and splices past a list's end. A whole-tree reparent under a
+new root is not pathological. It is one insert and a new `root`, and it is
+asserted to apply exactly.
+
+**Two worked examples**, restated byte for byte by that test. Both apply to
+the one-button tree above, held at version 3:
+
+```
+nothing changed between version 3 and version 5 (24 bytes)
+56 54 52 44  01 00 00 00  03 00 00 00  05 00 00 00     "VTRD", format 1, base 3, version 5
+01 00 00 00  00 00 00 00                               root 1, no ops
+
+the button renamed "Done" at version 4 (60 bytes)
+56 54 52 44  01 00 00 00  03 00 00 00  04 00 00 00     "VTRD", format 1, base 3, version 4
+01 00 00 00  01 00 00 00                               root 1, 1 op
+20 00 00 00                                            op_len 32
+04 00 00 00  01 00 00 00  00 00 00 00                  patch, id 1, fields: none
+01 00 00 00  01 00 00 00  04 00 00 00  44 6f 6e 65     set 1 property: name (1), 4 bytes, "Done"
+00 00 00 00                                            unset none
+```
+
 ## The mapping table and its lint
 
 `protocol/accesskit-map.txt` is the checked-in, machine-readable table. Each
@@ -326,6 +522,7 @@ What it means for this schema in particular:
 |---|---|
 | 1 | no node schema |
 | 2 | P2.1.1: `vitrin_view.node_role` (182 entries, AccessKit 0.25.2) and `vitrin_view.node_state` (19 derived entries, `in_transition` and `synthetic` reserved in the extension namespace); property id `0x8000` reserved for `confidence`. P2.1.2: the `canonical_v1` payload, `vitrin_view.node_property` (`name`, `description`, `value`, and `confidence` at `0x8000`) and `vitrin_view.tree_format`. P2.2.1: `node_property.source_key` (`0x8001`), the shim's opaque name for a node's source |
+| 2 | P2.2.2: [the delta payload](#the-delta-payload) (`VTRD`): splice, remove, insert and patch ops in canonical order, the rules a reader applies them under, and the four resync triggers `observe_tree` makes normative; `tree_flags` `delta` defined |
 
 ## License
 

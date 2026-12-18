@@ -690,7 +690,7 @@ static inline bool vitrin_view_tree_format_is_valid(uint32_t v) {
  * combined by callers. */
 typedef uint32_t vitrin_view_tree_flags_t;
 
-/* reserved for E2.2: the payload is a delta against observe_tree.since_version, not a full tree */
+/* the payload is a delta against observe_tree.since_version (magic VTRD), not a full tree (magic VTRE) */
 #define VITRIN_VIEW_TREE_FLAGS_DELTA ((vitrin_view_tree_flags_t)1)
 /* reserved for E2.4: the tree carries nodes inferred from pixels (node_state synthetic) */
 #define VITRIN_VIEW_TREE_FLAGS_SYNTHETIC ((vitrin_view_tree_flags_t)2)
@@ -3936,7 +3936,7 @@ typedef struct {
     uint32_t size;
     /* the view's epoch value at which this tree was current; 0 for no tree stored */
     uint32_t version;
-    /* how to read the payload; zero before E2.2 and E2.4 */
+    /* how to read the payload: a full tree or a delta, and whether it carries synthetic nodes */
     vitrin_view_tree_flags_t flags;
 } vitrin_view_evt_tree_ready_t;
 

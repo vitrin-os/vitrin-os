@@ -22,11 +22,15 @@
 //!   pair cannot be built by a sender that must keep its one descriptor, and
 //!   `vitrin-core` is forbidden by its own single-enforcement-path census
 //!   from uttering the powerbox refusal event's type name.
+//! - [`tree`] reads and writes the semantic tree payload the IDL carries
+//!   by fd (`docs/protocol/12-semantic-nodes.md`): `canonical_v1` full
+//!   trees and deltas, with the reference differ and applier (P2.2.2).
 
 pub mod error;
 pub mod fixed;
 pub mod generated;
 pub mod terminals;
+pub mod tree;
 pub mod wire;
 
 pub use error::DecodeError;

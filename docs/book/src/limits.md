@@ -65,7 +65,10 @@ and that was false. Read from `crates/vitrin-realm-init/src/landlock.rs`'s
   empty directory behind; under `--app-landlock=off` the same app answers the
   socket's address. The bridge opens that socket only when a client asks for
   it, and nothing else in the app failed: what is lost is the private channel
-  an assistive tool may ask for, which is then left with the bus. The domain's
+  an assistive tool may ask for, which is then left with the bus. The shim's
+  own accessibility collector (P2.1.4) reads over the bus and was unaffected:
+  in the same measurement its mirror of the app's tree was the same with the
+  domain and without it (10 nodes, equal to a fresh walk). The domain's
   per-rung mask is a generated table on
   [the matrix page](isolation-matrix.md); `vitrind --app-landlock=off` turns it
   off alone, warns at startup, and journals `app_domain: false` per realm.

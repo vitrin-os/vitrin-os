@@ -1360,6 +1360,30 @@ static void handle_commit(struct core *c, const uint8_t *f, size_t len) {
 	}
 }
 
+/* FNV-1a 64 of the first `size` bytes of `fd`: the digest the shim's ledger
+ * prints for every tree it relays (ledger.h, `semantic-tree`), so a test can
+ * match a tree an app set to the bytes that reached the core without either
+ * side shipping the bytes. 0 when the fd cannot be read to the end, which no
+ * real tree hashes to in any test here. */
+static uint64_t tree_digest(int fd, uint32_t size) {
+	uint64_t h = 0xcbf29ce484222325ull;
+	uint8_t buf[65536];
+	uint32_t at = 0;
+	while (at < size) {
+		size_t want = size - at < sizeof(buf) ? size - at : sizeof(buf);
+		ssize_t n = pread(fd, buf, want, (off_t)at);
+		if (n <= 0) {
+			return 0;
+		}
+		for (ssize_t i = 0; i < n; i++) {
+			h ^= buf[i];
+			h *= 0x100000001b3ull;
+		}
+		at += (uint32_t)n;
+	}
+	return h;
+}
+
 /* push_tree (P2.1.5): the shim stages its semantic tree. The mock checks
  * the envelope push_tree's IDL makes the log-and-close condition
  * invalid_tree -- sealed, long enough, within 16 MiB, a strictly increasing
@@ -1396,9 +1420,11 @@ static void handle_push_tree(struct core *c, const uint8_t *f, size_t len, int f
 		(void)!pread(fd, count, 4, 8);
 		c->tree_version = req.version;
 		c->trees++;
-		trace("EV push_tree version=%u size=%u nodes=%u", req.version, req.size,
+		trace("EV push_tree version=%u size=%u nodes=%u digest=%016llx", req.version,
+			req.size,
 			(unsigned)count[0] | (unsigned)count[1] << 8 | (unsigned)count[2] << 16 |
-				(unsigned)count[3] << 24);
+				(unsigned)count[3] << 24,
+			(unsigned long long)tree_digest(fd, req.size));
 	}
 	close(fd);
 }

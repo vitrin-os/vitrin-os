@@ -208,6 +208,10 @@ void vitrin_shim_finish(struct vitrin_shim *s) {
 		wl_display_destroy(s->display);
 		s->display = NULL;
 	}
+	/* After the display: every per-surface record went with its surface in
+	 * destroy_clients and the global with the display; what is left is the
+	 * copy of the last relayed tree. */
+	vitrin_semantic_finish(s);
 	if (s->scene != NULL) {
 		wlr_scene_node_destroy(&s->scene->tree.node);
 		s->scene = NULL;

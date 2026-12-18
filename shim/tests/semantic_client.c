@@ -1,0 +1,836 @@
+/* semantic_client.c -- a Wayland client that speaks vitrin-semantic-v1, for
+ * the P2.5.2 component test (tests/acceptance/native_tree.sh).
+ *
+ * SPDX-License-Identifier: MPL-2.0
+ *
+ * An app that describes itself through `vitrin_semantic_surface_v1` is what
+ * the shim's relay exists for, and no toolkit speaks the protocol yet (P2.5.4
+ * is the demo app). So this client does, in two modes, and prints every
+ * digest it computed so the script can match the trees it set to the
+ * `EV push_tree ... digest=` lines tests/mock_core.c traces:
+ *
+ *   --sequence   one toplevel, a fixed run of commits, each printed as
+ *                `STEP n name=... digest=HEX push=yes|no`, where `push`
+ *                is what page 15 says the shim must relay for it:
+ *
+ *                  t0        tree T0 + buffer, the commit that maps   yes
+ *                  t0-again  tree T0 again + buffer                   no
+ *                  t1        tree T1 + buffer                         yes
+ *                  t2        tree T2, no buffer                       yes
+ *                  pixels    buffer only, no set_tree                 no
+ *                  deep      a 65536-node chain, no buffer            yes
+ *                  destroy   destroy the object, then commit          yes (the empty tree)
+ *
+ *   --bad        one fresh connection per malformed request, each mapping a
+ *                toplevel first so its surface is the front one, then
+ *                getting the object and making the bad request; prints
+ *                `BAD name=... want=IFACE:CODE got=IFACE:CODE result=ok|wrong`.
+ *                Then one more connection sets a good tree and destroys it
+ *                (`GOOD digest=...`, `EMPTY digest=...`), which is what says
+ *                the shim survived every one of them.
+ *
+ * Each step waits for its frame callback, so one step is one upstream commit
+ * at most and the script can count push_trees per step.
+ */
+#define _GNU_SOURCE
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <wayland-client.h>
+
+#include "vitrin-semantic-v1-client-protocol.h"
+#include "xdg-shell-client-protocol.h"
+
+#define FRAME_TIMEOUT_MS 3000
+#define SETTLE_MS 60
+
+static FILE *g_out;
+
+static void say(const char *fmt, ...) {
+	va_list ap;
+	va_start(ap, fmt);
+	vfprintf(g_out, fmt, ap);
+	va_end(ap);
+	fputc('\n', g_out);
+	fflush(g_out);
+}
+
+static uint64_t fnv1a(const uint8_t *p, size_t len) {
+	uint64_t h = 0xcbf29ce484222325ull;
+	for (size_t i = 0; i < len; i++) {
+		h ^= p[i];
+		h *= 0x100000001b3ull;
+	}
+	return h;
+}
+
+/* ==== building canonical_v1 ========================================== */
+
+struct tb {
+	uint8_t *p;
+	size_t len, cap;
+};
+
+static void tb_put(struct tb *t, const void *data, size_t n) {
+	if (t->len + n > t->cap) {
+		size_t cap = t->cap ? t->cap * 2 : 256;
+		while (cap < t->len + n) {
+			cap *= 2;
+		}
+		t->p = realloc(t->p, cap);
+		if (t->p == NULL) {
+			abort();
+		}
+		t->cap = cap;
+	}
+	memcpy(t->p + t->len, data, n);
+	t->len += n;
+}
+
+static void tb_u32(struct tb *t, uint32_t v) {
+	uint8_t b[4] = {v & 0xff, v >> 8 & 0xff, v >> 16 & 0xff, v >> 24 & 0xff};
+	tb_put(t, b, 4);
+}
+
+static void tb_patch(struct tb *t, size_t at, uint32_t v) {
+	t->p[at] = v & 0xff;
+	t->p[at + 1] = v >> 8 & 0xff;
+	t->p[at + 2] = v >> 16 & 0xff;
+	t->p[at + 3] = v >> 24 & 0xff;
+}
+
+struct prop {
+	uint32_t id;
+	const char *bytes;
+	uint32_t len; /* 0 with bytes set: strlen(bytes) */
+};
+
+struct node {
+	uint32_t id, role;
+	uint32_t flags; /* 1 = bounds */
+	int32_t x, y, w, h;
+	uint32_t n_states;
+	const uint32_t *states;
+	uint32_t n_kids;
+	const uint32_t *kids;
+	uint32_t n_props;
+	const struct prop *props;
+	int32_t len_skew; /* added to the record_len, to break it on purpose */
+};
+
+#define ROLE_WINDOW 133
+#define ROLE_BUTTON 18
+#define ROLE_LABEL 3
+#define PROP_NAME 1
+#define PROP_VALUE 3
+#define PROP_CONFIDENCE 0x8000u
+#define PROP_SOURCE_KEY 0x8001u
+#define STATE_FOCUSED 0
+#define STATE_CHECKABLE 9
+#define STATE_SYNTHETIC 0x8001u
+
+static void tb_header(struct tb *t, uint32_t format, uint32_t n, uint32_t root) {
+	tb_put(t, "VTRE", 4);
+	tb_u32(t, format);
+	tb_u32(t, n);
+	tb_u32(t, root);
+}
+
+static void tb_node(struct tb *t, const struct node *n) {
+	size_t at = t->len;
+	tb_u32(t, 0);
+	tb_u32(t, n->id);
+	tb_u32(t, n->role);
+	tb_u32(t, n->flags);
+	tb_u32(t, (uint32_t)n->x);
+	tb_u32(t, (uint32_t)n->y);
+	tb_u32(t, (uint32_t)n->w);
+	tb_u32(t, (uint32_t)n->h);
+	tb_u32(t, n->n_states);
+	for (uint32_t i = 0; i < n->n_states; i++) {
+		tb_u32(t, n->states[i]);
+	}
+	tb_u32(t, n->n_kids);
+	for (uint32_t i = 0; i < n->n_kids; i++) {
+		tb_u32(t, n->kids[i]);
+	}
+	tb_u32(t, n->n_props);
+	for (uint32_t i = 0; i < n->n_props; i++) {
+		uint32_t len = n->props[i].len ? n->props[i].len : (uint32_t)strlen(n->props[i].bytes);
+		tb_u32(t, n->props[i].id);
+		tb_u32(t, len);
+		tb_put(t, n->props[i].bytes, len);
+	}
+	tb_patch(t, at, (uint32_t)((int64_t)(t->len - at - 4) + n->len_skew));
+}
+
+/* A small window: root 1 with a button (2) and a label (3). `label` names
+ * the button, so T0, T1 and T2 differ in one string. */
+static void tree_window(struct tb *t, const char *label, bool checked) {
+	static const uint32_t kids[] = {2, 3};
+	static const uint32_t focused[] = {STATE_FOCUSED};
+	static const uint32_t checkable[] = {STATE_CHECKABLE};
+	const struct prop root_props[] = {{PROP_NAME, "semantic-client", 0}};
+	const struct prop button_props[] = {{PROP_NAME, label, 0}, {PROP_SOURCE_KEY, "btn", 0}};
+	const struct prop label_props[] = {{PROP_VALUE, "hello", 0}, {PROP_SOURCE_KEY, "lbl", 0}};
+	tb_header(t, 1, 3, 1);
+	tb_node(t, &(struct node){.id = 1, .role = ROLE_WINDOW, .flags = 1, .w = 400, .h = 300,
+			   .n_kids = 2, .kids = kids, .n_props = 1, .props = root_props});
+	tb_node(t, &(struct node){.id = 2, .role = ROLE_BUTTON, .flags = 1, .x = 10, .y = 10,
+			   .w = 80, .h = 24, .n_states = 1,
+			   .states = checked ? checkable : focused, .n_props = 2,
+			   .props = button_props});
+	tb_node(t, &(struct node){.id = 3, .role = ROLE_LABEL, .n_props = 2, .props = label_props});
+}
+
+/* `n` nodes, each the only child of the one before: the depth a recursive
+ * reader would overflow on, at the node bound. */
+static void tree_chain(struct tb *t, uint32_t n) {
+	tb_header(t, 1, n, 1);
+	for (uint32_t id = 1; id <= n; id++) {
+		uint32_t kid = id + 1;
+		tb_node(t, &(struct node){.id = id, .role = ROLE_LABEL, .n_kids = id < n ? 1 : 0,
+				   .kids = &kid});
+	}
+}
+
+/* ==== memfds ========================================================= */
+
+static int memfd_with(const uint8_t *p, size_t len, bool seal) {
+	int fd = memfd_create("semantic-client", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+	if (fd < 0) {
+		perror("memfd_create");
+		exit(2);
+	}
+	size_t off = 0;
+	while (off < len) {
+		ssize_t w = write(fd, p + off, len - off);
+		if (w <= 0) {
+			perror("write");
+			exit(2);
+		}
+		off += (size_t)w;
+	}
+	if (seal && fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL) != 0) {
+		perror("F_ADD_SEALS");
+		exit(2);
+	}
+	return fd;
+}
+
+/* ==== the Wayland side =============================================== */
+
+struct app {
+	struct wl_display *display;
+	struct wl_compositor *compositor;
+	struct wl_shm *shm;
+	struct xdg_wm_base *wm_base;
+	struct vitrin_semantic_manager_v1 *manager;
+	struct wl_surface *surface;
+	struct xdg_surface *xdg_surface;
+	struct xdg_toplevel *toplevel;
+	struct vitrin_semantic_surface_v1 *semantic;
+	int32_t width, height;
+	bool configured;
+	bool frame_done;
+	uint32_t color;
+};
+
+static void registry_global(void *data, struct wl_registry *reg, uint32_t name,
+		const char *iface, uint32_t version) {
+	struct app *a = data;
+	if (strcmp(iface, wl_compositor_interface.name) == 0) {
+		a->compositor = wl_registry_bind(reg, name, &wl_compositor_interface,
+			version < 4 ? version : 4);
+	} else if (strcmp(iface, wl_shm_interface.name) == 0) {
+		a->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
+	} else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
+		a->wm_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, 1);
+	} else if (strcmp(iface, vitrin_semantic_manager_v1_interface.name) == 0) {
+		a->manager = wl_registry_bind(reg, name, &vitrin_semantic_manager_v1_interface, 1);
+	}
+}
+
+static void registry_remove(void *data, struct wl_registry *reg, uint32_t name) {
+	(void)data;
+	(void)reg;
+	(void)name;
+}
+
+static const struct wl_registry_listener registry_listener = {
+	.global = registry_global,
+	.global_remove = registry_remove,
+};
+
+static void wm_ping(void *data, struct xdg_wm_base *wm, uint32_t serial) {
+	(void)data;
+	xdg_wm_base_pong(wm, serial);
+}
+
+static const struct xdg_wm_base_listener wm_listener = {.ping = wm_ping};
+
+static void xdg_surface_configure(void *data, struct xdg_surface *xs, uint32_t serial) {
+	struct app *a = data;
+	xdg_surface_ack_configure(xs, serial);
+	a->configured = true;
+}
+
+static const struct xdg_surface_listener xdg_surface_listener = {.configure = xdg_surface_configure};
+
+static void toplevel_configure(void *data, struct xdg_toplevel *t, int32_t w, int32_t h,
+		struct wl_array *states) {
+	(void)t;
+	(void)states;
+	struct app *a = data;
+	if (w > 0 && h > 0) {
+		a->width = w;
+		a->height = h;
+	}
+}
+
+static void toplevel_close(void *data, struct xdg_toplevel *t) {
+	(void)data;
+	(void)t;
+}
+
+static const struct xdg_toplevel_listener toplevel_listener = {
+	.configure = toplevel_configure,
+	.close = toplevel_close,
+};
+
+static void frame_cb(void *data, struct wl_callback *cb, uint32_t time) {
+	(void)time;
+	struct app *a = data;
+	a->frame_done = true;
+	wl_callback_destroy(cb);
+}
+
+static const struct wl_callback_listener frame_listener = {.done = frame_cb};
+
+static void buffer_release(void *data, struct wl_buffer *b) {
+	(void)data;
+	wl_buffer_destroy(b);
+}
+
+static const struct wl_buffer_listener buffer_listener = {.release = buffer_release};
+
+static int64_t now_ms(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Dispatch until `*flag` or `ms` pass. False on a connection error. */
+static bool dispatch_until(struct app *a, const bool *flag, int ms) {
+	int64_t end = now_ms() + ms;
+	while (flag == NULL || !*flag) {
+		int64_t left = end - now_ms();
+		if (left <= 0) {
+			return true;
+		}
+		while (wl_display_prepare_read(a->display) != 0) {
+			if (wl_display_dispatch_pending(a->display) < 0) {
+				return false;
+			}
+		}
+		if (wl_display_flush(a->display) < 0 && errno != EAGAIN) {
+			wl_display_cancel_read(a->display);
+			return false;
+		}
+		struct pollfd pfd = {.fd = wl_display_get_fd(a->display), .events = POLLIN};
+		int r = poll(&pfd, 1, (int)left);
+		if (r > 0) {
+			if (wl_display_read_events(a->display) < 0) {
+				return false;
+			}
+		} else {
+			wl_display_cancel_read(a->display);
+		}
+		if (wl_display_dispatch_pending(a->display) < 0) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* A fresh solid buffer the size of the window, destroyed on release. */
+static struct wl_buffer *new_buffer(struct app *a) {
+	int32_t stride = a->width * 4;
+	size_t size = (size_t)stride * (size_t)a->height;
+	int fd = memfd_create("semantic-client-shm", MFD_CLOEXEC);
+	if (fd < 0 || ftruncate(fd, (off_t)size) != 0) {
+		perror("shm");
+		exit(2);
+	}
+	uint32_t *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (px == MAP_FAILED) {
+		perror("mmap");
+		exit(2);
+	}
+	for (size_t i = 0; i < size / 4; i++) {
+		px[i] = a->color;
+	}
+	munmap(px, size);
+	a->color += 0x00103020u;
+	struct wl_shm_pool *pool = wl_shm_create_pool(a->shm, fd, (int32_t)size);
+	struct wl_buffer *b = wl_shm_pool_create_buffer(pool, 0, a->width, a->height, stride,
+		WL_SHM_FORMAT_XRGB8888);
+	wl_shm_pool_destroy(pool);
+	close(fd);
+	wl_buffer_add_listener(b, &buffer_listener, NULL);
+	return b;
+}
+
+static bool connect_app(struct app *a) {
+	memset(a, 0, sizeof(*a));
+	a->color = 0xff204060u;
+	a->width = 400;
+	a->height = 300;
+	a->display = wl_display_connect(NULL);
+	if (a->display == NULL) {
+		fprintf(stderr, "semantic-client: cannot connect\n");
+		return false;
+	}
+	struct wl_registry *reg = wl_display_get_registry(a->display);
+	wl_registry_add_listener(reg, &registry_listener, a);
+	wl_display_roundtrip(a->display);
+	if (a->compositor == NULL || a->shm == NULL || a->wm_base == NULL) {
+		fprintf(stderr, "semantic-client: missing a core global\n");
+		return false;
+	}
+	if (a->manager == NULL) {
+		say("NO-GLOBAL vitrin_semantic_manager_v1");
+		return false;
+	}
+	xdg_wm_base_add_listener(a->wm_base, &wm_listener, a);
+	a->surface = wl_compositor_create_surface(a->compositor);
+	a->xdg_surface = xdg_wm_base_get_xdg_surface(a->wm_base, a->surface);
+	xdg_surface_add_listener(a->xdg_surface, &xdg_surface_listener, a);
+	a->toplevel = xdg_surface_get_toplevel(a->xdg_surface);
+	xdg_toplevel_add_listener(a->toplevel, &toplevel_listener, a);
+	xdg_toplevel_set_title(a->toplevel, "semantic-client");
+	return true;
+}
+
+/* The initial commit and its configure: the surface may now map. */
+static bool configure_app(struct app *a) {
+	wl_surface_commit(a->surface);
+	if (!dispatch_until(a, &a->configured, FRAME_TIMEOUT_MS) || !a->configured) {
+		fprintf(stderr, "semantic-client: no configure\n");
+		return false;
+	}
+	return true;
+}
+
+/* Commit with a frame callback and wait for it, then let the upstream
+ * settle. False on a connection error (a protocol error included). */
+static bool commit_and_wait(struct app *a) {
+	a->frame_done = false;
+	struct wl_callback *cb = wl_surface_frame(a->surface);
+	wl_callback_add_listener(cb, &frame_listener, a);
+	wl_surface_commit(a->surface);
+	if (!dispatch_until(a, &a->frame_done, FRAME_TIMEOUT_MS)) {
+		return false;
+	}
+	if (!a->frame_done) {
+		say("WARN frame callback not seen within %d ms", FRAME_TIMEOUT_MS);
+	}
+	return dispatch_until(a, NULL, SETTLE_MS);
+}
+
+static void attach_new(struct app *a) {
+	wl_surface_attach(a->surface, new_buffer(a), 0, 0);
+	wl_surface_damage_buffer(a->surface, 0, 0, a->width, a->height);
+}
+
+static void set_tree(struct app *a, const struct tb *t) {
+	int fd = memfd_with(t->p, t->len, true);
+	vitrin_semantic_surface_v1_set_tree(a->semantic, fd, (uint32_t)t->len,
+		VITRIN_SEMANTIC_SURFACE_V1_FORMAT_CANONICAL_V1);
+	close(fd);
+}
+
+static const uint8_t empty_tree[16] = {'V', 'T', 'R', 'E', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+
+/* ==== --sequence ===================================================== */
+
+static int run_sequence(void) {
+	struct app a;
+	if (!connect_app(&a)) {
+		return 1;
+	}
+	a.semantic = vitrin_semantic_manager_v1_get_semantic_surface(a.manager, a.surface);
+	if (!configure_app(&a)) {
+		return 1;
+	}
+	struct tb t0 = {0}, t1 = {0}, t2 = {0}, deep = {0};
+	tree_window(&t0, "OK", false);
+	tree_window(&t1, "Cancel", false);
+	tree_window(&t2, "Cancel", true);
+	tree_chain(&deep, 65536);
+
+	int step = 0;
+#define STEP(name, digest, push)                                                              \
+	do {                                                                                  \
+		if (!commit_and_wait(&a)) {                                                   \
+			say("FAIL step %s: connection error %d", name,                         \
+				wl_display_get_error(a.display));                                     \
+			return 1;                                                             \
+		}                                                                             \
+		say("STEP %d name=%s digest=%016llx push=%s", step++, name,                  \
+			(unsigned long long)(digest), push);                                          \
+	} while (0)
+
+	set_tree(&a, &t0);
+	attach_new(&a);
+	STEP("t0", fnv1a(t0.p, t0.len), "yes");
+
+	set_tree(&a, &t0);
+	attach_new(&a);
+	STEP("t0-again", fnv1a(t0.p, t0.len), "no");
+
+	set_tree(&a, &t1);
+	attach_new(&a);
+	STEP("t1", fnv1a(t1.p, t1.len), "yes");
+
+	set_tree(&a, &t2);
+	STEP("t2", fnv1a(t2.p, t2.len), "yes");
+
+	attach_new(&a);
+	STEP("pixels", fnv1a(t2.p, t2.len), "no");
+
+	set_tree(&a, &deep);
+	STEP("deep", fnv1a(deep.p, deep.len), "yes");
+
+	vitrin_semantic_surface_v1_destroy(a.semantic);
+	a.semantic = NULL;
+	STEP("destroy", fnv1a(empty_tree, sizeof(empty_tree)), "yes");
+#undef STEP
+
+	say("SUMMARY status=done steps=%d deep_size=%zu", step, deep.len);
+	free(t0.p);
+	free(t1.p);
+	free(t2.p);
+	free(deep.p);
+	wl_display_disconnect(a.display);
+	return 0;
+}
+
+/* ==== --bad ========================================================== */
+
+enum bad_kind { BAD_TREE, BAD_FORMAT, BAD_UNSEALED, BAD_SHORT, BAD_NOT_MEMFD, BAD_TOO_LARGE,
+	BAD_EXISTS };
+
+struct bad_case {
+	const char *name;
+	enum bad_kind kind;
+	const char *want_iface;
+	uint32_t want_code;
+};
+
+#define SURF "vitrin_semantic_surface_v1"
+#define E_FORMAT VITRIN_SEMANTIC_SURFACE_V1_ERROR_INVALID_FORMAT
+#define E_FD VITRIN_SEMANTIC_SURFACE_V1_ERROR_INVALID_FD
+#define E_TREE VITRIN_SEMANTIC_SURFACE_V1_ERROR_INVALID_TREE
+
+static const struct bad_case bad_cases[] = {
+	{"format", BAD_FORMAT, SURF, E_FORMAT},
+	{"not_memfd", BAD_NOT_MEMFD, SURF, E_FD},
+	{"unsealed", BAD_UNSEALED, SURF, E_FD},
+	{"short_file", BAD_SHORT, SURF, E_FD},
+	{"too_large", BAD_TOO_LARGE, SURF, E_TREE},
+	{"magic", BAD_TREE, SURF, E_TREE},
+	{"header_format", BAD_TREE, SURF, E_TREE},
+	{"too_many_nodes", BAD_TREE, SURF, E_TREE},
+	{"truncated", BAD_TREE, SURF, E_TREE},
+	{"trailing", BAD_TREE, SURF, E_TREE},
+	{"record_len", BAD_TREE, SURF, E_TREE},
+	{"id_order", BAD_TREE, SURF, E_TREE},
+	{"role", BAD_TREE, SURF, E_TREE},
+	{"record_flags", BAD_TREE, SURF, E_TREE},
+	{"state_order", BAD_TREE, SURF, E_TREE},
+	{"synthetic", BAD_TREE, SURF, E_TREE},
+	{"confidence", BAD_TREE, SURF, E_TREE},
+	{"unknown_property", BAD_TREE, SURF, E_TREE},
+	{"bad_utf8", BAD_TREE, SURF, E_TREE},
+	{"nul_in_name", BAD_TREE, SURF, E_TREE},
+	{"empty_key", BAD_TREE, SURF, E_TREE},
+	{"duplicate_key", BAD_TREE, SURF, E_TREE},
+	{"dangling", BAD_TREE, SURF, E_TREE},
+	{"two_parents", BAD_TREE, SURF, E_TREE},
+	{"root_is_child", BAD_TREE, SURF, E_TREE},
+	{"cycle", BAD_TREE, SURF, E_TREE},
+	{"exists", BAD_EXISTS, "vitrin_semantic_manager_v1",
+		VITRIN_SEMANTIC_MANAGER_V1_ERROR_SURFACE_EXISTS},
+};
+
+/* The malformed payload for `name`: one rule broken, the rest of it a
+ * well-formed tree, so the case names the rule the shim refused. */
+static void bad_payload(const char *name, struct tb *t) {
+	static const uint32_t one_kid[] = {2};
+	static const uint32_t kids23[] = {2, 3};
+	static const uint32_t bad_order[] = {3, 1};
+	static const uint32_t synthetic[] = {STATE_SYNTHETIC};
+	static const uint32_t to_three[] = {3};
+	static const uint32_t to_two[] = {2};
+	static const uint32_t to_one[] = {1};
+	if (strcmp(name, "magic") == 0) {
+		tree_window(t, "x", false);
+		t->p[0] = 'X';
+	} else if (strcmp(name, "header_format") == 0) {
+		tree_window(t, "x", false);
+		tb_patch(t, 4, 2);
+	} else if (strcmp(name, "too_many_nodes") == 0) {
+		tb_header(t, 1, 65537, 1);
+		for (int i = 0; i < 16; i++) {
+			tb_u32(t, 0);
+		}
+	} else if (strcmp(name, "truncated") == 0) {
+		tree_window(t, "x", false);
+		t->len -= 3;
+	} else if (strcmp(name, "trailing") == 0) {
+		tree_window(t, "x", false);
+		tb_u32(t, 0);
+	} else if (strcmp(name, "record_len") == 0) {
+		tb_header(t, 1, 1, 1);
+		tb_node(t, &(struct node){.id = 1, .role = ROLE_WINDOW, .len_skew = 4});
+		tb_u32(t, 0);
+	} else if (strcmp(name, "id_order") == 0) {
+		tb_header(t, 1, 2, 2);
+		tb_node(t, &(struct node){.id = 2, .role = ROLE_WINDOW, .n_kids = 1, .kids = to_one});
+		tb_node(t, &(struct node){.id = 1, .role = ROLE_LABEL});
+	} else if (strcmp(name, "role") == 0) {
+		tb_header(t, 1, 1, 1);
+		tb_node(t, &(struct node){.id = 1, .role = 99999});
+	} else if (strcmp(name, "record_flags") == 0) {
+		tb_header(t, 1, 1, 1);
+		tb_node(t, &(struct node){.id = 1, .role = ROLE_WINDOW, .x = 5});
+	} else if (strcmp(name, "state_order") == 0) {
+		tb_header(t, 1, 1, 1);
+		tb_node(t, &(struct node){.id = 1, .role = ROLE_WINDOW, .n_states = 2,
+				   .states = bad_order});
+	} else if (strcmp(name, "synthetic") == 0) {
+		tb_header(t, 1, 1, 1);
+		tb_node(t, &(struct node){.id = 1, .role = ROLE_WINDOW, .n_states = 1,
+				   .states = synthetic});
+	} else if (strcmp(name, "confidence") == 0) {
+		const struct prop p[] = {{PROP_CONFIDENCE, "\x50", 1}};
+		tb_header(t, 1, 1, 1);
+		tb_node(t, &(struct node){.id = 1, .role = ROLE_WINDOW, .n_props = 1, .props = p});
+	} else if (strcmp(name, "unknown_property") == 0) {
+		const struct prop p[] = {{4, "x", 1}};
+		tb_header(t, 1, 1, 1);
+		tb_node(t, &(struct node){.id = 1, .role = ROLE_WINDOW, .n_props = 1, .props = p});
+	} else if (strcmp(name, "bad_utf8") == 0) {
+		const struct prop p[] = {{PROP_NAME, "a\xc0\xafz", 4}};
+		tb_header(t, 1, 1, 1);
+		tb_node(t, &(struct node){.id = 1, .role = ROLE_WINDOW, .n_props = 1, .props = p});
+	} else if (strcmp(name, "nul_in_name") == 0) {
+		const struct prop p[] = {{PROP_NAME, "a\0b", 3}};
+		tb_header(t, 1, 1, 1);
+		tb_node(t, &(struct node){.id = 1, .role = ROLE_WINDOW, .n_props = 1, .props = p});
+	} else if (strcmp(name, "empty_key") == 0) {
+		/* len 0 means strlen in this builder, and strlen("") is 0: the
+		 * one property whose bytes are empty. */
+		const struct prop p[] = {{PROP_SOURCE_KEY, "", 0}};
+		tb_header(t, 1, 1, 1);
+		tb_node(t, &(struct node){.id = 1, .role = ROLE_WINDOW, .n_props = 1, .props = p});
+	} else if (strcmp(name, "duplicate_key") == 0) {
+		const struct prop k[] = {{PROP_SOURCE_KEY, "same", 0}};
+		tb_header(t, 1, 3, 1);
+		tb_node(t, &(struct node){.id = 1, .role = ROLE_WINDOW, .n_kids = 2, .kids = kids23});
+		tb_node(t, &(struct node){.id = 2, .role = ROLE_BUTTON, .n_props = 1, .props = k});
+		tb_node(t, &(struct node){.id = 3, .role = ROLE_BUTTON, .n_props = 1, .props = k});
+	} else if (strcmp(name, "dangling") == 0) {
+		tb_header(t, 1, 1, 1);
+		tb_node(t, &(struct node){.id = 1, .role = ROLE_WINDOW, .n_kids = 1, .kids = one_kid});
+	} else if (strcmp(name, "two_parents") == 0) {
+		tb_header(t, 1, 3, 1);
+		tb_node(t, &(struct node){.id = 1, .role = ROLE_WINDOW, .n_kids = 2, .kids = kids23});
+		tb_node(t, &(struct node){.id = 2, .role = ROLE_LABEL, .n_kids = 1, .kids = to_three});
+		tb_node(t, &(struct node){.id = 3, .role = ROLE_LABEL});
+	} else if (strcmp(name, "root_is_child") == 0) {
+		tb_header(t, 1, 2, 1);
+		tb_node(t, &(struct node){.id = 1, .role = ROLE_WINDOW, .n_kids = 1, .kids = to_two});
+		tb_node(t, &(struct node){.id = 2, .role = ROLE_LABEL, .n_kids = 1, .kids = to_one});
+	} else if (strcmp(name, "cycle") == 0) {
+		/* Every node but the root has one parent, so only the walk from
+		 * the root finds that 2 and 3 are a loop nothing reaches. */
+		tb_header(t, 1, 3, 1);
+		tb_node(t, &(struct node){.id = 1, .role = ROLE_WINDOW});
+		tb_node(t, &(struct node){.id = 2, .role = ROLE_LABEL, .n_kids = 1, .kids = to_three});
+		tb_node(t, &(struct node){.id = 3, .role = ROLE_LABEL, .n_kids = 1, .kids = to_two});
+	} else {
+		fprintf(stderr, "semantic-client: no payload for %s\n", name);
+		exit(2);
+	}
+}
+
+/* One case on a connection of its own. True when the shim answered with the
+ * protocol error the case wants. */
+static bool run_bad(const struct bad_case *c) {
+	struct app a;
+	if (!connect_app(&a) || !configure_app(&a)) {
+		say("BAD name=%s result=wrong got=no_connection", c->name);
+		return false;
+	}
+	/* Mapped first, with no object, so the surface is the front toplevel's
+	 * when the bad request arrives: a refused tree on the front surface is
+	 * the case where relaying it would matter. */
+	attach_new(&a);
+	if (!commit_and_wait(&a)) {
+		say("BAD name=%s result=wrong got=error_before_request", c->name);
+		return false;
+	}
+	a.semantic = vitrin_semantic_manager_v1_get_semantic_surface(a.manager, a.surface);
+	struct tb t = {0};
+	int fd = -1;
+	uint32_t size = 0, format = VITRIN_SEMANTIC_SURFACE_V1_FORMAT_CANONICAL_V1;
+	switch (c->kind) {
+	case BAD_TREE:
+		bad_payload(c->name, &t);
+		fd = memfd_with(t.p, t.len, true);
+		size = (uint32_t)t.len;
+		break;
+	case BAD_FORMAT:
+		tree_window(&t, "x", false);
+		fd = memfd_with(t.p, t.len, true);
+		size = (uint32_t)t.len;
+		format = 2;
+		break;
+	case BAD_UNSEALED:
+		tree_window(&t, "x", false);
+		fd = memfd_with(t.p, t.len, false);
+		size = (uint32_t)t.len;
+		break;
+	case BAD_SHORT:
+		tree_window(&t, "x", false);
+		fd = memfd_with(t.p, t.len, true);
+		size = (uint32_t)t.len + 64;
+		break;
+	case BAD_NOT_MEMFD:
+		fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+		size = 16;
+		break;
+	case BAD_TOO_LARGE: {
+		/* A sealed memfd that does hold `size` bytes, sparse, so the only
+		 * rule broken is the 16 MiB bound. */
+		size = 16u * 1024u * 1024u + 1u;
+		fd = memfd_create("semantic-client-big", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+		if (fd < 0 || ftruncate(fd, size) != 0 ||
+				fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE) != 0) {
+			perror("too_large memfd");
+			exit(2);
+		}
+		break;
+	}
+	case BAD_EXISTS:
+		vitrin_semantic_manager_v1_get_semantic_surface(a.manager, a.surface);
+		break;
+	}
+	if (fd >= 0) {
+		vitrin_semantic_surface_v1_set_tree(a.semantic, fd, size, format);
+		close(fd);
+	}
+	free(t.p);
+	wl_surface_commit(a.surface);
+	wl_display_roundtrip(a.display);
+
+	const struct wl_interface *iface = NULL;
+	uint32_t id = 0;
+	uint32_t code = 0;
+	int err = wl_display_get_error(a.display);
+	if (err == EPROTO) {
+		code = wl_display_get_protocol_error(a.display, &iface, &id);
+	}
+	const char *got = iface != NULL ? iface->name : (err ? "connection_error" : "none");
+	bool ok = err == EPROTO && iface != NULL && strcmp(iface->name, c->want_iface) == 0 &&
+		code == c->want_code;
+	say("BAD name=%s want=%s:%u got=%s:%u result=%s", c->name, c->want_iface, c->want_code, got,
+		code, ok ? "ok" : "wrong");
+	wl_display_disconnect(a.display);
+	return ok;
+}
+
+/* After every bad case: a good tree, then its destroy. That the shim relays
+ * these is the evidence that it outlived every refusal before it. */
+static int run_good_after(void) {
+	struct app a;
+	if (!connect_app(&a)) {
+		return 1;
+	}
+	a.semantic = vitrin_semantic_manager_v1_get_semantic_surface(a.manager, a.surface);
+	if (!configure_app(&a)) {
+		return 1;
+	}
+	struct tb t = {0};
+	tree_window(&t, "survived", false);
+	set_tree(&a, &t);
+	attach_new(&a);
+	if (!commit_and_wait(&a)) {
+		say("FAIL good: connection error %d", wl_display_get_error(a.display));
+		return 1;
+	}
+	say("GOOD digest=%016llx size=%zu", (unsigned long long)fnv1a(t.p, t.len), t.len);
+	vitrin_semantic_surface_v1_destroy(a.semantic);
+	if (!commit_and_wait(&a)) {
+		say("FAIL empty: connection error %d", wl_display_get_error(a.display));
+		return 1;
+	}
+	say("EMPTY digest=%016llx", (unsigned long long)fnv1a(empty_tree, sizeof(empty_tree)));
+	free(t.p);
+	wl_display_disconnect(a.display);
+	return 0;
+}
+
+static int run_bad_all(void) {
+	size_t n = sizeof(bad_cases) / sizeof(bad_cases[0]);
+	size_t ok = 0;
+	for (size_t i = 0; i < n; i++) {
+		ok += run_bad(&bad_cases[i]);
+	}
+	int rc = run_good_after();
+	say("SUMMARY status=%s bad_cases=%zu refused_as_wanted=%zu",
+		rc == 0 && ok == n ? "done" : "wrong", n, ok);
+	return rc == 0 && ok == n ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+	const char *mode = NULL;
+	const char *out = NULL;
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--sequence") == 0 || strcmp(argv[i], "--bad") == 0) {
+			mode = argv[i];
+		} else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
+			out = argv[++i];
+		} else {
+			fprintf(stderr, "usage: semantic-client --sequence|--bad [--out FILE]\n");
+			return 2;
+		}
+	}
+	if (mode == NULL) {
+		fprintf(stderr, "usage: semantic-client --sequence|--bad [--out FILE]\n");
+		return 2;
+	}
+	g_out = out != NULL ? fopen(out, "w") : stdout;
+	if (g_out == NULL) {
+		perror(out);
+		return 2;
+	}
+	int rc = strcmp(mode, "--sequence") == 0 ? run_sequence() : run_bad_all();
+	if (g_out != stdout) {
+		fclose(g_out);
+	}
+	return rc;
+}

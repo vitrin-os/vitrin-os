@@ -191,6 +191,22 @@ struct vitrin_upstream {
 	uint32_t tree_serial;
 	uint64_t trees_sent;
 	uint64_t tree_only_commits;
+	/* Trees staged, from either source, so semantic.c can tell that nothing
+	 * was staged since its own last one (its unchanged-tree rule). */
+	uint64_t trees_staged;
+	/* Accessibility-bridge trees dropped because a native tree owned the
+	 * surface (P2.5.2): the count the ledger's `semantic-summary` reports as
+	 * `bridge_suppressed`. */
+	uint64_t trees_suppressed;
+};
+
+/* Who produced a staged tree (P2.5.2). One upstream surface carries one
+ * tree from one source at a time: while the front toplevel describes itself
+ * through `vitrin_semantic_surface_v1`, a tree from the bridge is dropped
+ * here rather than staged, so the two are never mixed (semantic.h). */
+enum vitrin_tree_source {
+	VITRIN_TREE_SOURCE_A11Y,   /* normalized from AT-SPI2 (a11y.c) */
+	VITRIN_TREE_SOURCE_NATIVE, /* the app's own, relayed (semantic.c) */
 };
 
 /* Put the upstream state in its "this process owns nothing" shape: no
@@ -249,8 +265,15 @@ void vitrin_upstream_pace_locally(struct vitrin_shim *s);
  * `fd`, a memfd holding `size` bytes of `canonical_v1`, already sealed.
  * Replaces any tree staged before it, and asks the output for a frame so
  * the tree is not left waiting on pixels the app may never change. In
- * standalone mode there is no core: the fd is closed. */
-void vitrin_upstream_stage_tree(struct vitrin_shim *s, int fd, uint32_t size);
+ * standalone mode there is no core: the fd is closed. A bridge tree while a
+ * native tree owns the surface is closed and counted, never staged. */
+void vitrin_upstream_stage_tree(struct vitrin_shim *s, int fd, uint32_t size,
+	enum vitrin_tree_source source);
+
+/* A memfd holding `len` bytes of `data`, sealed against shrinking, growing,
+ * writing and further sealing, as push_tree's IDL requires; or -1, errno set.
+ * The one way either source makes the fd it stages. */
+int vitrin_upstream_tree_memfd(const uint8_t *data, size_t len);
 
 /* True when a staged tree can only go up on a commit of its own: one is
  * staged, the frame path is free, and the core has a buffer to re-present

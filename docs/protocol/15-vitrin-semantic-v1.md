@@ -258,8 +258,18 @@ The relayed tree rides the first upstream `commit` that carries the pixels
 committed with it, or an upstream `commit` of its own if those pixels changed
 nothing on screen.
 
+**Before the first tree.** While the front toplevel's surface has the object
+and has set no tree, the shim relays the empty tree for it: the object is the
+surface's word that it describes itself, so the bridge stops at once rather
+than at the first `set_tree`.
+
 **When another toplevel comes to the front**, the shim relays that toplevel's
-current tree, if it has one, at the next upstream `commit`.
+current tree, if it has one, at the next upstream `commit`. If it has none and
+the tree the shim relayed last was a tree of this interface, the shim relays
+the empty tree, so a tree upstream never describes a window that is no longer
+in front. After that empty tree, as after a `destroy`, the shim relays for the
+new front what it relays for an app that never bound the global: its
+accessibility bridge's next tree.
 
 **`push_tree`'s `version` is the shim's.** It is the shim's own tree serial
 for its upstream surface, strictly increasing, and the shim assigns it. The
@@ -308,11 +318,17 @@ connection. They do not replace the core's.
 
 ## Served status
 
-**Not served yet.** This page and the XML are P2.5.1. The shim serves the
-global from P2.5.2 (`shim/src/semantic.c`), and the first app that binds it is
-P2.5.4's `examples/native-demo/`. Until P2.5.2 lands, no shim advertises
-`vitrin_semantic_manager_v1`, and a client that needs it finds no such global
-in the registry.
+**Served by the shim; the core's half is P2.5.3.** This page and the XML are
+P2.5.1. The reference shim advertises `vitrin_semantic_manager_v1` to every app
+from P2.5.2 (`shim/src/semantic.c`), holds each payload to the rules above and
+relays the front toplevel's trees as `push_tree`. Its evidence is
+`shim/tests/acceptance/native_tree.sh`, a **component** test against the
+shim's mock core: one `push_tree` per commit whose tree changed, none for one
+that did not, each in its frame's order, and every malformed request a protocol
+error on the app's connection with nothing relayed. What the core does with a
+native tree (P2.5.3), the first app that binds the global (P2.5.4's
+`examples/native-demo/`) and the mock-free gate (P2.5.5) are still to land, so
+no claim on this page is yet proven against the shipped `vitrind`.
 
 ## Growth
 

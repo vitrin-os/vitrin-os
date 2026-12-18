@@ -993,8 +993,8 @@ One protocol in `protocol/` is not part of this wire.
 (`protocol/vitrin-semantic-v1.xml`) is a **Wayland** extension that the shim
 serves to its app: an app that builds its own semantic tree sets it beside each
 buffer, and the shim relays it to the core as `vitrin_shim_surface.push_tree`,
-in the same bytes the accessibility bridge produces. No shim serves it yet
-(P2.5.2 is the shim half).
+in the same bytes the accessibility bridge produces. The shim serves it
+(P2.5.2); the core's half and the real-app gate are P2.5.3 and P2.5.5.
 
 ## Roadmap
 

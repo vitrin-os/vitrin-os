@@ -151,6 +151,14 @@ static struct vitrin_toplevel *front_toplevel(struct vitrin_shim *s) {
 	return NULL;
 }
 
+struct wlr_surface *vitrin_xdg_front_surface(struct vitrin_shim *s) {
+	if (!s->xdg_wired) {
+		return NULL; /* before vitrin_setup_xdg, or after teardown began */
+	}
+	struct vitrin_toplevel *t = front_toplevel(s);
+	return t != NULL ? t->toplevel->base->surface : NULL;
+}
+
 /* WHAT `activated` MEANS HERE (issue #268, task 3).
  *
  * xdg-shell: the activated state is the one an app reads to decide whether it
@@ -269,6 +277,9 @@ static void focus_toplevel(struct vitrin_toplevel *t) {
 	wl_list_remove(&t->link);
 	wl_list_insert(&s->toplevels, &t->link);
 	vitrin_seat_focus_keyboard(s, t->toplevel->base->surface);
+	/* The front changed, or was re-asserted: the native tree follows it
+	 * (semantic.h, WHICH TREE GOES UP). Idempotent, like the rest. */
+	vitrin_semantic_front_changed(s);
 	if (!vitrin_seat_keyboard_focus_is(s, t->toplevel->base->surface)) {
 		/* Not an error and not a repair site: the grab owns the keyboard
 		 * until it ends, and ending it is the app's business. Logged because
@@ -463,6 +474,9 @@ static void toplevel_unmap(struct wl_listener *listener, void *data) {
 	struct vitrin_shim *s = t->shim;
 	t->mapped = false;
 	wlr_scene_node_set_enabled(&t->tree->node, false);
+	/* Before any early return below: a window that unmaps may be the one
+	 * whose tree the core holds, whether or not it held the keyboard. */
+	vitrin_semantic_front_changed(s);
 
 	struct wlr_surface *surface = t->toplevel->base->surface;
 	if (!vitrin_seat_keyboard_focus_is(s, surface)) {

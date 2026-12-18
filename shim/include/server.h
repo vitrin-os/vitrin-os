@@ -30,6 +30,7 @@
 #include "designation.h"
 #include "idle.h"
 #include "seat.h"
+#include "semantic.h"
 #include "upstream.h"
 
 /* Forward-declare the wlroots types we hold pointers to, so this header
@@ -178,6 +179,11 @@ struct vitrin_shim {
 	 * is sent because the APP created an inhibitor, and there is no verdict
 	 * to wait for because `zwp_idle_inhibitor_v1` defines no events. */
 	struct vitrin_idle idle;
+	/* The native tree (P2.5.2, semantic.h): the `vitrin_semantic_manager_v1`
+	 * global, each wl_surface's double-buffered tree, and the copy of the
+	 * tree last relayed. Unlike the relays above, what it sends upstream is
+	 * the app's own description of itself, checked, as `push_tree`. */
+	struct vitrin_semantic semantic;
 	struct wlr_xdg_decoration_manager_v1 *xdg_decoration;
 	struct wl_listener new_deco; /* xdg_decoration.new_toplevel_decoration */
 
@@ -266,6 +272,12 @@ void vitrin_xdg_reconfigure_all(struct vitrin_shim *s);
  * stay untypable for the rest of the session (issue #268). Safe before phase D
  * has run and safe with no window mapped: both are handled inside. */
 void vitrin_xdg_refocus(struct vitrin_shim *s);
+
+/* The front toplevel's wl_surface -- the most recently focused toplevel that
+ * is still mapped, the one `activated` and the keyboard go to -- or NULL when
+ * none is mapped (xdg.c). The native tree relays this surface's tree and no
+ * other (semantic.h). */
+struct wlr_surface *vitrin_xdg_front_surface(struct vitrin_shim *s);
 
 /* Phase D (xdg.c): the app's toplevel -> scene wiring and the
  * single-maximized layout. */

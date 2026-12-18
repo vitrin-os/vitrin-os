@@ -294,6 +294,7 @@ log line it came from):
 | `zwp_pointer_constraints_v1` | `vitrin_constraint_create` (`src/constraint.c`) — **WS-E.4.2**, relays the app's pointer lock/confinement ask to the core and the core's verdict back; see `include/constraint.h` |
 | `zwp_idle_inhibit_manager_v1` | `vitrin_idle_create` (`src/idle.c`) — **D-042** (#306), relays "do not blank the screen" to the core as one bit per realm. No verdict comes back, because `zwp_idle_inhibitor_v1` defines no events; see `include/idle.h` |
 | `zxdg_decoration_manager_v1` | `wlr_xdg_decoration_manager_v1_create` (declines SSD) |
+| `vitrin_semantic_manager_v1` | `vitrin_semantic_create` (`src/semantic.c`) — **P2.5.2**, Vitrin's own Wayland protocol ([`protocol/vitrin-semantic-v1.xml`](../protocol/vitrin-semantic-v1.xml)): an app hands the shim its own semantic tree beside its buffer, and the shim checks it and relays the same bytes as `push_tree`; see `include/semantic.h` and [page 15](../docs/protocol/15-vitrin-semantic-v1.md) |
 | `zwp_linux_dmabuf_v1` | `wlr_linux_dmabuf_v1_create_with_renderer` — **only with `--dmabuf`** |
 
 This table is also asserted at runtime: the ledger cross-checks the list in
@@ -334,6 +335,7 @@ the published site is fetched with no checksum at all
 meson setup build            # uses system wlroots-0.19 if available
 ninja -C build
 meson test -C build          # header-compiles, loader-independence, idle-inhibit,
+                             # native-tree,
                              # xdg-conformance, focus-succession, wire-designation,
                              # designation-receive, designation-relay, inventories,
                              # a11y-private-bus, a11y-mirror-convergence,
@@ -447,12 +449,13 @@ that provoked it are annotated in
 [`wlcs/README.md`](wlcs/README.md). It and
 [`tests/acceptance/focus_succession.sh`](tests/acceptance/focus_succession.sh),
 [`tests/acceptance/idle_inhibit.sh`](tests/acceptance/idle_inhibit.sh),
+[`tests/acceptance/native_tree.sh`](tests/acceptance/native_tree.sh),
 [`tests/acceptance/loader_independence.sh`](tests/acceptance/loader_independence.sh),
 [`tests/acceptance/designation_receive.sh`](tests/acceptance/designation_receive.sh),
 [`tests/acceptance/designation_relay.sh`](tests/acceptance/designation_relay.sh)
 and
 [`tests/acceptance/a11y_private_bus.sh`](tests/acceptance/a11y_private_bus.sh)
-are the seven scripts in `tests/acceptance/` wired into `meson test`, because
+are the eight scripts in `tests/acceptance/` wired into `meson test`, because
 they are the ones that need nothing but this tree's own binaries —
 `idle_inhibit.sh` only where
 `wayland-protocols` ships the idle-inhibit XML `idle-probe` is generated from
@@ -469,7 +472,14 @@ its app and proves the last hop — the descriptor the app receives over
 descriptor table is flat across a thousand relays, and an app that writes on,
 attaches to, double-connects to or stops reading that socket is answered the
 way `src/designation.c` says. Neither is milestone acceptance; the mock-free
-rung is P2.6.9's. `a11y_private_bus.sh` (P2.1.3) spawns
+rung is P2.6.9's. `native_tree.sh` (P2.5.2) runs
+[`tests/semantic_client.c`](tests/semantic_client.c), which speaks
+`vitrin-semantic-v1` from the app's side, against the same mock core: the core
+reads exactly one `push_tree` per commit whose tree changed and none for one
+that did not, each after its frame's attach and damage and right before its
+commit, a 65536-deep chain whole, and the empty tree after a destroy; and each
+of 27 malformed requests is a protocol error on the app's connection with
+nothing relayed. It is a component test; E2.5's gate is P2.5.5's. `a11y_private_bus.sh` (P2.1.3) spawns
 [`tests/a11y_bus_probe.c`](tests/a11y_bus_probe.c) through the shim as its app,
 with a decoy "host" session bus named in the shim's own environment, and proves
 the private accessibility bus is a 0700 socket in the runtime dir, that every

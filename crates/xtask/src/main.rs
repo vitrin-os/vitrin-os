@@ -47,7 +47,12 @@
 //!                                regenerates through one command that
 //!                                produces a reviewable `git diff`. `--filter
 //!                                S` narrows to golden tests whose name
-//!                                contains `S` (default: every golden). See
+//!                                contains `S` (default: every golden). The
+//!                                shim's golden tests (`meson test`, the
+//!                                AT-SPI normalization fixtures under
+//!                                `tests/golden/a11y/`) run too when the
+//!                                filter matches them, and need the shim
+//!                                built at `shim/build`. See
 //!                                `tests/golden/README.md`.
 //!
 //! cargo xtask session-matrix     Regenerate docs/book/src/session-app-matrix.md
@@ -821,10 +826,65 @@ fn bless(filter: Option<&str>) -> Result<()> {
         );
     }
 
+    bless_shim(&root, name_filter)?;
+
     eprintln!(
         "xtask bless: done. Regenerated every golden whose test name matches '{name_filter}' \
          -- review `git diff` under tests/golden/ and crates/*/tests/golden/, then commit."
     );
+    Ok(())
+}
+
+/// The shim's golden tests: meson tests, not cargo ones, because what they
+/// pin is C the shim runs. `a11y-normalize-golden` (P2.1.5, #327) replays
+/// each recorded AT-SPI dump under `tests/golden/a11y/` through the shim's
+/// own normalizer and, with `VITRIN_REGEN_GOLDEN=1`, rewrites the expected
+/// `.vtree` beside it -- so those files, like every other golden, change
+/// only through `bless`.
+const SHIM_GOLDEN_TESTS: &[&str] = &["a11y-normalize-golden"];
+
+fn bless_shim(root: &Path, name_filter: &str) -> Result<()> {
+    let tests: Vec<&str> = SHIM_GOLDEN_TESTS
+        .iter()
+        .copied()
+        .filter(|t| t.contains(name_filter))
+        .collect();
+    if tests.is_empty() {
+        return Ok(());
+    }
+    let build = root.join("shim").join("build");
+    // Refusing, not skipping: a bless that quietly left the shim's goldens
+    // alone would report "regenerated every golden" while it had not.
+    if !build.join("build.ninja").is_file() {
+        bail!(
+            "the shim's golden tests ({}) match '{name_filter}', and regenerating them needs the \
+             shim built at {} (`meson setup shim/build shim && meson compile -C shim/build`); \
+             to regenerate only the cargo goldens, narrow the filter (e.g. --filter capture)",
+            tests.join(", "),
+            build.display()
+        );
+    }
+    eprintln!(
+        "xtask bless: regenerating the shim's goldens via `VITRIN_REGEN_GOLDEN=1 meson test -C \
+         shim/build {}`",
+        tests.join(" ")
+    );
+    let status = Command::new("meson")
+        .current_dir(root)
+        .arg("test")
+        .arg("-C")
+        .arg(&build)
+        .arg("--print-errorlogs")
+        .args(&tests)
+        .env("VITRIN_REGEN_GOLDEN", "1")
+        .status()
+        .context("spawning meson to run the shim's golden tests")?;
+    if !status.success() {
+        bail!(
+            "the shim's golden tests failed under regeneration ({status}); inspect `git diff` \
+             under tests/golden/a11y/ before committing"
+        );
+    }
     Ok(())
 }
 

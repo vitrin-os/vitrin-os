@@ -331,6 +331,79 @@ static void send_damage(struct vitrin_shim *s, const pixman_region32_t *damage,
 	}
 }
 
+/* ---- the semantic tree (P2.1.5) ------------------------------------- */
+
+/* `push_tree` for the staged tree, if there is one, then close our copy:
+ * what crosses is an SCM_RIGHTS duplicate, the payload is sealed, and the
+ * core copies it in and keeps nothing of the fd (IDL). */
+static bool send_tree(struct vitrin_shim *s) {
+	struct vitrin_upstream *up = &s->up;
+	if (up->tree_fd < 0) {
+		return true;
+	}
+	uint8_t frame[VITRIN_ENCODE_BUF];
+	vitrin_shim_surface_req_push_tree_t req = {
+		.fd = up->tree_fd,
+		.size = up->tree_size,
+		.version = ++up->tree_serial,
+		.format = VITRIN_VIEW_TREE_FORMAT_CANONICAL_V1,
+	};
+	int32_t n = vitrin_shim_surface_req_push_tree_encode(&req, VITRIN_SURFACE_ID, frame,
+		sizeof(frame));
+	bool ok = send_frame(s, frame, n, up->tree_fd);
+	close(up->tree_fd);
+	up->tree_fd = -1;
+	if (ok) {
+		up->trees_sent++;
+		wlr_log(WLR_DEBUG, "push_tree: version=%u size=%u", req.version, req.size);
+	}
+	return ok;
+}
+
+void vitrin_upstream_stage_tree(struct vitrin_shim *s, int fd, uint32_t size) {
+	struct vitrin_upstream *up = &s->up;
+	if (!up->active) {
+		close(fd);
+		return;
+	}
+	if (up->tree_fd >= 0) {
+		close(up->tree_fd);
+	}
+	up->tree_fd = fd;
+	up->tree_size = size;
+	/* A tree whose app drew nothing new would otherwise wait for the next
+	 * pixel change, which an idle app may never make. The tick this asks
+	 * for forwards pixels if the scene has any, and the tree alone if not
+	 * (output.c); under backpressure it is deferred like any tick and
+	 * frame_done resumes it. */
+	if (s->output != NULL) {
+		wlr_output_schedule_frame(s->output);
+	}
+}
+
+bool vitrin_upstream_tree_waiting(const struct vitrin_shim *s) {
+	return s->up.tree_fd >= 0 && s->up.frames_forwarded > 0 && vitrin_upstream_can_forward(s);
+}
+
+bool vitrin_upstream_commit_tree(struct vitrin_shim *s) {
+	struct vitrin_upstream *up = &s->up;
+	if (!send_tree(s)) {
+		return false;
+	}
+	uint8_t frame[VITRIN_ENCODE_BUF];
+	vitrin_shim_surface_req_commit_t commit = {.reserved = 0};
+	int32_t n = vitrin_shim_surface_req_commit_encode(&commit, VITRIN_SURFACE_ID, frame,
+		sizeof(frame));
+	if (!send_frame(s, frame, n, -1)) {
+		return false;
+	}
+	/* A commit like any other: the core owes it one frame_done, and the
+	 * frame path stays closed until it arrives. */
+	up->frame_inflight = true;
+	up->tree_only_commits++;
+	return true;
+}
+
 bool vitrin_upstream_can_forward(const struct vitrin_shim *s) {
 	const struct vitrin_upstream *up = &s->up;
 	if (!up->active || !vitrin_wire_alive(&up->wire)) {
@@ -434,6 +507,13 @@ bool vitrin_upstream_forward(struct vitrin_shim *s, struct wlr_buffer *buf,
 
 	send_damage(s, damage, slot->width, slot->height);
 
+	/* The tree the collector staged rides this commit, so the core latches
+	 * it with these pixels: the buffer, its damage and its tree become
+	 * current together or not at all (push_tree's IDL). */
+	if (!send_tree(s)) {
+		return false;
+	}
+
 	vitrin_shim_surface_req_commit_t commit = {.reserved = 0};
 	n = vitrin_shim_surface_req_commit_encode(&commit, VITRIN_SURFACE_ID,
 		frame, sizeof(frame));
@@ -467,7 +547,10 @@ void vitrin_upstream_pace_locally(struct vitrin_shim *s) {
  * timer, which is re-armed by a commit, would never fire again -- the shim
  * would go quiet exactly when it became able to work. */
 static void upstream_resume(struct vitrin_shim *s) {
-	if (s->up.composite_deferred && vitrin_upstream_can_forward(s) && s->output != NULL) {
+	/* A staged tree is a reason to tick too: it was staged while a frame
+	 * was in flight, and only a commit carries it. */
+	if ((s->up.composite_deferred || s->up.tree_fd >= 0) && vitrin_upstream_can_forward(s) &&
+			s->output != NULL) {
 		s->up.composite_deferred = false;
 		wlr_output_schedule_frame(s->output);
 	}
@@ -827,6 +910,7 @@ void vitrin_upstream_init(struct vitrin_shim *s) {
 	for (int i = 0; i < VITRIN_BUFFER_POOL_SLOTS; i++) {
 		up->pool[i].fd = -1;
 	}
+	up->tree_fd = -1;
 }
 
 bool vitrin_upstream_open(struct vitrin_shim *s) {
@@ -944,6 +1028,10 @@ bool vitrin_upstream_start(struct vitrin_shim *s) {
 void vitrin_upstream_finish(struct vitrin_shim *s) {
 	for (int i = 0; i < VITRIN_BUFFER_POOL_SLOTS; i++) {
 		buffer_release(&s->up.pool[i]);
+	}
+	if (s->up.tree_fd >= 0) {
+		close(s->up.tree_fd);
+		s->up.tree_fd = -1;
 	}
 	vitrin_wire_finish(&s->up.wire);
 	s->up.active = false;

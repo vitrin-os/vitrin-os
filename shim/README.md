@@ -336,7 +336,8 @@ ninja -C build
 meson test -C build          # header-compiles, loader-independence, idle-inhibit,
                              # xdg-conformance, focus-succession, wire-designation,
                              # designation-receive, designation-relay, inventories,
-                             # a11y-private-bus, a11y-mirror-convergence
+                             # a11y-private-bus, a11y-mirror-convergence,
+                             # a11y-normalize-golden
 
 # Build the vendored wlroots from source (e.g. CI, or no system wlroots-0.19),
 # taking wlroots' own dependencies from the system:
@@ -463,8 +464,20 @@ own accessible tree on command, as its app, scripts 240 seeded mutations across
 the four signal classes the collector subscribes to, and after each one
 compares the collector's mirror (`--a11y-mirror`) with a fresh full walk of the
 same bus by [`tests/a11y_walk.py`](tests/a11y_walk.py), an independent GDBus
-client. A repo-authored fixture under the mock core makes it a component test;
+client. Since P2.1.5 it also requires every push to reach the mock core as a
+`push_tree` whose envelope the mock accepts, and the last tree to carry one node
+per node of the converged mirror. A repo-authored fixture under the mock core makes it a component test;
 the gate for unmodified apps is P2.1.9's.
+
+`a11y-normalize-golden` (P2.1.5) is not a script either: it is
+[`tests/a11y_normalize.c`](tests/a11y_normalize.c) linked with
+[`src/a11y_norm.c`](src/a11y_norm.c), the normalizer the shim runs. Each
+`tests/golden/a11y/NAME.atspi` at the repository root is an AT-SPI dump recorded
+from a real app in the real shim by
+[`tests/a11y_record.sh`](tests/a11y_record.sh); the test replays it and requires
+the `canonical_v1` payload to equal `NAME.vtree` byte for byte, and checks the
+two worked examples of `docs/protocol/12-semantic-nodes.md`. It needs no bus and
+no compositor. The `.vtree` files are regenerated only by `cargo xtask bless`.
 That number and that list are the only ones stated anywhere in this file, and
 neither is typed twice: `meson test inventories`
 ([`tests/inventories.sh`](tests/inventories.sh)) derives both from

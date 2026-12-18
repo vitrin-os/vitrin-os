@@ -196,6 +196,29 @@ def main():
         shutil.rmtree(rt, ignore_errors=True)
 
 
+def check_push_tree(ctx, header):
+    """P2.1.5: every push went up as push_tree, the mock core accepted each
+    envelope (sealed, long enough, a strictly increasing serial), and the
+    last tree carries one node per node of the converged mirror."""
+    time.sleep(1.0)  # the last push rides the next commit, one tick away
+    with open(os.path.join(ctx["rt"], "core.log"), "rb") as f:
+        log = f.read().decode("utf-8", "replace").splitlines()
+    bad = [l for l in log if l.startswith("FAIL")]
+    if bad:
+        fail("the mock core refused what the shim sent: %s" % bad[:3], ctx)
+    trees = [l for l in log if l.startswith("EV push_tree ")]
+    if not trees:
+        fail("no push_tree reached the core", ctx)
+    last = dict(kv.split("=", 1) for kv in trees[-1].split()[2:])
+    _, mirror = read_mirror(ctx["mirror"])
+    if int(last["nodes"]) != len(mirror):
+        fail("the last pushed tree has %s nodes, the converged mirror %d"
+             % (last["nodes"], len(mirror)), ctx)
+    print("OK: %d push_tree messages for %d pushes, serials 1..%s, the last one "
+          "%s nodes = the mirror's" % (len(trees), header["pushes"], last["version"],
+                                        last["nodes"]))
+
+
 def run(ctx, args, core):
     deadline = time.monotonic() + 30
     while read_mirror(ctx["mirror"])[0] is None:
@@ -249,6 +272,7 @@ def run(ctx, args, core):
                                       "pushes", "errors")))
     print("OK: %d bursts coalesced: %s" % (len(bursts), ", ".join(
         "%d signals in %d pushes" % b for b in bursts)))
+    check_push_tree(ctx, header)
     d.send("quit")
     print("PASS: shim/tests/a11y_converge.py (COMPONENT test against mock_core.c "
           "and a repo-authored fixture; the gate for unmodified apps is P2.1.9)")

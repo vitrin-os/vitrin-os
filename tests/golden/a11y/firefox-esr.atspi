@@ -1,0 +1,116 @@
+# AT-SPI dump: a golden normalization fixture (P2.1.5, issue #327).
+# app: Firefox ESR 140.12.0esr (shim/tests/firefox/firefox-esr.pin) showing shim/tests/firefox/pages/a11y-form.html
+# recorded by shim/tests/a11y_record.sh: a fresh walk (a11y_walk.py) of the shim's
+# private bus, equal to the walk 5s before it. Format: write_dump in
+# shim/src/a11y.c. Expected tree: the .vtree beside this, made only by
+# `cargo xtask bless`.
+:1.3 /org/a11y/atspi/accessible/root role=75 states=42000000.00000000 name="Firefox" desc="" text=-
+  :1.3 /org/a11y/atspi/accessible/1 role=23 states=43280902.00000000 name="Vitrin form — Mozilla Firefox" desc="" text="￼￼￼￼￼￼￼￼￼￼￼￼￼￼￼￼￼￼￼￼￼￼￼￼￼￼￼"
+    :1.3 /org/a11y/atspi/accessible/29 role=33 states=01000300.00000000 name="" desc="" text=-
+    :1.3 /org/a11y/atspi/accessible/30 role=33 states=01000300.00000000 name="" desc="" text=-
+    :1.3 /org/a11y/atspi/accessible/31 role=33 states=01000300.00000000 name="" desc="" text=-
+    :1.3 /org/a11y/atspi/accessible/32 role=33 states=01000300.00000000 name="" desc="" text=-
+    :1.3 /org/a11y/atspi/accessible/33 role=33 states=01000300.00000000 name="" desc="" text=-
+    :1.3 /org/a11y/atspi/accessible/34 role=33 states=01000300.00000000 name="" desc="" text=-
+    :1.3 /org/a11y/atspi/accessible/35 role=33 states=01000300.00000000 name="" desc="" text=-
+    :1.3 /org/a11y/atspi/accessible/36 role=33 states=01000300.00000000 name="" desc="" text=-
+    :1.3 /org/a11y/atspi/accessible/37 role=33 states=01000300.00000000 name="" desc="" text=-
+    :1.3 /org/a11y/atspi/accessible/38 role=33 states=01000300.00000000 name="" desc="" text=-
+    :1.3 /org/a11y/atspi/accessible/39 role=33 states=01000300.00000000 name="" desc="" text=-
+    :1.3 /org/a11y/atspi/accessible/40 role=33 states=01000300.00000000 name="" desc="" text=-
+    :1.3 /org/a11y/atspi/accessible/41 role=33 states=01000300.00000000 name="" desc="" text=-
+    :1.3 /org/a11y/atspi/accessible/42 role=33 states=01000300.00000000 name="" desc="" text=-
+    :1.3 /org/a11y/atspi/accessible/43 role=33 states=01000300.00000000 name="" desc="" text=-
+    :1.3 /org/a11y/atspi/accessible/44 role=33 states=01000300.00000000 name="" desc="" text=-
+    :1.3 /org/a11y/atspi/accessible/45 role=33 states=01000300.00000000 name="" desc="" text=-
+    :1.3 /org/a11y/atspi/accessible/46 role=33 states=01000300.00000000 name="" desc="" text=-
+    :1.3 /org/a11y/atspi/accessible/47 role=33 states=01000300.00000000 name="" desc="" text=-
+    :1.3 /org/a11y/atspi/accessible/48 role=33 states=01000300.00000000 name="" desc="" text=-
+    :1.3 /org/a11y/atspi/accessible/49 role=33 states=01000300.00000000 name="" desc="" text=-
+    :1.3 /org/a11y/atspi/accessible/50 role=63 states=43080100.00000000 name="Menu Bar" desc="" text=-
+      :1.3 /org/a11y/atspi/accessible/55 role=34 states=41080100.00000000 name="Application" desc="" text=-
+        :1.3 /org/a11y/atspi/accessible/57 role=33 states=41480b00.00000400 name="File" desc="" text=-
+        :1.3 /org/a11y/atspi/accessible/58 role=33 states=41480b00.00000400 name="Edit" desc="" text=-
+        :1.3 /org/a11y/atspi/accessible/59 role=33 states=41480b00.00000400 name="View" desc="" text=-
+        :1.3 /org/a11y/atspi/accessible/60 role=33 states=41480b00.00000400 name="History" desc="" text=-
+        :1.3 /org/a11y/atspi/accessible/61 role=33 states=41480b00.00000400 name="Bookmarks" desc="" text=-
+        :1.3 /org/a11y/atspi/accessible/62 role=33 states=41480b00.00000400 name="Tools" desc="" text=-
+        :1.3 /org/a11y/atspi/accessible/63 role=33 states=41480b00.00000400 name="Help" desc="" text=-
+      :1.3 /org/a11y/atspi/accessible/56 role=43 states=43080100.00000000 name="Close" desc="" text=-
+    :1.3 /org/a11y/atspi/accessible/51 role=63 states=43080100.00000000 name="Browser tabs" desc="" text=-
+      :1.3 /org/a11y/atspi/accessible/64 role=62 states=43080100.00000000 name="Firefox View" desc="View recent browsing across windows and devices" text=-
+      :1.3 /org/a11y/atspi/accessible/65 role=38 states=430c0100.00000000 name="" desc="" text=-
+        :1.3 /org/a11y/atspi/accessible/7 role=37 states=43c80900.00000000 name="Vitrin form" desc="" text="Vitrin form￼"
+          :1.3 /org/a11y/atspi/accessible/69 role=43 states=03000100.00000000 name="Close tab" desc="" text=-
+        :1.3 /org/a11y/atspi/accessible/68 role=43 states=43080100.00000000 name="Open a new tab (Ctrl+T)" desc="" text=-
+      :1.3 /org/a11y/atspi/accessible/66 role=43 states=43080100.00000000 name="List all tabs" desc="" text=-
+      :1.3 /org/a11y/atspi/accessible/67 role=43 states=43080100.00000000 name="Close" desc="" text=-
+    :1.3 /org/a11y/atspi/accessible/12 role=63 states=43080100.00000000 name="Navigation" desc="" text=-
+      :1.3 /org/a11y/atspi/accessible/70 role=43 states=42000000.00000400 name="Back" desc="" text=-
+        :1.3 /org/a11y/atspi/accessible/76 role=33 states=01000300.00000000 name="Back" desc="" text=-
+      :1.3 /org/a11y/atspi/accessible/71 role=43 states=42000000.00000400 name="Forward" desc="" text=-
+        :1.3 /org/a11y/atspi/accessible/77 role=33 states=01000300.00000000 name="Forward" desc="" text=-
+      :1.3 /org/a11y/atspi/accessible/24 role=43 states=43080100.00000000 name="Reload" desc="" text=-
+      :1.3 /org/a11y/atspi/accessible/72 role=50 states=43080100.00000000 name="" desc="" text=-
+      :1.3 /org/a11y/atspi/accessible/8 role=39 states=43080100.00000000 name="" desc="" text="￼￼￼￼"
+        :1.3 /org/a11y/atspi/accessible/78 role=43 states=43080300.00000400 name="Google, pick a search engine" desc="" text=-
+        :1.3 /org/a11y/atspi/accessible/10 role=43 states=43080100.00000000 name="View site information" desc="" text=-
+          :1.3 /org/a11y/atspi/accessible/80 role=27 states=03000100.00000000 name="" desc="" text=-
+        :1.3 /org/a11y/atspi/accessible/79 role=11 states=43080300.00000400 name="" desc="" text=-
+          :1.3 /org/a11y/atspi/accessible/14 role=79 states=47080980.00000460 name="Search or enter address" desc="" text="file:///src/shim/tests/firefox/pages/a11y-form.html"
+          :1.3 /org/a11y/atspi/accessible/81 role=33 states=01000300.00000000 name="" desc="" text=-
+        :1.3 /org/a11y/atspi/accessible/11 role=43 states=43080100.00000000 name="Bookmark this page (Ctrl+D)" desc="" text=-
+      :1.3 /org/a11y/atspi/accessible/73 role=50 states=43080100.00000000 name="" desc="" text=-
+      :1.3 /org/a11y/atspi/accessible/74 role=43 states=43080100.00000000 name="Extensions" desc="" text=-
+      :1.3 /org/a11y/atspi/accessible/75 role=43 states=43080100.00000000 name="Firefox" desc="Open application menu" text=-
+    :1.3 /org/a11y/atspi/accessible/5 role=63 states=43080100.00000000 name="" desc="" text=-
+      :1.3 /org/a11y/atspi/accessible/6 role=2 states=43080100.00000000 name="" desc="" text="￼￼￼￼"
+        :1.3 /org/a11y/atspi/accessible/21 role=27 states=43080100.00000000 name="Warning" desc="" text=-
+        :1.3 /org/a11y/atspi/accessible/23 role=85 states=43080100.00000000 name="" desc="" text="Some of Firefox’s security features may offer less protection on your current operating system. ￼"
+          :1.3 /org/a11y/atspi/accessible/83 role=85 states=43080100.00000000 name="" desc="" text="￼"
+            :1.3 /org/a11y/atspi/accessible/22 role=88 states=43080900.00000000 name="How to fix this issue" desc="" text="How to fix this issue"
+        :1.3 /org/a11y/atspi/accessible/20 role=43 states=43080900.00000000 name="Don’t show again" desc="" text=-
+        :1.3 /org/a11y/atspi/accessible/82 role=85 states=43080100.00000000 name="" desc="" text="￼"
+          :1.3 /org/a11y/atspi/accessible/84 role=43 states=43080900.00000000 name="Close" desc="" text="￼"
+            :1.3 /org/a11y/atspi/accessible/85 role=29 states=43080100.00000000 name="" desc="" text=""
+    :1.3 /org/a11y/atspi/accessible/28 role=39 states=43080100.00000000 name="" desc="" text=-
+      :1.3 /org/a11y/atspi/accessible/27 role=49 states=43080100.00000000 name="" desc="" text=-
+        :1.3 /org/a11y/atspi/accessible/26 role=28 states=43080900.00000000 name="" desc="" text=-
+          :1.3 /org/a11y/atspi/accessible/25 role=95 states=43081900.00000040 name="Vitrin form" desc="" text="￼"
+            :1.3 /org/a11y/atspi/accessible/86 role=110 states=43080100.00000040 name="" desc="" text="￼￼￼￼￼"
+              :1.3 /org/a11y/atspi/accessible/87 role=83 states=43080100.00000040 name="Sign in" desc="" text="Sign in"
+              :1.3 /org/a11y/atspi/accessible/88 role=73 states=43080100.00000040 name="" desc="" text="Fill in the form. ￼"
+                :1.3 /org/a11y/atspi/accessible/92 role=88 states=43080900.00000040 name="Help" desc="" text="Help"
+              :1.3 /org/a11y/atspi/accessible/89 role=87 states=43080100.00000040 name="" desc="" text="￼ ￼ ￼ ￼ ￼￼￼ ￼ ￼ ￼"
+                :1.3 /org/a11y/atspi/accessible/93 role=29 states=43080100.00000040 name="User ayse" desc="" text="User ￼"
+                  :1.3 /org/a11y/atspi/accessible/103 role=79 states=47080980.00000062 name="User" desc="" text="ayse"
+                :1.3 /org/a11y/atspi/accessible/94 role=29 states=43080100.00000040 name="Password" desc="" text="Password ￼"
+                  :1.3 /org/a11y/atspi/accessible/104 role=40 states=47080980.00000040 name="Password" desc="" text="●●●●●●"
+                :1.3 /org/a11y/atspi/accessible/95 role=29 states=43080100.00000040 name="Search Find" desc="" text="Search ￼"
+                  :1.3 /org/a11y/atspi/accessible/105 role=79 states=47080980.00000060 name="Search" desc="" text=""
+                :1.3 /org/a11y/atspi/accessible/96 role=29 states=43080100.00000040 name="Remember me" desc="" text="￼ Remember me"
+                  :1.3 /org/a11y/atspi/accessible/106 role=7 states=43080910.00000200 name="Remember me" desc="" text=-
+                :1.3 /org/a11y/atspi/accessible/97 role=29 states=43080100.00000040 name="Some" desc="" text="￼ Some"
+                  :1.3 /org/a11y/atspi/accessible/107 role=7 states=43080900.00000201 name="Some" desc="" text=-
+                :1.3 /org/a11y/atspi/accessible/98 role=39 states=43080100.00000040 name="Plan" desc="" text="￼￼ ￼"
+                  :1.3 /org/a11y/atspi/accessible/108 role=29 states=43080100.00000040 name="Plan" desc="" text="Plan"
+                  :1.3 /org/a11y/atspi/accessible/109 role=29 states=43080100.00000040 name="Free" desc="" text="￼ Free"
+                    :1.3 /org/a11y/atspi/accessible/111 role=44 states=43080910.00000200 name="Free" desc="" text=-
+                  :1.3 /org/a11y/atspi/accessible/110 role=29 states=43080100.00000040 name="Paid" desc="" text="￼ Paid"
+                    :1.3 /org/a11y/atspi/accessible/112 role=44 states=43080900.00000200 name="Paid" desc="" text=-
+                :1.3 /org/a11y/atspi/accessible/99 role=29 states=43080100.00000040 name="Country DE" desc="" text="Country ￼"
+                  :1.3 /org/a11y/atspi/accessible/113 role=11 states=43080b00.00000400 name="Country" desc="" text=-
+                    :1.3 /org/a11y/atspi/accessible/114 role=33 states=43080100.00000000 name="" desc="" text=-
+                      :1.3 /org/a11y/atspi/accessible/115 role=35 states=41480900.00000000 name="TR" desc="" text=""
+                      :1.3 /org/a11y/atspi/accessible/116 role=35 states=43c80900.00000000 name="DE" desc="" text=""
+                :1.3 /org/a11y/atspi/accessible/100 role=29 states=43080100.00000040 name="Notes a b" desc="" text="Notes ￼"
+                  :1.3 /org/a11y/atspi/accessible/117 role=79 states=430a0980.00000040 name="Notes" desc="" text="a\u000ab"
+                :1.3 /org/a11y/atspi/accessible/101 role=62 states=43180900.00000000 name="Bold" desc="" text="Bold"
+                :1.3 /org/a11y/atspi/accessible/102 role=43 states=42080000.00000080 name="Send" desc="" text="Send"
+              :1.3 /org/a11y/atspi/accessible/90 role=31 states=43080100.00000040 name="" desc="" text="￼￼"
+                :1.3 /org/a11y/atspi/accessible/118 role=32 states=43080100.00000040 name="• One" desc="" text="• One"
+                :1.3 /org/a11y/atspi/accessible/119 role=32 states=43080100.00000040 name="• Two" desc="" text="• Two"
+              :1.3 /org/a11y/atspi/accessible/91 role=39 states=43080100.00000040 name="" desc="" text="￼￼"
+                :1.3 /org/a11y/atspi/accessible/53 role=43 states=43080f00.00000040 name="▾ More" desc="" text="▾ More"
+                :1.3 /org/a11y/atspi/accessible/120 role=73 states=43080100.00000040 name="" desc="" text="Details text."
+    :1.3 /org/a11y/atspi/accessible/52 role=2 states=43080100.00000000 name="" desc="" text=""

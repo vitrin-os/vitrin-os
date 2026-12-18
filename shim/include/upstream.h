@@ -178,6 +178,19 @@ struct vitrin_upstream {
 	 * fault the realm should die of rather than spin on. */
 	uint64_t frames_lost;
 	uint32_t consecutive_frames_lost;
+
+	/* The semantic tree (P2.1.5). One staged payload at most: a sealed
+	 * memfd the collector filled, waiting for the next commit this shim
+	 * sends, which carries it as `push_tree` beside that commit's buffer
+	 * and damage. A newer tree staged before then replaces it -- the core
+	 * keeps only the latest anyway, so an older one is never worth a
+	 * message. `tree_serial` is push_tree's `version`: strictly
+	 * increasing, one per push_tree sent. */
+	int tree_fd; /* -1 when nothing is staged */
+	uint32_t tree_size;
+	uint32_t tree_serial;
+	uint64_t trees_sent;
+	uint64_t tree_only_commits;
 };
 
 /* Put the upstream state in its "this process owns nothing" shape: no
@@ -231,6 +244,24 @@ bool vitrin_upstream_forward(struct vitrin_shim *s, struct wlr_buffer *buf,
  * new content upstream. See the call site in output.c for why this exists
  * and why it cannot reintroduce free-running. */
 void vitrin_upstream_pace_locally(struct vitrin_shim *s);
+
+/* Stage a semantic tree for the next commit (P2.1.5). Takes ownership of
+ * `fd`, a memfd holding `size` bytes of `canonical_v1`, already sealed.
+ * Replaces any tree staged before it, and asks the output for a frame so
+ * the tree is not left waiting on pixels the app may never change. In
+ * standalone mode there is no core: the fd is closed. */
+void vitrin_upstream_stage_tree(struct vitrin_shim *s, int fd, uint32_t size);
+
+/* True when a staged tree can only go up on a commit of its own: one is
+ * staged, the frame path is free, and the core has a buffer to re-present
+ * (a commit before any attach is a protocol violation). */
+bool vitrin_upstream_tree_waiting(const struct vitrin_shim *s);
+
+/* Send the staged tree on a commit with no new buffer: `push_tree` then
+ * `commit`, which the core answers like any commit, with one `frame_done`.
+ * For a tick that composed no new pixels (output.c). False when the link
+ * failed. */
+bool vitrin_upstream_commit_tree(struct vitrin_shim *s);
 
 /* Release the connection, the pool's memfds, and their mappings. */
 void vitrin_upstream_finish(struct vitrin_shim *s);

@@ -156,6 +156,12 @@ static void output_frame(struct wl_listener *listener, void *data) {
 		const pixman_region32_t *damage =
 			(st.committed & WLR_OUTPUT_STATE_DAMAGE) != 0 ? &st.damage : NULL;
 		forwarded = vitrin_upstream_forward(s, st.buffer, damage);
+	} else if (vitrin_upstream_tree_waiting(s)) {
+		/* No new pixels, but a semantic tree is staged (P2.1.5): it goes up
+		 * on a commit of its own, which re-presents the current buffer and
+		 * is answered by a frame_done like any commit -- so this branch
+		 * paces the app through the core, as the forwarded one does. */
+		forwarded = vitrin_upstream_commit_tree(s);
 	} else if (s->up.active) {
 		/* The scene wanted a frame but produced no new buffer -- an app
 		 * commit that requested a frame callback while changing no pixels.

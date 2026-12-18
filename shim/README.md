@@ -335,7 +335,8 @@ meson setup build            # uses system wlroots-0.19 if available
 ninja -C build
 meson test -C build          # header-compiles, loader-independence, idle-inhibit,
                              # xdg-conformance, focus-succession, wire-designation,
-                             # designation-receive, designation-relay, inventories
+                             # designation-receive, designation-relay, inventories,
+                             # a11y-private-bus
 
 # Build the vendored wlroots from source (e.g. CI, or no system wlroots-0.19),
 # taking wlroots' own dependencies from the system:
@@ -436,10 +437,11 @@ that provoked it are annotated in
 [`tests/acceptance/focus_succession.sh`](tests/acceptance/focus_succession.sh),
 [`tests/acceptance/idle_inhibit.sh`](tests/acceptance/idle_inhibit.sh),
 [`tests/acceptance/loader_independence.sh`](tests/acceptance/loader_independence.sh),
-[`tests/acceptance/designation_receive.sh`](tests/acceptance/designation_receive.sh)
-and
+[`tests/acceptance/designation_receive.sh`](tests/acceptance/designation_receive.sh),
 [`tests/acceptance/designation_relay.sh`](tests/acceptance/designation_relay.sh)
-are the six scripts in `tests/acceptance/` wired into `meson test`, because
+and
+[`tests/acceptance/a11y_private_bus.sh`](tests/acceptance/a11y_private_bus.sh)
+are the seven scripts in `tests/acceptance/` wired into `meson test`, because
 they are the ones that need nothing but this tree's own binaries —
 `idle_inhibit.sh` only where
 `wayland-protocols` ships the idle-inhibit XML `idle-probe` is generated from
@@ -456,7 +458,13 @@ its app and proves the last hop — the descriptor the app receives over
 descriptor table is flat across a thousand relays, and an app that writes on,
 attaches to, double-connects to or stops reading that socket is answered the
 way `src/designation.c` says. Neither is milestone acceptance; the mock-free
-rung is P2.6.9's.
+rung is P2.6.9's. `a11y_private_bus.sh` (P2.1.3) spawns
+[`tests/a11y_bus_probe.c`](tests/a11y_bus_probe.c) through the shim as its app,
+with a decoy "host" session bus named in the shim's own environment, and proves
+the private accessibility bus is a 0700 socket in the runtime dir, that every
+bus the app's composed environment names is that one bus and never the decoy,
+and that the registry names on it are the shim's; it is a component test, and
+the adversarial realm-level gate is P2.1.10's.
 That number and that list are the only ones stated anywhere in this file, and
 neither is typed twice: `meson test inventories`
 ([`tests/inventories.sh`](tests/inventories.sh)) derives both from

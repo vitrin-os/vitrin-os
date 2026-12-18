@@ -263,21 +263,27 @@ recorded only for the person who already knows. **Every bullet names the issue b
 plainly that it has none and why** — a published limit with nothing tracking it
 is a different promise from one that is scheduled.
 
-- **No accessibility of any kind.** No screen reader, no magnifier, no on-screen
-  keyboard, no sticky or slow keys, no high-contrast or reduced-motion signal,
-  and no **AT-SPI2** bus *advertised* to a realm. Read that word as carefully as
-  the portals bullet below asks you to: the core injects no
-  `DBUS_SESSION_BUS_ADDRESS` and repoints `XDG_RUNTIME_DIR`, so a well-behaved
-  toolkit finds no `org.a11y.Bus` — but at `--isolation=off` the host session
-  bus, which is where that name is activated, is still on the filesystem and
-  still connectable by any process of this uid, and an operator running Firefox
-  allow-lists `DBUS_SESSION_BUS_ADDRESS` and thereby hands that realm the host's
-  accessibility bridge too. **This is a missing service, never a confinement**;
-  at `--isolation=default` what closes that route is the kernel rather than this
-  absence — the realm's `/run` holds one entry, `vitrin`, and abstract sockets
-  are scoped to the realm's own network namespace, so the same allow-list line
-  names a bus that is not there, unless that same operator names a host path in
-  `binds` and puts the socket back inside the realm under a key that says
+- **No accessibility for humans, of any kind.** No screen reader, no magnifier,
+  no on-screen keyboard, no sticky or slow keys, no high-contrast or
+  reduced-motion signal, and no **AT-SPI2** bus that anything a human runs can
+  reach. Each realm *does* have one now — read it for whom it serves: since
+  P2.1.3 ([#325](https://github.com/vitrin-os/vitrin-os/issues/325)) every shim
+  starts a private bus on a 0700 socket in the realm's runtime directory, owns
+  the accessibility registry on it, and composes the app's `AT_SPI_BUS_ADDRESS`
+  and `DBUS_SESSION_BUS_ADDRESS` to name that bus and no other, so the toolkit's
+  bridge starts and **the one reader is the shim**, collecting the tree for the
+  agent path. No assistive technology on the host can join it. The core still
+  injects no bus address, and an operator who allow-lists
+  `DBUS_SESSION_BUS_ADDRESS` now hands it only to the shim, which discards it —
+  the app is no longer handed the host's accessibility bridge by name. That is
+  advertisement; reachability is unchanged: at `--isolation=off` the host
+  session bus, where `org.a11y.Bus` is activated, is still on the filesystem and
+  still connectable by any process of this uid. **This is a missing service,
+  never a confinement**; at `--isolation=default` what closes that route is the
+  kernel rather than this absence — the realm's `/run` holds one entry,
+  `vitrin`, and abstract sockets are scoped to the realm's own network
+  namespace, so the host bus is not there, unless an operator names a host path
+  in `binds` and puts the socket back inside the realm under a key that says
   nothing about buses. That is the reachability half
   [#160](https://github.com/vitrin-os/vitrin-os/issues/160) named, delivered by
   the kernel; the *designated-egress* half — reachability as a granted,
@@ -322,16 +328,17 @@ is a different promise from one that is scheduled.
   switcher is a line-oriented program in a host terminal ([#211](https://github.com/vitrin-os/vitrin-os/issues/211),
   [#215](https://github.com/vitrin-os/vitrin-os/issues/215)). Serving a layer shell has no issue and is not planned.
 - **No portals, and that absence is a missing service rather than a
-  confinement.** There is no `xdg-desktop-portal` here and a realm is advertised
-  no session bus, so no portal file chooser, no screen sharing, no notifications,
-  no "open this link". It buys **no security**: at `--isolation=off` the host bus
+  confinement.** There is no `xdg-desktop-portal` here, and the only session bus
+  a realm is advertised is its shim's private accessibility bus (P2.1.3), on
+  which no portal runs, so no portal file chooser, no screen sharing, no
+  notifications, no "open this link". It buys **no security**: at `--isolation=off` the host bus
   is still on the filesystem and still connectable by any process of this uid —
   see [Security notes](#security-notes--what-the-mvp-does-and-does-not-confine).
   At `--isolation=default` what closes that route is the confinement rather than
   this row: the realm's `/run` holds one entry, `vitrin`, and abstract sockets
-  are scoped to the realm's own network namespace, so an operator who allow-lists
-  `DBUS_SESSION_BUS_ADDRESS` there hands the realm a variable naming something
-  that is not there — unless that same operator names a host path in `binds`,
+  are scoped to the realm's own network namespace, so the host bus is not there
+  (and an allow-listed `DBUS_SESSION_BUS_ADDRESS` reaches only the shim, which
+  discards it) — unless an operator names a host path in `binds`,
   which puts the socket back inside the realm under a key that says nothing about
   buses. Read that as a consequence of how the mount table is built rather than
   as a measurement. It is the reachability half
@@ -816,17 +823,19 @@ the bullet below states in full.
 - **The session [D-Bus](https://www.freedesktop.org/wiki/Software/dbus/) is reachable at `--isolation=off`, and has no path at the
   default (P13's remaining half is still Phase 2).** The core advertises no
   `DBUS_SESSION_BUS_ADDRESS` and points `XDG_RUNTIME_DIR` at the realm's
-  private directory, so a well-behaved client finds no bus. But advertisement
-  is not reachability: at `--isolation=off`, `/run/user/<uid>/bus` is still on
-  the filesystem and still connectable by any process of that uid, and the
-  abstract-socket namespace is still shared — which is why running Firefox
-  there means allow-listing `DBUS_SESSION_BUS_ADDRESS` explicitly, turning the
-  implicit hole into an audited one. Since P2.6.2 the default tier removes both
+  private directory; since P2.1.3 the shim composes the app's
+  `DBUS_SESSION_BUS_ADDRESS` and `AT_SPI_BUS_ADDRESS` to name the realm's own
+  private bus and discards any bus address it inherited, so a well-behaved
+  client finds only that bus, and allow-listing the host's address in
+  `realm.toml` no longer hands it to the app. But advertisement is not
+  reachability: at `--isolation=off`, `/run/user/<uid>/bus` is still on the
+  filesystem and still connectable by any process of that uid, and the
+  abstract-socket namespace is still shared, so an app that ignores its
+  environment still reaches the host bus. Since P2.6.2 the default tier removes both
   routes structurally: `/run/user/<uid>` is not in the realm's mount table (its
   `/run` holds one entry, `vitrin`), and abstract sockets are scoped to a
-  network namespace, which the realm has its own of — so an allow-listed
-  `DBUS_SESSION_BUS_ADDRESS` at `--isolation=default` names something that is
-  not there. That closure has a residual the mount table itself hands an
+  network namespace, which the realm has its own of — so at
+  `--isolation=default` the host bus is not there to reach. That closure has a residual the mount table itself hands an
   operator: `binds` names any absolute path outside `/` and `/home`, so an
   operator who binds the host's runtime directory into a realm puts the bus
   socket back inside it under a key that says nothing about buses. Read the rest

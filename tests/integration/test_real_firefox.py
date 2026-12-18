@@ -118,9 +118,11 @@ REALM_SIZE = "1024x768"
 #: own environment (seeded here via `extra_env`) into the shim, which passes it
 #: to the app. Split by who reads it:
 #:   * WLR_* -- the shim's headless/software-render backend (CI has no GPU).
-#:   * MOZ_*/GDK/LIBGL/GTK/NO_AT_BRIDGE -- Firefox's documented headless
-#:     software-WebRender, Wayland, no-a11y-bus configuration
-#:     (shim/docs/firefox.md; identical to firefox_bringup.sh).
+#:   * MOZ_*/GDK/LIBGL -- Firefox's documented headless software-WebRender,
+#:     Wayland configuration (shim/docs/firefox.md; identical to
+#:     firefox_bringup.sh). GTK_A11Y=none / NO_AT_BRIDGE=1 were here too, for
+#:     a realm with no accessibility bus; since P2.1.3 (#325) the shim gives
+#:     Firefox its own, so the bridge runs live, as it does in production.
 #:   * HOME is NOT here any more (P2.6.2, #186). `realm.rs`'s RESERVED_ENV
 #:     refuses it -- a host `$HOME` names a directory a confined realm's
 #:     filesystem does not contain -- and the core injects the realm's own
@@ -144,8 +146,6 @@ BASE_ENV = {
     "MOZ_ACCELERATED": "0",
     "LIBGL_ALWAYS_SOFTWARE": "1",
     "MOZ_CRASHREPORTER_DISABLE": "1",
-    "GTK_A11Y": "none",
-    "NO_AT_BRIDGE": "1",
     "VITRIN_SHIM_PROBE_GLOBALS": "1",
 }
 

@@ -434,7 +434,12 @@
 //!
 //! - The core injects no `DBUS_SESSION_BUS_ADDRESS` and points
 //!   `XDG_RUNTIME_DIR` at the realm's private directory, so the bus is not
-//!   *advertised*, and a well-behaved client finds nothing.
+//!   *advertised*, and a well-behaved client finds nothing. Since P2.1.3
+//!   (#325) the app does see one: the C shim strips every `DBUS_*` and
+//!   `AT_SPI_BUS_ADDRESS` it inherited and composes both variables naming its
+//!   own private accessibility bus (`shim/src/a11y_bus.c`). That is the
+//!   shim's composition, not the core's injection, and it names a bus that
+//!   holds nothing of the session's.
 //! - That is advertisement, not reachability. `/run/user/<uid>/bus` is still
 //!   on the filesystem and still connectable by any process of this uid, and
 //!   the abstract-socket namespace is still shared.

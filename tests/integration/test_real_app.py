@@ -34,7 +34,9 @@ property of the whole module, enforced by the Skip-or-fail policy below:
 3. **Confinement.** The app's environment names only the three the core
    injects -- `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR` and, since P2.6.2, `HOME` --
    at their **in-realm** paths (`/run/vitrin/wayland-0`, `/run/vitrin`,
-   `/vitrin/home`) plus the allow-listed names; each in-realm path is then
+   `/vitrin/home`), the two bus addresses the shim composes since P2.1.3
+   (`DBUS_SESSION_BUS_ADDRESS` and `AT_SPI_BUS_ADDRESS`, both naming its
+   private bus at `/run/vitrin/a11y-bus`), plus the allow-listed names; each in-realm path is then
    resolved through `/proc/<app>/root` and matched **by inode** against this
    run's own realm tree, so three constants cannot pass for a directory nobody
    checked. No host session variable leaks in, and the shim's core-socket
@@ -67,6 +69,7 @@ import time
 import unittest
 
 from harness import (
+    IN_REALM_A11Y_BUS,
     IN_REALM_HOME,
     IN_REALM_RUNTIME_DIR,
     IN_REALM_WAYLAND_SOCKET,
@@ -114,18 +117,27 @@ WLR_ENV = {
     "WLR_LIBINPUT_NO_DEVICES": "1",
 }
 
-#: Environment names a confined app must never carry with a host value: a
-#: host session socket, an X display, or the session bus address would each be
-#: an ambient authority the confinement exists to remove. The core builds the
-#: child environment from nothing (`env_clear`) and injects only the private
-#: WAYLAND_DISPLAY/XDG_RUNTIME_DIR, so none of these can appear -- assertion 3
-#: proves the construction held rather than trusting it.
+#: Environment names a confined app must never carry at all: a host session
+#: socket or an X display would each be an ambient authority the confinement
+#: exists to remove. The core builds the child environment from nothing
+#: (`env_clear`) and injects only the private WAYLAND_DISPLAY/XDG_RUNTIME_DIR,
+#: so none of these can appear -- assertion 3 proves the construction held
+#: rather than trusting it.
+#:
+#: `DBUS_SESSION_BUS_ADDRESS` left this list with P2.1.3 (#325), and the claim
+#: about it got stronger, not weaker: the shim now composes it, so its
+#: *absence* no longer says anything. What assertion 3 checks instead is the
+#: property the absence used to stand for -- the address names the shim's own
+#: private bus and no other, matched by inode like the runtime directory, and
+#: it is not the value this test process itself was started with.
 HOST_LEAK_NAMES = (
     "DISPLAY",
-    "DBUS_SESSION_BUS_ADDRESS",
     "XAUTHORITY",
     "WAYLAND_SOCKET",
 )
+
+#: The two bus addresses the shim composes for its app (P2.1.3, #325).
+SHIM_BUS_NAMES = ("DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS")
 
 
 # `colour_bytes` and `_has_real_content` (imported above as `has_real_content`)
@@ -399,6 +411,49 @@ class RealApp(IntegrationTest):
             self.assertNotIn(
                 name, env, f"host session variable {name} leaked into the confined app"
             )
+        # The bus the app can reach is its shim's private one, and only that.
+        # The address may carry the daemon's `,guid=` suffix, so the transport
+        # part is compared exactly and the two names must agree verbatim: a
+        # composition that pointed the two at different buses is the leak.
+        for name in SHIM_BUS_NAMES:
+            address = env.get(name)
+            self.assertIsNotNone(
+                address, f"the shim composes {name} for its app since P2.1.3; it is missing"
+            )
+            self.assertEqual(
+                address.split(",")[0],
+                f"unix:path={IN_REALM_A11Y_BUS}",
+                f"the app's {name} must name its shim's private bus and nothing else; "
+                f"it was {address!r}",
+            )
+            host_value = os.environ.get(name)
+            if host_value:
+                self.assertNotEqual(
+                    address,
+                    host_value,
+                    f"the app's {name} is this test process's own value: a host bus "
+                    "address crossed into the realm",
+                )
+        self.assertEqual(
+            env.get("DBUS_SESSION_BUS_ADDRESS"),
+            env.get("AT_SPI_BUS_ADDRESS"),
+            "the app's session bus and accessibility bus must be the same private bus",
+        )
+        bus_through_realm = f"/proc/{app_pid}/root{IN_REALM_A11Y_BUS}"
+        bus_on_host = realm_dir / "a11y-bus"
+        self.assertIsNotNone(
+            file_identity(bus_on_host), f"the shim's private bus {bus_on_host} does not exist"
+        )
+        self.assertEqual(
+            file_identity(bus_through_realm),
+            file_identity(bus_on_host),
+            f"{IN_REALM_A11Y_BUS} inside the realm is not this run's own {bus_on_host}",
+        )
+        self.assertEqual(
+            os.stat(bus_on_host).st_mode & 0o777,
+            0o700,
+            "the shim's private bus socket must be mode 0700",
+        )
         # The environment is *only* what the core composed: the allow-listed
         # names plus the three injected confinement names. Anything else would
         # mean the scrub is porous.
@@ -413,9 +468,10 @@ class RealApp(IntegrationTest):
         # regression, not a configuration.
         self.assertEqual(
             set(env),
-            set(WLR_ENV) | {"WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "HOME"},
-            f"the app's environment must hold only the allow-listed names and the three "
-            f"injected confinement names; it held {sorted(env)}",
+            set(WLR_ENV) | {"WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "HOME"} | set(SHIM_BUS_NAMES),
+            f"the app's environment must hold only the allow-listed names, the three "
+            f"injected confinement names and the two bus addresses the shim composes; "
+            f"it held {sorted(env)}",
         )
 
         # fd 3 is the shim's core link -- a live channel to the TCB. The check

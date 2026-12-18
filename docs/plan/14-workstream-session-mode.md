@@ -808,7 +808,8 @@ core sends. The order is delta first, then destination — what
 #### Pointer constraints — served, and the surprise is where
 
 The evidence the shim's own rule demands **already exists in this tree, from a
-real run**: `shim/docs/globals-touched-firefox-140.12.0esr.log` carries
+real run**: `shim/docs/globals-demand-pre-ws-e-140.12.0esr.log` (the main
+ledger, `globals-touched-firefox-140.12.0esr.log`, until P2.1.3 re-took it) carries
 `globals-demand` lines for `zwp_pointer_constraints_v1` (`seq=80`) and
 `zwp_relative_pointer_manager_v1` (`seq=81`), each summarised in the same file
 as `class=probe advertised=1 binds=1 version_min=1 version_max=1 status=bound`
@@ -1672,7 +1673,7 @@ correction is followed here and not the issue.
   > matching prose page and Flow M, the shim grew the
   > `zwp_idle_inhibit_manager_v1` global (`shim/src/idle.c`, citing the
   > `globals-demand` line at
-  > `shim/docs/globals-touched-firefox-140.12.0esr.log:158`), and the core holds
+  > `shim/docs/globals-demand-pre-ws-e-140.12.0esr.log:158`), and the core holds
   > one bit per realm consulted at the single blank decision point. The grant
   > question #306 raised is answered by [D-042](20-decision-log.md): **holding an
   > inhibit is a property of the realm the human is looking at, not an authority
@@ -2222,14 +2223,22 @@ The limit set follows.
 <!-- limit-set: begin -->
 
 - <!-- limit: no-accessibility -->
-  **No accessibility of any kind.** No screen reader, magnifier, on-screen
-  keyboard, sticky or slow keys, high-contrast or reduced-motion signal, and no
-  AT-SPI2 bus *advertised* to a realm — **advertised, not reachable**, in the
-  same register as the portals bullet and for the same reason: under D9 the host
-  session bus, where `org.a11y.Bus` is activated, is still connectable and
-  neither `DBUS_SESSION_BUS_ADDRESS` nor `AT_SPI_BUS_ADDRESS` is in
-  `RESERVED_ENV`. #160 makes the absence real; P2.1.10's adversarial probe is the
-  test that would prove it and does not exist. The semantic channel is **not** a
+  **No accessibility for humans, of any kind.** No screen reader, magnifier,
+  on-screen keyboard, sticky or slow keys, high-contrast or reduced-motion
+  signal, and no AT-SPI2 bus anything a human runs can reach. *Edited by P2.1.3
+  (#325), which falsified this bullet's bus sentence:* each realm now has an
+  AT-SPI2 bus of its own — the shim's private `dbus-daemon` on a 0700 socket in
+  the realm's runtime directory, with the shim as its registry and its only
+  reader, collecting the tree for the agent path — and the shim composes the
+  app's `AT_SPI_BUS_ADDRESS` and `DBUS_SESSION_BUS_ADDRESS` to name that bus and
+  no other, so an allow-listed host address reaches only the shim, which
+  discards it. The host session bus is still **advertised, not reachable**, in
+  the same register as the portals bullet and for the same reason: under D9 it
+  is where `org.a11y.Bus` is activated, it is still connectable at
+  `--isolation=off`, and neither `DBUS_SESSION_BUS_ADDRESS` nor
+  `AT_SPI_BUS_ADDRESS` is in `RESERVED_ENV`. #160 makes the absence real;
+  P2.1.10's adversarial probe is the test that would prove it and does not
+  exist. The semantic channel is **not** a
   substitute for AT-SPI — different consumer, different transport, under a grant
   a human approved — and it **does not make Orca work**. A daily driver with no
   screen reader is a real exclusion and is stated as one. **Published by

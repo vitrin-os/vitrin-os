@@ -638,12 +638,13 @@ class RealActuationText(IntegrationTest):
     #: CJK — the mix that separates keymap correctness from IME correctness.
     SECRET = "héllo→世界"
 
-    #: The GTK app the gate boots. Same env as test_real_gtk's rung.
+    #: The GTK app the gate boots. Same env as test_real_gtk's rung -- with
+    #: the accessibility bridge live (P2.1.3, #325): the shim gives the app its
+    #: own bus, so the GTK_A11Y=none / NO_AT_BRIDGE=1 pair this rung once
+    #: pinned would only switch off what the realm now provides.
     APP_ENV = {
         **WLR_ENV,
         "GDK_BACKEND": "wayland",
-        "GTK_A11Y": "none",
-        "NO_AT_BRIDGE": "1",
     }
 
     #: Rendered glyphs move far more pixels than a focus caret's ~30; this

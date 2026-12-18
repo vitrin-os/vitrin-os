@@ -81,18 +81,18 @@ PROBE_RUN_MS = "40000"
 #: environment grows -- the realm's `env_allow`, copied from the core's own
 #: environment (which the harness seeds via `extra_env`). WLR_* is the shim's
 #: headless/software-render backend selection (CI has no GPU), identical to the
-#: weston rung. The GTK/GDK names force the Wayland backend (DISPLAY is scrubbed,
-#: so an X11 attempt would only waste time) and silence the accessibility bus,
-#: which is absent under the confined, session-bus-less environment and would
-#: otherwise stall GTK startup reaching for it.
+#: weston rung. GDK_BACKEND forces the Wayland backend (DISPLAY is scrubbed,
+#: so an X11 attempt would only waste time). The accessibility bridge is LIVE:
+#: this rung used to pin GTK_A11Y=none / NO_AT_BRIDGE=1 because no bus existed
+#: and GTK's wait for one stalled startup, and since P2.1.3 (#325) the shim
+#: gives every app its own bus and answers on it, so the rung boots GTK the way
+#: a realm now runs it.
 APP_ENV = {
     "WLR_BACKENDS": "headless",
     "WLR_RENDERER": "pixman",
     "WLR_RENDERER_ALLOW_SOFTWARE": "1",
     "WLR_LIBINPUT_NO_DEVICES": "1",
     "GDK_BACKEND": "wayland",
-    "GTK_A11Y": "none",
-    "NO_AT_BRIDGE": "1",
 }
 
 

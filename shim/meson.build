@@ -395,8 +395,39 @@ else
     ' so a machine missing it also probes one interface fewer.')
 endif
 
+# --- P2.1.3: the private accessibility bus ------------------------------
+# The shim is a D-Bus client of its own bus (src/a11y_bus.c): it owns the
+# accessibility registry there, and P2.1.4's collector reads the app's tree
+# through the same connection. sd-bus is the client library -- an event-loop
+# integration of four calls (get_fd / get_events / get_timeout / process)
+# against libdbus's watch-and-timeout callback machinery -- found the way
+# other Wayland compositors' helpers find it: libsystemd, else elogind's copy
+# of the same API, else basu, the standalone extraction. The header moves
+# with the provider, so the include is passed in rather than written down.
+sdbus = dependency('libsystemd', required: false)
+sdbus_header = '<systemd/sd-bus.h>'
+if not sdbus.found()
+  sdbus = dependency('libelogind', required: false)
+  sdbus_header = '<elogind/sd-bus.h>'
+endif
+if not sdbus.found()
+  sdbus = dependency('basu', required: false)
+  sdbus_header = '<basu/sd-bus.h>'
+endif
+if not sdbus.found()
+  error('the accessibility bus (P2.1.3) needs an sd-bus provider: libsystemd, ' +
+    'libelogind or basu (Ubuntu/Debian: libsystemd-dev)')
+endif
+# The daemon the shim execs for that bus: an absolute path, never a $PATH
+# search (src/a11y_bus.c says why). Only the program is configurable; its
+# configuration is the shim's own, never the host's session.conf.
+a11y_args = [
+  '-DVITRIN_SD_BUS_H=' + sdbus_header,
+  '-DVITRIN_DBUS_DAEMON="' + get_option('dbus_daemon') + '"',
+]
+
 inc = include_directories('include')
-shim_deps = [wlroots, wayland_server, pixman, xkbcommon, drm]
+shim_deps = [wlroots, wayland_server, pixman, xkbcommon, drm, sdbus]
 
 shim_exe = executable(
   'vitrin-shim',
@@ -415,12 +446,14 @@ shim_exe = executable(
     'src/ledger.c',
     'src/designation.c',
     'src/app_landlock.c',
+    'src/a11y_bus.c',
   ),
   protocol_sources,
   protocol_headers,
   probe_catalogue_h,
   include_directories: inc,
   dependencies: shim_deps,
+  c_args: a11y_args,
   install: true,
 )
 
@@ -444,6 +477,41 @@ test(
   ],
   depends: [shim_exe],
   timeout: 30,
+)
+
+# --- P2.1.3: the private accessibility bus, from the app's side ----------
+# Issue #325's component test. The probe is spawned AS THE SHIM'S APP, so the
+# environment it checks is the one vitrin_spawn_app composed, not a copy of
+# it; a decoy "host" bus in the shim's own environment is what makes "reaches
+# that bus and only that bus" a claim with a negative control. The script's
+# header lists its three arms and the probe's header its twenty checks.
+#
+# A `meson test` on xdg-conformance's precedent: the shim, this probe and
+# dbus-daemon -- which every shim now needs to start at all -- and nothing
+# else; no GTK, no browser, no GPU. P2.1.10 is the adversarial, realm-level
+# gate (`tests/integration/test_real_a11y_isolation.py`); this is not it.
+a11y_bus_probe = executable(
+  'a11y-bus-probe',
+  files('tests/a11y_bus_probe.c'),
+  dependencies: [sdbus],
+  c_args: a11y_args,
+)
+
+test(
+  'a11y-private-bus',
+  find_program('bash'),
+  args: [
+    files('tests/acceptance/a11y_private_bus.sh'),
+    shim_exe,
+    a11y_bus_probe,
+  ],
+  env: {
+    'DBUS_DAEMON': get_option('dbus_daemon'),
+  },
+  depends: [shim_exe, a11y_bus_probe],
+  # Three shim runs, each up and down in well under a second; the budget is
+  # for a loaded CI runner.
+  timeout: 60,
 )
 
 # --- P1.9.4 advisory WLCS integration (issue #47) -----------------------
@@ -497,12 +565,14 @@ if wlcs_opt.enabled() or (wlcs_opt.auto() and wlcs_dep.found())
       'src/ledger.c',
       'src/designation.c',
       'src/app_landlock.c',
+      'src/a11y_bus.c',
     ),
     protocol_sources,
     protocol_headers,
     probe_catalogue_h,
     include_directories: inc,
     dependencies: shim_deps + [wlcs_dep, dependency('threads')],
+    c_args: a11y_args,
     # Never installed and never linked into vitrin-shim: a dev/CI-only test
     # harness artifact, and the one GPL-3.0-only target in this file.
     install: false,

@@ -721,9 +721,11 @@ const VENDORED: &[&str] = &["shim/subprojects", "target", "docs/book/book"];
 pub const CLAIMS: &[Claim] = &[
     Claim {
         id: "accessibility-absent",
-        says: "There is no accessibility of any kind; no AT-SPI2 bus is ADVERTISED to a realm \
-               (advertisement, not reachability); and the agent-facing semantic tree is not a \
-               substitute for AT-SPI.",
+        says: "There is no accessibility for humans of any kind; each realm's AT-SPI2 bus is \
+               the shim's private one, the only bus the app's composed environment names, and \
+               AT-SPI is spoken nowhere but the shim; the host's bus is still ADVERTISED-not-\
+               reachable (advertisement, not reachability); and the agent-facing semantic tree \
+               is not a substitute for AT-SPI.",
         issue: "No issue, deliberately: #224 decided this is an exclusion rather than a \
                 deferral, and a deferral is what an issue would imply. #175 (E2.1, the \
                 AccessKit/AT-SPI2 semantic bridge) is the thing it must not be read as.",
@@ -735,10 +737,14 @@ pub const CLAIMS: &[Claim] = &[
         // check that cannot fail, so the claim is pinned to the two phrases
         // that exist only because this limit is published: the exclusion
         // itself, and the non-substitution sentence #224 calls load-bearing.
+        // The exclusion is spelled "for humans" since P2.1.3 (#325): each
+        // realm now runs an AT-SPI2 stack for the agent path, so "of any
+        // kind" alone stopped being true of the project and stayed true only
+        // of what a human gets.
         surfaces: &[
             Anchor {
                 path: LIMITS,
-                needle: "No accessibility of any kind",
+                needle: "No accessibility for humans, of any kind",
             },
             Anchor {
                 path: LIMITS,
@@ -746,7 +752,7 @@ pub const CLAIMS: &[Claim] = &[
             },
             Anchor {
                 path: README,
-                needle: "No accessibility of any kind",
+                needle: "No accessibility for humans, of any kind",
             },
             Anchor {
                 path: README,
@@ -754,7 +760,7 @@ pub const CLAIMS: &[Claim] = &[
             },
             Anchor {
                 path: SITE,
-                needle: "No accessibility of any kind",
+                needle: "No accessibility for humans, of any kind",
             },
             Anchor {
                 path: SITE,
@@ -762,22 +768,50 @@ pub const CLAIMS: &[Claim] = &[
             },
         ],
         evidence: &[
+            // P2.1.3 (#325) moved this row, and the move is the point: the
+            // shim now speaks AT-SPI (its private bus, the registry on it,
+            // and from P2.1.4 the collector), so `shim/src` and
+            // `shim/include` left the roots. What stays absent is the
+            // boundary E2.1 draws -- no AT-SPI vocabulary in the trusted
+            // core, on the wire, or in the SDK (R7, TCB dependency creep).
             Evidence::AbsentFrom {
                 roots: &[
                     "crates/vitrin-core/src",
-                    "shim/src",
-                    "shim/include",
                     "protocol/vitrin-v0.xml",
                     "sdk/python/src/vitrin_os",
                 ],
                 needle: "AT-SPI",
-                means: "no AT-SPI bridge, bus or client exists in the core, the shim, the wire \
-                        protocol or the SDK. If this fires, something now speaks AT-SPI and the \
-                        published 'no accessibility of any kind' has become false. NOTE the \
-                        roots: `crates/xtask` is deliberately outside them, because this table \
-                        is prose about the absence and not an implementation of it -- which is \
-                        why the limits page's own grep instruction names these roots rather \
-                        than saying 'this repository'.",
+                means: "AT-SPI is spoken only inside the shim: no AT-SPI bridge, bus or client \
+                        exists in the core, the wire protocol or the SDK. If this fires, AT-SPI \
+                        vocabulary has crossed into the trusted core or onto the wire, and both \
+                        the published boundary and E2.1's normalization split (the shim \
+                        normalizes, the core only stores and serves) have become false. NOTE \
+                        the roots: `crates/xtask` is deliberately outside them, because this \
+                        table is prose about the absence and not an implementation of it -- \
+                        which is why the limits page's own grep instruction names these roots \
+                        rather than saying 'this repository'.",
+            },
+            // The two halves of "the realm's bus is private and the only one
+            // the app is told about". The env filter is what makes an
+            // allow-listed host address reach the shim and stop there; the
+            // mode check is what makes the socket 0700 a fact the shim
+            // verified rather than a umask it hoped for.
+            Evidence::Contains {
+                path: "shim/src/a11y_bus.c",
+                needle: "return strncmp(entry, \"DBUS_\", 5) == 0 || strncmp(entry, \"AT_SPI_BUS_ADDRESS=\", 19) == 0;",
+                means: "the shim still drops every inherited D-Bus address -- every DBUS_* \
+                        variable and AT_SPI_BUS_ADDRESS -- before composing the app's \
+                        environment, so the app is told about its realm's private bus and no \
+                        other. If this goes, an allow-listed host DBUS_SESSION_BUS_ADDRESS \
+                        reaches the app again and the page's 'reaches only the shim, which \
+                        discards it' is false.",
+            },
+            Evidence::Contains {
+                path: "shim/src/a11y_bus.c",
+                needle: "if (!S_ISSOCK(st.st_mode) || (st.st_mode & 07777) != 0700) {",
+                means: "the shim still refuses to serve its accessibility bus from anything but \
+                        a socket node it verified at exactly 0700, so 'a 0700 socket in the \
+                        realm's runtime directory' is a checked fact, not a umask.",
             },
             // THIS ROW IS THE CORRECTION THAT MATTERS MOST IN THIS TABLE.
             // All three surfaces once published "no AT-SPI bus REACHABLE inside
@@ -3265,10 +3299,20 @@ pub const CLAIMS: &[Claim] = &[
             // directory the realm's mount namespace presents; anything else
             // -- including the host spelling of that same directory -- is
             // host-path. That is what makes the ledger word mean what the
-            // page says it means.
+            // page says it means. P2.1.3 (#325) moved the constant and the
+            // comparison out of designation.c into the helper the
+            // accessibility bus shares (`vitrin_runtime_sibling`), so the
+            // evidence is two rows now: the constant, and the comparison.
             Evidence::Contains {
-                path: "shim/src/designation.c",
-                needle: "#define VITRIN_DESIGNATION_IN_REALM_DIR \"/run/vitrin\"",
+                path: "shim/src/server.c",
+                needle: "*in_realm = strcmp(dir, VITRIN_IN_REALM_RUNTIME_DIR) == 0;",
+                means: "the tier is still decided by exact string equality against the in-realm \
+                        runtime directory constant, with no normalisation, in the one helper \
+                        designation.sock's path comes from.",
+            },
+            Evidence::Contains {
+                path: "shim/include/server.h",
+                needle: "#define VITRIN_IN_REALM_RUNTIME_DIR \"/run/vitrin\"",
                 means: "`tier=in-realm` is still decided against the constant the realm's \
                         mount namespace presents, so `host-path` still means exactly 'the \
                         socket is somewhere any process of this uid can name'. If this \
@@ -3333,30 +3377,33 @@ pub const CLAIMS: &[Claim] = &[
         ],
     },
     // The correction row. Three surfaces said "exactly one socket, the shim's
-    // own" from D-046's measurement onward, and P2.6.7 made the count two.
+    // own" from D-046's measurement onward, P2.6.7 made the count two, and
+    // P2.1.3 (#325) made it three: the shim's private accessibility bus.
     // The decision log keeps its sentence as a dated record with an appended
     // correction (plan-doc convention: never rewritten in place), which is
     // why it is NOT a surface here -- an anchor on it would demand the
     // rewrite the convention forbids. The limits page and the integration
     // README state the count as current fact, so both are held to it.
     Claim {
-        id: "app-realm-is-handed-the-shims-two-sockets",
-        says: "A walk of a realm's filesystem finds exactly the shim's two sockets, wayland-0 \
-               and designation.sock, and an app realm is handed those two and nothing else. \
-               D-046's 'exactly one AF_UNIX inode' was true when measured (2026-08-23) and \
-               is corrected by an appended block, not rewritten.",
-        issue: "#191 changed the count and the commit adding this row closes it. #311 is \
-                the decision whose measurement stated the old count; it is closed and its \
-                entry is corrected by appendix, which is the only edit the plan-doc \
-                convention allows.",
+        id: "app-realm-is-handed-the-shims-three-sockets",
+        says: "A walk of a realm's filesystem finds exactly the shim's three sockets, \
+               wayland-0, designation.sock and a11y-bus, and an app realm is handed those \
+               three and nothing else. D-046's 'exactly one AF_UNIX inode' was true when \
+               measured (2026-08-23); P2.6.7's two and P2.1.3's three are appended \
+               corrections, not rewrites.",
+        issue: "#191 made the count two and #325 makes it three; this row was renamed from \
+                app-realm-is-handed-the-shims-two-sockets when it did. #311 is the decision \
+                whose measurement stated the first count; it is closed and its entry is \
+                corrected by appendix, which is the only edit the plan-doc convention \
+                allows.",
         surfaces: &[
             Anchor {
                 path: LIMITS,
-                needle: "exactly the shim's two sockets",
+                needle: "exactly the shim's three sockets",
             },
             Anchor {
                 path: INTEGRATION_README,
-                needle: "exactly the shim's two sockets",
+                needle: "exactly the shim's three sockets",
             },
         ],
         evidence: &[
@@ -3373,6 +3420,22 @@ pub const CLAIMS: &[Claim] = &[
                         Wayland one the way the shim binds it, so 'exactly two' is what the \
                         instrument asserts and not a number the page carries alone. If this \
                         line goes, the walk's allowlist and the published count part ways.",
+            },
+            Evidence::Contains {
+                path: "tests/integration/p311_principal_socket_reach.py",
+                needle: "a11y_bus = os.path.dirname(shim_socket) + \"/a11y-bus\"",
+                means: "the p311 instrument still derives the third allowed socket, the \
+                        shim's private accessibility bus, by the same sibling rule the shim \
+                        binds it with. If this line goes, the walk flags the bus as a stray \
+                        or the published count of three stops being what the instrument \
+                        asserts.",
+            },
+            Evidence::Contains {
+                path: "tests/integration/p311_principal_socket_reach.py",
+                needle: "the walk did not find the shim's accessibility bus",
+                means: "the instrument still refuses a run in which the bus was NOT found \
+                        live -- the vacuity guard for the third entry, on the same argument \
+                        as the designation socket's below.",
             },
             Evidence::Contains {
                 path: "tests/integration/p311_principal_socket_reach.py",
@@ -3398,8 +3461,14 @@ pub const CLAIMS: &[Claim] = &[
                 needle: "CORRECTED 2026-09-11 BY P2.6.7",
                 means: "the appended correction to finding 1 is still there. The limits page \
                         and the README state the new count as current fact; the decision log \
-                        is the one surface that keeps both numbers, and it keeps them only \
+                        is the one surface that keeps every number, and it keeps them only \
                         while this block exists.",
+            },
+            Evidence::Contains {
+                path: DECISIONS,
+                needle: "CORRECTED 2026-12-17 BY P2.1.3",
+                means: "the second appended correction, from two to three, is still there, \
+                        for the same reason as the first.",
             },
         ],
     },
@@ -4273,7 +4342,8 @@ pub const COVERED_CLAIMS: &[&str] = &[
     "designation-socket-holds-one-connection-first-holds",
     "designation-socket-is-uid-reachable-at-isolation-off",
     "scm-rights-inflight-budget-is-a-shared-dos-surface",
-    "app-realm-is-handed-the-shims-two-sockets",
+    // Renamed from app-realm-is-handed-the-shims-two-sockets by P2.1.3 (#325).
+    "app-realm-is-handed-the-shims-three-sockets",
 ];
 
 /// Every derived value this gate covers. Same contract as [`COVERED_CLAIMS`],

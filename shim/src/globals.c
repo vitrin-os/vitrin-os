@@ -224,7 +224,7 @@ bool vitrin_create_globals(struct vitrin_shim *s) {
 	 *   globals-demand: seq=81 interface=zwp_relative_pointer_manager_v1
 	 *     version_requested=1 (the app bound a PROBE global ...)
 	 *
-	 * -- shim/docs/globals-touched-firefox-140.12.0esr.log:154, summarised at
+	 * -- shim/docs/globals-demand-pre-ws-e-140.12.0esr.log:154, summarised at
 	 * :286 as `class=probe advertised=1 binds=1 version_min=1 version_max=1
 	 * status=bound`. (:281 was cited here and is a `globals-demand` line for
 	 * `zwp_text_input_manager_v3`, a different interface entirely. This file is
@@ -269,7 +269,7 @@ bool vitrin_create_globals(struct vitrin_shim *s) {
 	 *   globals-demand: seq=36 interface=zwp_pointer_gestures_v1 version_requested=1
 	 *   globals-demand: seq=82 interface=zwp_pointer_gestures_v1 version_requested=3
 	 *
-	 * -- shim/docs/globals-touched-firefox-140.12.0esr.log:99 and :156,
+	 * -- shim/docs/globals-demand-pre-ws-e-140.12.0esr.log:99 and :156,
 	 * summarised at :287 as `binds=2 version_min=1 version_max=3
 	 * status=bound`. Advertised at wlroots' own version rather than at 1: the
 	 * app asked for 3, and version 3 is what adds the hold gesture, which is
@@ -308,7 +308,7 @@ bool vitrin_create_globals(struct vitrin_shim *s) {
 	 *   globals-demand: seq=80 interface=zwp_pointer_constraints_v1
 	 *     version_requested=1 (the app bound a PROBE global ...)
 	 *
-	 * -- shim/docs/globals-touched-firefox-140.12.0esr.log:152, summarised at
+	 * -- shim/docs/globals-demand-pre-ws-e-140.12.0esr.log:152, summarised at
 	 * :285 as `class=probe advertised=1 binds=1 version_min=1 version_max=1
 	 * status=bound`. Both lines were read before this comment was written.
 	 * Like its two neighbours it IS in `vitrin_v0_contract[]` (ledger.c) now
@@ -357,7 +357,7 @@ bool vitrin_create_globals(struct vitrin_shim *s) {
 	 *   globals-demand: seq=83 interface=zwp_idle_inhibit_manager_v1
 	 *     version_requested=1 (the app bound a PROBE global ...)
 	 *
-	 * -- shim/docs/globals-touched-firefox-140.12.0esr.log:158, with the bind
+	 * -- shim/docs/globals-demand-pre-ws-e-140.12.0esr.log:158, with the bind
 	 * it follows at :157, summarised at :289 as `class=probe advertised=1
 	 * binds=1 version_min=1 version_max=1 first_seq=83 last_seq=83
 	 * status=bound`. All three lines were read before this comment was

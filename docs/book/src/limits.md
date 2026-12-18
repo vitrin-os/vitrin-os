@@ -57,7 +57,16 @@ and that was false. Read from `crates/vitrin-realm-init/src/landlock.rs`'s
   directories, regular files, FIFOs and symlinks. A toolkit that keeps a
   private socket or renames a file into place there — AT-SPI's peer-to-peer
   socket under `$XDG_RUNTIME_DIR/at-spi2-*` is the known one — now fails at
-  that step. The domain's per-rung mask is a generated table on
+  that step. Measured once by hand with P2.1.3's bus live (2026-12-18, Arch
+  kernel 7.3.9, Landlock ABI 11, a GTK 3 app on `at-spi2-atk`, not held by a
+  test): asked for its peer-to-peer address the way a screen reader asks
+  (`GetApplicationBusAddress`), the app answers an empty string, logs that it
+  could not bind `/run/vitrin/at-spi2-*/socket` (`EACCES`) and leaves the
+  empty directory behind; under `--app-landlock=off` the same app answers the
+  socket's address. The bridge opens that socket only when a client asks for
+  it, and nothing else in the app failed: what is lost is the private channel
+  an assistive tool may ask for, which is then left with the bus. The domain's
+  per-rung mask is a generated table on
   [the matrix page](isolation-matrix.md); `vitrind --app-landlock=off` turns it
   off alone, warns at startup, and journals `app_domain: false` per realm.
 - **`WRITE_FILE` and nothing else on four more**: `/proc` (real software writes
@@ -1602,12 +1611,14 @@ and this is **what a shell realm may reach that an app realm may not**:
   mints it and passes it down the spawn path as an inherited file descriptor —
   so nothing is mounted, no path is opened, no Landlock rule is added, and the
   realm's mount table stays closed. A measured walk of a realm's whole
-  filesystem finds exactly the shim's two sockets (`wayland-0` and
-  `designation.sock`, both its own — the second since P2.6.7,
-  [#191](https://github.com/vitrin-os/vitrin-os/issues/191)), and that stays
+  filesystem finds exactly the shim's three sockets (`wayland-0`,
+  `designation.sock` and `a11y-bus`, all its own — the second since P2.6.7,
+  [#191](https://github.com/vitrin-os/vitrin-os/issues/191), the third, its
+  private accessibility bus, since P2.1.3,
+  [#325](https://github.com/vitrin-os/vitrin-os/issues/325)), and that stays
   true after this. Everything else about a shell realm — its mount table, its
   Landlock domain, its namespaces, its retained supplementary groups — is the
-  confinement every realm gets. **An app realm is handed its own shim's two
+  confinement every realm gets. **An app realm is handed its own shim's three
   sockets, and nothing else.**
 - **What the connection buys is fenced.** It may petition, and it may hold
   `layout_focus`, `layout_arrange` and `realm_launch` over *other* realms — the
@@ -2596,12 +2607,16 @@ all Phase 2 — which is to say the token-hungry screenshot loop this project
 criticises is still what an agent does against it today. The difference so
 far is authorization, not efficiency.
 
-**No portals, because a realm is advertised no session bus — and that absence is
-a missing service, not a confinement.** There is no `xdg-desktop-portal` here:
-nothing in the core or the shim starts one, talks to one, or advertises one. The
-core injects no `DBUS_SESSION_BUS_ADDRESS` and points `XDG_RUNTIME_DIR` at the
-realm's own private directory, so a well-behaved application looking for a
-session bus finds nothing. What that costs a desktop user is concrete and larger
+**No portals, because the only session bus a realm is advertised is its own
+shim's, and no portal runs on it — and that absence is a missing service, not a
+confinement.** There is no `xdg-desktop-portal` here: nothing in the core or the
+shim starts one, talks to one, or advertises one. The core injects no
+`DBUS_SESSION_BUS_ADDRESS` and points `XDG_RUNTIME_DIR` at the realm's own
+private directory; since P2.1.3
+([#325](https://github.com/vitrin-os/vitrin-os/issues/325)) the shim composes
+the app's `DBUS_SESSION_BUS_ADDRESS` to name the realm's private accessibility
+bus, which holds the shim and the app and nothing else, so a well-behaved
+application looking for a portal on its session bus finds none. What that costs a desktop user is concrete and larger
 than it sounds: **no portal file chooser** (you get whatever dialog the toolkit
 draws itself, which cannot reach a file the application could not already open),
 **no screen sharing**, **no notifications**, and no "open this link in a
@@ -2615,12 +2630,14 @@ what is reachable, not about what is advertised. At `--isolation=off` there is
 no sandbox at all: `/run/user/<uid>/bus` is still on the filesystem and still
 connectable by any process of this uid, and the abstract-socket namespace is
 shared, so a determined application connects to the host session bus with no
-help from anybody. In practice an operator running Firefox allow-lists
-`DBUS_SESSION_BUS_ADDRESS` in `realm.toml`, which turns the implicit hole into an
-audited one — and hands that realm the **host's** bus, with whatever services the
-host happens to be running on it, entirely outside anything this project
-mediates. What a toolkit then does with a host portal from inside a realm is
-**unmeasured**; nobody has run it. What has changed since this entry was written
+help from anybody. Allow-listing `DBUS_SESSION_BUS_ADDRESS` in `realm.toml` no
+longer hands the app the **host's** bus by name — it reaches the shim, which
+discards every D-Bus address it inherits and names the realm's own bus instead
+(P2.1.3) — but that changes the advertisement, not the reachability: an app that
+connects to `/run/user/<uid>/bus` itself gets the host's bus, with whatever
+services the host happens to be running on it, entirely outside anything this
+project mediates. What a toolkit then does with a host portal from inside a
+realm is **unmeasured**; nobody has run it. What has changed since this entry was written
 is the default, and it changed the reachability half only: P2.6.2's mount
 namespace removes `/run/user/<uid>/bus` as a path — the realm's `/run` holds one
 entry, `vitrin` — and its network namespace removes the abstract-socket namespace
@@ -2832,7 +2849,7 @@ expect a desktop to run.
 **The protocol will break.** v0 is frozen for Phase 1, not forever.
 
 <!-- limit: no-accessibility -->
-## No accessibility of any kind
+## No accessibility for humans, of any kind
 
 This project builds an accessibility-derived semantic tree for **agents** and
 provides **none at all for humans**. Somebody was going to write that sentence
@@ -2852,46 +2869,51 @@ Concretely, and this is the whole list rather than a sample:
   The input router forwards what the device reports.
 - **No high-contrast signal and no reduced-motion signal.** A confined app has
   no way to ask what the human needs and no way to be told.
-- **No AT-SPI2 bus is advertised to a realm** — and read that word exactly, in
-  the register the portals entry above uses, because the stronger word is the
-  one this project must not use about itself. There is no accessibility bridge,
-  bus or client in the core, the shim, the wire protocol or the SDK; the core
-  injects no `DBUS_SESSION_BUS_ADDRESS` and points `XDG_RUNTIME_DIR` at the
-  realm's private directory, so a well-behaved toolkit looking for
-  `org.a11y.Bus` finds nothing, and the shim's own acceptance runs *disable* the
-  bridge a toolkit would otherwise start — `GTK_A11Y=none` and `NO_AT_BRIDGE=1`,
-  for the stated reason *"neither exists here"*.
+- **No AT-SPI2 bus that anything a human runs can reach.** Each realm *has* an
+  AT-SPI2 bus now, and read that sentence for whom it serves, because it is the
+  one this entry most needs to get right. Since P2.1.3
+  ([#325](https://github.com/vitrin-os/vitrin-os/issues/325)) every shim starts
+  a private `dbus-daemon` on a 0700 socket in the realm's runtime directory
+  (`/run/vitrin/a11y-bus` at `--isolation=default`), owns the accessibility
+  registry on it, and composes the app's `AT_SPI_BUS_ADDRESS` and
+  `DBUS_SESSION_BUS_ADDRESS` to name that bus and no other, dropping every D-Bus
+  address it inherited. So the toolkit's bridge now starts inside the realm — the
+  shim's acceptance runs used to *disable* it with `GTK_A11Y=none` and
+  `NO_AT_BRIDGE=1`, for the stated reason *"neither exists here"*, and no longer
+  do. **The one reader on that bus is the shim**, collecting the app's tree for
+  the agent path. No screen reader on the host session is on it or can join it,
+  and none is meant to: it is the realm's bus, not the human's. AT-SPI is spoken
+  only inside the shim — grep the core, the wire protocol and the SDK for
+  `AT-SPI` and there are no hits, and `cargo xtask limits-check` holds that
+  boundary, which is the epic's own rule that no AT-SPI vocabulary crosses into
+  the trusted core.
 
-  **That is advertisement, not reachability, and it is a missing service rather
-  than a confinement.** `crates/vitrin-core/src/spawn.rs` says *"That is
-  advertisement, not reachability"* about the session bus in exactly those
-  words; the missing-service framing is this page's. And `org.a11y.Bus` is
-  activated *on* that bus: at `--isolation=off` `/run/user/<uid>/bus` is still
-  on the filesystem, still connectable by any process of this uid, and neither
-  `DBUS_SESSION_BUS_ADDRESS` nor `AT_SPI_BUS_ADDRESS` is in `RESERVED_ENV`, so
-  either can be allow-listed in `realm.toml`. In practice an operator running
-  Firefox allow-lists `DBUS_SESSION_BUS_ADDRESS` — which hands that realm the
-  **host's** accessibility bridge along with everything else on that bus.
-  At `--isolation=default` the mount and network namespaces P2.6.2 landed close
-  the reachability half — the realm's `/run` holds one entry, `vitrin`, and
-  abstract sockets are scoped to a network namespace — so the same allow-list
-  line names a bus that is not there; that is the half
-  [#160](https://github.com/vitrin-os/vitrin-os/issues/160) (E2.6/E2.7) named,
-  delivered by the kernel, and it makes the bus unreachable rather than making
-  the unserved bridge a confinement — with the same residual the portals entry
+  **The host's own bus: still advertisement, not reachability.**
+  `crates/vitrin-core/src/spawn.rs` says *"That is advertisement, not
+  reachability"* about the host session bus in exactly those words, and the
+  core still injects no `DBUS_SESSION_BUS_ADDRESS` — the shim composes it. What
+  P2.1.3 changed is the advertisement: neither `DBUS_SESSION_BUS_ADDRESS` nor
+  `AT_SPI_BUS_ADDRESS` is in `RESERVED_ENV`, so either can still be allow-listed
+  in `realm.toml`, but the variable now reaches the shim, which discards it, and
+  the app's environment names the realm's own bus whatever the realm file says.
+  It no longer hands the realm the **host's** accessibility bridge. Reachability
+  is unchanged: at `--isolation=off` `/run/user/<uid>/bus` is still on the
+  filesystem and still connectable by any process of this uid, so an app that
+  ignores its environment can still find the host bus, and `org.a11y.Bus` is
+  activated *on* that bus. At `--isolation=default` the mount and network
+  namespaces P2.6.2 landed close that half — the realm's `/run` holds one entry,
+  `vitrin`, and abstract sockets are scoped to a network namespace; that is the
+  half [#160](https://github.com/vitrin-os/vitrin-os/issues/160) (E2.6/E2.7)
+  named, delivered by the kernel — with the same residual the portals entry
   names, since an operator who binds the host's runtime directory in with
   `binds` puts the socket back at `--isolation=default` too. That closure is
   *derived from the mount table rather than measured*: **no test asserts the
-  absence of `/run/user`**, and the test that would *prove* it — P2.1.10's adversarial
-  probe, which attempts `org.a11y.Bus` activation on every reachable bus from
-  inside a realm — **does not exist yet**. It is scheduled for what it settles
-  in both modes: the route is open today at `--isolation=off`, and at
-  `--isolation=default` nothing has yet measured the closure from inside a
-  realm. Grep the core, the shim, the wire protocol and the
-  SDK for `AT-SPI` and there are no hits, and `cargo xtask limits-check` holds
-  that absence; the only mentions anywhere in this repository are prose about
-  the backdoor this project exists to close, and the gate that holds this
-  sentence.
+  absence of `/run/user`**, and the test that would *prove* it — P2.1.10's
+  adversarial probe, which attempts every route from inside a realm to the host's
+  accessibility bus — **does not exist yet**. What *is* measured is the
+  environment: `shim/tests/acceptance/a11y_private_bus.sh` execs a probe as the
+  shim's app with a decoy host bus named three ways in the shim's own
+  environment, and the probe reaches the realm's bus and never the decoy.
 
 **The semantic tree does not make Orca work, and reading it as accessibility is
 the misreading this section exists to prevent.** The AccessKit/AT-SPI2 bridge
@@ -2919,10 +2941,10 @@ nobody has said so.
 
 The reasons, stated so this does not read as indifference: there is no
 assistive-technology stack in this project and building one is not weeks of
-work; there is no session bus inside a realm for an existing stack to attach to
-(see the portals entry above), and the sandbox that would make that absence
-meaningful is itself unbuilt; and there is one maintainer. None of those is an
-argument that the exclusion is acceptable. **A daily driver with no screen
+work; the only bus inside a realm is the shim's own, which serves the agent
+path and which nothing a human runs can attach to (see the bullet above); and
+there is one maintainer. None of those is an argument that the exclusion is
+acceptable. **A daily driver with no screen
 reader excludes people, and the honest thing to publish is the exclusion, not a
 promise.** If that reads badly, it is supposed to.
 

@@ -1380,8 +1380,8 @@ jobs:
       - name: Regenerate the matrix in realms
         working-directory: tests/integration
         run: |
-          # $GITHUB_WORKSPACE and $RUNNER_TEMP, not their ${{ }} forms: in a
-          # container job those name the host's paths, not the container's.
+          # The shell's $GITHUB_WORKSPACE and $RUNNER_TEMP, not the workflow
+          # expressions: in a container job those name the host's paths.
           export VITRIN_CORE_BIN="${GITHUB_WORKSPACE}/target/release/vitrind"
           export VITRIN_C_SHIM_BIN="${RUNNER_TEMP}/shim-build/vitrin-shim"
           export VITRIN_SEMANTIC_COVERAGE="${RUNNER_TEMP}/semantic-coverage.md"

@@ -23,6 +23,7 @@
 
 #include "ledger.h"
 #include "app_landlock.h"
+#include "a11y.h"
 #include "a11y_bus.h"
 #include "clipboard.h"
 #include "constraint.h"
@@ -66,6 +67,9 @@ struct vitrin_config {
 	/* Also write the globals ledger (ledger.h) to this path, one record per
 	 * line with no log prefix. NULL = shim log only. */
 	const char *globals_log;
+	/* Also write the accessibility collector's mirror (a11y.h) to this
+	 * path at every push. NULL = off. A diagnostic, like globals_log. */
+	const char *a11y_mirror;
 	/* Advertise the probe catalogue: interfaces the shim does NOT implement,
 	 * offered purely so that an app's demand for one becomes an observable
 	 * `wl_registry.bind`. A DIAGNOSTIC MODE -- it lies to the client, so it
@@ -136,6 +140,10 @@ struct vitrin_shim {
 	 * environment is composed from its address and its names must be the
 	 * shim's before the app can ask for them. */
 	struct vitrin_a11y_bus a11y_bus;
+
+	/* The AT-SPI2 collector (P2.1.4, a11y.h): the live mirror of the app's
+	 * accessible tree, kept over a11y_bus's connection. */
+	struct vitrin_a11y a11y;
 
 	/* Phase A -- core. */
 	struct wl_display *display;

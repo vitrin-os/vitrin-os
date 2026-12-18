@@ -359,12 +359,18 @@ static void toplevel_commit(struct wl_listener *listener, void *data) {
 		announce_wm_capabilities(t);
 		configure_to_view(t);
 	}
+	/* Layout is done once the app commits: nodes the collector adopted
+	 * since the last frame re-read their states now (a11y.h). */
+	vitrin_a11y_frame_committed(t->shim);
 }
 
 static void toplevel_map(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct vitrin_toplevel *t = wl_container_of(listener, t, map);
 	t->mapped = true;
+	/* The collector's walk trigger (P2.1.4, a11y.h): the app's accessible
+	 * tree is walked once it has a window to describe. */
+	vitrin_a11y_surface_mapped(t->shim);
 	/* Single-maximized: the window's origin IS the view's origin. */
 	wlr_scene_node_set_position(&t->tree->node, 0, 0);
 	wlr_scene_node_set_enabled(&t->tree->node, true);

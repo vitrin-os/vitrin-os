@@ -37,6 +37,12 @@
 # optional -- a shim that cannot bring its bus up refuses to start, so a
 # missing daemon fails every acceptance run loudly rather than skipping one.
 #
+# python3-gi + gir1.2-glib-2.0 are the convergence test's walker (P2.1.4,
+# issue #326): tests/a11y_walk.py walks the bus with GDBus, a different
+# client library from the collector's sd-bus, so the two cannot agree through
+# a shared quirk. Without them `meson test a11y-mirror-convergence` reports
+# SKIP, which is why they are installed here rather than left optional.
+#
 # binutils is for `meson test loader-independence` (issue #283), which reads
 # the shim's dynamic section with `readelf` and FAILS rather than skips when
 # the tool is absent -- that policy is the point of the test, so the tool has
@@ -87,4 +93,5 @@ apt-get "${APT_ACQUIRE[@]}" install -y -qq \
   libexpat1-dev libxml2-dev \
   weston wayland-utils fonts-dejavu-core \
   libgtk-3-dev \
-  libsystemd-dev dbus-daemon
+  libsystemd-dev dbus-daemon \
+  python3-gi gir1.2-glib-2.0

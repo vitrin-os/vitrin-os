@@ -1,0 +1,1312 @@
+/* a11y.c -- the in-shim AT-SPI2 collector (P2.1.4, issue #326).
+ *
+ * SPDX-License-Identifier: MPL-2.0
+ *
+ * See a11y.h for what this is, why it is push rather than poll, and why a
+ * signal can be applied while a walk is still in flight. This file is the
+ * mechanism, in five parts:
+ *
+ *   1. the mirror: an open-addressed hash of nodes keyed by (bus, path),
+ *      and a mark-and-sweep from the embedded roots that drops whatever a
+ *      structural change made unreachable;
+ *   2. reads: one async call per field, each answered into the node it was
+ *      issued for if that node still exists;
+ *   3. signals: the four Event.Object classes, applied from their payload
+ *      when the payload fits the mirror and turned into a single-field
+ *      refetch when it does not;
+ *   4. the push: at most one per dispatch round, never mid-walk;
+ *   5. the dump: the diagnostic the convergence test compares.
+ */
+#define _GNU_SOURCE
+
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include VITRIN_SD_BUS_H
+
+#include <wlr/util/log.h>
+
+#include "a11y.h"
+#include "server.h"
+
+#define ATSPI_NULL_PATH "/org/a11y/atspi/null"
+#define ATSPI_IFACE_ACCESSIBLE "org.a11y.atspi.Accessible"
+#define ATSPI_IFACE_TEXT "org.a11y.atspi.Text"
+#define ATSPI_IFACE_EVENT_OBJECT "org.a11y.atspi.Event.Object"
+#define DBUS_IFACE_PROPERTIES "org.freedesktop.DBus.Properties"
+
+/* A tree deeper than this is cut there, in the sweep and in the dump: an
+ * app can hand back a cycle, and nothing here may recurse without end. */
+#define A11Y_MAX_DEPTH 256
+
+enum {
+	HAVE_ROLE = 1u << 0,
+	HAVE_STATES = 1u << 1,
+	HAVE_NAME = 1u << 2,
+	HAVE_DESC = 1u << 3,
+	HAVE_IFACES = 1u << 4,
+	HAVE_TEXT = 1u << 5,
+	HAVE_KIDS = 1u << 6,
+};
+
+struct a11y_ref {
+	char *bus;
+	char *path;
+};
+
+struct vitrin_a11y_node {
+	char *bus, *path; /* the key */
+	unsigned have;    /* HAVE_*: which fields hold a value read from the app */
+	uint32_t role;
+	uint32_t states[2];
+	char *name, *desc;
+	bool text_iface; /* implements org.a11y.atspi.Text */
+	char *text;      /* NULL when !text_iface */
+	struct a11y_ref *kids;
+	size_t n_kids;
+	bool mark;
+	bool settle;     /* owes one state re-read after the next frame (a11y.h) */
+	bool refreshing; /* a climb is re-reading it whole; cleared at its child list */
+};
+
+#define TOMB ((struct vitrin_a11y_node *)1)
+
+/* ---- part 1: the mirror --------------------------------------------------- */
+
+static uint64_t fnv1a(uint64_t h, const char *s) {
+	for (; *s != '\0'; s++) {
+		h ^= (unsigned char)*s;
+		h *= 1099511628211ull;
+	}
+	return h;
+}
+
+static uint64_t key_hash(const char *bus, const char *path) {
+	uint64_t h = fnv1a(14695981039346656037ull, bus);
+	h ^= 0xff;
+	h *= 1099511628211ull;
+	return fnv1a(h, path);
+}
+
+static struct vitrin_a11y_node *lookup(struct vitrin_a11y *a, const char *bus, const char *path) {
+	if (a->cap == 0) {
+		return NULL;
+	}
+	size_t mask = a->cap - 1;
+	for (size_t i = key_hash(bus, path) & mask, n = 0; n < a->cap; i = (i + 1) & mask, n++) {
+		struct vitrin_a11y_node *e = a->slots[i];
+		if (e == NULL) {
+			return NULL;
+		}
+		if (e != TOMB && strcmp(e->bus, bus) == 0 && strcmp(e->path, path) == 0) {
+			return e;
+		}
+	}
+	return NULL;
+}
+
+static bool rehash(struct vitrin_a11y *a, size_t cap) {
+	struct vitrin_a11y_node **slots = calloc(cap, sizeof(*slots));
+	if (slots == NULL) {
+		return false;
+	}
+	for (size_t i = 0; i < a->cap; i++) {
+		struct vitrin_a11y_node *e = a->slots[i];
+		if (e == NULL || e == TOMB) {
+			continue;
+		}
+		size_t j = key_hash(e->bus, e->path) & (cap - 1);
+		while (slots[j] != NULL) {
+			j = (j + 1) & (cap - 1);
+		}
+		slots[j] = e;
+	}
+	free(a->slots);
+	a->slots = slots;
+	a->cap = cap;
+	a->tombs = 0;
+	return true;
+}
+
+static void free_refs(struct a11y_ref *refs, size_t n) {
+	for (size_t i = 0; i < n; i++) {
+		free(refs[i].bus);
+		free(refs[i].path);
+	}
+	free(refs);
+}
+
+static void free_node(struct vitrin_a11y *a, struct vitrin_a11y_node *n) {
+	if (n->settle && a->settling > 0) {
+		a->settling--;
+	}
+	free(n->bus);
+	free(n->path);
+	free(n->name);
+	free(n->desc);
+	free(n->text);
+	free_refs(n->kids, n->n_kids);
+	free(n);
+}
+
+/* A new, empty node for (bus, path), or NULL when the cap is reached or
+ * memory is out. Its fields are filled by reads (part 2). */
+static struct vitrin_a11y_node *insert(struct vitrin_a11y *a, const char *bus, const char *path) {
+	if (a->len >= VITRIN_A11Y_MAX_NODES) {
+		if (!a->cap_logged) {
+			wlr_log(WLR_ERROR,
+				"a11y: the app's tree passed %d nodes; the mirror stops growing there",
+				VITRIN_A11Y_MAX_NODES);
+			a->cap_logged = true;
+		}
+		return NULL;
+	}
+	if ((a->len + a->tombs + 1) * 4 >= a->cap * 3) {
+		size_t cap = a->cap == 0 ? 64 : (a->len + 1) * 4 >= a->cap * 2 ? a->cap * 2 : a->cap;
+		if (!rehash(a, cap)) {
+			return NULL;
+		}
+	}
+	struct vitrin_a11y_node *n = calloc(1, sizeof(*n));
+	if (n == NULL || (n->bus = strdup(bus)) == NULL || (n->path = strdup(path)) == NULL) {
+		if (n != NULL) {
+			free(n->bus);
+			free(n);
+		}
+		return NULL;
+	}
+	size_t mask = a->cap - 1;
+	size_t i = key_hash(bus, path) & mask;
+	while (a->slots[i] != NULL && a->slots[i] != TOMB) {
+		i = (i + 1) & mask;
+	}
+	if (a->slots[i] == TOMB) {
+		a->tombs--;
+	}
+	a->slots[i] = n;
+	a->len++;
+	return n;
+}
+
+static void mark_from(struct vitrin_a11y *a, struct vitrin_a11y_node *n, int depth) {
+	if (n == NULL || n->mark || depth > A11Y_MAX_DEPTH) {
+		return;
+	}
+	n->mark = true;
+	for (size_t i = 0; i < n->n_kids; i++) {
+		mark_from(a, lookup(a, n->kids[i].bus, n->kids[i].path), depth + 1);
+	}
+}
+
+/* Drop every node no embedded root reaches. Run after anything that can
+ * detach a subtree: a children-changed removal, a refetched child list, a
+ * root leaving. A read still in flight for a dropped node finds no node
+ * when it is answered, and is discarded. */
+static void sweep(struct vitrin_shim *s) {
+	struct vitrin_a11y *a = &s->a11y;
+	for (size_t i = 0; i < a->cap; i++) {
+		if (a->slots[i] != NULL && a->slots[i] != TOMB) {
+			a->slots[i]->mark = false;
+		}
+	}
+	const struct vitrin_a11y_bus *b = &s->a11y_bus;
+	for (size_t i = 0; i < b->n_plugs; i++) {
+		mark_from(a, lookup(a, b->plugs[i].bus_name, b->plugs[i].path), 0);
+	}
+	size_t dropped = 0;
+	for (size_t i = 0; i < a->cap; i++) {
+		struct vitrin_a11y_node *n = a->slots[i];
+		if (n != NULL && n != TOMB && !n->mark) {
+			a->slots[i] = TOMB;
+			a->tombs++;
+			a->len--;
+			free_node(a, n);
+			dropped++;
+		}
+	}
+	if (dropped > 0) {
+		a->gen++;
+		a->dirty = true;
+	}
+}
+
+/* ---- part 2: reads -------------------------------------------------------- */
+
+enum read_kind { R_ROLE, R_STATES, R_NAME, R_DESC, R_IFACES, R_TEXT, R_KIDS, R_PARENT };
+
+static const char *const read_names[] = {
+	"GetRole", "GetState", "Name", "Description", "GetInterfaces", "GetText", "GetChildren",
+	"Parent",
+};
+
+struct a11y_read {
+	struct vitrin_shim *s;
+	enum read_kind kind;
+	unsigned retries; /* times the daemon has refused it (LimitsExceeded) */
+	unsigned steps;   /* R_PARENT: how far up the climb has come */
+	char *bus;
+	char *path;
+	struct a11y_read *next; /* the queue, while it waits */
+};
+
+static void read_call_free(void *userdata) {
+	struct a11y_read *c = userdata;
+	free(c->bus);
+	free(c->path);
+	free(c);
+}
+
+static int on_read_reply(sd_bus_message *m, void *userdata, sd_bus_error *ret_error);
+
+/* Put one queued read on the bus. The slot floats on the bus, so a
+ * connection that closes takes every outstanding read with it, and the
+ * destroy callback frees what each carried. */
+static void send_read(struct vitrin_shim *s, struct a11y_read *c) {
+	struct vitrin_a11y *a = &s->a11y;
+	sd_bus *conn = s->a11y_bus.bus;
+	sd_bus_message *m = NULL;
+	const char *bus = c->bus, *path = c->path;
+	int r;
+	switch (c->kind) {
+	case R_ROLE:
+		r = sd_bus_message_new_method_call(conn, &m, bus, path, ATSPI_IFACE_ACCESSIBLE, "GetRole");
+		break;
+	case R_STATES:
+		r = sd_bus_message_new_method_call(conn, &m, bus, path, ATSPI_IFACE_ACCESSIBLE, "GetState");
+		break;
+	case R_IFACES:
+		r = sd_bus_message_new_method_call(conn, &m, bus, path, ATSPI_IFACE_ACCESSIBLE,
+			"GetInterfaces");
+		break;
+	case R_KIDS:
+		r = sd_bus_message_new_method_call(conn, &m, bus, path, ATSPI_IFACE_ACCESSIBLE,
+			"GetChildren");
+		break;
+	case R_NAME:
+	case R_DESC:
+	case R_PARENT:
+		r = sd_bus_message_new_method_call(conn, &m, bus, path, DBUS_IFACE_PROPERTIES, "Get");
+		if (r >= 0) {
+			r = sd_bus_message_append(m, "ss", ATSPI_IFACE_ACCESSIBLE, read_names[c->kind]);
+		}
+		break;
+	case R_TEXT:
+		r = sd_bus_message_new_method_call(conn, &m, bus, path, ATSPI_IFACE_TEXT, "GetText");
+		if (r >= 0) {
+			r = sd_bus_message_append(m, "ii", 0, -1);
+		}
+		break;
+	default:
+		r = -EINVAL;
+	}
+	sd_bus_slot *slot = NULL;
+	if (r >= 0) {
+		r = sd_bus_call_async(conn, &slot, m, on_read_reply, c, 0);
+	}
+	sd_bus_message_unref(m);
+	if (r < 0) {
+		a->errors++;
+		if (a->pending > 0) {
+			a->pending--;
+		}
+		if (c->kind == R_PARENT && a->climbs > 0) {
+			a->climbs--;
+		}
+		wlr_log(WLR_ERROR, "a11y: could not ask %s %s for its state (%s)", bus, path,
+			strerror(-r));
+		read_call_free(c);
+		return;
+	}
+	sd_bus_slot_set_destroy_callback(slot, read_call_free);
+	sd_bus_slot_set_floating(slot, 1);
+	sd_bus_slot_unref(slot);
+	a->inflight++;
+}
+
+/* Move queued reads onto the bus while fewer than VITRIN_A11Y_MAX_INFLIGHT
+ * are there (a11y.h says why there is a bound). A read whose node was swept
+ * while it waited is dropped unsent -- except a climb's, whose node is by
+ * definition one the mirror does not hold. */
+static void pump(struct vitrin_shim *s) {
+	struct vitrin_a11y *a = &s->a11y;
+	if (s->a11y_bus.bus == NULL) {
+		return; /* the queue is freed by vitrin_a11y_finish */
+	}
+	while (a->inflight < VITRIN_A11Y_MAX_INFLIGHT && a->queue_head != NULL) {
+		struct a11y_read *c = a->queue_head;
+		a->queue_head = c->next;
+		if (a->queue_head == NULL) {
+			a->queue_tail = NULL;
+		}
+		c->next = NULL;
+		if (c->kind != R_PARENT && lookup(a, c->bus, c->path) == NULL) {
+			if (a->pending > 0) {
+				a->pending--;
+			}
+			read_call_free(c);
+			continue;
+		}
+		send_read(s, c);
+	}
+}
+
+/* Queue one async read. `pending` counts it from here, so a push still
+ * waits for every read the walk has asked for, queued or on the bus. */
+static void enqueue(struct vitrin_shim *s, const char *bus, const char *path, enum read_kind kind,
+		unsigned retries, unsigned steps) {
+	struct vitrin_a11y *a = &s->a11y;
+	if (s->a11y_bus.bus == NULL) {
+		return;
+	}
+	struct a11y_read *c = calloc(1, sizeof(*c));
+	if (c == NULL || (c->bus = strdup(bus)) == NULL || (c->path = strdup(path)) == NULL) {
+		if (c != NULL) {
+			read_call_free(c);
+		}
+		a->errors++;
+		if (kind == R_PARENT && a->climbs > 0) {
+			a->climbs--;
+		}
+		wlr_log(WLR_ERROR, "a11y: could not ask %s %s for its state (%s)", bus, path,
+			strerror(ENOMEM));
+		return;
+	}
+	c->s = s;
+	c->kind = kind;
+	c->retries = retries;
+	c->steps = steps;
+	if (a->queue_tail != NULL) {
+		a->queue_tail->next = c;
+	} else {
+		a->queue_head = c;
+	}
+	a->queue_tail = c;
+	a->pending++;
+	pump(s);
+}
+
+static void issue(struct vitrin_shim *s, const char *bus, const char *path, enum read_kind kind) {
+	enqueue(s, bus, path, kind, 0, 0);
+}
+
+/* Read every field of one node; the reply to its child list walks on. */
+static void fetch_node(struct vitrin_shim *s, struct vitrin_a11y_node *n) {
+	issue(s, n->bus, n->path, R_ROLE);
+	issue(s, n->bus, n->path, R_STATES);
+	issue(s, n->bus, n->path, R_NAME);
+	issue(s, n->bus, n->path, R_DESC);
+	issue(s, n->bus, n->path, R_IFACES);
+	issue(s, n->bus, n->path, R_KIDS);
+}
+
+static void refetch(struct vitrin_shim *s, struct vitrin_a11y_node *n, enum read_kind kind) {
+	s->a11y.refetches++;
+	issue(s, n->bus, n->path, kind);
+}
+
+/* Bounded strdup: at most VITRIN_A11Y_MAX_STRING bytes, cut back to the
+ * start of a UTF-8 sequence so a cut never splits a character. */
+static char *dup_bounded(struct vitrin_a11y *a, const char *v) {
+	size_t len = strlen(v);
+	if (len > VITRIN_A11Y_MAX_STRING) {
+		len = VITRIN_A11Y_MAX_STRING;
+		while (len > 0 && ((unsigned char)v[len] & 0xC0) == 0x80) {
+			len--;
+		}
+		if (!a->trunc_logged) {
+			wlr_log(WLR_ERROR, "a11y: a string from the app was cut at %u bytes",
+				VITRIN_A11Y_MAX_STRING);
+			a->trunc_logged = true;
+		}
+	}
+	return strndup(v, len);
+}
+
+static bool set_string(struct vitrin_a11y *a, char **field, const char *v) {
+	if (*field != NULL && strcmp(*field, v) == 0) {
+		return false;
+	}
+	char *copy = dup_bounded(a, v);
+	if (copy == NULL) {
+		return false;
+	}
+	free(*field);
+	*field = copy;
+	return true;
+}
+
+static bool is_null_ref(const char *path) {
+	return strcmp(path, ATSPI_NULL_PATH) == 0;
+}
+
+/* A child named in a list the mirror just accepted: walk it if it is new. */
+static void adopt(struct vitrin_shim *s, const char *bus, const char *path) {
+	struct vitrin_a11y *a = &s->a11y;
+	if (lookup(a, bus, path) != NULL) {
+		return;
+	}
+	struct vitrin_a11y_node *n = insert(a, bus, path);
+	if (n != NULL) {
+		fetch_node(s, n);
+		n->settle = true;
+		a->settling++;
+	}
+}
+
+/* The answer to GetChildren: the node's child list, replaced whole. Used by
+ * the walk and by a refetch alike; what the new list no longer names is
+ * swept, what it newly names is walked. */
+static int read_kids(struct vitrin_shim *s, struct vitrin_a11y_node *n, sd_bus_message *m) {
+	struct a11y_ref *kids = NULL;
+	size_t len = 0, cap = 0;
+	int r = sd_bus_message_enter_container(m, 'a', "(so)");
+	while (r >= 0) {
+		const char *bus = NULL, *path = NULL;
+		r = sd_bus_message_read(m, "(so)", &bus, &path);
+		if (r <= 0) {
+			break;
+		}
+		if (is_null_ref(path)) {
+			continue;
+		}
+		if (len == cap) {
+			cap = cap == 0 ? 8 : cap * 2;
+			struct a11y_ref *grown = realloc(kids, cap * sizeof(*kids));
+			if (grown == NULL) {
+				r = -ENOMEM;
+				break;
+			}
+			kids = grown;
+		}
+		kids[len].bus = strdup(bus);
+		kids[len].path = strdup(path);
+		len++;
+		if (kids[len - 1].bus == NULL || kids[len - 1].path == NULL) {
+			r = -ENOMEM;
+			break;
+		}
+	}
+	if (r < 0) {
+		free_refs(kids, len);
+		return r;
+	}
+	bool same = (n->have & HAVE_KIDS) && n->n_kids == len;
+	for (size_t i = 0; same && i < len; i++) {
+		same = strcmp(n->kids[i].bus, kids[i].bus) == 0 &&
+		       strcmp(n->kids[i].path, kids[i].path) == 0;
+	}
+	if (same) {
+		free_refs(kids, len);
+		return 0;
+	}
+	free_refs(n->kids, n->n_kids);
+	n->kids = kids;
+	n->n_kids = len;
+	n->have |= HAVE_KIDS;
+	s->a11y.gen++;
+	s->a11y.dirty = true;
+	/* `n` stays valid through adopt (insert never frees a node) but not
+	 * through sweep, so copy the list's refs before walking them. */
+	for (size_t i = 0; i < len; i++) {
+		adopt(s, kids[i].bus, kids[i].path);
+	}
+	sweep(s);
+	return 0;
+}
+
+static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_message *m) {
+	struct vitrin_a11y *a = &s->a11y;
+	struct vitrin_a11y_node *n = lookup(a, c->bus, c->path);
+	if (n == NULL) {
+		return; /* swept while the read was in flight */
+	}
+	if (c->kind == R_KIDS) {
+		n->refreshing = false;
+	}
+	if (sd_bus_message_is_method_error(m, NULL)) {
+		const sd_bus_error *e = sd_bus_message_get_error(m);
+		const char *ename = e != NULL && e->name != NULL ? e->name : "?";
+		/* The daemon's refusal, not the app's answer: ask again. */
+		if (strcmp(ename, "org.freedesktop.DBus.Error.LimitsExceeded") == 0 &&
+				c->retries < VITRIN_A11Y_MAX_RETRIES) {
+			if (a->retries++ == 0) {
+				wlr_log(WLR_INFO, "a11y: the bus refused a read past its reply limit; "
+						  "re-queued (logged once)");
+			}
+			enqueue(s, c->bus, c->path, c->kind, c->retries + 1, c->steps);
+			return;
+		}
+		a->errors++;
+		wlr_log(WLR_DEBUG, "a11y: %s of %s %s failed: %s", read_names[c->kind], c->bus,
+			c->path, ename);
+		/* A field the app cannot answer for is recorded as empty, so the
+		 * node still completes: the walker reads the same error and prints
+		 * the same empty value. */
+		switch (c->kind) {
+		case R_TEXT:
+			n->have |= HAVE_TEXT;
+			break;
+		case R_IFACES:
+			n->have |= HAVE_IFACES | HAVE_TEXT;
+			break;
+		case R_KIDS:
+			n->have |= HAVE_KIDS;
+			break;
+		case R_ROLE:
+			n->have |= HAVE_ROLE;
+			break;
+		case R_STATES:
+			n->have |= HAVE_STATES;
+			break;
+		case R_NAME:
+			n->have |= HAVE_NAME;
+			break;
+		case R_DESC:
+			n->have |= HAVE_DESC;
+			break;
+		case R_PARENT:
+			break; /* climb_reply's, never here */
+		}
+		a->dirty = true;
+		return;
+	}
+
+	int r = 0;
+	switch (c->kind) {
+	case R_ROLE: {
+		uint32_t role = 0;
+		r = sd_bus_message_read(m, "u", &role);
+		if (r >= 0 && (!(n->have & HAVE_ROLE) || n->role != role)) {
+			n->role = role;
+			a->gen++;
+		}
+		n->have |= HAVE_ROLE;
+		break;
+	}
+	case R_STATES: {
+		const void *data = NULL;
+		size_t size = 0;
+		uint32_t st[2] = {0, 0};
+		r = sd_bus_message_read_array(m, 'u', &data, &size);
+		if (r >= 0) {
+			memcpy(st, data, size < sizeof(st) ? size : sizeof(st));
+			if (!(n->have & HAVE_STATES) || memcmp(st, n->states, sizeof(st)) != 0) {
+				memcpy(n->states, st, sizeof(st));
+				a->gen++;
+			}
+		}
+		n->have |= HAVE_STATES;
+		break;
+	}
+	case R_NAME:
+	case R_DESC: {
+		const char *v = NULL;
+		r = sd_bus_message_enter_container(m, 'v', "s");
+		if (r > 0) {
+			r = sd_bus_message_read(m, "s", &v);
+		}
+		if (r > 0 && set_string(a, c->kind == R_NAME ? &n->name : &n->desc, v)) {
+			a->gen++;
+		}
+		n->have |= c->kind == R_NAME ? HAVE_NAME : HAVE_DESC;
+		break;
+	}
+	case R_IFACES: {
+		bool text = false;
+		r = sd_bus_message_enter_container(m, 'a', "s");
+		while (r > 0) {
+			const char *iface = NULL;
+			r = sd_bus_message_read(m, "s", &iface);
+			if (r > 0 && strcmp(iface, ATSPI_IFACE_TEXT) == 0) {
+				text = true;
+			}
+		}
+		n->text_iface = text;
+		n->have |= HAVE_IFACES;
+		if (text) {
+			issue(s, n->bus, n->path, R_TEXT);
+		} else {
+			n->have |= HAVE_TEXT;
+		}
+		break;
+	}
+	case R_TEXT: {
+		const char *v = NULL;
+		r = sd_bus_message_read(m, "s", &v);
+		if (r > 0 && set_string(a, &n->text, v)) {
+			a->gen++;
+		}
+		n->have |= HAVE_TEXT;
+		break;
+	}
+	case R_KIDS:
+		r = read_kids(s, n, m);
+		break;
+	case R_PARENT:
+		break; /* climb_reply's, never here */
+	}
+	if (r < 0) {
+		a->errors++;
+		wlr_log(WLR_ERROR, "a11y: %s %s answered a read with a reply the collector could "
+				   "not parse (%s)",
+			c->bus, c->path, strerror(-r));
+	}
+	a->dirty = true;
+}
+
+/* ---- the climb (a11y.h, "UNANNOUNCED CHILDREN") ---- */
+
+/* Re-read a node the mirror holds, every field and its child list, because
+ * a node under it signalled without ever having been announced. What the
+ * new list names is walked by read_kids, as at a first walk. */
+static void refresh(struct vitrin_shim *s, struct vitrin_a11y_node *n) {
+	if (n->refreshing) {
+		return; /* a re-read is already on its way; it will see this too */
+	}
+	n->refreshing = true;
+	s->a11y.refreshes++;
+	wlr_log(WLR_DEBUG, "a11y: re-reading %s %s whole: a node under it signalled unannounced",
+		n->bus, n->path);
+	fetch_node(s, n);
+}
+
+/* A signal from (bus, path), a node the mirror does not hold: start a climb
+ * from it towards the nearest ancestor the mirror does hold. Only for an
+ * app whose root the collector has walked; before the walk, an unknown node
+ * is every node, and the walk will read it anyway. */
+static void climb_from(struct vitrin_shim *s, const char *bus, const char *path) {
+	struct vitrin_a11y *a = &s->a11y;
+	const struct vitrin_a11y_bus *b = &s->a11y_bus;
+	bool walked = false;
+	for (size_t i = 0; i < b->n_plugs && !walked; i++) {
+		walked = strcmp(b->plugs[i].bus_name, bus) == 0 &&
+			 lookup(a, b->plugs[i].bus_name, b->plugs[i].path) != NULL;
+	}
+	if (!walked) {
+		return;
+	}
+	if (a->climbs >= VITRIN_A11Y_MAX_CLIMBS) {
+		if (!a->climb_cap_logged) {
+			wlr_log(WLR_INFO, "a11y: %d climbs already under way; a signal from %s %s "
+					  "starts none (logged once)",
+				VITRIN_A11Y_MAX_CLIMBS, bus, path);
+			a->climb_cap_logged = true;
+		}
+		return;
+	}
+	a->climbs++;
+	enqueue(s, bus, path, R_PARENT, 0, 0);
+}
+
+/* One step of a climb: the app's answer to "who is your parent". */
+static void climb_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_message *m) {
+	struct vitrin_a11y *a = &s->a11y;
+	if (sd_bus_message_is_method_error(m, NULL)) {
+		const sd_bus_error *e = sd_bus_message_get_error(m);
+		if (e != NULL && e->name != NULL &&
+				strcmp(e->name, "org.freedesktop.DBus.Error.LimitsExceeded") == 0 &&
+				c->retries < VITRIN_A11Y_MAX_RETRIES) {
+			a->retries++;
+			enqueue(s, c->bus, c->path, R_PARENT, c->retries + 1, c->steps);
+			return; /* the climb goes on */
+		}
+		a->errors++;
+		if (a->climbs > 0) {
+			a->climbs--;
+		}
+		return;
+	}
+	const char *pbus = NULL, *ppath = NULL;
+	int r = sd_bus_message_enter_container(m, 'v', "(so)");
+	if (r > 0) {
+		r = sd_bus_message_read(m, "(so)", &pbus, &ppath);
+	}
+	if (a->climbs > 0) {
+		a->climbs--;
+	}
+	if (r <= 0) {
+		a->errors++;
+		return;
+	}
+	/* A parent on another connection is the desktop's (the registry's), or
+	 * another app's: no node of this app above it can be in the mirror. */
+	if (strcmp(pbus, c->bus) != 0 || is_null_ref(ppath)) {
+		return;
+	}
+	struct vitrin_a11y_node *n = lookup(a, pbus, ppath);
+	if (n != NULL) {
+		refresh(s, n);
+		return;
+	}
+	if (c->steps + 1 >= A11Y_MAX_DEPTH) {
+		return; /* deeper than any tree the mirror keeps */
+	}
+	a->climbs++;
+	enqueue(s, pbus, ppath, R_PARENT, 0, c->steps + 1);
+}
+
+static int on_read_reply(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
+	(void)ret_error;
+	struct a11y_read *c = userdata;
+	struct vitrin_shim *s = c->s;
+	struct vitrin_a11y *a = &s->a11y;
+	if (a->inflight > 0) {
+		a->inflight--;
+	}
+	if (a->pending > 0) {
+		a->pending--;
+	}
+	if (c->kind == R_PARENT) {
+		climb_reply(s, c, m);
+	} else {
+		apply_reply(s, c, m);
+	}
+	pump(s);
+	return 0;
+}
+
+/* ---- part 3: signals ------------------------------------------------------ */
+
+/* AT-SPI's state enumeration, in its wire order (the bit index GetState
+ * reports), spelled the way a state-changed signal names the state. The
+ * bridge names a state by ATK's spelling, which differs in one place:
+ * ATSPI_STATE_IS_DEFAULT is ATK's "default". */
+static const char *const state_names[] = {
+	"invalid", "active", "armed", "busy", "checked", "collapsed", "defunct", "editable",
+	"enabled", "expandable", "expanded", "focusable", "focused", "has-tooltip", "horizontal",
+	"iconified", "modal", "multi-line", "multiselectable", "opaque", "pressed", "resizable",
+	"selectable", "selected", "sensitive", "showing", "single-line", "stale", "transient",
+	"vertical", "visible", "manages-descendants", "indeterminate", "required", "truncated",
+	"animated", "invalid-entry", "supports-autocompletion", "selectable-text", "is-default",
+	"visited", "checkable", "has-popup", "read-only",
+};
+
+static int state_index(const char *name) {
+	if (strcmp(name, "default") == 0) {
+		return 39;
+	}
+	for (size_t i = 0; i < sizeof(state_names) / sizeof(state_names[0]); i++) {
+		if (strcmp(state_names[i], name) == 0) {
+			return (int)i;
+		}
+	}
+	return -1;
+}
+
+static bool has_prefix(const char *s, const char *prefix) {
+	return strncmp(s, prefix, strlen(prefix)) == 0;
+}
+
+/* Byte offset of character `index` in UTF-8 `s`, or (size_t)-1 when `s`
+ * has fewer characters. */
+static size_t utf8_offset(const char *s, int32_t index) {
+	if (index < 0) {
+		return (size_t)-1;
+	}
+	size_t i = 0;
+	for (int32_t k = 0; k < index; k++) {
+		if (s[i] == '\0') {
+			return (size_t)-1;
+		}
+		i++;
+		while (((unsigned char)s[i] & 0xC0) == 0x80) {
+			i++;
+		}
+	}
+	return i;
+}
+
+static int32_t utf8_length(const char *s) {
+	int32_t n = 0;
+	for (; *s != '\0'; s++) {
+		if (((unsigned char)*s & 0xC0) != 0x80) {
+			n++;
+		}
+	}
+	return n;
+}
+
+/* Apply text-changed to `n->text`. False when the payload does not fit the
+ * mirror (an offset past the end, a deleted run that is not what the
+ * mirror holds there): the caller then re-reads the text instead. */
+static bool apply_text(struct vitrin_a11y *a, struct vitrin_a11y_node *n, bool insert,
+		int32_t offset, int32_t length, const char *chunk) {
+	const char *cur = n->text != NULL ? n->text : "";
+	size_t at = utf8_offset(cur, offset);
+	if (at == (size_t)-1 || utf8_length(chunk) != length) {
+		return false;
+	}
+	size_t cur_len = strlen(cur), chunk_len = strlen(chunk);
+	char *next;
+	if (insert) {
+		if (cur_len + chunk_len > VITRIN_A11Y_MAX_STRING) {
+			return false;
+		}
+		next = malloc(cur_len + chunk_len + 1);
+		if (next == NULL) {
+			return false;
+		}
+		memcpy(next, cur, at);
+		memcpy(next + at, chunk, chunk_len);
+		memcpy(next + at + chunk_len, cur + at, cur_len - at + 1);
+	} else {
+		if (cur_len - at < chunk_len || memcmp(cur + at, chunk, chunk_len) != 0) {
+			return false;
+		}
+		next = malloc(cur_len - chunk_len + 1);
+		if (next == NULL) {
+			return false;
+		}
+		memcpy(next, cur, at);
+		memcpy(next + at, cur + at + chunk_len, cur_len - at - chunk_len + 1);
+	}
+	free(n->text);
+	n->text = next;
+	(void)a;
+	return true;
+}
+
+static bool ref_equal(const struct a11y_ref *ref, const char *bus, const char *path) {
+	return strcmp(ref->bus, bus) == 0 && strcmp(ref->path, path) == 0;
+}
+
+/* children-changed: "add"/"remove" (with an optional "/system" suffix),
+ * detail1 the index, any_data the child as (so). */
+static bool apply_children(struct vitrin_shim *s, struct vitrin_a11y_node *n, const char *kind,
+		int32_t index, const char *bus, const char *path) {
+	struct vitrin_a11y *a = &s->a11y;
+	if (is_null_ref(path)) {
+		return false;
+	}
+	if (has_prefix(kind, "add")) {
+		for (size_t i = 0; i < n->n_kids; i++) {
+			if (ref_equal(&n->kids[i], bus, path)) {
+				return false;
+			}
+		}
+		if (index < 0 || (size_t)index > n->n_kids) {
+			return false;
+		}
+		struct a11y_ref *grown = realloc(n->kids, (n->n_kids + 1) * sizeof(*grown));
+		if (grown == NULL) {
+			return false;
+		}
+		n->kids = grown;
+		char *b = strdup(bus), *p = strdup(path);
+		if (b == NULL || p == NULL) {
+			free(b);
+			free(p);
+			return false;
+		}
+		memmove(&n->kids[index + 1], &n->kids[index],
+			(n->n_kids - (size_t)index) * sizeof(*n->kids));
+		n->kids[index].bus = b;
+		n->kids[index].path = p;
+		n->n_kids++;
+		adopt(s, bus, path);
+		return true;
+	}
+	if (has_prefix(kind, "remove")) {
+		/* The index must name the child the payload names: a mirror whose
+		 * order has drifted from the app's is re-read, not patched. */
+		if (index < 0 || (size_t)index >= n->n_kids || !ref_equal(&n->kids[index], bus, path)) {
+			return false;
+		}
+		free(n->kids[index].bus);
+		free(n->kids[index].path);
+		memmove(&n->kids[index], &n->kids[index + 1],
+			(n->n_kids - (size_t)index - 1) * sizeof(*n->kids));
+		n->n_kids--;
+		sweep(s);
+		(void)a;
+		return true;
+	}
+	return false;
+}
+
+/* The signal's kind, fit for the log: the app chose those bytes, and a
+ * newline in them would forge a log line that acceptance scripts grep. */
+static const char *loggable(const char *kind, char out[static 65]) {
+	size_t i = 0;
+	for (; kind[i] != '\0' && i < 64; i++) {
+		unsigned char c = (unsigned char)kind[i];
+		out[i] = c < 0x20 || c == 0x7f ? '?' : (char)c;
+	}
+	out[i] = '\0';
+	return out;
+}
+
+static int on_event(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
+	(void)ret_error;
+	struct vitrin_shim *s = userdata;
+	struct vitrin_a11y *a = &s->a11y;
+	const char *member = sd_bus_message_get_member(m);
+	const char *sender = sd_bus_message_get_sender(m);
+	const char *path = sd_bus_message_get_path(m);
+	if (member == NULL || sender == NULL || path == NULL) {
+		return 0;
+	}
+	a->signals++;
+	const char *kind = NULL;
+	int32_t d1 = 0, d2 = 0;
+	if (sd_bus_message_read(m, "sii", &kind, &d1, &d2) < 0) {
+		a->ignored++;
+		return 0;
+	}
+	char safe[65];
+	struct vitrin_a11y_node *n = lookup(a, sender, path);
+	if (n == NULL) {
+		a->ignored++;
+		wlr_log(WLR_DEBUG, "a11y: %s:%s from %s %s: no such node in the mirror", member,
+			loggable(kind, safe), sender, path);
+		climb_from(s, sender, path);
+		return 0;
+	}
+	char type = 0;
+	const char *contents = NULL;
+	if (sd_bus_message_peek_type(m, &type, &contents) <= 0 || type != 'v' || contents == NULL) {
+		a->ignored++;
+		return 0;
+	}
+
+	bool applied = false;
+	if (strcmp(member, "ChildrenChanged") == 0) {
+		if (!(n->have & HAVE_KIDS)) {
+			a->ignored++;
+			return 0;
+		}
+		const char *cbus = NULL, *cpath = NULL;
+		if (strcmp(contents, "(so)") == 0 && sd_bus_message_enter_container(m, 'v', "(so)") > 0 &&
+				sd_bus_message_read(m, "(so)", &cbus, &cpath) > 0) {
+			/* `n` may be freed by a sweep inside apply_children; its key is
+			 * copied first so a failed apply can still refetch. */
+			char *nb = strdup(sender), *np = strdup(path);
+			applied = apply_children(s, n, kind, d1, cbus, cpath);
+			if (!applied && nb != NULL && np != NULL) {
+				struct vitrin_a11y_node *still = lookup(a, nb, np);
+				if (still != NULL) {
+					refetch(s, still, R_KIDS);
+				}
+			}
+			free(nb);
+			free(np);
+		} else {
+			refetch(s, n, R_KIDS);
+		}
+	} else if (strcmp(member, "StateChanged") == 0) {
+		if (!(n->have & HAVE_STATES)) {
+			a->ignored++;
+			return 0;
+		}
+		int idx = state_index(kind);
+		if (idx < 0) {
+			refetch(s, n, R_STATES);
+		} else {
+			uint32_t bit = 1u << (idx % 32);
+			uint32_t *word = &n->states[idx / 32];
+			*word = d1 != 0 ? (*word | bit) : (*word & ~bit);
+			applied = true;
+		}
+	} else if (strcmp(member, "TextChanged") == 0) {
+		if (!(n->have & HAVE_TEXT) || !n->text_iface) {
+			a->ignored++;
+			return 0;
+		}
+		const char *chunk = NULL;
+		bool insert = has_prefix(kind, "insert");
+		bool del = has_prefix(kind, "delete");
+		if ((insert || del) && strcmp(contents, "s") == 0 &&
+				sd_bus_message_enter_container(m, 'v', "s") > 0 &&
+				sd_bus_message_read(m, "s", &chunk) > 0) {
+			applied = apply_text(a, n, insert, d1, d2, chunk);
+		}
+		if (!applied) {
+			refetch(s, n, R_TEXT);
+		}
+	} else if (strcmp(member, "PropertyChange") == 0) {
+		bool name = strcmp(kind, "accessible-name") == 0;
+		bool desc = strcmp(kind, "accessible-description") == 0;
+		bool role = strcmp(kind, "accessible-role") == 0;
+		unsigned need = name ? HAVE_NAME : desc ? HAVE_DESC : role ? HAVE_ROLE : 0;
+		if (need == 0) {
+			a->ignored++; /* a property the mirror does not carry */
+			return 0;
+		}
+		if (!(n->have & need)) {
+			a->ignored++;
+			return 0;
+		}
+		if ((name || desc) && strcmp(contents, "s") == 0) {
+			const char *v = NULL;
+			if (sd_bus_message_enter_container(m, 'v', "s") > 0 &&
+					sd_bus_message_read(m, "s", &v) > 0) {
+				set_string(a, name ? &n->name : &n->desc, v);
+				applied = true;
+			}
+		} else if (role && strcmp(contents, "u") == 0) {
+			uint32_t v = 0;
+			if (sd_bus_message_enter_container(m, 'v', "u") > 0 &&
+					sd_bus_message_read(m, "u", &v) > 0) {
+				n->role = v;
+				applied = true;
+			}
+		}
+		if (!applied) {
+			refetch(s, n, name ? R_NAME : desc ? R_DESC : R_ROLE);
+		}
+	} else {
+		a->ignored++;
+		return 0;
+	}
+	if (applied) {
+		a->applied++;
+		a->gen++;
+		a->dirty = true;
+	}
+	wlr_log(WLR_DEBUG, "a11y: %s:%s from %s %s d1=%d d2=%d: %s", member, loggable(kind, safe),
+		sender, path, d1, d2, applied ? "applied" : "refetched");
+	return 0;
+}
+
+static const char *const event_members[] = {
+	"ChildrenChanged",
+	"StateChanged",
+	"TextChanged",
+	"PropertyChange",
+};
+
+bool vitrin_a11y_init(struct vitrin_shim *s) {
+	struct vitrin_a11y *a = &s->a11y;
+	a->dump_path = s->cfg.a11y_mirror;
+	sd_bus *conn = s->a11y_bus.bus;
+	if (conn == NULL) {
+		return true;
+	}
+	for (size_t i = 0; i < sizeof(event_members) / sizeof(event_members[0]); i++) {
+		int r = sd_bus_match_signal(conn, NULL, NULL, NULL, ATSPI_IFACE_EVENT_OBJECT,
+			event_members[i], on_event, s);
+		if (r < 0) {
+			wlr_log(WLR_ERROR, "a11y: cannot subscribe to %s.%s (%s)",
+				ATSPI_IFACE_EVENT_OBJECT, event_members[i], strerror(-r));
+			return false;
+		}
+	}
+	a->active = true;
+	wlr_log(WLR_INFO, "a11y: collector subscribed to children-changed, state-changed, "
+			  "text-changed, property-change; mirror dump %s",
+		a->dump_path != NULL ? a->dump_path : "off");
+	return true;
+}
+
+static void walk_root(struct vitrin_shim *s, const char *bus, const char *path) {
+	struct vitrin_a11y *a = &s->a11y;
+	if (!a->active || lookup(a, bus, path) != NULL) {
+		return;
+	}
+	struct vitrin_a11y_node *n = insert(a, bus, path);
+	if (n == NULL) {
+		return;
+	}
+	a->walks++;
+	wlr_log(WLR_INFO, "a11y: walking %s %s", bus, path);
+	fetch_node(s, n);
+}
+
+void vitrin_a11y_root_embedded(struct vitrin_shim *s, const char *bus, const char *path) {
+	if (s->a11y.mapped) {
+		walk_root(s, bus, path);
+	}
+}
+
+void vitrin_a11y_root_removed(struct vitrin_shim *s) {
+	sweep(s);
+}
+
+void vitrin_a11y_surface_mapped(struct vitrin_shim *s) {
+	struct vitrin_a11y *a = &s->a11y;
+	if (a->mapped) {
+		return;
+	}
+	a->mapped = true;
+	const struct vitrin_a11y_bus *b = &s->a11y_bus;
+	for (size_t i = 0; i < b->n_plugs; i++) {
+		walk_root(s, b->plugs[i].bus_name, b->plugs[i].path);
+	}
+}
+
+/* ---- part 5: the dump ----------------------------------------------------- */
+
+/* The comparison format, shared with shim/tests/a11y_walk.py and written
+ * there independently:
+ *
+ *   # a11y-mirror gen=.. pending=.. signals=.. applied=.. ignored=..
+ *     refetches=.. settles=.. walks=.. pushes=.. errors=..   (one line)
+ *   then, for each embedded root in (bus, path) byte order, its subtree in
+ *   child order, one node per line, indented two spaces per level:
+ *   <bus> <path> role=<u> states=<8 hex>.<8 hex> name=<q> desc=<q> text=<q|->
+ *
+ * <q> is the string in double quotes with `"` and `\` backslash-escaped and
+ * every byte below 0x20 written \u00XX; every other byte is copied as is.
+ * `text=-` means the node has no Text interface. A field the mirror has no
+ * value for prints `?` -- which never matches a walk, and cannot appear in a
+ * dump written at a push, because a push waits for every read. */
+static void put_quoted(FILE *f, const char *v) {
+	fputc('"', f);
+	for (const unsigned char *p = (const unsigned char *)v; *p != '\0'; p++) {
+		if (*p == '"' || *p == '\\') {
+			fputc('\\', f);
+			fputc(*p, f);
+		} else if (*p < 0x20) {
+			fprintf(f, "\\u%04x", *p);
+		} else {
+			fputc(*p, f);
+		}
+	}
+	fputc('"', f);
+}
+
+static void dump_node(FILE *f, struct vitrin_a11y *a, const char *bus, const char *path, int depth) {
+	for (int i = 0; i < depth; i++) {
+		fputs("  ", f);
+	}
+	struct vitrin_a11y_node *n = lookup(a, bus, path);
+	fprintf(f, "%s %s", bus, path);
+	if (n == NULL || depth > A11Y_MAX_DEPTH) {
+		fputs(" ?\n", f);
+		return;
+	}
+	if (n->have & HAVE_ROLE) {
+		fprintf(f, " role=%u", n->role);
+	} else {
+		fputs(" role=?", f);
+	}
+	if (n->have & HAVE_STATES) {
+		fprintf(f, " states=%08x.%08x", n->states[0], n->states[1]);
+	} else {
+		fputs(" states=?", f);
+	}
+	fputs(" name=", f);
+	if (n->have & HAVE_NAME) {
+		put_quoted(f, n->name != NULL ? n->name : "");
+	} else {
+		fputc('?', f);
+	}
+	fputs(" desc=", f);
+	if (n->have & HAVE_DESC) {
+		put_quoted(f, n->desc != NULL ? n->desc : "");
+	} else {
+		fputc('?', f);
+	}
+	fputs(" text=", f);
+	if (!(n->have & HAVE_TEXT)) {
+		fputc('?', f);
+	} else if (!n->text_iface) {
+		fputc('-', f);
+	} else {
+		put_quoted(f, n->text != NULL ? n->text : "");
+	}
+	fputc('\n', f);
+	for (size_t i = 0; i < n->n_kids; i++) {
+		dump_node(f, a, n->kids[i].bus, n->kids[i].path, depth + 1);
+	}
+}
+
+static int cmp_plug(const void *x, const void *y) {
+	const struct vitrin_a11y_plug *p = x, *q = y;
+	int c = strcmp(p->bus_name, q->bus_name);
+	return c != 0 ? c : strcmp(p->path, q->path);
+}
+
+static void write_dump(struct vitrin_shim *s) {
+	struct vitrin_a11y *a = &s->a11y;
+	const struct vitrin_a11y_bus *b = &s->a11y_bus;
+	char tmp[4096];
+	if (snprintf(tmp, sizeof(tmp), "%s.tmp", a->dump_path) >= (int)sizeof(tmp)) {
+		return;
+	}
+	FILE *f = fopen(tmp, "w");
+	if (f == NULL) {
+		wlr_log(WLR_ERROR, "a11y: cannot write the mirror dump %s: %s", tmp, strerror(errno));
+		return;
+	}
+	fprintf(f,
+		"# a11y-mirror gen=%llu pending=%u signals=%llu applied=%llu ignored=%llu "
+		"refetches=%llu settles=%llu walks=%llu pushes=%llu errors=%llu\n",
+		(unsigned long long)a->gen, a->pending, (unsigned long long)a->signals,
+		(unsigned long long)a->applied, (unsigned long long)a->ignored,
+		(unsigned long long)a->refetches, (unsigned long long)a->settles,
+		(unsigned long long)a->walks,
+		(unsigned long long)a->pushes, (unsigned long long)a->errors);
+	struct vitrin_a11y_plug roots[VITRIN_A11Y_MAX_PLUGS];
+	size_t n_roots = b->n_plugs;
+	memcpy(roots, b->plugs, n_roots * sizeof(roots[0]));
+	qsort(roots, n_roots, sizeof(roots[0]), cmp_plug);
+	for (size_t i = 0; i < n_roots; i++) {
+		if (lookup(a, roots[i].bus_name, roots[i].path) != NULL) {
+			dump_node(f, a, roots[i].bus_name, roots[i].path, 0);
+		}
+	}
+	if (fclose(f) != 0 || rename(tmp, a->dump_path) != 0) {
+		wlr_log(WLR_ERROR, "a11y: cannot publish the mirror dump %s: %s", a->dump_path,
+			strerror(errno));
+	}
+}
+
+/* ---- part 4: the push ----------------------------------------------------- */
+
+void vitrin_a11y_round_end(struct vitrin_shim *s) {
+	struct vitrin_a11y *a = &s->a11y;
+	if (!a->dirty || a->pending > 0) {
+		return;
+	}
+	a->dirty = false;
+	a->pushes++;
+	/* P2.1.5 normalizes the mirror here and emits push_tree. */
+	if (a->dump_path != NULL) {
+		write_dump(s);
+	}
+}
+
+void vitrin_a11y_finish(struct vitrin_shim *s) {
+	struct vitrin_a11y *a = &s->a11y;
+	for (size_t i = 0; i < a->cap; i++) {
+		if (a->slots[i] != NULL && a->slots[i] != TOMB) {
+			free_node(a, a->slots[i]);
+		}
+	}
+	free(a->slots);
+	a->slots = NULL;
+	a->cap = a->len = a->tombs = 0;
+	while (a->queue_head != NULL) {
+		struct a11y_read *c = a->queue_head;
+		a->queue_head = c->next;
+		read_call_free(c);
+	}
+	a->queue_tail = NULL;
+	a->active = false;
+	a->pending = 0;
+	a->inflight = 0;
+	a->climbs = 0;
+	a->settling = 0;
+}
+
+void vitrin_a11y_frame_committed(struct vitrin_shim *s) {
+	struct vitrin_a11y *a = &s->a11y;
+	if (a->settling == 0) {
+		return;
+	}
+	for (size_t i = 0; i < a->cap; i++) {
+		struct vitrin_a11y_node *n = a->slots[i];
+		if (n != NULL && n != TOMB && n->settle) {
+			n->settle = false;
+			a->settles++;
+			issue(s, n->bus, n->path, R_STATES);
+		}
+	}
+	a->settling = 0;
+}

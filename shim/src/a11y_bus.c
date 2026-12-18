@@ -116,10 +116,15 @@ static const char bus_config[] =
 
 /* The events the registry reports as wanted. A toolkit bridge emits an
  * AT-SPI signal only when some listener registered for it (at-spi2-atk's
- * `signal_is_needed`), and the listener on this bus is the shim. P2.1.3 has
- * no consumer yet, so the list is empty and a bridge that has read it emits
- * nothing; P2.1.4's collector is what fills it. */
+ * `signal_is_needed`), and the listener on this bus is the shim: these are
+ * exactly the four classes P2.1.4's collector (a11y.c) subscribes to, so a
+ * bridge that has read the list sends the collector what it applies and
+ * nothing else. P2.1.3 shipped the list empty, with no consumer. */
 static const char *const registered_events[] = {
+	"object:children-changed",
+	"object:state-changed",
+	"object:text-changed",
+	"object:property-change",
 	NULL,
 };
 
@@ -472,6 +477,9 @@ void vitrin_a11y_bus_pump(struct vitrin_shim *s) {
 			break;
 		}
 	}
+	/* Everything the socket held has been dispatched: the collector's
+	 * coalescing point (a11y.h). */
+	vitrin_a11y_round_end(s);
 
 	int ev = sd_bus_get_events(b->bus);
 	uint32_t mask = 0;
@@ -569,10 +577,20 @@ static int method_embed(sd_bus_message *m, void *userdata, sd_bus_error *error) 
 	b->plugs[idx].path = pp;
 	wlr_log(WLR_INFO, "a11y-bus: embedded %s %s (root %zu of %zu)", bn, pp, idx + 1, b->n_plugs);
 	emit_desktop_children_changed(b, "add", (int)idx, bn, pp);
-	return sd_bus_reply_method_return(m, "(so)", b->unique_name, ATSPI_ROOT_PATH);
+	/* The reply goes out before the walk's first read, so the app has its
+	 * Embed answered before it is asked for its children. GTK 4 lists a
+	 * window under its root only once that answer has come back, and says
+	 * nothing when it starts to: asked first, it answered an empty list,
+	 * which the mirror kept in 5 of 12 runs of an app whose Embed came after
+	 * its window mapped (measured 2026-12-18, before a11y.c's climb, which
+	 * may now recover it -- but only if the app signals again). */
+	r = sd_bus_reply_method_return(m, "(so)", b->unique_name, ATSPI_ROOT_PATH);
+	vitrin_a11y_root_embedded(s, bn, pp);
+	return r;
 }
 
-static void remove_plug(struct vitrin_a11y_bus *b, size_t i) {
+static void remove_plug(struct vitrin_shim *s, size_t i) {
+	struct vitrin_a11y_bus *b = &s->a11y_bus;
 	char *bn = b->plugs[i].bus_name;
 	char *pp = b->plugs[i].path;
 	memmove(&b->plugs[i], &b->plugs[i + 1], (b->n_plugs - i - 1) * sizeof(b->plugs[0]));
@@ -583,11 +601,13 @@ static void remove_plug(struct vitrin_a11y_bus *b, size_t i) {
 	}
 	free(bn);
 	free(pp);
+	vitrin_a11y_root_removed(s);
 }
 
 static int method_unembed(sd_bus_message *m, void *userdata, sd_bus_error *error) {
 	(void)error;
-	struct vitrin_a11y_bus *b = &shim_of(userdata)->a11y_bus;
+	struct vitrin_shim *s = shim_of(userdata);
+	struct vitrin_a11y_bus *b = &s->a11y_bus;
 	const char *claimed = NULL, *path = NULL;
 	int r = sd_bus_message_read(m, "(so)", &claimed, &path);
 	if (r < 0) {
@@ -596,7 +616,7 @@ static int method_unembed(sd_bus_message *m, void *userdata, sd_bus_error *error
 	const char *sender = sd_bus_message_get_sender(m);
 	for (size_t i = 0; sender != NULL && i < b->n_plugs; i++) {
 		if (strcmp(b->plugs[i].bus_name, sender) == 0 && strcmp(b->plugs[i].path, path) == 0) {
-			remove_plug(b, i);
+			remove_plug(s, i);
 			break;
 		}
 	}
@@ -607,7 +627,8 @@ static int method_unembed(sd_bus_message *m, void *userdata, sd_bus_error *error
  * NameOwnerChanged(name, old, "") for the unique name. */
 static int on_name_owner_changed(sd_bus_message *m, void *userdata, sd_bus_error *error) {
 	(void)error;
-	struct vitrin_a11y_bus *b = &shim_of(userdata)->a11y_bus;
+	struct vitrin_shim *s = shim_of(userdata);
+	struct vitrin_a11y_bus *b = &s->a11y_bus;
 	const char *name = NULL, *old_owner = NULL, *new_owner = NULL;
 	if (sd_bus_message_read(m, "sss", &name, &old_owner, &new_owner) < 0) {
 		return 0;
@@ -617,7 +638,7 @@ static int on_name_owner_changed(sd_bus_message *m, void *userdata, sd_bus_error
 	}
 	for (size_t i = b->n_plugs; i-- > 0;) {
 		if (strcmp(b->plugs[i].bus_name, name) == 0) {
-			remove_plug(b, i);
+			remove_plug(s, i);
 		}
 	}
 	return 0;
@@ -955,7 +976,7 @@ bool vitrin_a11y_bus_init(struct vitrin_shim *s) {
 		reap_daemon(b);
 		return false;
 	}
-	if (!connect_and_serve(s)) {
+	if (!connect_and_serve(s) || !vitrin_a11y_init(s)) {
 		drop_connection(b);
 		reap_daemon(b);
 		free(b->unique_name);
@@ -1063,6 +1084,9 @@ int vitrin_a11y_bus_fd(const struct vitrin_shim *s) {
 void vitrin_a11y_bus_finish(struct vitrin_shim *s) {
 	struct vitrin_a11y_bus *b = &s->a11y_bus;
 	drop_connection(b);
+	/* After the connection, never before: closing it can still answer
+	 * outstanding reads into the mirror. */
+	vitrin_a11y_finish(s);
 	/* Signalled here, WAITED FOR in vitrin_a11y_bus_reap -- after main.c has
 	 * closed the core link. A fatal on the core link is log-and-CLOSE
 	 * (conventions 5.2), and a teardown that held fd 3 open through the
@@ -1073,7 +1097,7 @@ void vitrin_a11y_bus_finish(struct vitrin_shim *s) {
 		kill(b->daemon_pid, SIGTERM);
 	}
 	while (b->n_plugs > 0) {
-		remove_plug(b, b->n_plugs - 1);
+		remove_plug(s, b->n_plugs - 1);
 	}
 	free(b->unique_name);
 	b->unique_name = NULL;

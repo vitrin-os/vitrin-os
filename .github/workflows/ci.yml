@@ -1353,7 +1353,13 @@ jobs:
         run: bash shim/tests/toolkits/install-deps.sh
 
       - name: Install Rust (pinned toolchain from rust-toolchain.toml)
-        run: rustup toolchain install && rustup show active-toolchain
+        # This container's rustup is Ubuntu's (1.27), which needs the toolchain
+        # named: installing the one rust-toolchain.toml pins with no argument
+        # came with rustup 1.28, which the host runner jobs above have.
+        run: |
+          rustup toolchain install --no-self-update --profile minimal \
+            "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          rustup show active-toolchain
 
       - name: Cache the pinned toolkits (the a11y-toolkits job's key)
         uses: actions/cache@v4
@@ -1377,15 +1383,50 @@ jobs:
         # VITRIN_CORE_BIN points the harness at these.
         run: cargo build --release --locked -p vitrin-core -p vitrin-realm-init --bins && cargo build --locked -p vitrin-mock-shim
 
-      - name: Regenerate the matrix in realms
-        working-directory: tests/integration
+      - name: Stage a root-owned tree for the core to exec from
+        # The core execs a realm's app and the shim only from a path that root
+        # or its own uid owns all the way up, writable by neither group nor
+        # other (`untrusted_writer`, crates/vitrin-core/src/realm.rs). Here the
+        # core runs as root, but the workspace and $RUNNER_TEMP sit under the
+        # runner's uid. So the tree the suite runs from is copied into /work,
+        # owned by root, without the build trees: only the binaries it needs.
         run: |
-          # The shell's $GITHUB_WORKSPACE and $RUNNER_TEMP, not the workflow
-          # expressions: in a container job those name the host's paths.
-          export VITRIN_CORE_BIN="${GITHUB_WORKSPACE}/target/release/vitrind"
-          export VITRIN_C_SHIM_BIN="${RUNNER_TEMP}/shim-build/vitrin-shim"
+          mkdir -m 0755 /work
+          tar --exclude=./target --exclude=./shim/subprojects \
+              --exclude=./shim/.toolkits/cargo-home --exclude=./shim/.toolkits/gpui-target \
+              -cf - . | tar -C /work --no-same-owner -xf -
+          for bin in release/vitrind release/vitrin-realm-init debug/vitrin-mock-shim; do
+            install -D -m 0755 "target/${bin}" "/work/target/${bin}"
+          done
+          install -D -m 0755 shim/.toolkits/gpui-target/debug/vitrin-gpui-form \
+            /work/shim/.toolkits/gpui-target/debug/vitrin-gpui-form
+          install -D -m 0755 "${RUNNER_TEMP}/shim-build/vitrin-shim" /work/shim-build/vitrin-shim
+          chown -R root:root /work
+          chmod -R go-w /work
+          chmod 0755 /work
+
+      - name: Grant unprivileged user namespaces, so the realms can start
+        # The same remedy the rust and integration jobs take, from inside the
+        # container this time: the suite below drops SYS_ADMIN, which makes
+        # the core an unprivileged creator of user namespaces, and a stock
+        # Ubuntu runner restricts those (the realm's first mount answers
+        # EACCES). This container may write the host's knob because it has
+        # SYS_ADMIN and systempaths=unconfined. The same caveat applies: from
+        # here on the runner is not a stock Ubuntu machine.
+        run: |
+          knob=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [ -e "$knob" ]; then
+            echo 0 > "$knob"
+            echo "$knob: $(cat "$knob")"
+          fi
+
+      - name: Regenerate the matrix in realms
+        working-directory: /work/tests/integration
+        run: |
+          export VITRIN_CORE_BIN=/work/target/release/vitrind
+          export VITRIN_C_SHIM_BIN=/work/shim-build/vitrin-shim
           export VITRIN_SEMANTIC_COVERAGE="${RUNNER_TEMP}/semantic-coverage.md"
-          export PYTHONPATH="${GITHUB_WORKSPACE}/sdk/python/src"
+          export PYTHONPATH=/work/sdk/python/src
           mkdir -p /run/user/0
           # Docker bind-mounts three files under /etc, and a realm's bind of
           # /etc cannot carry locked submounts (EINVAL). Unmount them, then

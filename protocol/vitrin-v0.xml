@@ -1953,8 +1953,10 @@
         are node_role's: 0 to 0x7fff for properties AccessKit carries,
         named by the AccessKit property on docs/protocol/12-semantic-nodes.md;
         0x8000 to 0xffff the Vitrin extension namespace; above 0xffff
-        reserved. Version 2 carries three text properties, and confidence
-        (0x8000) is reserved for E2.4 as P2.1.1 required. Value 0 is
+        reserved. Version 2 carries three text properties, confidence
+        (0x8000), reserved for E2.4 as P2.1.1 required, and source_key
+        (0x8001), the shim's own name for the source node, which the core
+        uses to keep node identity across trees (P2.2.1). Value 0 is
         invalid. Entries are appended, never renumbered, like every enum
         here.
       </description>
@@ -1962,6 +1964,7 @@
       <entry name="description" value="2" summary="the node's accessible description, UTF-8"/>
       <entry name="value" value="3" summary="the node's text value, UTF-8"/>
       <entry name="confidence" value="0x8000" summary="reserved for E2.4: inference confidence of a synthetic node, one byte"/>
+      <entry name="source_key" value="0x8001" summary="opaque bytes naming the source node within one shim connection, compared only for equality"/>
     </enum>
 
     <enum name="node_state">

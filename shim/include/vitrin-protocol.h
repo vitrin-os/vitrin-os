@@ -1306,6 +1306,8 @@ typedef enum {
     VITRIN_VIEW_NODE_PROPERTY_VALUE = 3,
     /* reserved for E2.4: inference confidence of a synthetic node, one byte */
     VITRIN_VIEW_NODE_PROPERTY_CONFIDENCE = 32768,
+    /* opaque bytes naming the source node within one shim connection, compared only for equality */
+    VITRIN_VIEW_NODE_PROPERTY_SOURCE_KEY = 32769,
 } vitrin_view_node_property_t;
 
 /* Whole-value membership check for `vitrin_view_node_property_t` (decode a wire value by
@@ -1316,6 +1318,7 @@ static inline bool vitrin_view_node_property_is_valid(uint32_t v) {
         case VITRIN_VIEW_NODE_PROPERTY_DESCRIPTION:
         case VITRIN_VIEW_NODE_PROPERTY_VALUE:
         case VITRIN_VIEW_NODE_PROPERTY_CONFIDENCE:
+        case VITRIN_VIEW_NODE_PROPERTY_SOURCE_KEY:
             return true;
         default:
             return false;

@@ -179,11 +179,48 @@ about view coordinates.
 | `description` | `2` | UTF-8, at most 4096 bytes, no NUL | `description` |
 | `value` | `3` | UTF-8, at most 4096 bytes, no NUL | `value` |
 | `confidence` | `0x8000` | 1 byte, reserved for E2.4 | none: Vitrin extension |
+| `source_key` | `0x8001` | 1 to 255 opaque bytes (§ the source key) | none: Vitrin extension. AccessKit's nearest equivalent is its `NodeId`, which is the key of a tree update, not a property |
 
 AccessKit carries far more properties than these three: text layout, table
 metrics, live-region settings and more. The rest are added by appending ids
 when a consumer needs one. A reader **skips** a property id it does not know,
 which is what lets the set grow inside `canonical_v1`.
+
+### The source key
+
+`source_key` is the shim's own name for the **source node** a record was
+made from: the object in the app's accessibility stack, not the record. Its
+only job is to let the core tell, from one tree to the next, that two
+records came from the same source node (P2.2.1). Node identity across trees
+is the core's: the core assigns the ids it serves and decides what carries
+an id forward. The source key is one piece of evidence for that decision.
+It is not an id, and nothing on the wire names a node by it.
+
+- **Opaque, compared only for equality.** A reader MUST NOT parse it. Two
+  records carry the same source node exactly when their keys are equal byte
+  for byte, and only within **one shim connection**. A shim that dies and is
+  replaced starts a new key space, and the core never matches a key across
+  the two.
+- **What the reference shim sends.** For a node read over AT-SPI2, the bytes
+  of the accessible's bus name, one `0x00` byte, then its object path: the
+  pair the collector's mirror is keyed by. AT-SPI vocabulary does not cross
+  the TCB boundary this way: the core never reads the bytes, it only
+  compares them. A node whose pair is over 255 bytes is sent without a key.
+- **Optional, and unique when present.** A record may carry no key, and a
+  shim that has none for any node sends none. A shim MUST NOT send the same
+  key on two records of one payload. A core that receives a duplicate treats
+  every record carrying it as keyless. It does not reject the payload,
+  because a keyless record is still a valid record.
+- **What it promises, and what it does not.** An equal key says the toolkit
+  still holds the same object. It does not say the object still shows the
+  same element: a toolkit that reuses an object for another element, or an
+  object path for another object, makes an equal key lie. So the core
+  carries an id forward on an equal key only when the role is equal too,
+  and never on the key alone.
+- **Observers.** The core serves a tree as the shim committed it (P2.1.6),
+  so an observer can see this property. It carries nothing an observer can
+  use: an observer MUST skip it like any id it does not know, and MUST NOT
+  use it as a node's identity. The core may strip it from what it serves.
 
 **What makes a payload well-formed.** A reader MUST reject the whole payload
 (fail closed, never "best effort") unless every one of these holds:
@@ -288,7 +325,7 @@ What it means for this schema in particular:
 | Version | Change |
 |---|---|
 | 1 | no node schema |
-| 2 | P2.1.1: `vitrin_view.node_role` (182 entries, AccessKit 0.25.2) and `vitrin_view.node_state` (19 derived entries, `in_transition` and `synthetic` reserved in the extension namespace); property id `0x8000` reserved for `confidence`. P2.1.2: the `canonical_v1` payload, `vitrin_view.node_property` (`name`, `description`, `value`, and `confidence` at `0x8000`) and `vitrin_view.tree_format` |
+| 2 | P2.1.1: `vitrin_view.node_role` (182 entries, AccessKit 0.25.2) and `vitrin_view.node_state` (19 derived entries, `in_transition` and `synthetic` reserved in the extension namespace); property id `0x8000` reserved for `confidence`. P2.1.2: the `canonical_v1` payload, `vitrin_view.node_property` (`name`, `description`, `value`, and `confidence` at `0x8000`) and `vitrin_view.tree_format`. P2.2.1: `node_property.source_key` (`0x8001`), the shim's opaque name for a node's source |
 
 ## License
 

@@ -42,6 +42,7 @@
 
 struct pnode {
 	char *key; /* "bus path" */
+	char *src; /* the same, its space a NUL: n.bus and n.path point into it */
 	int depth;
 	struct vitrin_atspi_node n;
 	char *name, *desc, *text;
@@ -149,6 +150,10 @@ static size_t parse_dump(const char *path, struct pnode **out) {
 		struct pnode *p = &v[n++];
 		memset(p, 0, sizeof(*p));
 		p->key = key;
+		p->src = strdup(key);
+		p->src[sp1 - s] = '\0';
+		p->n.bus = p->src;
+		p->n.path = p->src + (sp1 - s) + 1;
 		p->depth = depth;
 		s = expect(sp2 + 1, "role=", line);
 		p->n.role = (uint32_t)strtoul(s, (char **)&s, 10);
@@ -244,6 +249,7 @@ static bool normalize_file(const char *dump, uint8_t **payload, size_t *len) {
 	bool ok = vitrin_a11y_serialize(nodes, n + off, payload, len, &kept);
 	for (size_t i = 0; i < n; i++) {
 		free(v[i].key);
+		free(v[i].src);
 		free(v[i].name);
 		free(v[i].desc);
 		free(v[i].text);

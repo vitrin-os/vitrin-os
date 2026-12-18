@@ -6,8 +6,9 @@ A deliberately independent second implementation of the wire format
 no async runtime, no C extension. See sdk/python/README.md.
 """
 
-from .client import Connection, Frame, Grant, Realm, connect
+from .client import Connection, Frame, Grant, Realm, TreeObservation, connect
 from .errors import (
+    AmbiguousMatch,
     AtCapacity,
     AuthFailed,
     Busy,
@@ -26,6 +27,7 @@ from .errors import (
     InvalidObject,
     InvalidOpcode,
     LayoutHeld,
+    MalformedTree,
     NoSurface,
     NotGranted,
     ObjectIdsExhausted,
@@ -62,12 +64,15 @@ from .protocol import (
     Format,
     FrameFlags,
     LayoutMode,
+    NodeRole,
+    NodeState,
     Outcome,
     Persistence,
     PowerboxRefusal,
     Refusal,
     Verb,
 )
+from .tree import Bounds, Node, Tree, decode_tree
 
 __version__ = "0.1.0a0"
 
@@ -77,11 +82,21 @@ __all__ = [
     "Realm",
     "Grant",
     "Frame",
+    # the semantic tree (observe_tree, find)
+    "TreeObservation",
+    "Tree",
+    "Node",
+    "Bounds",
+    "decode_tree",
+    "NodeRole",
+    "NodeState",
     # errors
     "VitrinError",
     "ConnectionClosed",
     "ServerContractViolation",
     "ObjectIdsExhausted",
+    "MalformedTree",
+    "AmbiguousMatch",
     "FatalError",
     "InvalidObject",
     "InvalidOpcode",

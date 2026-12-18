@@ -271,6 +271,307 @@ class FrameFlags(enum.IntFlag):
     DMABUF = 2
 
 
+# --- the semantic tree (vitrin_view, since version 2; P2.1.1 / P2.1.2) -----
+#
+# Transcribed from the IDL's `vitrin_view` enums like everything above, and
+# pinned to it by `tests/test_semantic_parity.py` the way `Verb` is pinned by
+# `tests/test_verb_parity.py`: a test that asserts the two agree, never a
+# generator that makes one from the other (D8). The node vocabulary is
+# AccessKit 0.25.2's (docs/protocol/12-semantic-nodes.md), but the VALUES are
+# Vitrin's and never move, so a later pin only ever appends here.
+
+
+class TreeFormat(enum.IntEnum):
+    """vitrin_view.tree_format — the serialization a tree payload is in."""
+
+    CANONICAL_V1 = 1
+
+
+class TreeFlags(enum.IntFlag):
+    """vitrin_view.tree_flags — how to read a ``tree_ready`` payload.
+
+    Both bits are reserved for later epics (E2.2 deltas, E2.4 synthetic
+    nodes) and no core sets either yet. This SDK reads full, app-reported
+    trees only, so a set bit it did not ask for is a contract violation
+    (:meth:`vitrin_os.client.Connection._verify_tree`).
+    """
+
+    DELTA = 1
+    SYNTHETIC = 2
+
+
+class ObserveOptions(enum.IntFlag):
+    """vitrin_view.observe_options — what an observer asks of ``observe_tree``.
+
+    ``ACCEPT_SYNTHETIC`` is a request flag, not a verb: it changes what the
+    reply may contain, never what the grant authorizes. Reserved for E2.4;
+    setting it today changes nothing on the wire's other side.
+    """
+
+    ACCEPT_SYNTHETIC = 1
+
+
+OBSERVE_OPTIONS_MASK = int(ObserveOptions.ACCEPT_SYNTHETIC)
+TREE_FLAGS_MASK = int(TreeFlags.DELTA | TreeFlags.SYNTHETIC)
+
+
+class NodeRole(enum.IntEnum):
+    """vitrin_view.node_role — AccessKit 0.25.2's ``Role``, one to one.
+
+    182 entries in AccessKit's declaration order, ``snake_case`` names
+    upper-cased here (``PasswordInput`` is ``password_input`` on the page and
+    ``PASSWORD_INPUT`` here). Matching by role is matching by these values,
+    so ``TEXT_INPUT`` does not find a ``PASSWORD_INPUT``: the distinction is
+    one an agent's policy may need, and it is kept on purpose.
+    """
+
+    UNKNOWN = 0
+    TEXT_RUN = 1
+    CELL = 2
+    LABEL = 3
+    IMAGE = 4
+    LINK = 5
+    ROW = 6
+    LIST_ITEM = 7
+    LIST_MARKER = 8
+    TREE_ITEM = 9
+    LIST_BOX_OPTION = 10
+    MENU_ITEM = 11
+    MENU_LIST_OPTION = 12
+    PARAGRAPH = 13
+    GENERIC_CONTAINER = 14
+    CHECK_BOX = 15
+    RADIO_BUTTON = 16
+    TEXT_INPUT = 17
+    BUTTON = 18
+    DEFAULT_BUTTON = 19
+    PANE = 20
+    ROW_HEADER = 21
+    COLUMN_HEADER = 22
+    ROW_GROUP = 23
+    LIST = 24
+    TABLE = 25
+    LAYOUT_TABLE_CELL = 26
+    LAYOUT_TABLE_ROW = 27
+    LAYOUT_TABLE = 28
+    SWITCH = 29
+    MENU = 30
+    MULTILINE_TEXT_INPUT = 31
+    SEARCH_INPUT = 32
+    DATE_INPUT = 33
+    DATE_TIME_INPUT = 34
+    WEEK_INPUT = 35
+    MONTH_INPUT = 36
+    TIME_INPUT = 37
+    EMAIL_INPUT = 38
+    NUMBER_INPUT = 39
+    PASSWORD_INPUT = 40
+    PHONE_NUMBER_INPUT = 41
+    URL_INPUT = 42
+    ABBR = 43
+    ALERT = 44
+    ALERT_DIALOG = 45
+    APPLICATION = 46
+    ARTICLE = 47
+    AUDIO = 48
+    BANNER = 49
+    BLOCKQUOTE = 50
+    CANVAS = 51
+    CAPTION = 52
+    CARET = 53
+    CODE = 54
+    COLOR_WELL = 55
+    COMBO_BOX = 56
+    EDITABLE_COMBO_BOX = 57
+    COMPLEMENTARY = 58
+    COMMENT = 59
+    CONTENT_DELETION = 60
+    CONTENT_INSERTION = 61
+    CONTENT_INFO = 62
+    DEFINITION = 63
+    DESCRIPTION_LIST = 64
+    DETAILS = 65
+    DIALOG = 66
+    DISCLOSURE_TRIANGLE = 67
+    DOCUMENT = 68
+    EMBEDDED_OBJECT = 69
+    EMPHASIS = 70
+    FEED = 71
+    FIGURE_CAPTION = 72
+    FIGURE = 73
+    FOOTER = 74
+    FORM = 75
+    GRID = 76
+    GRID_CELL = 77
+    GROUP = 78
+    HEADER = 79
+    HEADING = 80
+    IFRAME = 81
+    IFRAME_PRESENTATIONAL = 82
+    IME_CANDIDATE = 83
+    KEYBOARD = 84
+    LEGEND = 85
+    LINE_BREAK = 86
+    LIST_BOX = 87
+    LOG = 88
+    MAIN = 89
+    MARK = 90
+    MARQUEE = 91
+    MATH = 92
+    MENU_BAR = 93
+    MENU_ITEM_CHECK_BOX = 94
+    MENU_ITEM_RADIO = 95
+    MENU_LIST_POPUP = 96
+    METER = 97
+    NAVIGATION = 98
+    NOTE = 99
+    PLUGIN_OBJECT = 100
+    PROGRESS_INDICATOR = 101
+    RADIO_GROUP = 102
+    REGION = 103
+    ROOT_WEB_AREA = 104
+    RUBY = 105
+    RUBY_ANNOTATION = 106
+    SCROLL_BAR = 107
+    SCROLL_VIEW = 108
+    SEARCH = 109
+    SECTION = 110
+    SECTION_FOOTER = 111
+    SECTION_HEADER = 112
+    SLIDER = 113
+    SPIN_BUTTON = 114
+    SPLITTER = 115
+    STATUS = 116
+    STRONG = 117
+    SUGGESTION = 118
+    SVG_ROOT = 119
+    TAB = 120
+    TAB_LIST = 121
+    TAB_PANEL = 122
+    TERM = 123
+    TIME = 124
+    TIMER = 125
+    TITLE_BAR = 126
+    TOOLBAR = 127
+    TOOLTIP = 128
+    TREE = 129
+    TREE_GRID = 130
+    VIDEO = 131
+    WEB_VIEW = 132
+    WINDOW = 133
+    PDF_ACTIONABLE_HIGHLIGHT = 134
+    PDF_ROOT = 135
+    GRAPHICS_DOCUMENT = 136
+    GRAPHICS_OBJECT = 137
+    GRAPHICS_SYMBOL = 138
+    DOC_ABSTRACT = 139
+    DOC_ACKNOWLEDGEMENTS = 140
+    DOC_AFTERWORD = 141
+    DOC_APPENDIX = 142
+    DOC_BACK_LINK = 143
+    DOC_BIBLIO_ENTRY = 144
+    DOC_BIBLIOGRAPHY = 145
+    DOC_BIBLIO_REF = 146
+    DOC_CHAPTER = 147
+    DOC_COLOPHON = 148
+    DOC_CONCLUSION = 149
+    DOC_COVER = 150
+    DOC_CREDIT = 151
+    DOC_CREDITS = 152
+    DOC_DEDICATION = 153
+    DOC_ENDNOTE = 154
+    DOC_ENDNOTES = 155
+    DOC_EPIGRAPH = 156
+    DOC_EPILOGUE = 157
+    DOC_ERRATA = 158
+    DOC_EXAMPLE = 159
+    DOC_FOOTNOTE = 160
+    DOC_FOREWORD = 161
+    DOC_GLOSSARY = 162
+    DOC_GLOSS_REF = 163
+    DOC_INDEX = 164
+    DOC_INTRODUCTION = 165
+    DOC_NOTE_REF = 166
+    DOC_NOTICE = 167
+    DOC_PAGE_BREAK = 168
+    DOC_PAGE_FOOTER = 169
+    DOC_PAGE_HEADER = 170
+    DOC_PAGE_LIST = 171
+    DOC_PART = 172
+    DOC_PREFACE = 173
+    DOC_PROLOGUE = 174
+    DOC_PULLQUOTE = 175
+    DOC_QNA = 176
+    DOC_SUBTITLE = 177
+    DOC_TIP = 178
+    DOC_TOC = 179
+    LIST_GRID = 180
+    TERMINAL = 181
+
+
+class NodeState(enum.IntEnum):
+    """vitrin_view.node_state — one member of a node's state set.
+
+    Identifiers, not bit positions: the set is sparse (the Vitrin extension
+    namespace starts at ``0x8000``), so a node carries a list of these and
+    this SDK models it as a ``frozenset``. A state absent from the set is
+    false. Implied states are the producer's to emit (``CHECKED`` implies
+    ``CHECKABLE``, ``EXPANDED`` implies ``EXPANDABLE``, ``SELECTED`` implies
+    ``SELECTABLE``), so a lookup by ``CHECKABLE`` finds every toggle.
+    """
+
+    FOCUSED = 0
+    DISABLED = 1
+    READ_ONLY = 2
+    REQUIRED = 3
+    HIDDEN = 4
+    MODAL = 5
+    BUSY = 6
+    VISITED = 7
+    MULTISELECTABLE = 8
+    CHECKABLE = 9
+    CHECKED = 10
+    MIXED = 11
+    EXPANDABLE = 12
+    EXPANDED = 13
+    SELECTABLE = 14
+    SELECTED = 15
+    INVALID = 16
+    INVALID_GRAMMAR = 17
+    INVALID_SPELLING = 18
+    #: Reserved for E2.3: the node is mid-transition and its geometry is not
+    #: final.
+    IN_TRANSITION = 0x8000
+    #: Reserved for E2.4: the node was inferred from pixels, not reported by
+    #: the app. An agent sees one only if it asked with ``accept_synthetic``.
+    SYNTHETIC = 0x8001
+
+
+class NodeProperty(enum.IntEnum):
+    """vitrin_view.node_property — the ids a node record's properties carry.
+
+    A reader skips an id it does not know, which is how the set grows inside
+    ``canonical_v1``; the three strings and the reserved ``CONFIDENCE`` byte
+    are the ones this SDK decodes.
+    """
+
+    NAME = 1
+    DESCRIPTION = 2
+    VALUE = 3
+    CONFIDENCE = 0x8000
+
+
+# The canonical_v1 bounds (docs/protocol/12-semantic-nodes.md, "Bounds that
+# hold the core's memory, not just a reader's"). A payload over any of them is
+# malformed and rejected whole.
+TREE_MAGIC = b"VTRE"
+MAX_TREE_BYTES = 16 * 1024 * 1024
+MAX_TREE_NODES = 65536
+MAX_NODE_STATES = 64
+MAX_NODE_PROPERTIES = 64
+MAX_NODE_STRING_BYTES = 4096
+
+
 class ButtonState(enum.IntEnum):
     """vitrin_actuator_pointer.button_state."""
 
@@ -375,3 +676,8 @@ F_SEAL_SHRINK = 0x0002
 F_SEAL_GROW = 0x0004
 F_SEAL_WRITE = 0x0008
 REQUIRED_FRAME_SEALS = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE
+# vitrin_view.tree_ready's memfd is "sealed against shrinking, growing and
+# writing exactly as frame_ready's memfd is". Those three are the seals that
+# make the bytes immutable, and they are what this SDK requires; F_SEAL_SEAL
+# only stops a fourth seal being added, which no reader depends on.
+REQUIRED_TREE_SEALS = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE

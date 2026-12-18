@@ -223,13 +223,11 @@ GOLDEN_POWERBOX_REFUSED = bytes([14, 0, 0, 0, 12, 0, 1, 0, 2, 0, 0, 0])
 # The semantic tree (P2.1.2, #324).
 #
 # Written down from the IDL and from docs/protocol/12-semantic-nodes.md, and
-# byte for byte the frames in crates/vitrin-protocol/tests/golden.rs. The SDK
-# does not encode observe_tree or decode tree_ready yet: no deployment serves
-# them before P2.1.6 (#328), and this module's codecs follow that rule (see
-# vitrin_os/messages.py on egress). P2.1.7 (#329) adds them, with the payload
-# deserializer, and asserts them against these bytes rather than against the
-# Rust encoder. Until then the Python side holds the bytes and the test-side
-# builder's agreement with them; the Rust side holds its codec to them.
+# byte for byte the frames in crates/vitrin-protocol/tests/golden.rs. Since
+# P2.1.7 (#329) the SDK's own codecs (`encode_observe_tree`, the `tree_ready`
+# decoder) and its independent payload deserializer (`vitrin_os.tree`) are
+# asserted against these bytes in test_golden_vectors.py, never against the
+# Rust encoder; the Rust side holds its codec to the same bytes.
 # ---------------------------------------------------------------------------
 
 # vitrin_view.observe_tree(since_version=7, options=0) on object 5: request

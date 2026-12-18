@@ -37,6 +37,8 @@ __all__ = [
     "ConnectionClosed",
     "ServerContractViolation",
     "ObjectIdsExhausted",
+    "MalformedTree",
+    "AmbiguousMatch",
     "FatalError",
     "InvalidObject",
     "InvalidOpcode",
@@ -98,6 +100,42 @@ class ObjectIdsExhausted(VitrinError):
     increasing and never reused; the SDK enforces the bound itself rather
     than letting the server kill the connection with ``resource_exhausted``.
     """
+
+
+class MalformedTree(VitrinError):
+    """A semantic tree payload that is not well-formed ``canonical_v1``.
+
+    Raised by :func:`vitrin_os.tree.decode_tree`, and by
+    :meth:`~vitrin_os.client.Grant.observe_tree` for the payload it received.
+    The message names the rule of docs/protocol/12-semantic-nodes.md the
+    payload broke. The whole payload is rejected: there is no partial tree
+    and no "best effort" (fail closed).
+
+    **The connection lives**, which is why this is not a
+    :class:`ServerContractViolation`. The core stores and serves a tree
+    without parsing it (E2.1), so the payload's bytes are the bytes the
+    realm's shim committed, and a malformed one is the confined side's
+    fault, not the core's. Closing the agent's connection over it would
+    hand any app a way to cut off every agent observing it. What the core
+    itself owes about a tree, the sealed memfd of the stated size and the
+    ``tree_ready`` arguments, is still checked and still closes the
+    connection when it fails.
+    """
+
+
+class AmbiguousMatch(VitrinError, LookupError):
+    """``find`` matched more than one node and was not told which one.
+
+    Fail-closed ambiguity: a lookup that could mean two elements must not
+    quietly pick one, because an agent that acts on the wrong element acts
+    with the human's authority all the same. Narrow the lookup (add the
+    role, or the name), or pass ``nth=`` to say which match in document
+    order is meant. ``matches`` holds every candidate, in document order.
+    """
+
+    def __init__(self, message: str, matches: tuple[object, ...]) -> None:
+        super().__init__(message)
+        self.matches = matches
 
 
 # ---------------------------------------------------------------------------

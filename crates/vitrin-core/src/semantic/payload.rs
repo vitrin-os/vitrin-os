@@ -475,7 +475,11 @@ mod tests {
             })
         );
         assert_eq!(n.name(), Some(&b"OK"[..]));
-        assert_eq!(encode(&t), ONE_BUTTON.to_vec(), "the test writer is canonical");
+        assert_eq!(
+            encode(&t),
+            ONE_BUTTON.to_vec(),
+            "the test writer is canonical"
+        );
     }
 
     fn two_nodes() -> Tree {
@@ -542,10 +546,7 @@ mod tests {
             ("zero id", mutate(&|t| t.nodes[0].id = 0)),
             ("ids not ascending", mutate(&|t| t.nodes[1].id = 1)),
             ("bad role", mutate(&|t| t.nodes[1].role = 0x7777)),
-            (
-                "bad state",
-                mutate(&|t| t.nodes[1].states = vec![0x7777]),
-            ),
+            ("bad state", mutate(&|t| t.nodes[1].states = vec![0x7777])),
             (
                 "states not ascending",
                 mutate(&|t| {
@@ -572,11 +573,11 @@ mod tests {
                 "properties not ascending",
                 mutate(&|t| t.nodes[1].properties.swap(0, 1)),
             ),
-            ("root is a child", mutate(&|t| t.nodes[1].children = vec![0])),
             (
-                "two parents",
-                mutate(&|t| t.nodes[0].children = vec![1, 1]),
+                "root is a child",
+                mutate(&|t| t.nodes[1].children = vec![0]),
             ),
+            ("two parents", mutate(&|t| t.nodes[0].children = vec![1, 1])),
         ];
         for (what, bytes) in cases {
             assert!(decode(&bytes).is_err(), "{what}: accepted");

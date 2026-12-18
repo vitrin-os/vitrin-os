@@ -14,8 +14,8 @@
 //!
 //! | Tier | Evidence | Carries an id when |
 //! |---|---|---|
-//! | 1. source key | the shim's `source_key`: the toolkit's own object (for AT-SPI, bus name and object path) | the key is in both trees, once in each, and the role is equal |
-//! | 2. fingerprint | the node's own content (role, name, value, its children's roles and names) and the same for every ancestor up to the root | the fingerprint occurs exactly once in the old tree and exactly once in the new |
+//! | 1. source key | the shim's `source_key`: the toolkit's own object, as opaque bytes the core only compares | the key is in both trees, once in each, and the role is equal |
+//! | 2. fingerprint | the node's own content (role, name, value, its children's roles and names) and the same for every ancestor up to the nearest one tier 1 carried, or the root | the fingerprint occurs exactly once in the old tree and exactly once in the new |
 //! | 3. invalidation | nothing resolves | never: the old id is invalidated, the node gets a fresh id |
 //!
 //! **Why the key needs the role too.** An equal key says the toolkit still
@@ -31,9 +31,16 @@
 //! - `content(n)` = (`local(n)`, n's `value`, and the ordered list of
 //!   `local(c)` for n's children): what a node shows of itself and of what
 //!   it holds;
-//! - `fp(n)` = (`content(n)`, `fp(parent)`), and for the root
-//!   (`content(root)`): the node's content and its place, which is the
-//!   content of every ancestor up to the root.
+//! - `fp(n)` = (`content(n)`, `up(parent)`), and for the root
+//!   (`content(root)`), where `up(p)` is p's core id when tier 1 carried p,
+//!   and `fp(p)` otherwise: the node's content and its place, which is the
+//!   content of every ancestor up to the nearest **anchor**, an ancestor
+//!   tier 1 says is the same object in both trees (or up to the root).
+//!
+//! The anchor is what makes a re-render of one region independent of the
+//! rest of the page. A single-page app that rebuilds `#app` by `innerHTML`
+//! keeps `#app` itself (same object, same key), so a heading that changes
+//! its count beside a list says nothing about the list's items.
 //!
 //! So tier 2 carries an id only across a re-render that rebuilt the node
 //! **identically**, in an identical context. That is deliberately strict,
@@ -166,10 +173,23 @@ impl Identity {
                     }
                 }
             }
-            // Tier 2: the fingerprint, unique in both trees.
+            // Tier 2: the fingerprint, unique in both trees, anchored at
+            // what tier 1 carried (the same core id on both sides).
+            let mut old_anchor = vec![None; old.nodes.len()];
+            let mut new_anchor = vec![None; n];
+            for (i, c) in carried.iter().enumerate() {
+                if let Some((core, _)) = c {
+                    new_anchor[i] = Some(*core);
+                }
+            }
+            for (o, &t) in taken.iter().enumerate() {
+                if t {
+                    old_anchor[o] = Some(old_ids[o]);
+                }
+            }
             let mut interner = Interner::default();
-            let old_fp = fingerprints(old, &mut interner);
-            let new_fp = fingerprints(&tree, &mut interner);
+            let old_fp = fingerprints(old, &old_anchor, &mut interner);
+            let new_fp = fingerprints(&tree, &new_anchor, &mut interner);
             let mut once_in_old: HashMap<u32, Option<usize>> = HashMap::new();
             for (o, &f) in old_fp.iter().enumerate() {
                 once_in_old
@@ -251,7 +271,15 @@ fn unique_keys(tree: &Tree) -> HashMap<&[u8], usize> {
 struct Interner {
     locals: HashMap<(u32, Vec<u8>), u32>,
     contents: HashMap<(u32, Vec<u8>, Vec<u32>), u32>,
-    fps: HashMap<(u32, Option<u32>), u32>,
+    /// (content, the parent's place): `Up::Anchor(core id)` or
+    /// `Up::Fp(fp)`, `None` for the root.
+    fps: HashMap<(u32, Option<Up>), u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Up {
+    Anchor(u32),
+    Fp(u32),
 }
 
 fn intern<K: std::hash::Hash + Eq>(map: &mut HashMap<K, u32>, key: K) -> u32 {
@@ -259,8 +287,9 @@ fn intern<K: std::hash::Hash + Eq>(map: &mut HashMap<K, u32>, key: K) -> u32 {
     *map.entry(key).or_insert(next)
 }
 
-/// `fp(n)` for every node, by index.
-fn fingerprints(tree: &Tree, interner: &mut Interner) -> Vec<u32> {
+/// `fp(n)` for every node, by index. `anchor[i]` is the core id tier 1
+/// carried for node i, if it did.
+fn fingerprints(tree: &Tree, anchor: &[Option<u32>], interner: &mut Interner) -> Vec<u32> {
     let n = tree.nodes.len();
     let local: Vec<u32> = tree
         .nodes
@@ -283,7 +312,9 @@ fn fingerprints(tree: &Tree, interner: &mut Interner) -> Vec<u32> {
     let mut fp = vec![0u32; n];
     // Preorder: a parent's fingerprint is known before its children's.
     for i in tree.preorder() {
-        let up = tree.nodes[i].parent.map(|p| fp[p]);
+        let up = tree.nodes[i]
+            .parent
+            .map(|p| anchor[p].map_or(Up::Fp(fp[p]), Up::Anchor));
         fp[i] = intern(&mut interner.fps, (content[i], up));
     }
     fp
@@ -473,7 +504,48 @@ mod tests {
         // The card has the same role and name and sits in the same slot, but
         // what it holds says it is another card: nothing in it is carried.
         assert_eq!(r.tiers[1..], [Tier::Fresh; 4]);
-        assert!(r.invalidated.contains(&first.ids[4]), "the old Buy is invalidated");
+        assert!(
+            r.invalidated.contains(&first.ids[4]),
+            "the old Buy is invalidated"
+        );
+    }
+
+    /// `#app` survives the re-render by key, so a heading renamed beside
+    /// the list does not invalidate the list's items: the fingerprint
+    /// stops at the anchor. Without one, the renamed heading changes the
+    /// root's content and nothing below it is carried.
+    #[test]
+    fn a_key_carried_ancestor_anchors_the_fingerprints_below_it() {
+        let spec = |heading: &'static str, keys: [&'static str; 5]| {
+            [
+                (0, Window, "app", keys[0]),
+                (1, Heading, heading, keys[1]),
+                (1, List, "", keys[2]),
+                (2, ListItem, "milk", keys[3]),
+                (3, Button, "Delete", keys[4]),
+            ]
+        };
+        let mut id = Identity::new();
+        id.rebind(tree(&spec("Todo (1 left)", ["r", "a", "b", "c", "d"])))
+            .unwrap();
+        let r = id
+            .rebind(tree(&spec("Todo (0 left)", ["r", "e", "f", "g", "h"])))
+            .unwrap();
+        assert_eq!(r.tiers[0], Tier::SourceKey);
+        assert_eq!(r.tiers[1], Tier::Fresh, "the renamed heading");
+        assert_eq!(r.tiers[2..], [Tier::Fingerprint; 3]);
+
+        let mut id = Identity::new();
+        id.rebind(tree(&spec("Todo (1 left)", ["r", "a", "b", "c", "d"])))
+            .unwrap();
+        let r = id
+            .rebind(tree(&spec("Todo (0 left)", ["s", "e", "f", "g", "h"])))
+            .unwrap();
+        assert_eq!(
+            r.tiers,
+            vec![Tier::Fresh; 5],
+            "no anchor: the root's content changed"
+        );
     }
 
     /// Uniqueness is counted over the whole tree: a twin bound by key still
@@ -514,7 +586,11 @@ mod tests {
         let c = id
             .rebind(tree(&[(0, Window, "w", "k0"), (1, Button, "A", "k1")]))
             .unwrap();
-        assert_eq!(c.ids, vec![4, 5], "after a reset nothing carries, nothing repeats");
+        assert_eq!(
+            c.ids,
+            vec![4, 5],
+            "after a reset nothing carries, nothing repeats"
+        );
         assert!(c.invalidated.is_empty());
         let all: Vec<u32> = [a.ids, b.ids, c.ids].concat();
         let mut dedup = all.clone();
@@ -527,11 +603,18 @@ mod tests {
     fn running_out_of_ids_is_an_error_not_a_wrap() {
         let mut id = Identity::starting_at(u32::MAX - 1);
         let spec = [(0, Window, "w", "k0"), (1, Button, "A", "k1")];
-        assert_eq!(id.rebind(tree(&spec)).unwrap().ids, vec![u32::MAX - 1, u32::MAX]);
+        assert_eq!(
+            id.rebind(tree(&spec)).unwrap().ids,
+            vec![u32::MAX - 1, u32::MAX]
+        );
         // Nothing fresh needed: still fine.
         assert!(id.rebind(tree(&spec)).is_ok());
         // One fresh id needed, none left.
-        let more = [(0, Window, "w", "k0"), (1, Button, "A", "k1"), (1, Button, "B", "k2")];
+        let more = [
+            (0, Window, "w", "k0"),
+            (1, Button, "A", "k1"),
+            (1, Button, "B", "k2"),
+        ];
         assert_eq!(id.rebind(tree(&more)), Err(Exhausted));
     }
 
@@ -542,5 +625,185 @@ mod tests {
         let r = id.rebind(Tree::default()).unwrap();
         assert!(r.ids.is_empty());
         assert_eq!(r.invalidated, vec![1]);
+    }
+}
+
+/// The offline measurement P2.2.1's acceptance names: replay a corpus of
+/// trees recorded from real Firefox ESR through [`Identity`] and judge every
+/// carried id against ground truth the fingerprint never sees.
+///
+/// The corpus is `tests/fixtures/identity/CLASS/TRACE/NN.vtree`: one
+/// directory per mutation class, one per trace, the trees in step order.
+/// Its README says how it was recorded and what the labels are. Each tree's
+/// ground truth is its nodes' `description`, `t:LABEL` naming the logical
+/// element; the test strips every description before identity sees a tree.
+///
+/// Per consecutive pair of trees in a trace:
+///
+/// - a **false identification** is a node whose id was carried from an old
+///   node with a different label, or with a label on one side only. The
+///   acceptance: zero, over the whole corpus.
+/// - a **re-identification opportunity** is a label present once in both
+///   trees; it is **re-identified** when the new node holds the old node's
+///   id. The rate is reported per class and pinned below, so a change to
+///   the fingerprint that moves it has to move the published table too.
+#[cfg(test)]
+mod corpus {
+    use super::*;
+    use crate::semantic::payload::decode;
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use vitrin_protocol::generated::vitrin_view::NodeProperty;
+
+    fn dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/identity")
+    }
+
+    fn sorted(p: &Path) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(p)
+            .unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+            .map(|e| e.unwrap().path())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// The tree with every description removed, and each node's label.
+    fn load(path: &Path) -> (Tree, Vec<Option<String>>) {
+        let bytes = std::fs::read(path).unwrap();
+        let mut tree = decode(&bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let labels = tree
+            .nodes
+            .iter()
+            .map(|n| {
+                n.description()
+                    .and_then(|d| std::str::from_utf8(d).ok())
+                    .and_then(|d| d.strip_prefix("t:"))
+                    .map(str::to_owned)
+            })
+            .collect();
+        let description = NodeProperty::Description.to_wire();
+        for n in &mut tree.nodes {
+            n.properties.retain(|(p, _)| *p != description);
+        }
+        (tree, labels)
+    }
+
+    #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+    struct Tally {
+        traces: usize,
+        pairs: usize,
+        opportunities: usize,
+        by_key: usize,
+        by_fingerprint: usize,
+        false_ids: usize,
+    }
+
+    fn measure() -> (BTreeMap<String, Tally>, Vec<String>) {
+        let mut out = BTreeMap::new();
+        let mut errors = Vec::new();
+        for class in sorted(&dir()).into_iter().filter(|p| p.is_dir()) {
+            let name = class.file_name().unwrap().to_string_lossy().into_owned();
+            let tally: &mut Tally = out.entry(name.clone()).or_default();
+            for trace in sorted(&class) {
+                tally.traces += 1;
+                let mut id = Identity::new();
+                let mut prev: Option<(Vec<u32>, Vec<Option<String>>)> = None;
+                for file in sorted(&trace) {
+                    let (tree, labels) = load(&file);
+                    let r = id.rebind(tree).unwrap();
+                    if let Some((old_ids, old_labels)) = prev.take() {
+                        tally.pairs += 1;
+                        let old_of: HashMap<u32, usize> =
+                            old_ids.iter().enumerate().map(|(o, &i)| (i, o)).collect();
+                        for (i, &core) in r.ids.iter().enumerate() {
+                            if r.tiers[i] == Tier::Fresh {
+                                continue;
+                            }
+                            let o = old_of[&core];
+                            if old_labels[o] != labels[i] {
+                                tally.false_ids += 1;
+                                errors.push(format!(
+                                    "{}: {:?} carried {:?}'s id by {:?}",
+                                    file.strip_prefix(dir()).unwrap().display(),
+                                    labels[i],
+                                    old_labels[o],
+                                    r.tiers[i]
+                                ));
+                            }
+                        }
+                        let once = |ls: &[Option<String>]| {
+                            let mut m: HashMap<String, Option<usize>> = HashMap::new();
+                            for (i, l) in ls.iter().enumerate() {
+                                if let Some(l) = l {
+                                    m.entry(l.clone())
+                                        .and_modify(|e| *e = None)
+                                        .or_insert(Some(i));
+                                }
+                            }
+                            m
+                        };
+                        let new_once = once(&labels);
+                        for (label, o) in once(&old_labels) {
+                            let (Some(o), Some(Some(i))) = (o, new_once.get(&label)) else {
+                                continue;
+                            };
+                            tally.opportunities += 1;
+                            if r.ids[*i] == old_ids[o] {
+                                match r.tiers[*i] {
+                                    Tier::SourceKey => tally.by_key += 1,
+                                    Tier::Fingerprint => tally.by_fingerprint += 1,
+                                    Tier::Fresh => unreachable!(),
+                                }
+                            }
+                        }
+                    }
+                    prev = Some((r.ids, labels));
+                }
+            }
+        }
+        (out, errors)
+    }
+
+    #[test]
+    fn the_firefox_corpus_has_zero_false_identifications() {
+        let (tallies, errors) = measure();
+        println!("| Class | Traces | Tree pairs | Opportunities | By source key | By fingerprint | Re-identified | False identifications |");
+        println!("|---|---|---|---|---|---|---|---|");
+        for (class, t) in &tallies {
+            let hit = t.by_key + t.by_fingerprint;
+            println!(
+                "| {class} | {} | {} | {} | {} | {} | {hit} ({:.1}%) | {} |",
+                t.traces,
+                t.pairs,
+                t.opportunities,
+                t.by_key,
+                t.by_fingerprint,
+                100.0 * hit as f64 / t.opportunities.max(1) as f64,
+                t.false_ids
+            );
+        }
+        assert!(
+            errors.is_empty(),
+            "false identifications:\n{}",
+            errors.join("\n")
+        );
+        // The acceptance's shape: three classes, at least 20 traces.
+        let classes: Vec<&str> = tallies.keys().map(String::as_str).collect();
+        assert_eq!(classes, ["rerender", "sibling", "text"]);
+        assert!(tallies.values().map(|t| t.traces).sum::<usize>() >= 20);
+        // The published numbers (tests/fixtures/identity/README.md): a
+        // change that moves one moves the table with it.
+        let published = |traces, pairs, opportunities, by_key, by_fingerprint| Tally {
+            traces,
+            pairs,
+            opportunities,
+            by_key,
+            by_fingerprint,
+            false_ids: 0,
+        };
+        assert_eq!(tallies["text"], published(8, 36, 272, 272, 0));
+        assert_eq!(tallies["sibling"], published(8, 35, 250, 250, 0));
+        assert_eq!(tallies["rerender"], published(8, 33, 273, 33, 123));
     }
 }

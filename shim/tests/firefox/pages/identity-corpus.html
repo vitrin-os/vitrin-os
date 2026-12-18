@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+<!--
+  The node-identity corpus page (P2.2.1). Recorded by shim/tests/identity_record.py
+  into crates/vitrin-core/tests/fixtures/identity/, where the README says how
+  the traces are read.
+
+  The URL's hash names a CLASS: text, sibling or rerender. The page plays that
+  class's traces one after another. Each trace is a list of steps; a step is a
+  DOM mutation of the class's kind:
+
+    text      in-place text updates: the same DOM nodes, new text or value;
+    sibling   sibling inserts and removals: every node not inserted or removed
+              is the same DOM node before and after;
+    rerender  full SPA re-renders: #app's whole subtree is replaced by
+              innerHTML on every step, so no DOM node survives one.
+
+  GROUND TRUTH. Every element a trace makes carries aria-description="t:LABEL",
+  where LABEL names the logical element (a todo item, its delete button), and
+  stays the same across re-renders that rebuild it. AT-SPI carries it as the
+  node's Description, which the identity code never reads: the corpus test
+  strips every description before identity sees a tree. LABELs are unique
+  within one tree.
+
+  THE MARKER. #marker's text is "corpus:TRACE:STEP" and changes in the same
+  task as the step's mutation, so the recorder knows which step a mirror dump
+  shows. It is text and not a description because Firefox sends no signal
+  when an aria-description changes (measured: the collector's mirror kept the
+  first one), while a text change is a TextChanged signal. It sits outside
+  #app, and a paragraph has no name, so the change touches no other node's
+  fingerprint.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Identity corpus</title>
+<style>
+  body { font: 16px sans-serif; margin: 12px; }
+  button { margin: 2px; }
+</style>
+</head>
+<body>
+<p id="marker">corpus:boot:0</p>
+<main id="app" aria-description="t:app"></main>
+<script>
+"use strict";
+const app = document.getElementById("app");
+const marker = document.getElementById("marker");
+const STEP_MS = 3000;
+const FIRST_MS = 9000;
+
+// el("button", "t:x", {text: "Go"}, children...) -- a small DOM builder.
+function el(tag, label, opts, ...kids) {
+  const e = document.createElement(tag);
+  if (label) e.setAttribute("aria-description", "t:" + label);
+  for (const [k, v] of Object.entries(opts || {})) {
+    if (k === "text") e.textContent = v;
+    else if (k === "value") e.value = v;
+    else if (k === "checked") e.checked = v;
+    else e.setAttribute(k, v);
+  }
+  for (const k of kids) e.appendChild(k);
+  return e;
+}
+function byLabel(label) {
+  return app.querySelector('[aria-description="t:' + label + '"]');
+}
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+}
+// For re-renders: the same element as a string.
+function h(tag, label, attrs, inner) {
+  let a = label ? ' aria-description="t:' + esc(label) + '"' : "";
+  for (const [k, v] of Object.entries(attrs || {})) {
+    a += v === true ? " " + k : " " + k + '="' + esc(v) + '"';
+  }
+  const empty = ["input", "br"];
+  return "<" + tag + a + ">" + (empty.includes(tag) ? "" : (inner || "") + "</" + tag + ">");
+}
+
+// ---- class: text ------------------------------------------------------------
+const TEXT = [
+  ["counter", () => {
+    app.replaceChildren(el("h1", "title", {text: "Counter"}),
+      el("button", "inc", {text: "Increment"}),
+      el("p", "out", {text: "Count: 0"}));
+  }, [1, 2, 3, 4, 5].map(n => () => { byLabel("out").textContent = "Count: " + n; })],
+  ["form-values", () => {
+    app.replaceChildren(el("form", "form", {},
+      el("label", "l-name", {text: "Name", for: "f-name"}), el("input", "name", {id: "f-name", type: "text"}),
+      el("label", "l-mail", {text: "Email", for: "f-mail"}), el("input", "mail", {id: "f-mail", type: "email"}),
+      el("button", "send", {text: "Send", type: "button"}),
+      el("p", "status", {text: "Not sent"})));
+  }, [
+    () => { byLabel("name").value = "A"; },
+    () => { byLabel("name").value = "Ada"; },
+    () => { byLabel("mail").value = "ada@example.org"; },
+    () => { byLabel("status").textContent = "Sending"; },
+    () => { byLabel("status").textContent = "Sent"; },
+  ]],
+  ["todo-edit", () => {
+    app.replaceChildren(el("h2", "h", {text: "Todo"}), el("ul", "list", {},
+      ...["milk", "bread", "eggs"].map(x => el("li", "item-" + x, {},
+        el("span", "text-" + x, {text: "Buy " + x}), el("button", "edit-" + x, {text: "Edit"})))));
+  }, [
+    () => { byLabel("text-milk").textContent = "Buy oat milk"; },
+    () => { byLabel("edit-bread").textContent = "Save"; },
+    () => { byLabel("text-bread").textContent = "Buy rye bread"; },
+    () => { byLabel("edit-bread").textContent = "Edit"; },
+    () => { byLabel("text-eggs").textContent = "Buy 12 eggs"; },
+  ]],
+  ["ticker", () => {
+    const rows = ["ACME", "GLOBEX", "INITECH"].map(s => el("tr", "row-" + s, {},
+      el("th", "sym-" + s, {text: s, scope: "row"}), el("td", "px-" + s, {text: "100.00"})));
+    app.replaceChildren(el("table", "table", {}, el("caption", "cap", {text: "Prices"}),
+      el("tbody", "", {}, ...rows)));
+  }, [
+    () => { byLabel("px-ACME").textContent = "101.25"; },
+    () => { byLabel("px-GLOBEX").textContent = "99.10"; },
+    () => { byLabel("px-INITECH").textContent = "100.50"; },
+    () => { byLabel("px-ACME").textContent = "102.00"; byLabel("px-GLOBEX").textContent = "98.75"; },
+  ]],
+  ["progress", () => {
+    app.replaceChildren(el("h2", "h", {text: "Upload"}),
+      el("div", "bar", {role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100",
+        "aria-valuenow": "0", "aria-label": "Upload progress"}),
+      el("p", "pct", {text: "0%"}), el("button", "cancel", {text: "Cancel"}));
+  }, [20, 40, 60, 80, 100].map(n => () => {
+    byLabel("bar").setAttribute("aria-valuenow", String(n));
+    byLabel("pct").textContent = n + "%";
+  })],
+  ["nav-labels", () => {
+    app.replaceChildren(el("nav", "nav", {"aria-label": "Breadcrumbs"},
+      el("a", "home", {href: "#text", text: "Home"}), el("a", "sec", {href: "#text", text: "Section"}),
+      el("a", "page", {href: "#text", text: "Page"})));
+  }, [
+    () => { byLabel("sec").textContent = "Reports"; },
+    () => { byLabel("page").textContent = "Q3"; },
+    () => { byLabel("page").textContent = "Q4"; },
+    () => { byLabel("sec").textContent = "Archive"; },
+  ]],
+  ["article", () => {
+    app.replaceChildren(el("article", "art", {}, el("h2", "head", {text: "Draft title"}),
+      el("p", "p1", {text: "First paragraph."}), el("p", "p2", {text: "Second paragraph."}),
+      el("button", "pub", {text: "Publish"})));
+  }, [
+    () => { byLabel("head").textContent = "Final title"; },
+    () => { byLabel("p1").textContent = "First paragraph, edited."; },
+    () => { byLabel("p2").textContent = "Second paragraph, edited twice."; },
+    () => { byLabel("pub").textContent = "Published"; },
+  ]],
+  ["check-labels", () => {
+    app.replaceChildren(el("fieldset", "fs", {}, el("legend", "lg", {text: "Options"}),
+      ...["a", "b", "c"].map(x => el("label", "lab-" + x, {},
+        el("input", "cb-" + x, {type: "checkbox"}), el("span", "cap-" + x, {text: "Option " + x})))));
+  }, [
+    () => { byLabel("cap-a").textContent = "Option alpha"; },
+    () => { byLabel("cb-b").checked = true; },
+    () => { byLabel("cap-c").textContent = "Option gamma"; },
+    () => { byLabel("cb-a").checked = true; byLabel("cap-b").textContent = "Option beta"; },
+  ]],
+];
+
+// ---- class: sibling ---------------------------------------------------------
+function todoItem(x) {
+  return el("li", "item-" + x, {}, el("span", "text-" + x, {text: x}),
+    el("button", "del-" + x, {text: "Delete"}));
+}
+const SIBLING = [
+  ["todo-add-remove", () => {
+    app.replaceChildren(el("ul", "list", {}, ...["milk", "bread"].map(todoItem)));
+  }, [
+    () => { byLabel("list").appendChild(todoItem("eggs")); },
+    () => { byLabel("list").prepend(todoItem("tea")); },
+    () => { byLabel("item-milk").remove(); },
+    () => { byLabel("list").insertBefore(todoItem("jam"), byLabel("item-eggs")); },
+    () => { byLabel("item-tea").remove(); },
+  ]],
+  ["table-rows", () => {
+    const row = n => el("tr", "row-" + n, {}, el("td", "name-" + n, {text: n}),
+      el("td", "act-" + n, {}, el("button", "rm-" + n, {text: "Remove"})));
+    app.replaceChildren(el("table", "t", {}, el("tbody", "tb", {}, ...["Ann", "Bob", "Cid"].map(row))));
+    window.row = row;
+  }, [
+    () => { byLabel("tb").insertBefore(window.row("Dee"), byLabel("row-Bob")); },
+    () => { byLabel("row-Ann").remove(); },
+    () => { byLabel("tb").appendChild(window.row("Eve")); },
+    () => { byLabel("row-Cid").remove(); },
+  ]],
+  ["toasts", () => {
+    app.replaceChildren(el("h2", "h", {text: "Inbox"}), el("div", "stack", {role: "log"}));
+  }, [1, 2, 3].map(n => () => {
+    byLabel("stack").prepend(el("div", "toast-" + n, {role: "status"},
+      el("span", "msg-" + n, {text: "Message " + n}), el("button", "x-" + n, {text: "Dismiss"})));
+  }).concat([() => { byLabel("toast-2").remove(); }, () => { byLabel("toast-3").remove(); }])],
+  ["form-conditional", () => {
+    app.replaceChildren(el("form", "f", {},
+      el("label", "l-kind", {text: "Kind", for: "kind"}),
+      el("select", "kind", {id: "kind"}, el("option", "o1", {text: "Bug"}), el("option", "o2", {text: "Other"})),
+      el("button", "submit", {text: "Submit", type: "button"})));
+  }, [
+    () => { byLabel("f").insertBefore(el("input", "other", {type: "text", "aria-label": "Describe"}), byLabel("submit")); },
+    () => { byLabel("f").insertBefore(el("p", "hint", {text: "Be specific."}), byLabel("submit")); },
+    () => { byLabel("hint").remove(); },
+    () => { byLabel("other").remove(); },
+  ]],
+  ["chat-log", () => {
+    app.replaceChildren(el("ol", "log", {}, el("li", "m0", {text: "hello"})),
+      el("input", "compose", {type: "text", "aria-label": "Message"}), el("button", "send", {text: "Send"}));
+  }, [
+    () => { byLabel("log").appendChild(el("li", "m1", {text: "how are you"})); },
+    () => { byLabel("log").appendChild(el("li", "m2", {text: "fine"})); },
+    () => { byLabel("m0").remove(); },
+    () => { byLabel("log").appendChild(el("li", "m3", {text: "good"})); },
+    () => { byLabel("m1").remove(); },
+  ]],
+  ["toolbar", () => {
+    app.replaceChildren(el("div", "tb", {role: "toolbar", "aria-label": "Format"},
+      el("button", "bold", {text: "Bold"}), el("button", "italic", {text: "Italic"})));
+  }, [
+    () => { byLabel("tb").insertBefore(el("button", "under", {text: "Underline"}), byLabel("italic")); },
+    () => { byLabel("tb").appendChild(el("button", "strike", {text: "Strike"})); },
+    () => { byLabel("bold").remove(); },
+    () => { byLabel("tb").prepend(el("button", "bold2", {text: "Bold"})); },
+  ]],
+  ["tabs", () => {
+    app.replaceChildren(el("div", "tl", {role: "tablist", "aria-label": "Files"},
+      el("button", "tab-a", {role: "tab", text: "a.txt"}), el("button", "tab-b", {role: "tab", text: "b.txt"})));
+  }, [
+    () => { byLabel("tl").appendChild(el("button", "tab-c", {role: "tab", text: "c.txt"})); },
+    () => { byLabel("tab-a").remove(); },
+    () => { byLabel("tl").appendChild(el("button", "tab-d", {role: "tab", text: "d.txt"})); },
+    () => { byLabel("tab-c").remove(); },
+  ]],
+  ["accordion", () => {
+    app.replaceChildren(...["one", "two"].map(x => el("section", "sec-" + x, {},
+      el("h3", "h-" + x, {}, el("button", "btn-" + x, {text: "Section " + x, "aria-expanded": "false"})))));
+  }, [
+    () => { byLabel("sec-one").appendChild(el("p", "body-one", {text: "Body one"})); },
+    () => { byLabel("sec-two").appendChild(el("p", "body-two", {text: "Body two"})); },
+    () => { byLabel("body-one").remove(); },
+    () => { byLabel("sec-one").appendChild(el("p", "body-one-b", {text: "Body one again"})); },
+  ]],
+];
+
+// ---- class: rerender --------------------------------------------------------
+// Each trace is a state and a render(state) -> HTML string; a step changes the
+// state and #app.innerHTML = render(state) rebuilds every node.
+function rr(name, state, render, steps) {
+  return [name, () => { app.innerHTML = render(state); },
+    steps.map(f => () => { f(state); app.innerHTML = render(state); })];
+}
+const todoHtml = s => h("h2", "h", {}, "Todo (" + s.items.filter(i => !i.done).length + " left)") +
+  h("ul", "list", {}, s.items.map(i => h("li", "item-" + i.id, {},
+    h("input", "cb-" + i.id, Object.assign({type: "checkbox", "aria-label": i.text}, i.done ? {checked: true} : {})) +
+    h("span", "text-" + i.id, {}, esc(i.text)) + h("button", "del-" + i.id, {}, "Delete"))).join("")) +
+  h("button", "add", {}, "Add");
+const RERENDER = [
+  rr("counter", {n: 0}, s => h("h1", "title", {}, "Counter") + h("button", "inc", {}, "Increment") +
+    h("p", "out", {}, "Count: " + s.n), [1, 2, 3, 4, 5].map(() => s => { s.n++; })),
+  rr("same-content", {}, () => h("h2", "h", {}, "Settings") + h("button", "save", {}, "Save") +
+    h("button", "reset", {}, "Reset") + h("a", "help", {href: "#rerender"}, "Help"),
+    [1, 2, 3, 4].map(() => () => {})),
+  rr("todo-toggle", {items: [{id: 1, text: "milk"}, {id: 2, text: "bread"}, {id: 3, text: "eggs"}]}, todoHtml, [
+    s => { s.items[0].done = true; },
+    s => { s.items[2].done = true; },
+    s => { s.items[0].done = false; },
+    s => { s.items[1].done = true; },
+  ]),
+  rr("todo-add-remove", {next: 4, items: [{id: 1, text: "milk"}, {id: 2, text: "bread"}, {id: 3, text: "eggs"}]}, todoHtml, [
+    s => { s.items.push({id: s.next++, text: "tea"}); },
+    s => { s.items.splice(0, 1); },
+    s => { s.items.splice(1, 0, {id: s.next++, text: "jam"}); },
+    s => { s.items.pop(); },
+  ]),
+  rr("todo-duplicates", {next: 4, items: [{id: 1, text: "milk"}, {id: 2, text: "milk"}, {id: 3, text: "bread"}]}, todoHtml, [
+    s => { s.items.splice(0, 1); },
+    s => { s.items.push({id: s.next++, text: "milk"}); },
+    s => { s.items.reverse(); },
+    s => { s.items.splice(1, 1); },
+  ]),
+  rr("table-sort", {rows: [["Ann", 30], ["Bob", 25], ["Cid", 35]], key: 0},
+    s => h("table", "t", {}, h("thead", "", {}, h("tr", "hr", {}, h("th", "c-name", {}, "Name") + h("th", "c-age", {}, "Age"))) +
+      h("tbody", "", {}, s.rows.map(r => h("tr", "row-" + r[0], {}, h("td", "name-" + r[0], {}, r[0]) +
+        h("td", "age-" + r[0], {}, String(r[1])))).join(""))) + h("button", "sort", {}, "Sort by " + (s.key ? "name" : "age")), [
+    s => { s.rows.sort((a, b) => a[1] - b[1]); s.key = 1; },
+    s => { s.rows.sort((a, b) => a[0] < b[0] ? -1 : 1); s.key = 0; },
+    s => { s.rows = s.rows.filter(r => r[0] !== "Bob"); },
+    s => { s.rows[0][1] = 31; },
+  ]),
+  rr("form-validate", {errors: {}},
+    s => h("form", "f", {}, h("label", "l-user", {for: "u"}, "User") + h("input", "user", {id: "u", type: "text"}) +
+      (s.errors.user ? h("p", "err-user", {role: "alert"}, s.errors.user) : "") +
+      h("label", "l-pass", {for: "p"}, "Password") + h("input", "pass", {id: "p", type: "password"}) +
+      (s.errors.pass ? h("p", "err-pass", {role: "alert"}, s.errors.pass) : "") +
+      h("button", "login", {type: "button"}, "Log in")), [
+    s => { s.errors.user = "Required"; },
+    s => { s.errors.pass = "Too short"; },
+    s => { delete s.errors.user; },
+    s => { s.errors = {}; },
+  ]),
+  rr("plans", {plans: [["basic", "Basic", "5"], ["team", "Team", "12"]]},
+    s => s.plans.map(p => h("section", "plan-" + p[0], {}, h("h3", "ph-" + p[0], {}, p[1]) +
+      h("p", "price-" + p[0], {}, "$" + p[2] + " a month") + h("button", "buy-" + p[0], {}, "Buy"))).join(""), [
+    s => { s.plans[0] = ["pro", "Pro", "9"]; },
+    s => { s.plans[1][2] = "15"; },
+    s => { s.plans.reverse(); },
+    s => { s.plans = [["pro", "Pro", "9"]]; },
+  ]),
+];
+
+const CLASSES = {text: TEXT, sibling: SIBLING, rerender: RERENDER};
+const cls = location.hash.slice(1);
+const traces = CLASSES[cls] || [];
+let ti = 0, si = 0;
+function mark(name, step) { marker.textContent = "corpus:" + name + ":" + step; }
+function tick() {
+  if (ti >= traces.length) { mark("end", 0); return; }
+  const [name, init, steps] = traces[ti];
+  if (si === 0) {
+    init();
+  } else {
+    steps[si - 1]();
+  }
+  mark(name, si);
+  si++;
+  if (si > steps.length) { ti++; si = 0; }
+  setTimeout(tick, STEP_MS);
+}
+setTimeout(tick, FIRST_MS);
+</script>
+</body>
+</html>

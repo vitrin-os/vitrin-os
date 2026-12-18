@@ -1486,6 +1486,8 @@ pub enum NodeProperty {
     Value = 3,
     /// reserved for E2.4: inference confidence of a synthetic node, one byte
     Confidence = 32768,
+    /// opaque bytes naming the source node within one shim connection, compared only for equality
+    SourceKey = 32769,
 }
 
 impl NodeProperty {
@@ -1497,6 +1499,7 @@ impl NodeProperty {
         NodeProperty::Description,
         NodeProperty::Value,
         NodeProperty::Confidence,
+        NodeProperty::SourceKey,
     ];
 
     /// Decode a wire value, by whole-value membership in the defined entries.
@@ -1506,6 +1509,7 @@ impl NodeProperty {
             2 => Ok(NodeProperty::Description),
             3 => Ok(NodeProperty::Value),
             32768 => Ok(NodeProperty::Confidence),
+            32769 => Ok(NodeProperty::SourceKey),
             _ => Err(crate::error::DecodeError::InvalidEnumValue {
                 interface: "vitrin_view",
                 enum_name: "node_property",

@@ -90,6 +90,9 @@
 //! says which tree an observer holds, and nothing claims a tree and a frame
 //! are of the same instant.
 
+pub(crate) mod identity;
+pub(crate) mod payload;
+
 use std::fmt;
 use std::fs::File;
 use std::io;

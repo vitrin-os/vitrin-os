@@ -1510,6 +1510,8 @@ static uint32_t snap_visit(struct snap *sn, struct vitrin_a11y_node *m, int dept
 	out->text = m->text_iface ? (m->text != NULL ? m->text : "") : NULL;
 	out->has_extents = m->extents_ok;
 	memcpy(out->extents, m->ext, sizeof(out->extents));
+	out->bus = m->bus;
+	out->path = m->path;
 	uint32_t *kids = &sn->kids[sn->kp];
 	sn->kp += m->n_kids;
 	size_t nk = 0;

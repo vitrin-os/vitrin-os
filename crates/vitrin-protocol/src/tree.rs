@@ -41,6 +41,8 @@ pub const MAX_STATES: usize = 64;
 pub const MAX_PROPERTIES: usize = 64;
 /// A string property's bound, in bytes.
 pub const MAX_STRING_BYTES: usize = 4096;
+/// A `source_key`'s bound, in bytes; it is never empty.
+pub const MAX_SOURCE_KEY_BYTES: usize = 255;
 
 /// `canonical_v1`'s `tree_format` value, repeated in both headers.
 pub const FORMAT_CANONICAL_V1: u32 = 1;
@@ -326,6 +328,7 @@ fn check_property(id: u32, property: u32, value: &[u8]) -> Result<(), TreeError>
                 && std::str::from_utf8(value).is_ok()
         }
         Ok(NodeProperty::Confidence) => value.len() == 1,
+        Ok(NodeProperty::SourceKey) => (1..=MAX_SOURCE_KEY_BYTES).contains(&value.len()),
         Err(_) => true,
     };
     if ok {

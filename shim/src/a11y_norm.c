@@ -56,7 +56,8 @@ void vitrin_tree_begin(struct vitrin_tree_buf *b, uint32_t node_count, uint32_t 
 }
 
 static size_t n_props(const struct vitrin_tree_node *n) {
-	return (n->name != NULL) + (n->description != NULL) + (n->value != NULL);
+	return (n->name != NULL) + (n->description != NULL) + (n->value != NULL) +
+	       (n->source_key != NULL);
 }
 
 size_t vitrin_tree_record_size(const struct vitrin_tree_node *n) {
@@ -65,6 +66,7 @@ size_t vitrin_tree_record_size(const struct vitrin_tree_node *n) {
 	size += n->name != NULL ? n->name_len : 0;
 	size += n->description != NULL ? n->description_len : 0;
 	size += n->value != NULL ? n->value_len : 0;
+	size += n->source_key != NULL ? n->source_key_len : 0;
 	return size;
 }
 
@@ -94,11 +96,14 @@ void vitrin_tree_put(struct vitrin_tree_buf *b, const struct vitrin_tree_node *n
 	for (size_t i = 0; i < n->n_kids; i++) {
 		put_u32(b, n->kids[i]);
 	}
-	/* Strictly ascending property id: name (1), description (2), value (3). */
+	/* Strictly ascending property id: name (1), description (2), value (3),
+	 * source_key (0x8001). */
 	put_u32(b, (uint32_t)n_props(n));
 	put_prop(b, VITRIN_VIEW_NODE_PROPERTY_NAME, n->name, n->name_len);
 	put_prop(b, VITRIN_VIEW_NODE_PROPERTY_DESCRIPTION, n->description, n->description_len);
 	put_prop(b, VITRIN_VIEW_NODE_PROPERTY_VALUE, n->value, n->value_len);
+	put_prop(b, VITRIN_VIEW_NODE_PROPERTY_SOURCE_KEY, (const char *)n->source_key,
+		n->source_key_len);
 }
 
 /* ---- roles ----------------------------------------------------------------- */
@@ -445,6 +450,7 @@ struct scratch {
 	char name[VITRIN_TREE_MAX_STRING + 1];
 	char desc[VITRIN_TREE_MAX_STRING + 1];
 	char value[VITRIN_TREE_MAX_STRING + 1];
+	uint8_t key[VITRIN_TREE_MAX_SOURCE_KEY];
 };
 
 /* Fill `t` (which points into `sc`) for nodes[i], with kids filtered to
@@ -478,6 +484,16 @@ static void normalize(const struct vitrin_atspi_node *nodes, size_t i, size_t ke
 	t->description = t->description_len > 0 ? sc->desc : NULL;
 	t->value_len = a->text != NULL ? vitrin_a11y_clean_string(a->text, sc->value) : 0;
 	t->value = t->value_len > 0 ? sc->value : NULL;
+	if (a->bus != NULL && a->path != NULL) {
+		size_t bl = strlen(a->bus), pl = strlen(a->path);
+		if (bl + 1 + pl <= VITRIN_TREE_MAX_SOURCE_KEY) {
+			memcpy(sc->key, a->bus, bl);
+			sc->key[bl] = 0;
+			memcpy(sc->key + bl + 1, a->path, pl);
+			t->source_key = sc->key;
+			t->source_key_len = bl + 1 + pl;
+		}
+	}
 }
 
 bool vitrin_a11y_serialize(const struct vitrin_atspi_node *nodes, size_t n, uint8_t **out,

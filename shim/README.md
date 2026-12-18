@@ -354,10 +354,19 @@ this build file rather than of the wraps.** `project()` sets
 `pixman` fail to compile on a modern GCC over warnings in *their* code
 (`-Werror=packed` in `i915_drm.h`, `-Werror=calloc-transposed-args`,
 `-Wmissing-field-initializers`). Neither the default build nor CI meets this —
-CI forces only wlroots and its nested wayland wrap, which do build clean — so
-it is loud only for whoever needs every dependency from source. Measured
-2026-08-19; the run is what [D-043](../docs/plan/20-decision-log.md) cites for
-the static-link claim reaching every nested wrap.
+CI forces only wlroots and its nested wayland wrap — so it is loud only for
+whoever needs every dependency from source. Measured 2026-08-19; the run is
+what [D-043](../docs/plan/20-decision-log.md) cites for the static-link claim
+reaching every nested wrap.
+
+The vendored wlroots itself is the one subproject `meson.build` exempts, by
+passing it `werror=false`, because it stopped building clean on its own: on a
+host with **libinput 1.33** (Arch, measured 2026-12-18), wlroots 0.19.3's
+`backend/libinput/switch.c` does not handle the new
+`LIBINPUT_SWITCH_CAMERA_LENS_COVER` and `-Werror=switch` failed the build
+before any shim source compiled. That is a pinned third-party tree meeting a
+newer system header, not a defect in the shim, whose own sources keep
+`werror=true`. CI's older libinput never reached it.
 
 **Anything vendored is linked in, never loaded beside the shim** — `project()`
 defaults `default_library=static`, which subprojects inherit. That is not a

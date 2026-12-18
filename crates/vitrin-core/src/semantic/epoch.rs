@@ -495,9 +495,8 @@ impl TreeSlot {
     /// view's layout last changed if that is later. `None` when the stored
     /// tree has no such node, which is every removed node's answer and
     /// every answer when no tree is stored: no expected epoch matches it.
-    // Read by tests until P2.3.3's compare-and-swap reads it at the
-    // chokepoint.
-    #[cfg_attr(not(test), allow(dead_code))]
+    // Read by the chokepoint's compare-and-swap, its one caller outside
+    // this module (`enforcement::compare_and_swap`, P2.3.2).
     pub fn node_epoch(&self, id: u32) -> Option<u32> {
         let current = self.current.as_ref()?;
         let own = *current.node_epochs.get(&id)?;

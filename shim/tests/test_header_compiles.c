@@ -100,6 +100,7 @@ static int sink = 0;
     X(vitrin_grant_req_get_egress)                                           \
     X(vitrin_grant_evt_resolved)                                             \
     X(vitrin_grant_evt_refused)                                              \
+    X(vitrin_grant_evt_stale)                                                \
     X(vitrin_consent_evt_state)                                              \
     X(vitrin_view_req_capture_frame)                                         \
     X(vitrin_view_evt_frame_ready)                                           \
@@ -108,7 +109,9 @@ static int sink = 0;
     X(vitrin_actuator_pointer_req_move)                                      \
     X(vitrin_actuator_pointer_req_button)                                    \
     X(vitrin_actuator_pointer_req_scroll)                                    \
+    X(vitrin_actuator_pointer_req_click_node)                                \
     X(vitrin_actuator_text_req_type)                                         \
+    X(vitrin_actuator_text_req_type_into)                                    \
     X(vitrin_shim_session_req_create_surface)                                \
     X(vitrin_shim_session_req_get_seat)                                      \
     X(vitrin_shim_session_evt_configure)                                     \

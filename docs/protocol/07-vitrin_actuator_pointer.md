@@ -1,6 +1,6 @@
 # vitrin_actuator_pointer — pointer actuation facet
 
-**Interface version:** 1 · **Connection class:** principal · **Grant verb:** `actuate_pointer` · **Messages:** 3 requests + 0 events
+**Interface version:** 2 · **Connection class:** principal · **Grant verb:** `actuate_pointer` · **Messages:** 4 requests + 0 events (`click_node` since 2)
 
 > Framing, object-id rules, the fatal/recoverable taxonomy, delivery classification, and versioning are defined once in [00-conventions.md](00-conventions.md) and are not restated here. This page documents only what `vitrin_actuator_pointer` adds.
 
@@ -10,9 +10,9 @@
 
 The facet sits below a [`vitrin_grant`](04-vitrin_grant.md) in the object graph: it is co-minted with the grant by [`vitrin_realm.request_grant`](03-vitrin_realm.md) and never exists independently of one. It carries the interface annotation `verb="actuate_pointer"`, which means every request on it exercises that verb; the scanner uses this annotation to build the `(interface, opcode) → required-verb` table that the enforcement chokepoint consults. The facet holds no state of its own — it is a thin, typed door onto the grant's single server-side enforcement function.
 
-The design idea is coordinate honesty. All coordinates are **realm-view pixels**: what the agent observed in a captured frame from [`vitrin_view`](06-vitrin_view.md) is exactly what it addresses here. The core (and, on the shim side, [`vitrin_shim_seat`](11-vitrin_shim_seat.md)) maps realm-view coordinates down to surface-local coordinates; the agent never reasons about surface geometry. Coordinates outside the view are clamped, not rejected — detecting that a target moved underneath a stale observation is deferred to the epoch mechanism of a later phase (see [Growth](#growth)).
+The design idea is coordinate honesty. All coordinates are **realm-view pixels**: what the agent observed in a captured frame from [`vitrin_view`](06-vitrin_view.md) is exactly what it addresses here. The core (and, on the shim side, [`vitrin_shim_seat`](11-vitrin_shim_seat.md)) maps realm-view coordinates down to surface-local coordinates; the agent never reasons about surface geometry. Coordinates outside the view are clamped, not rejected, and `move`, `button` and `scroll` never detect that a target moved underneath a stale observation.
 
-The facet is deliberately primitive. It offers `move`, `button`, and `scroll` and nothing else; a client-level click is composed as `move` → `button` press → `button` release → [`sync`](01-vitrin_handshake.md). Intent-level motion (a drag with duration and easing, interpolated server-side) is a later addition that arrives as sibling requests, leaving these primitives valid forever.
+At version 1 the facet is deliberately primitive. It offers `move`, `button`, and `scroll` and nothing else; a client-level click is composed as `move` → `button` press → `button` release → [`sync`](01-vitrin_handshake.md). Intent-level requests arrive as siblings, leaving these primitives valid forever. Version 2 adds the first, [`click_node`](#click_node-since-2): a click addressed to a node of the view's [semantic tree](12-semantic-nodes.md) rather than to a pixel, under **compare-and-swap** on the epoch the agent observed. It is the one request on this interface that can detect a stale observation, and it answers one with [`vitrin_grant.stale`](04-vitrin_grant.md#stale) rather than clicking. Intent-level motion (a drag with duration and easing, interpolated server-side) is still a later addition.
 
 ## The cursor model
 
@@ -44,9 +44,9 @@ Version 1 defines **no destructor** on this interface. The facet lives for the c
 
 ## Requests
 
-All three requests are **fire-and-forget**: they carry no reply and receive no per-request acknowledgement. When the chokepoint refuses one, the failure arrives asynchronously as [`vitrin_grant.refused(actuate_pointer, …)`](04-vitrin_grant.md), which MAY be coalesced per the delivery classification (at most one `refused(rate_limited)` per grant per bucket-refill window; at most one `refused` per grant per `(verb, code)` pair until a subsequent request on the grant succeeds). A client bounds refusal discovery to one round trip by following its actuations with [`vitrin_handshake.sync`](01-vitrin_handshake.md) and reading until `done`, raising on any `refused` seen.
+All four requests are **fire-and-forget**: they carry no reply and receive no per-request acknowledgement. When the chokepoint refuses one, the failure arrives asynchronously as [`vitrin_grant.refused(actuate_pointer, …)`](04-vitrin_grant.md), which MAY be coalesced per the delivery classification (at most one `refused(rate_limited)` per grant per bucket-refill window; at most one `refused` per grant per `(verb, code)` pair until a subsequent request on the grant succeeds). A client bounds refusal discovery to one round trip by following its actuations with [`vitrin_handshake.sync`](01-vitrin_handshake.md) and reading until `done`, raising on any `refused` seen.
 
-Coordinates outside the realm view are **clamped**, not refused — clamping is a non-error, documented behavior, not a wire signal.
+Coordinates outside the realm view are **clamped**, not refused — clamping is a non-error, documented behavior, not a wire signal. ([`click_node`](#click_node-since-2) carries no coordinates.)
 
 ### `move(x: int, y: int)`
 
@@ -81,16 +81,50 @@ High-resolution scroll on one axis. The `value120` unit follows the Wayland high
 
 **Delivery:** fire-and-forget. **Failure:** recoverable via `vitrin_grant.refused(actuate_pointer, …)`.
 
+### click_node (since 2)
+
+```
+click_node(node_id: uint, expected_epoch: uint)
+```
+
+| arg | type | description |
+|---|---|---|
+| `node_id` | uint | core-owned id of the node to click, as [`observe_tree`](06-vitrin_view.md#observe_tree-since-2) serves it; nonzero |
+| `expected_epoch` | uint | the tree version at which the agent observed the node |
+
+Clicks the primary button (`BTN_LEFT`, press then release) on node `node_id` of the semantic tree of this grant's realm view, under compare-and-swap on `expected_epoch`. Request opcode 3, appended after `scroll`.
+
+- **`node_id`** is a core-owned node id, as `observe_tree` serves it ([12 — semantic nodes](12-semantic-nodes.md)): nonzero, never reissued within the view. `0` names no node a core ever serves, so a correct client never sends it: fatal `invalid_argument`.
+- **`expected_epoch`** is the tree version at which the agent observed the node: a [`tree_ready.version`](06-vitrin_view.md#tree_ready-since-2) this view served.
+
+**The comparison.** The click is performed **if and only if** the view's tree holds the node now **and** the node's epoch is at most `expected_epoch`. Otherwise nothing is delivered and the click is answered by [`vitrin_grant.stale`](04-vitrin_grant.md#stale). A node's epoch is the view epoch at which it last changed in a way that makes an act aimed at it stale — its bounds, its role, its disabled or hidden state, the value of a text target, its removal or reparenting — and never earlier than the view's last geometry or stacking change, which moves every node at once (PRD Doc 2 §7; D-018(5)). A change outside that list, or to another node, leaves the node's epoch where it was.
+
+An `expected_epoch` **above** the view's current epoch names an epoch the view never had, which a correct client could not hold: fatal `invalid_argument`. That is decided only after the chokepoint has judged the grant, exactly as [`observe_tree`](06-vitrin_view.md#observe_tree-since-2) decides a `since_version` ahead of the view.
+
+**Where the click lands.** This principal's pointer is moved to the **centre of the node's rectangle in the view** — its `bounds` placed by the surface's position in the view, clipped to the surface and then to the view: the rectangle a [`node:` grant](04-vitrin_grant.md#the-node-resource-prefix) covers for it — and the button is pressed and released there. The motion, the press and the release are delivered as **one admitted use**, so no other use of this grant falls between them. A node whose rectangle is empty there (no bounds, or bounds wholly outside the surface or the view) has no point to click, and is answered `stale` too, though its epoch did not move: the core never clicks somewhere the node is not.
+
+The pointer **stays where the click put it**, so a later `move`, `button` or `scroll` on this facet starts from there.
+
+**Order: authority first, then staleness.**
+
+- The grant is judged before the node is compared. A click through a grant that is not granted, expired or revoked is refused that, and **never** answered `stale`: a holder whose authority is gone learns nothing of whether the node changed.
+- Under a `node:` grant the target must be in the granted subtree **now**. A target outside it, or no longer in the tree, is refused `not_granted`, never `stale`: an id the grant does not reach is not compared.
+- `no_surface` is judged before the comparison.
+- The comparison comes before `consent_held`, `preempted` and the rate bucket, so a stale click spends no token and is not held back for a prompt or a hand it would still be stale after.
+
+**Delivery:** fire-and-forget; an admitted click produces no wire acknowledgement. **Failure:** every refusal is the actuation set on `vitrin_grant.refused(actuate_pointer, …)`, coalescible as for the primitives above. A click not performed because its target is not as observed is answered by `vitrin_grant.stale(actuate_pointer, node_id, …)` instead, which is **not** a refusal and is **never coalesced**: every one is answered, in request order, so a `sync` after a batch of clicks bounds the discovery of every one.
+
 ### Failure modes
 
 **Fatal** (connection dies via [`vitrin_handshake.error`](01-vitrin_handshake.md); the client violated something it could have known):
 
 - An out-of-range value for the strictly-typed enum arguments (`button.state`, `scroll.axis`) is fatal `invalid_argument`.
+- *(since 2)* A `click_node` whose `node_id` is `0`, or whose `expected_epoch` is above the view's current epoch, is fatal `invalid_argument` — the second decided only after the chokepoint has judged the grant, so a holder the chain refuses gets that refusal instead.
 - Generic grammar and object-graph violations (unknown opcode, malformed frame, unexpected fd, an id at or below the watermark) are the connection-global fatal codes defined in [00-conventions.md](00-conventions.md). No fatal code is specific to this interface.
 
 **Recoverable** (the facet lives; a well-formed request whose authority or target changed underneath it) — every failure of a *well-formed* pointer request surfaces as [`vitrin_grant.refused(verb = actuate_pointer, code, retry_after_ms)`](04-vitrin_grant.md). The applicable `refusal` codes are:
 
-- `not_granted` — the grant is not (or not yet) active, was denied, or `actuate_pointer` is outside its effective verb set (the inert-facet case); or, under a [`node:` grant](04-vitrin_grant.md#the-node-resource-prefix), the use is outside the node's subtree: a `move` to a point outside it, a `button` or `scroll` before this grant's first admitted `move` or while that move's point is no longer inside it. Nothing is delivered. An admitted `button` or `scroll` under a `node:` grant lands at that last admitted `move`, which the core re-asserts first.
+- `not_granted` — the grant is not (or not yet) active, was denied, or `actuate_pointer` is outside its effective verb set (the inert-facet case); or, under a [`node:` grant](04-vitrin_grant.md#the-node-resource-prefix), the use is outside the node's subtree: a `move` to a point outside it, a `button` or `scroll` before this grant's first admitted `move` or while that move's point is no longer inside it. Nothing is delivered. An admitted `button` or `scroll` under a `node:` grant lands at that last admitted `move`, which the core re-asserts first. A `click_node` under a `node:` grant whose target is outside the subtree, or no longer in the tree, is refused `not_granted` and never compared.
 - `expired` — the grant's expiry passed.
 - `revoked` — the grant was revoked (hold-Esc, panel, or policy); effective on the very next request.
 - `rate_limited` — the grant's `max_event_rate` token bucket is empty; `retry_after_ms` hints the refill.
@@ -98,6 +132,8 @@ High-resolution scroll on one axis. The `value120` unit follows the Wayland high
 - `consent_held` — a consent prompt is up; agent actuation is refused, never delivered to the app.
 - `no_surface` — the realm has no surface (its shim crashed or exited).
 - `internal` — a server-side failure during this use.
+
+**Not a refusal: `stale`** *(since 2)*. A `click_node` the grant authorized but the core did not perform, because its target is not as an act at `expected_epoch` requires, is answered by [`vitrin_grant.stale`](04-vitrin_grant.md#stale) — a separate event, not a [`refusal`](04-vitrin_grant.md#refusal) code, so the list above and the enum are unchanged. A use is answered by at most one of the two, and authority is judged first.
 
 ## Enums
 
@@ -156,11 +192,23 @@ Prerequisite: an active grant with a low `max_event_rate`; the agent floods poin
 1. A→C `vitrin_actuator_pointer.move(…)` ×N at a rate above the bucket.
 2. C→A `vitrin_grant.refused(actuate_pointer, rate_limited, retry_after_ms)` — **coalesced**: because these are fire-and-forget requests, at most one `refused(rate_limited)` is emitted per grant per bucket-refill window (contrast [`vitrin_view.capture_frame`](06-vitrin_view.md), whose refusals are reply-bearing and never coalesced). This prevents an error storm from colliding with backpressure death.
 
+### Flow 5 — click a node under compare-and-swap (since 2)
+
+Not one of the canonical scenarios above, which predate version 2. Prerequisite: an active grant with `observe` and `actuate_pointer`; the agent has observed the tree and found the button it wants as node `17` at version `41`.
+
+1. `[the app moves the button and commits; the view's epoch, and node 17's, are now 43]`
+2. A→C `vitrin_actuator_pointer.click_node(17, 41)`
+3. A→C `vitrin_handshake.sync(cookie)`
+4. C→A `vitrin_grant.stale(actuate_pointer, 17, 43, 0)` — nothing was delivered, and the connection lives. `retry_after_epoch` is `0`: observe again, then decide.
+5. C→A `vitrin_handshake.done(cookie)`
+6. A→C `vitrin_view.observe_tree(41, 0)` → C→A `vitrin_view.tree_ready(…, 43, …)` — the button is still node `17`, at its new bounds.
+7. A→C `vitrin_actuator_pointer.click_node(17, 43)`; A→C `vitrin_handshake.sync(cookie2)` → C→A `vitrin_handshake.done(cookie2)` — no `stale` and no `refused` ahead of it, so the click was delivered at the centre of the button's new rectangle.
+
 ## Growth
 
 Named version-2+ seams, each purely additive (a new message or enum entry, never a changed signature — see the additive-safety appendix in [00-conventions.md](00-conventions.md)):
 
 - **Intent-level motion.** A `drag(x0, y0, x1, y1, duration_ms, easing)` family arrives as `since="2"` sibling requests on this interface, interpolated server-side. The version-1 `move`/`button`/`scroll` primitives remain valid forever; intent motion is layered above them, not a replacement.
-- **Epoch-guarded siblings.** The stale-target problem that version 1 answers by clamping is answered precisely in a later phase by an epoch/compare-and-swap mechanism: epoch-carrying sibling requests here, paired with the `since="2"` epoch-staleness refusal sibling documented on [`vitrin_grant`](04-vitrin_grant.md). This lets an actuation assert "act only if the view is still at epoch E", which the version-1 wire cannot express.
+- **Epoch-guarded siblings — landed at version 2 (P2.3.2).** [`click_node`](#click_node-since-2), at request opcode 3, paired with the `since="2"` event [`vitrin_grant.stale`](04-vitrin_grant.md#stale) at that interface's event opcode 2, and with [`vitrin_actuator_text.type_into`](08-vitrin_actuator_text.md#type_into-since-2) on the text facet. An actuation can now assert "act only if this node is still as I observed it at epoch E", which the version-1 wire cannot express. The primitives are unchanged: `move`, `button` and `scroll` still clamp and still never detect a stale observation. No verb bit was needed — `click_node` exercises `actuate_pointer` through this interface's `@verb` like every other request here. `stale`'s `retry_after_epoch` is reserved for nodes in transition (P2.3.4) and is `0` until then.
 - **Key actuation is a different verb.** Chord and raw-key injection are not added to this pointer facet; they arrive as a distinct `actuate_key` verb (a later entry in the [`vitrin_grant.verb`](04-vitrin_grant.md) bitfield) with its own facet. The pointer facet stays pointer-only.
 - **Per-principal pointer delivery.** The shared-position limitation above is corrected on the *shim* side: `since`-gated sibling events on [`vitrin_shim_seat`](11-vitrin_shim_seat.md) that name the principal, each still ending with `origin` so the schema's B2 rule holds. This interface is unchanged by that correction — `move` has always meant "this principal's pointer" — which is exactly why the wire does not need to change shape when it lands (D-017, deferred to M2).

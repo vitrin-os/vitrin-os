@@ -135,6 +135,20 @@ impl NodeScope {
     }
 }
 
+/// Where node `id` of `tree` is drawn in the view (P2.3.2): its bounds placed
+/// and clipped exactly as a `node:` grant's rectangles are, so the point a
+/// node-addressed click lands on is a point that grant would cover. `None`
+/// when the node is not in `tree`, has no bounds, or no part of them is on
+/// the surface and in the view.
+pub(crate) fn node_rect(
+    tree: &Tree,
+    id: u32,
+    surface: Option<PlacedSurface>,
+    view: (u32, u32),
+) -> Option<ViewRect> {
+    to_view(tree.nodes.get(&id)?.bounds?, surface?, view)
+}
+
 /// `bounds`, buffer pixels of `surface`, as a view rectangle: clipped to the
 /// surface, translated by its placement, clipped to the view. `None` when
 /// nothing is left.

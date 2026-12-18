@@ -1,6 +1,6 @@
 # vitrin_grant — capability handle and enforcement voice
 
-**Interface version:** 2 · **Connection class:** principal · **Messages:** 5 requests *(all since 2)* + 2 events
+**Interface version:** 2 · **Connection class:** principal · **Messages:** 5 requests *(all since 2)* + 3 events (`stale` since 2)
 
 ## Purpose
 
@@ -44,6 +44,16 @@ facet. The grant still answers no authority question itself. This is where
 *every* facet added after version 1 must be minted, for one mechanical reason:
 `request_grant`'s five `new_id` arguments are frozen forever, so a sixth
 co-minted facet does not exist and never will.
+
+Version 2 also defines one event beside `resolved` and `refused`:
+[`stale`](#stale), the epoch-staleness answer to a node-addressed actuation
+([`vitrin_actuator_pointer.click_node`](07-vitrin_actuator_pointer.md#click_node-since-2),
+[`vitrin_actuator_text.type_into`](08-vitrin_actuator_text.md#type_into-since-2)).
+It was the last of the growth seams this interface's IDL description named,
+and it has landed as a new event rather than a `refused` code, because
+`retry_after_ms` cannot express an epoch. It does not split the refusal
+voice: `refused` still answers every use the grant does not authorize, and
+`stale` answers only a use it **did** authorize that the core did not perform.
 
 ## Lifecycle
 
@@ -322,7 +332,9 @@ actuation alike — one chokepoint, one refusal voice. `verb` names the verb
 whose use was refused, which also identifies the facet that issued the offending
 request (`observe` → [view](06-vitrin_view.md), `actuate_pointer` →
 [pointer](07-vitrin_actuator_pointer.md), `actuate_text` →
-[text](08-vitrin_actuator_text.md)).
+[text](08-vitrin_actuator_text.md)). A node-addressed actuation the grant
+*did* authorize and the core did not perform is answered by [`stale`](#stale)
+instead, never by this event.
 
 **Delivery class depends on the refused request.** For the reply-bearing
 [`vitrin_view.capture_frame`](06-vitrin_view.md), this event is that capture's
@@ -333,7 +345,8 @@ failed capture cannot be a `frame_ready` with an absent fd; it must be a
 distinct event.
 
 For the fire-and-forget actuation requests (`move`, `button`, `scroll`,
-`type`), refusals **MAY be coalesced** per the [delivery
+`type`, and since version 2 `click_node` and `type_into`), refusals **MAY be
+coalesced** per the [delivery
 classification](00-conventions.md): at most one `refused(rate_limited)` per
 grant per bucket-refill window, and at most one `refused` per grant per
 (verb, code) pair until a subsequent request on that grant succeeds. A
@@ -348,6 +361,66 @@ Because `refused` is a use-time event, it may reference a facet whose grant has
 already gone dead. This is expected: `refused` remains the enforcement-bearing
 signal even for expired and revoked grants (`expired`, `revoked` codes), and
 it never escalates to a fatal error.
+
+### stale
+
+*Since version 2 (P2.3.2); event opcode 2.*
+
+`stale(verb: uint, node_id: uint, current_epoch: uint, retry_after_epoch: uint)`
+
+| arg | type | description |
+|---|---|---|
+| `verb` | uint (enum [`verb`](#verb)) | the verb of the node-addressed actuation not performed: `actuate_pointer` or `actuate_text` |
+| `node_id` | uint | the request's `node_id` |
+| `current_epoch` | uint | the view's epoch when the use was judged; at least the request's `expected_epoch` |
+| `retry_after_epoch` | uint | `0`; reserved for a node in transition, where it names the epoch the core expects it to settle at |
+
+The compare-and-swap answer. Sent for one node-addressed actuation under this
+grant — [`vitrin_actuator_pointer.click_node`](07-vitrin_actuator_pointer.md#click_node-since-2)
+or [`vitrin_actuator_text.type_into`](08-vitrin_actuator_text.md#type_into-since-2)
+— that the grant **authorized** but the core did not perform, because the
+target is not as an act at the request's `expected_epoch` requires:
+
+- the tree no longer holds the node; or
+- the node's epoch is later than `expected_epoch`; or
+- the node offers the act nothing — for `click_node`, no point of it in the
+  view; for `type_into`, it is not the tree's one focused node.
+
+Nothing of the actuation was delivered: never part of a click, never part of
+the text.
+
+**Recoverable, and not a refusal.** The connection stays alive. `stale` is
+deliberately **not** a [`refusal`](#refusal) code, and that is not a second
+refusal voice: [`refused`](#refused) answers whether the grant authorizes a
+use, and its `retry_after_ms` cannot express an epoch; `stale` answers a use
+the grant **did** authorize, and says what to observe again. A use is answered
+by at most one of the two. Authority is judged first, so a grant that is not
+granted, expired or revoked is refused that and never answered `stale`; under a
+[`node:` grant](#the-node-resource-prefix), a target outside the granted
+subtree or no longer in the tree is refused `not_granted` and never compared.
+The facet pages state the whole order.
+
+**Which actuation, and every one.** `verb` names the facet's verb and
+`node_id` echoes the request's, so an agent can tell which of its
+fire-and-forget actuations was not performed. Unlike `refused` for the same
+requests, `stale` is **never coalesced**: every node-addressed actuation not
+performed is answered, in request order, so an agent that issues a
+[`sync`](01-vitrin_handshake.md) after its actuations knows of every one.
+
+**`current_epoch`** is the view's epoch when the use was judged: the version an
+[`observe_tree`](06-vitrin_view.md#observe_tree-since-2) at that moment would
+serve, so observing again shows why the act was not performed. It is at least
+`expected_epoch`, and equals it only when nothing in the view moved since the
+agent's observation and the node offered the act nothing then too. A holder of
+`observe` on the realm reads the same number from
+[`tree_ready.version`](06-vitrin_view.md#tree_ready-since-2). A grant without
+`observe` learns the counter's value from it and nothing of what moved it —
+this event's one disclosure, and inherent to telling an agent what to observe.
+
+**`retry_after_epoch`** is `0`. It is reserved for a node in transition
+(P2.3.4), where it will name the epoch at which the core expects the node to
+settle; a core that does not track transition always sends `0`, and `0` always
+means *"observe again, then decide"*.
 
 ## Enums
 
@@ -643,11 +716,13 @@ realm's surface.
 | pointer `move` | delivered if the point (after clamping) is in those rectangles; otherwise refused `not_granted` and nothing is delivered |
 | pointer `button`, `scroll` | delivered at **this grant's own last admitted move**, re-asserted first, if that point is in those rectangles now; otherwise (or before any move) refused `not_granted` and nothing is delivered |
 | text `type` | delivered if the tree has exactly one focused node and it is in the subtree; otherwise refused `not_granted` and nothing is delivered |
+| pointer `click_node`, text `type_into` *(since 2)* | compared only if the target is in the subtree now; a target outside it, or no longer in the tree, is refused `not_granted` and never compared, so never answered [`stale`](#stale). A target in the subtree is then judged as under any grant: `stale` if it is not as observed (for `type_into`, including not being the tree's one focused node) |
 
 The scope check sits right after `no_surface` in the chokepoint's chain, so a
-vacant realm still answers `no_surface`, and before `consent_held`,
-`preempted` and the rate bucket: whether the grant reaches the target is the
-grant's own judgement, and a refused out-of-scope use spends no token.
+vacant realm still answers `no_surface`, and before the compare-and-swap
+comparison of the node-addressed requests, `consent_held`, `preempted` and the
+rate bucket: whether the grant reaches the target is the grant's own
+judgement, and a refused out-of-scope use spends no token.
 
 **A node that is gone covers nothing, forever.** The core's ids
 ([P2.2.1](12-semantic-nodes.md)) stay on one element for as long as the core
@@ -1254,9 +1329,19 @@ rules](00-conventions.md) guarantee.
 - **Restore tokens.** Durable grant persistence (the `until_revoked` and
   `always` rungs, already present in the [`persistence`](#persistence) enum)
   becomes usable once provenance verification lands.
-- **Epoch-staleness refusal sibling.** A new event carrying the current epoch
-  for compare-and-swap actuation, because `retry_after_ms` cannot express an
-  epoch. It pairs with clamped-coordinate stale-observation detection.
+- **Epoch-staleness sibling — landed at version 2 (P2.3.2).**
+  [`stale`](#stale), at event opcode 2, answering the two node-addressed
+  requests that landed with it:
+  [`vitrin_actuator_pointer.click_node`](07-vitrin_actuator_pointer.md#click_node-since-2)
+  and [`vitrin_actuator_text.type_into`](08-vitrin_actuator_text.md#type_into-since-2).
+  A new event, not a changed `refused` and not a new [`refusal`](#refusal)
+  code, because `retry_after_ms` cannot express an epoch. This row was named
+  *"refusal sibling"*, and what landed is a sibling **of** `refused` that is
+  deliberately not a refusal: `refused` answers whether the grant authorizes a
+  use, `stale` answers a use it did authorize. The clamping primitives
+  (`move`, `button`, `scroll`, `type`) are unchanged and still detect no stale
+  observation. `retry_after_epoch` is reserved in the landed signature for
+  P2.3.4's nodes in transition, so that half arrives with no further message.
 - **New verbs.** Appended [`verb`](#verb) bits (for example key actuation,
   credential presentation, subtree reads) extend the bitfield without touching
   existing bits. Bit *values* come from the repo-wide allocation registry, not
@@ -1355,6 +1440,6 @@ rules](00-conventions.md) guarantee.
 | Version | Change |
 |---|---|
 | 1 | `resolved`, `refused`; no requests |
-| 2 | `get_launcher` (structural mint, request opcode 0), `get_layout_focus` (opcode 1), `get_layout_arrange` (opcode 2), `get_powerbox` (opcode 3) and `get_egress` (opcode 4); `verb` gains `realm_launch` = 512, `designate_file` = 64 and, at P2.7.2, `egress` = 128 (**defined, faceted, and served by no deployment** — see [the `net:` prefix](#the-net-resource-prefix)); `outcome` gains `layout_held` = 6; `refusal` gains `capacity` = 8 |
+| 2 | `get_launcher` (structural mint, request opcode 0), `get_layout_focus` (opcode 1), `get_layout_arrange` (opcode 2), `get_powerbox` (opcode 3) and `get_egress` (opcode 4); `verb` gains `realm_launch` = 512, `designate_file` = 64 and, at P2.7.2, `egress` = 128 (**defined, faceted, and served by no deployment** — see [the `net:` prefix](#the-net-resource-prefix)); `outcome` gains `layout_held` = 6; `refusal` gains `capacity` = 8; the `stale` event (event opcode 2, P2.3.2), answering `vitrin_actuator_pointer.click_node` and `vitrin_actuator_text.type_into` |
 
 Neither version-1 event's signature changed, and no existing enum value moved.

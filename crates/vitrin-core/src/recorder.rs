@@ -550,6 +550,19 @@ pub(crate) enum ActuationDetail {
         /// Over the UTF-8 bytes: identifies the string without holding it.
         digest: ObservationDigest,
     },
+    /// `vitrin_actuator_pointer.click_node` (P2.3.2): the node and the
+    /// epoch the agent observed it at. The point it landed on is the core's
+    /// own derivation from the tree, so it is not the request's to record.
+    ClickNode { node: u32, expected_epoch: u32 },
+    /// `vitrin_actuator_text.type_into` (P2.3.2): the node, the epoch, and
+    /// the text by shape only, exactly as [`Self::Text`].
+    TypeInto {
+        node: u32,
+        expected_epoch: u32,
+        chars: u64,
+        bytes: u64,
+        digest: ObservationDigest,
+    },
 }
 
 impl ActuationDetail {
@@ -595,6 +608,17 @@ impl ActuationDetail {
             | UseKind::Egress => None,
             UseKind::LayoutArrange(mode) => Some(Self::Arrange {
                 fullscreen: matches!(mode, crate::enforcement::LayoutMode::Fullscreen),
+            }),
+            UseKind::ClickNode(act) => Some(Self::ClickNode {
+                node: act.node,
+                expected_epoch: act.expected_epoch,
+            }),
+            UseKind::TypeInto(act, text) => Some(Self::TypeInto {
+                node: act.node,
+                expected_epoch: act.expected_epoch,
+                chars: text.chars().count() as u64,
+                bytes: text.len() as u64,
+                digest: ObservationDigest::of(text.as_bytes()),
             }),
             UseKind::Pointer(input) | UseKind::Text(input) => match input {
                 // The wire carries `i32` and the intake widens it, so the
@@ -673,6 +697,21 @@ fn write_input(out: &mut String, detail: Option<ActuationDetail>) {
             field_str(out, "action", "type");
             // Shape and identity only -- module docs. There is deliberately
             // no `text` member, in any version-1 configuration.
+            field_u64(out, "chars", chars);
+            field_u64(out, "bytes", bytes);
+            field_str(out, "digest_alg", DIGEST_ALG);
+            field_str(out, "digest", &digest.to_hex());
+        }
+        // The node and the epoch are in the entry's `epoch` object
+        // (`write_epoch_reference`), the slot B1 kept for them.
+        ActuationDetail::ClickNode { .. } => field_str(out, "action", "click_node"),
+        ActuationDetail::TypeInto {
+            chars,
+            bytes,
+            digest,
+            ..
+        } => {
+            field_str(out, "action", "type_into");
             field_u64(out, "chars", chars);
             field_u64(out, "bytes", bytes);
             field_str(out, "digest_alg", DIGEST_ALG);
@@ -1803,7 +1842,30 @@ impl Event<'_> {
                                 field_str(out, "violation", "tree_version_ahead");
                                 field_u64(out, "since_version", u64::from(since_version));
                             }
+                            crate::enforcement::UseViolation::EpochAhead { expected_epoch } => {
+                                field_str(out, "violation", "epoch_ahead");
+                                field_u64(out, "expected_epoch", u64::from(expected_epoch));
+                            }
                         }
+                        write_frame(out, None);
+                        write_tree(out, None);
+                    }
+                    // **`stale`** (P2.3.2): authorized, judged stale by the
+                    // compare-and-swap, not performed, answered
+                    // `vitrin_grant.stale` (never coalesced, so always
+                    // voiced). The node and the expected epoch are in the
+                    // `epoch` object below; the view's epoch it was judged
+                    // at is here, so a replay can re-check the decision.
+                    UseOutcome::Stale {
+                        grant,
+                        current_epoch,
+                        ..
+                    } => {
+                        field_str(out, "decision", "stale");
+                        field_display(out, "grant_id", grant);
+                        field_null(out, "refusal");
+                        field_null(out, "refusal_voiced");
+                        field_u64(out, "current_epoch", u64::from(current_epoch));
                         write_frame(out, None);
                         write_tree(out, None);
                     }
@@ -1830,7 +1892,7 @@ impl Event<'_> {
                 // What was actuated (or `null` for a capture, whose
                 // `frame` above answers the same question).
                 write_input(out, detail);
-                write_epoch_reference(out);
+                write_epoch_reference(out, detail);
             }
             Event::UseRefusalSummary {
                 connection,
@@ -2263,11 +2325,32 @@ fn write_spawn_origin(out: &mut String, origin: SpawnOrigin<'_>) {
 /// The epoch-ready reference block (B1), null-versioned in v0. See the
 /// module docs for each member's Phase-2/3 semantics; the shape is fixed
 /// now so E3.4 replay can be written against it.
-fn write_epoch_reference(out: &mut String) {
+fn write_epoch_reference(out: &mut String, detail: Option<ActuationDetail>) {
     open_object(out, "epoch");
     field_null(out, "observed");
-    field_null(out, "expected");
-    field_null(out, "target");
+    // P2.3.2 fills `expected` and `target` for the two node-addressed
+    // actuations, the first uses that carry either; every other use still
+    // cannot state them, and they stay null there.
+    match detail {
+        Some(
+            ActuationDetail::ClickNode {
+                node,
+                expected_epoch,
+            }
+            | ActuationDetail::TypeInto {
+                node,
+                expected_epoch,
+                ..
+            },
+        ) => {
+            field_u64(out, "expected", u64::from(expected_epoch));
+            field_u64(out, "target", u64::from(node));
+        }
+        _ => {
+            field_null(out, "expected");
+            field_null(out, "target");
+        }
+    }
     close_object(out);
 }
 

@@ -267,7 +267,7 @@ use vitrin_protocol::generated::PROTOCOL_VERSION;
 use crate::capture::RealmViewFrame;
 use crate::designation::AskedFor;
 use crate::enforcement::{
-    Chokepoint, LayoutMode, UseEnv, UseKind, UseOutcome, UseRequest, UseViolation,
+    Chokepoint, LayoutMode, NodeAct, UseEnv, UseKind, UseOutcome, UseRequest, UseViolation,
 };
 use crate::grants::{GrantId, GrantTable, InsertError, RealmId};
 use crate::identity::{PresentedCredential, PrincipalIdentity, Verifier, VerifyOutcome};
@@ -465,6 +465,19 @@ pub(crate) enum PrincipalViolation {
     /// [`UseOutcome::Fatal`]: it reads the view's state, and a holder the
     /// chain refuses must not learn that state by whether it dies.
     TreeVersionAhead { object_id: u32, since_version: u32 },
+    /// `invalid_argument`: a node-addressed actuation (`click_node`,
+    /// `type_into`, P2.3.2) naming node id 0. Core-owned ids are nonzero
+    /// (`docs/protocol/12-semantic-nodes.md`), so no tree a core serves
+    /// holds it and a correct client never sends it: grammar, decided before
+    /// the chokepoint like [`PrincipalViolation::ZeroVerbs`].
+    NodeIdZero { object_id: u32 },
+    /// `invalid_argument`: an admitted node-addressed actuation whose
+    /// `expected_epoch` is above the view's epoch, an epoch the view never
+    /// had (IDL `click_node`, P2.3.2). Raised after the chokepoint has
+    /// judged the grant, from its [`UseOutcome::Fatal`], for
+    /// [`PrincipalViolation::TreeVersionAhead`]'s reason: it reads the
+    /// view's state.
+    EpochAhead { object_id: u32, expected_epoch: u32 },
     /// `resource_exhausted`: a documented per-connection bound was
     /// breached ([`MAX_LIVE_REALMS`], object-id exhaustion).
     ResourceExhausted(&'static str),
@@ -493,7 +506,9 @@ impl PrincipalViolation {
             PrincipalViolation::ZeroVerbs { .. }
             | PrincipalViolation::ForbiddenControl { .. }
             | PrincipalViolation::PortOutOfRange { .. }
-            | PrincipalViolation::TreeVersionAhead { .. } => WireError::InvalidArgument,
+            | PrincipalViolation::TreeVersionAhead { .. }
+            | PrincipalViolation::NodeIdZero { .. }
+            | PrincipalViolation::EpochAhead { .. } => WireError::InvalidArgument,
             PrincipalViolation::ResourceExhausted(_) => WireError::ResourceExhausted,
             PrincipalViolation::ServerError { .. } | PrincipalViolation::ConnectionDead => {
                 WireError::Internal
@@ -513,6 +528,8 @@ impl PrincipalViolation {
             | PrincipalViolation::ForbiddenControl { object_id, .. }
             | PrincipalViolation::PortOutOfRange { object_id, .. }
             | PrincipalViolation::TreeVersionAhead { object_id, .. }
+            | PrincipalViolation::NodeIdZero { object_id }
+            | PrincipalViolation::EpochAhead { object_id, .. }
             | PrincipalViolation::ServerError { object_id, .. } => *object_id,
             _ => HANDSHAKE_ID,
         }
@@ -546,6 +563,11 @@ impl PrincipalViolation {
             // The client's own number, and nothing of the view's clock.
             PrincipalViolation::TreeVersionAhead { since_version, .. } => {
                 format!("since_version {since_version} is a version this view never had")
+            }
+            PrincipalViolation::NodeIdZero { .. } => "node_id 0 names no node".into(),
+            // As for since_version: the client's own number only.
+            PrincipalViolation::EpochAhead { expected_epoch, .. } => {
+                format!("expected_epoch {expected_epoch} is an epoch this view never had")
             }
             PrincipalViolation::ResourceExhausted(detail) => (*detail).into(),
             PrincipalViolation::ServerError { .. } => "server-side failure".into(),
@@ -626,6 +648,23 @@ impl fmt::Display for PrincipalViolation {
                     f,
                     "invalid_argument: observe_tree since_version {since_version} is ahead \
                      of the view's epoch on object {object_id}"
+                )
+            }
+            PrincipalViolation::NodeIdZero { object_id } => {
+                write!(
+                    f,
+                    "invalid_argument: node-addressed actuation names node_id 0 \
+                     on object {object_id}"
+                )
+            }
+            PrincipalViolation::EpochAhead {
+                object_id,
+                expected_epoch,
+            } => {
+                write!(
+                    f,
+                    "invalid_argument: expected_epoch {expected_epoch} is ahead of the \
+                     view's epoch on object {object_id}"
                 )
             }
             PrincipalViolation::ResourceExhausted(detail) => {
@@ -1427,6 +1466,26 @@ impl PrincipalServer {
                                         value120: req.value120,
                                     }
                                 }
+                                // P2.3.2: the node-addressed click. Node id
+                                // 0 is grammar (no core serves it), decided
+                                // here; everything about the node itself is
+                                // the chokepoint's, after authority.
+                                pointer::requests::ClickNode::OPCODE => {
+                                    let (_, req) =
+                                        pointer::requests::ClickNode::decode(&msg.bytes, msg.fd)
+                                            .map_err(|source| PrincipalViolation::Malformed {
+                                                object_id,
+                                                source,
+                                            })?;
+                                    let act = node_act(object_id, req.node_id, req.expected_epoch)?;
+                                    return self.serve_facet_use(
+                                        object_id,
+                                        grant,
+                                        UseKind::ClickNode(act),
+                                        ctx,
+                                        send,
+                                    );
+                                }
                                 _ => {
                                     return Err(PrincipalViolation::UnknownOpcode {
                                         object_id,
@@ -1450,37 +1509,29 @@ impl PrincipalServer {
                                         object_id,
                                         source,
                                     })?;
-                                // The IDL's normative control-character
-                                // rule: newline and tab are the two legal
-                                // control characters; every other Unicode
-                                // Cc control -- C0 (U+0000..=U+001F), DEL
-                                // (U+007F), and C1 (U+0080..=U+009F) -- is
-                                // fatal invalid_argument, argument
-                                // validation the generated decoder cannot
-                                // see, exactly like the zero-verb rule. DEL
-                                // is forbidden alongside C0/C1 (issue #82,
-                                // and the IDL now names it): it is a
-                                // destructive editing keystroke that no
-                                // "deliver this Unicode string" ever means,
-                                // and the shim refuses it too -- the core
-                                // holds the line at the chokepoint rather
-                                // than leaning on an untrusted shim to catch
-                                // it.
-                                if let Some(c) = req.text.chars().find(|&c| {
-                                    matches!(c, '\u{0000}'..='\u{001f}' | '\u{007f}'..='\u{009f}')
-                                        && c != '\n'
-                                        && c != '\t'
-                                }) {
-                                    return Err(PrincipalViolation::ForbiddenControl {
-                                        object_id,
-                                        codepoint: c as u32,
-                                    }
-                                    .into());
-                                }
+                                forbid_controls(object_id, &req.text)?;
                                 self.serve_facet_use(
                                     object_id,
                                     grant,
                                     UseKind::Text(SeatInputKind::Text { text: req.text }),
+                                    ctx,
+                                    send,
+                                )
+                            }
+                            // P2.3.2: `type`'s text rules, unchanged, plus
+                            // the node-addressed grammar `click_node` has.
+                            text::requests::TypeInto::OPCODE => {
+                                let (_, req) = text::requests::TypeInto::decode(&msg.bytes, msg.fd)
+                                    .map_err(|source| PrincipalViolation::Malformed {
+                                        object_id,
+                                        source,
+                                    })?;
+                                forbid_controls(object_id, &req.text)?;
+                                let act = node_act(object_id, req.node_id, req.expected_epoch)?;
+                                self.serve_facet_use(
+                                    object_id,
+                                    grant,
+                                    UseKind::TypeInto(act, req.text),
                                     ctx,
                                     send,
                                 )
@@ -1903,6 +1954,10 @@ impl PrincipalServer {
                         since_version,
                     }
                 }
+                UseViolation::EpochAhead { expected_epoch } => PrincipalViolation::EpochAhead {
+                    object_id: facet_id,
+                    expected_epoch,
+                },
             }
             .into());
         }
@@ -2789,6 +2844,40 @@ impl PrincipalServer {
     fn exhaust_id_space_for_test(&mut self) {
         self.watermark = CLIENT_ID_MAX;
     }
+}
+
+/// The IDL's normative control-character rule for `type` and `type_into`:
+/// newline and tab are the two legal control characters; every other
+/// Unicode Cc control -- C0 (U+0000..=U+001F), DEL (U+007F), and C1
+/// (U+0080..=U+009F) -- is fatal invalid_argument, argument validation the
+/// generated decoder cannot see, exactly like the zero-verb rule. DEL is
+/// forbidden alongside C0/C1 (issue #82, and the IDL now names it): it is a
+/// destructive editing keystroke that no "deliver this Unicode string" ever
+/// means, and the shim refuses it too -- the core holds the line at the
+/// chokepoint rather than leaning on an untrusted shim to catch it.
+fn forbid_controls(object_id: u32, text: &str) -> Result<(), PrincipalViolation> {
+    match text.chars().find(|&c| {
+        matches!(c, '\u{0000}'..='\u{001f}' | '\u{007f}'..='\u{009f}') && c != '\n' && c != '\t'
+    }) {
+        Some(c) => Err(PrincipalViolation::ForbiddenControl {
+            object_id,
+            codepoint: c as u32,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// A node-addressed actuation's target (P2.3.2), with its one grammar rule:
+/// node id 0 is fatal invalid_argument, because core-owned ids are nonzero
+/// and no tree a core serves holds it.
+fn node_act(object_id: u32, node: u32, expected_epoch: u32) -> Result<NodeAct, PrincipalViolation> {
+    if node == 0 {
+        return Err(PrincipalViolation::NodeIdZero { object_id });
+    }
+    Ok(NodeAct {
+        node,
+        expected_epoch,
+    })
 }
 
 #[cfg(test)]
@@ -8953,5 +9042,163 @@ pub(crate) mod tests {
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].str("outcome"), "timed_out");
         assert!(resolved[0].is_null("effective"));
+    }
+
+    // -- P2.3.2: compare-and-swap on the wire ---------------------------------
+
+    /// Read the next event as `vitrin_grant.stale` on the standard grant
+    /// handle (id 4).
+    fn expect_stale(client: &mut Connection) -> grant::events::Stale {
+        let msg = recv_event(client, "a stale");
+        assert_eq!(msg.header.object_id, 4, "stale addresses the grant handle");
+        assert_eq!(msg.header.opcode, grant::events::Stale::OPCODE);
+        grant::events::Stale::decode(&msg.bytes, msg.fd).unwrap().1
+    }
+
+    /// **P2.3.2's acceptance test: a stale actuation leaves the connection
+    /// ALIVE and delivers `stale`.** The tree drops a node between the
+    /// agent's observation and its act; `click_node` and `type_into` aimed
+    /// at it are each answered `stale`, carrying the node and the view's
+    /// epoch now, and nothing reaches the delivery sink. Two stale clicks in
+    /// a row are answered twice (never coalesced), and the sync fence after
+    /// them proves the connection survived with nothing else on the wire.
+    #[test]
+    fn a_stale_node_actuation_is_answered_stale_and_the_connection_lives() {
+        let _fd = crate::capture::tests::fd_lock();
+        let verifier = demo_verifier();
+        let (mut server, mut core, mut client, mut shared) = granted_rig(&verifier, 0, 0);
+        let observed = latch(&mut shared, tree_of(2, "form"));
+        // Node 3 goes: removal is target-invalidating, and a removed node has
+        // no epoch at all.
+        let now = latch(&mut shared, tree_of(1, "form"));
+        assert!(now > observed);
+        let click = pointer::requests::ClickNode {
+            node_id: 3,
+            expected_epoch: observed,
+        };
+        client.send_message(&click.encode(7), None).unwrap();
+        client.send_message(&click.encode(7), None).unwrap();
+        client
+            .send_message(
+                &text::requests::TypeInto {
+                    node_id: 3,
+                    text: "hi".into(),
+                    expected_epoch: observed,
+                }
+                .encode(8),
+                None,
+            )
+            .unwrap();
+        process_n(&mut server, &mut core, &verifier, &mut shared, 3)
+            .expect("a stale actuation is recoverable");
+        for verb in [
+            Verb::ACTUATE_POINTER,
+            Verb::ACTUATE_POINTER,
+            Verb::ACTUATE_TEXT,
+        ] {
+            let stale = expect_stale(&mut client);
+            assert_eq!(stale.verb, verb);
+            assert_eq!(stale.node_id, 3, "stale names the request's node");
+            assert_eq!(stale.current_epoch, now, "the view's epoch when judged");
+            assert_eq!(stale.retry_after_epoch, 0, "no transition tracking yet");
+        }
+        sync_fence(
+            &mut server,
+            &mut core,
+            &mut client,
+            &verifier,
+            &mut shared,
+            41,
+        );
+        assert!(
+            shared.actuations.is_empty(),
+            "nothing of a stale act is delivered: {:?}",
+            shared.actuations
+        );
+    }
+
+    /// The positive control: a node-addressed act at the epoch its node is
+    /// current at is performed silently -- no `stale`, no `refused` -- and the
+    /// fence is the next event. `type_into` rather than `click_node`, because
+    /// this rig places no surface in its view and so no node has a point to
+    /// click; the click's geometry is the chokepoint fixture's
+    /// (`enforcement::tests`).
+    #[test]
+    fn a_current_node_actuation_is_performed_and_answers_nothing() {
+        use vitrin_protocol::generated::vitrin_view::NodeState;
+        use vitrin_protocol::tree::Tree;
+        let _fd = crate::capture::tests::fd_lock();
+        let verifier = demo_verifier();
+        let (mut server, mut core, mut client, mut shared) = granted_rig(&verifier, 0, 0);
+        let read = tree_of(2, "form");
+        let mut tree: Tree = Tree::decode(&read.bytes).unwrap();
+        tree.nodes.get_mut(&2).unwrap().states = vec![NodeState::Focused.to_wire()];
+        let epoch = latch(
+            &mut shared,
+            crate::semantic::ReadTree::read(tree.encode().into_boxed_slice()).unwrap(),
+        );
+        client
+            .send_message(
+                &text::requests::TypeInto {
+                    node_id: 2,
+                    text: "hi".into(),
+                    expected_epoch: epoch,
+                }
+                .encode(8),
+                None,
+            )
+            .unwrap();
+        process_n(&mut server, &mut core, &verifier, &mut shared, 1).unwrap();
+        sync_fence(
+            &mut server,
+            &mut core,
+            &mut client,
+            &verifier,
+            &mut shared,
+            42,
+        );
+        assert_eq!(shared.actuations.len(), 1, "{:?}", shared.actuations);
+        assert_eq!(
+            shared.actuations[0].1.kind(),
+            &SeatInputKind::Text { text: "hi".into() }
+        );
+    }
+
+    /// The two fatal cases a correct client cannot reach: node id 0 (grammar,
+    /// before the chokepoint) and an `expected_epoch` the view never had
+    /// (after the chokepoint has judged the grant). Both `invalid_argument`.
+    #[test]
+    fn node_id_zero_and_an_epoch_ahead_of_the_view_are_fatal() {
+        let _fd = crate::capture::tests::fd_lock();
+        let verifier = demo_verifier();
+        for (frame, what) in [
+            (
+                pointer::requests::ClickNode {
+                    node_id: 0,
+                    expected_epoch: 0,
+                }
+                .encode(7),
+                "node_id 0",
+            ),
+            (
+                text::requests::TypeInto {
+                    node_id: 2,
+                    text: "x".into(),
+                    expected_epoch: 1_000,
+                }
+                .encode(8),
+                "expected_epoch",
+            ),
+        ] {
+            let (mut server, mut core, mut client, mut shared) = granted_rig(&verifier, 0, 0);
+            latch(&mut shared, tree_of(1, "form"));
+            client.send_message(&frame, None).unwrap();
+            expect_violation(
+                process_n(&mut server, &mut core, &verifier, &mut shared, 1),
+                what,
+            );
+            expect_error(&mut client, WireError::InvalidArgument);
+            assert!(shared.actuations.is_empty());
+        }
     }
 }

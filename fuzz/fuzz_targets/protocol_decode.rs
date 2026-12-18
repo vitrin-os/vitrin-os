@@ -75,6 +75,7 @@ type GetPowerbox = gen::vitrin_grant::requests::GetPowerbox;
 type GetEgress = gen::vitrin_grant::requests::GetEgress;
 type Resolved = gen::vitrin_grant::events::Resolved;
 type Refused = gen::vitrin_grant::events::Refused;
+type Stale = gen::vitrin_grant::events::Stale;
 type Launch = gen::vitrin_launcher::requests::Launch;
 type Launched = gen::vitrin_launcher::events::Launched;
 type LayoutFocus = gen::vitrin_layout_focus::requests::Focus;
@@ -91,6 +92,8 @@ type PointerMove = gen::vitrin_actuator_pointer::requests::Move;
 type PointerButton = gen::vitrin_actuator_pointer::requests::Button;
 type PointerScroll = gen::vitrin_actuator_pointer::requests::Scroll;
 type TypeText = gen::vitrin_actuator_text::requests::Type;
+type ClickNode = gen::vitrin_actuator_pointer::requests::ClickNode;
+type TypeInto = gen::vitrin_actuator_text::requests::TypeInto;
 type CreateSurface = gen::vitrin_shim_session::requests::CreateSurface;
 type GetSeat = gen::vitrin_shim_session::requests::GetSeat;
 type Configure = gen::vitrin_shim_session::events::Configure;
@@ -242,13 +245,16 @@ impl_decode_msg_no_fd!(
     GetLauncher,
     Resolved,
     Refused,
+    Stale,
     ConsentStateEvent,
     CaptureFrame,
     ObserveTree,
     PointerMove,
     PointerButton,
     PointerScroll,
+    ClickNode,
     TypeText,
+    TypeInto,
     CreateSurface,
     GetSeat,
     Configure,
@@ -371,6 +377,7 @@ static DECODERS: &[Decoder] = decoder_table!(
     GetEgress,
     Resolved,
     Refused,
+    Stale,
     ConsentStateEvent,
     CaptureFrame,
     ObserveTree,
@@ -379,7 +386,9 @@ static DECODERS: &[Decoder] = decoder_table!(
     PointerMove,
     PointerButton,
     PointerScroll,
+    ClickNode,
     TypeText,
+    TypeInto,
     CreateSurface,
     GetSeat,
     SessionSelection,

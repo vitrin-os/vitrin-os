@@ -254,8 +254,9 @@ def _resolve_role(role: NodeRole | str) -> NodeRole:
             )
         return member
     # A bare int is refused on purpose: role values are Vitrin's, and an int
-    # copied from AccessKit's own discriminants or AT-SPI's role numbers would
-    # look valid and mean something else.
+    # copied from AccessKit's own discriminants, or from the role numbers of
+    # the accessibility stack the shim reads, would look valid and mean
+    # something else.
     raise TypeError(f"role must be a NodeRole or its name, not {type(role).__name__}")
 
 

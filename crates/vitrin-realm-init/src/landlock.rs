@@ -1016,6 +1016,14 @@ const READ_EXEC_FILE: u64 = READ_FILE | EXECUTE;
 /// but not the app reach it would turn every designation into a silent
 /// `no_client`), the reserved accessibility-bus path, and whatever an app
 /// binds in its own `/tmp`.
+///
+/// **This domain cannot tell the shim from the app**, so on the runtime
+/// directory the full set is the shim's need and the app's too. The app's
+/// share is cut back one layer down, by the shim's own second domain (P2.6.11,
+/// #335, `shim/src/app_landlock.c`): beneath `IN_REALM_RUNTIME_DIR` the app
+/// loses `REMOVE_FILE`, `MAKE_SOCK` and `REFER` and keeps `RESOLVE_UNIX`, so
+/// it can still connect to the shim's sockets and can no longer replace them.
+/// Nothing here changes for it; the realm's ruleset still grants this set.
 const WRITE_TREE: u64 = READ_FILE
     | READ_DIR
     | WRITE_FILE

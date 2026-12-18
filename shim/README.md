@@ -389,7 +389,18 @@ than silent.
 ```bash
 ./build/vitrin-shim [--socket NAME] [--dmabuf] [--no-upstream] [--width W] [--height H]
                     [--globals-log PATH] [--probe-globals[=IFACE,IFACE,...]]
+                    [--app-landlock=MODE --app-landlock-keep=PATH...]
 ```
+
+`--app-landlock=highest|abi:N` with one `--app-landlock-keep=PATH` per kept
+hierarchy puts a second Landlock domain around the app the shim forks, and
+never around the shim (`src/app_landlock.c`, P2.6.11). It withholds
+`REMOVE_FILE`, `MAKE_SOCK` and `REFER` beneath the directory the shim's own
+sockets live in and keeps them on the paths named, so the app cannot unlink,
+rename or rebind `wayland-0`, `designation.sock` or the accessibility-bus path.
+Only the core passes these, for a confined realm; the two flags travel
+together or not at all, and a domain that cannot be built is an app that is
+not spawned.
 
 `--globals-log PATH` additionally writes the globals ledger to a bare file,
 one record per line with no log prefix — what CI archives and what the

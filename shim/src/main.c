@@ -131,6 +131,8 @@ static int handle_sigchld(int sig, void *data) {
 static bool vitrin_spawn_app(struct vitrin_shim *s) {
 	if (s->cfg.app_argv == NULL) {
 		wlr_log(WLR_INFO, "no app command after `--`; spawning nothing");
+		/* Nobody will enter the app domain, so nobody needs its ruleset. */
+		vitrin_app_landlock_release(s);
 		return true;
 	}
 	if (!s->cfg.standalone) {
@@ -159,6 +161,22 @@ static bool vitrin_spawn_app(struct vitrin_shim *s) {
 				"spawn; refusing to leak the realm's designation socket to the "
 				"confined app",
 				lfd);
+			return false;
+		}
+	}
+	/* The app domain's ruleset (P2.6.11) is the third descriptor the parent
+	 * holds at this point and the child must not keep past execv. The kernel
+	 * opens it O_CLOEXEC; asserted rather than trusted, on the two checks
+	 * above's precedent. An app holding it could not widen anything -- nested
+	 * domains only intersect -- but it is the shim's descriptor, not the
+	 * app's, and the rule here is that the app inherits none of those. */
+	if (s->app_domain.ruleset_fd >= 0) {
+		int fl = fcntl(s->app_domain.ruleset_fd, F_GETFD);
+		if (fl < 0 || (fl & FD_CLOEXEC) == 0) {
+			wlr_log(WLR_ERROR,
+				"the app domain's ruleset (fd %d) is not FD_CLOEXEC before app spawn; "
+				"refusing to hand it to the confined app",
+				s->app_domain.ruleset_fd);
 			return false;
 		}
 	}
@@ -199,6 +217,20 @@ static bool vitrin_spawn_app(struct vitrin_shim *s) {
 		sigset_t empty;
 		sigemptyset(&empty);
 		sigprocmask(SIG_SETMASK, &empty, NULL);
+		/* The second Landlock domain (P2.6.11, app_landlock.h), entered here
+		 * and nowhere else: after the fork, so the shim itself never holds
+		 * it and can still unlink and rebind its own sockets; before execv,
+		 * so the app and every descendant inherit it. A failure is a refused
+		 * app, never an app that runs without the domain: 126 is the shell's
+		 * "found but cannot execute", and the message is a constant so the
+		 * write stays async-signal-safe. */
+		if (vitrin_app_landlock_enter(s->app_domain.ruleset_fd) != 0) {
+			static const char msg[] =
+				"vitrin-shim: cannot enter the app's Landlock domain; not executing the app\n";
+			ssize_t w = write(STDERR_FILENO, msg, sizeof(msg) - 1);
+			(void)w;
+			_exit(126);
+		}
 		/* The absolute program the core already audited -- execv, never
 		 * execvp, so no $PATH search can substitute a different binary than
 		 * the audited one. On failure the child dies with 127, the shell's
@@ -208,6 +240,7 @@ static bool vitrin_spawn_app(struct vitrin_shim *s) {
 	}
 	vitrin_a11y_bus_free_env(envp);
 	s->app_pid = pid;
+	vitrin_app_landlock_release(s);
 	wlr_log(WLR_INFO, "spawned app pid=%d: %s", (int)pid, s->cfg.app_argv[0]);
 	return true;
 }
@@ -264,6 +297,7 @@ static void parse_args(int argc, char **argv, struct vitrin_config *cfg) {
 	cfg->probe_filter = NULL;
 	cfg->app_argv = NULL;
 	cfg->app_argc = 0;
+	memset(&cfg->app_landlock, 0, sizeof(cfg->app_landlock));
 
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--dmabuf") == 0) {
@@ -275,6 +309,25 @@ static void parse_args(int argc, char **argv, struct vitrin_config *cfg) {
 		} else if (strncmp(argv[i], "--probe-globals=", 16) == 0) {
 			cfg->probe_globals = true;
 			cfg->probe_filter = argv[i] + 16;
+		} else if (strncmp(argv[i], "--app-landlock=", 15) == 0) {
+			/* The app's second Landlock domain (P2.6.11). Only the core
+			 * passes it, for a confined realm, as the session's own
+			 * `--landlock` request; `off` is never spelled here -- an absent
+			 * flag is how the core says it. */
+			if (cfg->app_landlock.requested ||
+					!vitrin_app_landlock_parse_mode(&cfg->app_landlock, argv[i] + 15)) {
+				fprintf(stderr,
+					"--app-landlock takes `highest` or `abi:N` (N in 1..%d), once\n",
+					VITRIN_APP_LANDLOCK_BUILD_MAX_RUNG);
+				exit(2);
+			}
+		} else if (strncmp(argv[i], "--app-landlock-keep=", 20) == 0) {
+			if (!vitrin_app_landlock_add_keep(&cfg->app_landlock, argv[i] + 20)) {
+				fprintf(stderr,
+					"--app-landlock-keep takes an absolute path, at most %d times\n",
+					VITRIN_APP_LANDLOCK_MAX_KEEPS);
+				exit(2);
+			}
 		} else if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
 			cfg->socket_name = argv[++i];
 		} else if (strcmp(argv[i], "--globals-log") == 0 && i + 1 < argc) {
@@ -303,7 +356,8 @@ static void parse_args(int argc, char **argv, struct vitrin_config *cfg) {
 			fprintf(stderr,
 				"usage: %s [--socket NAME] [--dmabuf] [--no-upstream] "
 				"[--width W] [--height H] [--globals-log PATH] "
-				"[--probe-globals[=IFACE,IFACE,...]]\n",
+				"[--probe-globals[=IFACE,IFACE,...]] "
+				"[--app-landlock=MODE --app-landlock-keep=PATH...]\n",
 				argv[0]);
 			exit(2);
 		}
@@ -353,6 +407,16 @@ static void parse_args(int argc, char **argv, struct vitrin_config *cfg) {
 		fprintf(stderr, "width/height must be positive\n");
 		exit(2);
 	}
+	/* The two halves of the app domain travel together or not at all. A keep
+	 * with no domain is an argv the core assembled wrong; a domain with no
+	 * keeps would withhold the three rights from the whole realm, which is an
+	 * argv assembled wrong in the other direction. Both are refused rather
+	 * than guessed at. */
+	if (cfg->app_landlock.requested != (cfg->app_landlock.keep_count > 0)) {
+		fprintf(stderr,
+			"--app-landlock and --app-landlock-keep are given together or not at all\n");
+		exit(2);
+	}
 }
 
 int main(int argc, char **argv) {
@@ -363,6 +427,7 @@ int main(int argc, char **argv) {
 	 * so a bare zero would make vitrin_reap_app try to signal process 0's whole
 	 * group on an early teardown). */
 	s.app_pid = -1;
+	s.app_domain.ruleset_fd = -1;
 	/* Before the standalone/upstream branch below, because teardown runs on
 	 * both: this is what makes every descriptor the shim owns start at -1
 	 * rather than at 0 (see vitrin_upstream_init). */
@@ -460,8 +525,19 @@ int main(int argc, char **argv) {
 	 * is not yet on the loop. */
 	wl_event_loop_add_signal(s.loop, SIGCHLD, handle_sigchld, &s);
 
+	/* The app's second Landlock domain (P2.6.11), built now because only now
+	 * is every socket the shim owns in its runtime directory bound -- the
+	 * Wayland socket above, `designation.sock` in phase B -- and built in the
+	 * parent because building it opens paths, allocates and logs, none of
+	 * which the post-fork child may do. Fails closed: no domain, no app. */
+	if (!vitrin_app_landlock_prepare(&s)) {
+		wlr_log(WLR_ERROR, "the app's Landlock domain could not be built; not spawning the app");
+		goto err;
+	}
+
 	/* Only now -- session configured, compositor built, socket bound, backend
-	 * and core link running, reaper armed -- is the app forked and exec'd. */
+	 * and core link running, reaper armed, app domain built -- is the app
+	 * forked and exec'd. */
 	if (!vitrin_spawn_app(&s)) {
 		wlr_log(WLR_ERROR, "app spawn failed");
 		goto err;
@@ -497,6 +573,7 @@ int main(int argc, char **argv) {
 	return 0;
 
 err:
+	vitrin_app_landlock_release(&s);
 	vitrin_reap_app(&s);
 	vitrin_a11y_bus_finish(&s);
 	vitrin_shim_finish(&s);

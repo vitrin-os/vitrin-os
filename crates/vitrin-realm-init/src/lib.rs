@@ -133,12 +133,21 @@ pub const IN_REALM_WAYLAND_SOCKET: &str = "/run/vitrin/wayland-0";
 /// [`IN_REALM_RUNTIME_DIR`], so P2.1.3 adds **no bind mount** and re-makes
 /// **no** confinement claim -- which is what the reservation was written for.
 ///
-/// The residual is published rather than papered over: within one realm the
-/// app can `unlink` and rebind any socket in [`IN_REALM_RUNTIME_DIR`],
-/// including `wayland-0` and this path. Mode bits cannot stop it (the shim
-/// and the app are one uid inside a single-id map), the blast radius is that
-/// one realm, and the closure is the shim-side Landlock domain P2.6.11
-/// (#335) puts around the app, which D-051(2) orders ahead of P2.1.3 shipping.
+/// **The residual this comment used to publish is closed** (P2.6.11, #335):
+/// the app could `unlink` and rebind any socket in [`IN_REALM_RUNTIME_DIR`],
+/// including `wayland-0` and this path, because this crate's ruleset is
+/// entered before the shim exists and must grant that directory `WRITE_TREE`
+/// for the shim to bind here, and mode bits cannot separate two processes
+/// that are one uid in a single-id map. What closed it is the shim's
+/// **second** Landlock domain (`shim/src/app_landlock.c`), entered only by the
+/// app it forks: `REMOVE_FILE`, `MAKE_SOCK` and `REFER` are withheld beneath
+/// [`IN_REALM_RUNTIME_DIR`] and kept on [`APP_DOMAIN_KEEPS`]. So an app can no
+/// longer unlink, rename or bind over this path, and cannot replace the bus
+/// the collector trusts with one of its own -- measured from inside a realm,
+/// with that domain switched off in the same run as the positive control
+/// (`tests/integration/test_real_confinement.py`,
+/// `RealConfinementRuntimeDirSockets`). Until the shim binds this path itself,
+/// that gate binds a stand-in here from outside the realm, and says so.
 pub const IN_REALM_A11Y_BUS: &str = "/run/vitrin/a11y-bus";
 
 /// **Reserved** (P2.6.7, #191): the path the shim's designation relay binds,
@@ -161,11 +170,31 @@ pub const IN_REALM_A11Y_BUS: &str = "/run/vitrin/a11y-bus";
 /// guarantees the directory exists, is empty, and is `flock`ed before the
 /// fork.
 ///
-/// The same residual applies and is published rather than papered over: the
-/// app can `unlink` and rebind this path as it can `wayland-0` (one uid in a
-/// single-id map, mode bits cannot stop it), the blast radius is that one
-/// realm, and the closure is the same shim-side Landlock stack.
+/// The residual [`IN_REALM_A11Y_BUS`] describes applied here too -- the app
+/// could `unlink` and rebind this path as it could `wayland-0` -- and is
+/// closed by the same second domain (P2.6.11, #335). This path is one of the
+/// sockets the gate named there attempts from inside the realm.
 pub const IN_REALM_DESIGNATION_SOCKET: &str = "/run/vitrin/designation.sock";
+
+/// The hierarchies the app's **second** Landlock domain keeps its three rights
+/// on (P2.6.11, #335): the realm's writable set **less**
+/// [`IN_REALM_RUNTIME_DIR`].
+///
+/// That domain is the shim's (`shim/src/app_landlock.c`), entered by the app
+/// the shim forks and never by the shim. It handles `REMOVE_FILE`, `MAKE_SOCK`
+/// and `REFER` and grants them beneath these paths only, so beneath the
+/// runtime directory the app can no longer unlink, rename or bind -- which is
+/// what stops it replacing `wayland-0`, `designation.sock` or the bus at
+/// [`IN_REALM_A11Y_BUS`]. Everywhere these name, it keeps exactly what the
+/// realm's own domain gave it: nested domains intersect, and each of these
+/// carries `WRITE_TREE` there.
+///
+/// The core passes them to the shim as `--app-landlock-keep=` arguments rather
+/// than the shim spelling them in C, so the writable set has one owner on the
+/// Rust side. `vitrin-realm-init`'s own tests hold the other half: every path
+/// here is granted `WRITE_TREE` by the realm's ruleset and the runtime
+/// directory is not among them.
+pub const APP_DOMAIN_KEEPS: [&str; 3] = [IN_REALM_HOME, "/tmp", "/dev/shm"];
 
 /// The directory the core owns inside the realm's root: the shim binary and
 /// the realm's private storage hang off it.

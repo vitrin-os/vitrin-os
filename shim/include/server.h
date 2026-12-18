@@ -22,6 +22,7 @@
 #include <wayland-server-core.h>
 
 #include "ledger.h"
+#include "app_landlock.h"
 #include "a11y_bus.h"
 #include "clipboard.h"
 #include "constraint.h"
@@ -86,6 +87,11 @@ struct vitrin_config {
 	 * acceptance tests run the shim with no app). */
 	char **app_argv;
 	int app_argc;
+	/* The second Landlock domain the app enters (P2.6.11, app_landlock.h):
+	 * `--app-landlock=MODE` and each `--app-landlock-keep=PATH`. Only the core
+	 * passes these, and only for a confined realm; absent, the app enters no
+	 * second domain. */
+	struct vitrin_app_landlock_config app_landlock;
 };
 
 struct vitrin_shim {
@@ -97,6 +103,12 @@ struct vitrin_shim {
 	 * teardown SIGTERMs and reaps it first, so killing the shim never orphans
 	 * the app (P1.5.2 verification). */
 	pid_t app_pid;
+
+	/* The ruleset the app's second domain is built from (P2.6.11), prepared
+	 * in the parent before the fork and entered by the child before execv.
+	 * `ruleset_fd` is -1 when none was asked for, and again once the fork has
+	 * happened and the parent has closed its copy. */
+	struct vitrin_app_landlock app_domain;
 
 	/* Phase A0 -- the core link (upstream.c/wire.c). Opened before any
 	 * wlroots object exists, because its `configure` sizes everything. */

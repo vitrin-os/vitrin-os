@@ -73,7 +73,15 @@
 //!   it by name is what keeps that distinction from being re-established by
 //!   accident every time someone reads the list;
 //!
-//! all four are asserted by this module's `single_enforcement_path` test,
+//! - and the **compare-and-swap** (P2.3.3, C3): a node's epoch
+//!   (`TreeSlot::node_epoch`) is read at exactly one non-test site outside
+//!   its home module, inside [`compare_and_swap`], which is defined and
+//!   called once, here; and `vitrin_grant.stale` is built at exactly one
+//!   site, [`Chokepoint::voice_stale`]. One epoch-comparison site in the
+//!   crate, so a second place that decided staleness is a red build rather
+//!   than a review finding;
+//!
+//! all of these are asserted by this module's `single_enforcement_path` test,
 //! which scans the crate's sources -- the reviewer's grep, run by CI.
 //! The scan matches whole identifiers, not call shapes, so an import
 //! (plain, renamed, or glob), a UFCS call, or a fn-pointer take of a
@@ -2344,7 +2352,7 @@ fn compare_and_swap(act: NodeAct, need: NodeNeed, env: &UseEnv<'_>) -> Cas {
         current_epoch: view_epoch,
     };
     match slot.node_epoch(act.node) {
-        Some(node_epoch) if node_epoch <= act.expected_epoch => {}
+        Some(own) if own <= act.expected_epoch => {}
         _ => return stale,
     }
     let Some(tree) = slot.tree() else {
@@ -2952,6 +2960,16 @@ mod tests {
         // (5) Emulated input is minted at exactly one site outside the
         // input module: the chokepoint, after admission.
         let emulated_ctor = format!("{}mulated", "e");
+        // (6) The compare-and-swap (P2.3.3, C3): **exactly one
+        // epoch-comparison site in the crate**. A node's epoch is read at one
+        // non-test site outside its home module -- inside the comparison --
+        // the comparison is defined once and called once, and the `stale`
+        // event it answers with is built once. A second place that read a
+        // node's epoch, or decided staleness, or voiced it, is the defect
+        // P2.3.3 exists to prevent, and it trips here before review.
+        let node_epoch_read = format!("node_{}", "epoch");
+        let comparison = format!("compare_and_{}", "swap");
+        let stale_event = format!("events::{}tale", "S");
 
         // Each identifier is allowed in its home module (definition +
         // that module's own unit tests) and in enforcement.rs -- nowhere
@@ -2991,6 +3009,29 @@ mod tests {
                 needle: &emulated_ctor,
                 excused: &[],
                 home: "input/mod.rs",
+                in_enforcement: 1,
+            },
+            Rule {
+                what: "per-node epoch read",
+                needle: &node_epoch_read,
+                excused: &[],
+                home: "semantic/epoch.rs",
+                in_enforcement: 1,
+            },
+            // Home is this module: the definition and its one call, and
+            // nowhere else in the crate.
+            Rule {
+                what: "epoch comparison",
+                needle: &comparison,
+                excused: &[],
+                home: "enforcement.rs",
+                in_enforcement: 2,
+            },
+            Rule {
+                what: "stale event construction",
+                needle: &stale_event,
+                excused: &[],
+                home: "enforcement.rs",
                 in_enforcement: 1,
             },
         ];
@@ -3149,12 +3190,12 @@ mod tests {
     // -- node-scoped grants (P2.2.6, issue #161): the adversarial suite ------
 
     use vitrin_protocol::generated::vitrin_actuator_pointer::ButtonState;
-    use vitrin_protocol::generated::vitrin_view::{NodeProperty, NodeState};
+    use vitrin_protocol::generated::vitrin_view::{NodeProperty, NodeRole, NodeState};
     use vitrin_protocol::tree::{Bounds, Node as TreeNode, Tree};
 
     use crate::capture::REDACTED_XRGB8888;
     use crate::grants::{NodeSelector, ResourceRef};
-    use crate::semantic::{PlacedSurface, ReadTree, TreeSlot};
+    use crate::semantic::{EpochCause, PlacedSurface, ReadTree, TreeSlot};
 
     /// The fixture view is 64x48 and the realm's 48x32 surface sits at
     /// (8, 12) in it.
@@ -3254,6 +3295,19 @@ mod tests {
         /// The app's tree latched once, and a grant row over `resource`,
         /// which [`Self::toolbar`] names when the test wants the toolbar.
         fn new(focus: Option<&str>, resource: impl FnOnce(&TreeSlot) -> ResourceRef) -> Self {
+            Self::with_verbs(
+                focus,
+                resource,
+                Verb::OBSERVE | Verb::ACTUATE_POINTER | Verb::ACTUATE_TEXT,
+            )
+        }
+
+        /// [`Self::new`], with the grant row holding exactly `verbs`.
+        fn with_verbs(
+            focus: Option<&str>,
+            resource: impl FnOnce(&TreeSlot) -> ResourceRef,
+            verbs: Verb,
+        ) -> Self {
             let now = Instant::now();
             let who = PrincipalIdentity::parse("vitrin://local/principal/agent").unwrap();
             let mut slot = TreeSlot::default();
@@ -3266,7 +3320,7 @@ mod tests {
                         principal_id: who.clone(),
                         realm_id: RealmId::new("realm-0"),
                         resource_ref: resource(&slot),
-                        verbs: Verb::OBSERVE | Verb::ACTUATE_POINTER | Verb::ACTUATE_TEXT,
+                        verbs,
                         expiry: None,
                         max_event_rate: rate(1000),
                         persistence: crate::grants::PersistenceRung::WhileRunning,
@@ -3316,6 +3370,13 @@ mod tests {
         }
 
         fn use_(&mut self, kind: UseKind) -> Used {
+            let row = Some(self.row);
+            self.use_as(kind, row)
+        }
+
+        /// One use through a handle whose row is `grant_row` (`None`: the
+        /// handle never resolved `granted`).
+        fn use_as(&mut self, kind: UseKind, grant_row: Option<GrantId>) -> Used {
             let realm = RealmId::new("realm-0");
             let view = RealmViewFrame {
                 rgba: &self.rgba,
@@ -3334,7 +3395,7 @@ mod tests {
                     UseRequest {
                         facet_id: 20,
                         grant_wire_id: 10,
-                        grant_row: Some(self.row),
+                        grant_row,
                         principal: &self.who,
                         kind,
                     },
@@ -4208,5 +4269,314 @@ mod tests {
         refused_not_granted(&fx.use_(click(field, observed)));
         fx.push(None, false);
         refused_not_granted(&fx.use_(click(button, observed)));
+    }
+
+    // -- P2.3.3: the compare-and-swap at the single chokepoint ----------------
+
+    /// What one iteration of the race harness changes about its target
+    /// between the observation and the act: one class per PRD Doc 2 §7
+    /// target-invalidating entry, plus the layout change that moves every
+    /// node at once (D-018(5)).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Mutation {
+        Geometry,
+        Role,
+        Disabled,
+        Hidden,
+        TextValue,
+        Reparent,
+        Removal,
+        Layout,
+    }
+
+    impl Mutation {
+        const ALL: [Mutation; 8] = [
+            Mutation::Geometry,
+            Mutation::Role,
+            Mutation::Disabled,
+            Mutation::Hidden,
+            Mutation::TextValue,
+            Mutation::Reparent,
+            Mutation::Removal,
+            Mutation::Layout,
+        ];
+    }
+
+    /// The race harness's app: a window holding a panel and a text field,
+    /// the panel holding a button. Every attribute a mutation flips is a
+    /// field here, so a tree is a pure function of this value and each
+    /// iteration flips exactly one of them.
+    #[derive(Debug, Clone, Copy, Default)]
+    struct RaceApp {
+        button_x: i32,
+        button_link: bool,
+        button_disabled: bool,
+        button_hidden: bool,
+        button_in_panel: bool,
+        button_present: bool,
+        field_value: u32,
+    }
+
+    impl RaceApp {
+        fn tree(self) -> Tree {
+            let node = |key: &str, role: NodeRole, (x, y, w, h), states: Vec<u32>, children| {
+                let mut n = TreeNode {
+                    role: role.to_wire(),
+                    bounds: Some(Bounds {
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                    }),
+                    states,
+                    children,
+                    ..TreeNode::default()
+                };
+                n.properties
+                    .insert(NodeProperty::SourceKey as u32, key.as_bytes().to_vec());
+                n
+            };
+            let mut nodes = BTreeMap::new();
+            let button_here =
+                |in_panel: bool| self.button_present && self.button_in_panel == in_panel;
+            let mut window_children = vec![2, 4];
+            if button_here(false) {
+                window_children.push(3);
+            }
+            nodes.insert(
+                1,
+                node(
+                    "window",
+                    NodeRole::Window,
+                    (0, 0, 48, 32),
+                    vec![],
+                    window_children,
+                ),
+            );
+            nodes.insert(
+                2,
+                node(
+                    "panel",
+                    NodeRole::Group,
+                    (0, 0, 48, 12),
+                    vec![],
+                    if button_here(true) { vec![3] } else { vec![] },
+                ),
+            );
+            if self.button_present {
+                let mut states = Vec::new();
+                if self.button_disabled {
+                    states.push(NodeState::Disabled as u32);
+                }
+                if self.button_hidden {
+                    states.push(NodeState::Hidden as u32);
+                }
+                states.sort_unstable();
+                let role = if self.button_link {
+                    NodeRole::Link
+                } else {
+                    NodeRole::Button
+                };
+                nodes.insert(
+                    3,
+                    node("button", role, (self.button_x, 2, 8, 6), states, vec![]),
+                );
+            }
+            let mut field = node(
+                "field",
+                NodeRole::TextInput,
+                (0, 16, 48, 10),
+                vec![NodeState::Focused as u32],
+                vec![],
+            );
+            field.properties.insert(
+                NodeProperty::Value as u32,
+                format!("v{}", self.field_value).into_bytes(),
+            );
+            nodes.insert(4, field);
+            Tree { root: 1, nodes }
+        }
+    }
+
+    /// **P2.3.3's acceptance: the deterministic race harness.** On each of
+    /// 1000 iterations the agent observes (reads the view's epoch and its
+    /// target's id), a mutation of one target-invalidating class is
+    /// injected, and the agent acts at the epoch it observed. Every act must
+    /// be answered `stale` and deliver nothing -- **zero false accepts, which
+    /// is the property, not a rate**. The classes rotate, so each of PRD
+    /// Doc 2 §7's entries and the layout change is exercised 125 times.
+    ///
+    /// The harness is discriminating, not merely red-free: every iteration
+    /// also re-acts at the epoch the view has *after* the mutation (the
+    /// positive control, D12's absence rule), and that act must be performed.
+    /// So a stale answer is the mutation's doing, never a target the harness
+    /// could not have hit anyway. A removed target has no positive control --
+    /// there is nothing left to act on -- and is put back for the next
+    /// iteration.
+    #[test]
+    fn a_mutation_between_observe_and_act_is_stale_every_time() {
+        const ITERATIONS: usize = 1000;
+        let mut app = RaceApp {
+            button_x: 2,
+            button_in_panel: true,
+            button_present: true,
+            ..RaceApp::default()
+        };
+        // A rate high enough that the positive controls are never the
+        // bucket's to refuse: what is measured here is the comparison.
+        let mut fx = NodeFixture::new(None, whole_realm);
+        fx.push_tree(app.tree());
+        let mut false_accepts = 0usize;
+        let mut controls = 0usize;
+        let mut failed_controls = 0usize;
+        let mut per_class = BTreeMap::new();
+        for i in 0..ITERATIONS {
+            let class = Mutation::ALL[i % Mutation::ALL.len()];
+            // Observe.
+            let observed = fx.slot.epoch();
+            let button = core_id(&fx.slot, "button");
+            let field = core_id(&fx.slot, "field");
+            // Inject.
+            let (target, act): (u32, fn(u32, u32) -> UseKind) = match class {
+                Mutation::TextValue => (field, type_into),
+                _ => (button, click),
+            };
+            match class {
+                Mutation::Geometry => app.button_x = if app.button_x == 2 { 20 } else { 2 },
+                Mutation::Role => app.button_link = !app.button_link,
+                Mutation::Disabled => app.button_disabled = !app.button_disabled,
+                Mutation::Hidden => app.button_hidden = !app.button_hidden,
+                Mutation::TextValue => app.field_value += 1,
+                Mutation::Reparent => app.button_in_panel = !app.button_in_panel,
+                Mutation::Removal => app.button_present = false,
+                Mutation::Layout => {}
+            }
+            if class == Mutation::Layout {
+                fx.slot.bump(EpochCause::Geometry).unwrap();
+            } else {
+                fx.push_tree(app.tree());
+            }
+            // Act at the observed epoch: stale, nothing delivered, exactly
+            // one `stale` on the wire naming the target.
+            let used = fx.use_(act(target, observed));
+            let stale = matches!(used.outcome, UseOutcome::Stale { node, .. } if node == target)
+                && used.delivered.is_empty()
+                && used.sent.len() == 1;
+            if !stale {
+                false_accepts += 1;
+                eprintln!("iteration {i} ({class:?}): {:?}", used.outcome);
+            }
+            *per_class.entry(format!("{class:?}")).or_insert(0usize) += 1;
+            // The positive control, at the epoch the agent would observe now.
+            if class == Mutation::Removal {
+                app.button_present = true;
+                fx.push_tree(app.tree());
+            } else {
+                // Observed again, as an agent told `stale` would: a role
+                // change or a move to a new parent can re-identify the node
+                // (P2.2.1), so its id is read afresh, by its source key.
+                let key = if class == Mutation::TextValue {
+                    "field"
+                } else {
+                    "button"
+                };
+                let target = core_id(&fx.slot, key);
+                let used = fx.use_(act(target, fx.slot.epoch()));
+                if !matches!(used.outcome, UseOutcome::Admitted { .. }) || used.delivered.is_empty()
+                {
+                    failed_controls += 1;
+                }
+                controls += 1;
+            }
+        }
+        assert_eq!(
+            false_accepts, 0,
+            "zero false accepts over {ITERATIONS} races"
+        );
+        assert_eq!(failed_controls, 0, "every positive control is performed");
+        assert_eq!(per_class.len(), Mutation::ALL.len(), "every class ran");
+        assert!(per_class
+            .values()
+            .all(|&n| n == ITERATIONS / Mutation::ALL.len()));
+        assert_eq!(controls, ITERATIONS - ITERATIONS / Mutation::ALL.len());
+    }
+
+    /// **Authority first, then staleness.** A stale act through a grant
+    /// that is revoked, that never resolved, or whose row lacks the act's
+    /// verb is refused that, on the refusal voice, and is never answered
+    /// `stale`: a holder whose
+    /// authority is gone learns nothing of whether the node changed.
+    #[test]
+    fn a_stale_act_without_authority_is_refused_never_stale() {
+        // Revoked.
+        let mut fx = NodeFixture::new(None, whole_realm);
+        let observed = fx.slot.epoch();
+        let button = core_id(&fx.slot, "button");
+        fx.push(None, false);
+        assert!(fx.grants.revoke(fx.row));
+        let used = fx.use_(click(button, observed));
+        assert!(
+            matches!(
+                used.outcome,
+                UseOutcome::Refused {
+                    code: Refusal::Revoked,
+                    ..
+                }
+            ),
+            "{:?}",
+            used.outcome
+        );
+        assert!(used.delivered.is_empty());
+        let (_, refused) = grant::events::Refused::decode(&used.sent[0], None).unwrap();
+        assert_eq!(refused.code, Refusal::Revoked);
+        // Never granted: no row behind the handle.
+        let mut fx = NodeFixture::new(None, whole_realm);
+        let observed = fx.slot.epoch();
+        let button = core_id(&fx.slot, "button");
+        fx.push(None, false);
+        refused_not_granted(&fx.use_as(click(button, observed), None));
+        // A verb the row does not hold: not_granted, not stale -- the focus
+        // moved, which would make this `type_into` stale under a row that
+        // held `actuate_text`.
+        let mut fx = NodeFixture::with_verbs(
+            Some("field"),
+            whole_realm,
+            Verb::OBSERVE | Verb::ACTUATE_POINTER,
+        );
+        let field = core_id(&fx.slot, "field");
+        let observed = fx.slot.epoch();
+        fx.push(Some("button"), true);
+        refused_not_granted(&fx.use_(type_into(field, observed)));
+    }
+
+    /// **The compare-and-swap is never partly applied.** A stale click
+    /// delivers no move (the pointer is not moved to the stale point), no
+    /// press and no release; a later button on the same grant still lands
+    /// where the grant last put the pointer, not at the stale node.
+    #[test]
+    fn a_stale_click_moves_nothing() {
+        let mut fx = NodeFixture::new(None, NodeFixture::toolbar);
+        let button = core_id(&fx.slot, "button");
+        admitted(&fx.use_(motion(16.0, 14.0)));
+        let observed = fx.slot.epoch();
+        fx.push_tree({
+            let mut tree = app_tree(None, true);
+            tree.nodes.get_mut(&3).unwrap().bounds = Some(Bounds {
+                x: 4,
+                y: 1,
+                width: 10,
+                height: 6,
+            });
+            tree
+        });
+        let now = fx.slot.epoch();
+        stale_at(&fx.use_(click(button, observed)), button, now);
+        let used = fx.use_(press());
+        admitted(&used);
+        assert_eq!(
+            used.delivered.first(),
+            Some(&SeatInputKind::Motion { x: 16.0, y: 14.0 }),
+            "the grant's pointer is where its last admitted move put it"
+        );
     }
 }

@@ -26,6 +26,9 @@ frame = grant.observe()             # one poll-model capture (D6); no cleanup ow
 pixels = frame.raw                  # xrgb8888 wire bytes, stride * height of them
 frame.to_png("shot.png")            # pure-stdlib PNG; Pillow never involved
 
+obs = grant.observe_tree()          # the view's semantic tree (wire version 2)
+send = obs.tree.find(role="button", name="Send")   # None if absent; raises if two match
+
 grant.pointer.click(100, 200)       # move + press + release + sync barrier
 grant.text.type("hello\n")          # newline renders as Return
 
@@ -42,7 +45,8 @@ conn.close()
 | `vitrin_os.messages` | per-message encoders (requests) and decoders (events) with opcode tables |
 | `vitrin_os.transport` | blocking Unix-socket transport: frame buffering, `recvmsg` + `SCM_RIGHTS` fd queue |
 | `vitrin_os.png` | minimal deterministic PNG encoder (pure stdlib; the XRGB→RGB boundary) |
-| `vitrin_os.client` | `connect()`, `Connection`, `Realm`, `Grant`, facets, `Frame` — the blocking object API |
+| `vitrin_os.tree` | the `canonical_v1` tree deserializer, written from `docs/protocol/12-semantic-nodes.md` alone, and `Tree.find`/`find_all` |
+| `vitrin_os.client` | `connect()`, `Connection`, `Realm`, `Grant`, facets, `Frame`, `TreeObservation` — the blocking object API |
 
 ## Concurrency model
 
@@ -100,6 +104,59 @@ the core. Regenerate (deliberately only) through the single documented flow,
 `cargo xtask bless --filter sdk_capture_golden` (see
 `tests/golden/README.md`), which drives that test with
 `VITRIN_REGEN_GOLDEN=1`.
+
+## The semantic tree: `observe_tree` and `find` (wire version 2)
+
+`grant.observe_tree()` asks for the view's semantic tree. It is a use of the
+`observe` verb through the same chokepoint and rate bucket as `observe()`, so
+a grant that can capture can observe a tree; it returns a
+`TreeObservation` with `.tree` and `.version` (the view's epoch value, `0`
+when no tree is stored yet), and owes no cleanup: the memfd was verified,
+read and closed before it returns.
+
+**`find(role, name)`** looks a node up by role, by name, or both, in document
+order (pre-order from the root). Three rules, each argued in
+`vitrin_os/tree.py`:
+
+- **No match is a return value:** `find` returns `None`, `find_all` `[]`.
+- **Ambiguity fails closed:** `find` that matches more than one node raises
+  `AmbiguousMatch` (carrying every candidate in `.matches`) unless `nth=`
+  says which match is meant (`nth=0` is the first). An agent acting on the
+  wrong element acts with the human's authority all the same.
+- **An unknown role is a bug, not a miss:** `find("buton")` raises
+  `ValueError` rather than reading as "not there yet". Roles are the schema
+  page's `snake_case` names (`"password_input"`) or `NodeRole` members, and
+  match exactly: a `text_input` lookup does not find a `password_input`.
+
+**Bounds are buffer coordinates.** A node's `bounds` are the surface's, as
+the shim pushed them: the core serves the payload unparsed in E2.1 and does
+not translate them into the view's coordinates, the space of `frame_ready`
+and of actuation (`docs/protocol/06-vitrin_view.md`). Today's shim does not
+read geometry from the app's accessibility tree at all, so live trees carry
+no bounds yet.
+
+**Two failures, two sanctions.** What the core owes about a tree (a sealed
+memfd of the stated size, flags the SDK can read, the empty tree at version
+0) is checked like a frame's contract and a breach closes the connection.
+The payload's bytes are the shim's, served unparsed, so a payload that
+breaks a rule of `canonical_v1` raises `MalformedTree` and the connection
+**lives**: closing it would hand any app a way to cut off every agent
+observing it.
+
+**`accept_synthetic` ships now, defaulted off** (E2.4's nodes inferred from
+pixels). Without it, a synthetic node or the `synthetic` tree flag is
+refused; E2.4 fills that slot rather than flipping a default.
+
+**D8, the second implementation.** The deserializer is written from the
+schema page, not from `crates/vitrin-protocol` or the shim's serializer.
+`tests/test_golden_vectors.py` holds it to the page's worked examples, and
+`tests/test_tree.py` runs every lookup against the trees the shim's own
+normalizer made from AT-SPI dumps of real Firefox ESR and GTK 4
+(`tests/golden/a11y/*.vtree`), so a lookup that works there is also evidence
+the C serializer and this decoder agree. `tests/test_semantic_parity.py`
+pins `NodeRole`, `NodeState` and the other tree enums to the IDL the way
+`test_verb_parity.py` pins `Verb`, and both now demonstrate that they go red
+on an IDL that gained an entry the SDK does not mirror.
 
 ## Error hierarchy
 

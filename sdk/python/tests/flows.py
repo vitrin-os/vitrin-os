@@ -121,6 +121,16 @@ def capture_frame_frame() -> bytes:
     return frame(VIEW_ID, 0)
 
 
+def observe_tree_frame(*, since_version: int = 0, options: int = 0) -> bytes:
+    """`vitrin_view.observe_tree` — request opcode 1, since version 2."""
+    return frame(VIEW_ID, 1, u32(since_version) + u32(options))
+
+
+def tree_ready_frame(*, size: int, version: int, flags: int = 0) -> bytes:
+    """`vitrin_view.tree_ready` — event opcode 1, fd_count 1."""
+    return frame(VIEW_ID, 1, u32(size) + u32(version) + u32(flags), fd_count=1)
+
+
 def get_launcher_frame(facet_id: int = LAUNCHER_ID) -> bytes:
     """`vitrin_grant.get_launcher` — request opcode 0, since version 2."""
     return frame(GRANT_ID, 0, u32(facet_id))

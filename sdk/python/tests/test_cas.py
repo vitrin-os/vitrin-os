@@ -209,3 +209,21 @@ def test_actuate_takes_only_a_node_act(server) -> None:
         grant.actuate((10, 20), expected_epoch=1)  # type: ignore[arg-type]
     conn.sync()
     conn.close()
+
+
+def test_a_frame_built_by_hand_has_no_tree_to_observe() -> None:
+    from vitrin_os import Format, Frame
+
+    frame_ = Frame(b"\x00" * 4, format=Format.XRGB8888, width=1, height=1, stride=4)
+    with pytest.raises(ValueError):
+        frame_.tree
+    with pytest.raises(ValueError):
+        frame_.epoch
+
+
+def test_a_tree_observations_epoch_is_its_version() -> None:
+    from vitrin_os import Tree, TreeObservation
+
+    empty = Tree(nodes={}, order=(), parents={}, root=None, accept_synthetic=False)
+    obs = TreeObservation(empty, 41)
+    assert obs.epoch == obs.version == 41

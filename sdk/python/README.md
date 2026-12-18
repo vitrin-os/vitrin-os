@@ -11,7 +11,7 @@ a silently shared bug.
 ## Quick start
 
 ```python
-from vitrin_os import connect
+from vitrin_os import StaleEpoch, click, connect
 
 conn = connect("/run/user/1000/vitrin-0/core.sock",
                identity="vitrin://local/agent/demo",
@@ -28,6 +28,10 @@ frame.to_png("shot.png")            # pure-stdlib PNG; Pillow never involved
 
 obs = grant.observe_tree()          # the view's semantic tree (wire version 2)
 send = obs.tree.find(role="button", name="Send")   # None if absent; raises if two match
+try:                                # act on it only if it is as observed
+    grant.actuate(click(send.id), expected_epoch=obs.epoch)
+except StaleEpoch:
+    obs = grant.observe_tree()      # it changed: observe again and decide again
 
 grant.pointer.click(100, 200)       # move + press + release + sync barrier
 grant.text.type("hello\n")          # newline renders as Return
@@ -46,6 +50,7 @@ conn.close()
 | `vitrin_os.transport` | blocking Unix-socket transport: frame buffering, `recvmsg` + `SCM_RIGHTS` fd queue |
 | `vitrin_os.png` | minimal deterministic PNG encoder (pure stdlib; the XRGB→RGB boundary) |
 | `vitrin_os.tree` | the `canonical_v1` tree deserializer, written from `docs/protocol/12-semantic-nodes.md` alone, and `Tree.find`/`find_all` |
+| `vitrin_os.actions` | the node-addressed acts `click(node_id)` and `type_into(node_id, text)`, as plain values for `Grant.actuate` |
 | `vitrin_os.client` | `connect()`, `Connection`, `Realm`, `Grant`, facets, `Frame`, `TreeObservation` — the blocking object API |
 
 ## Concurrency model
@@ -191,6 +196,8 @@ VitrinError
 ├── MalformedTree               a tree or delta payload broke a canonical_v1 rule
 ├── AmbiguousMatch              find() matched more than one node, nth= not given
 ├── NodeInvalidated             a held node (obs.ref) is gone from the view's tree
+├── StaleEpoch                  vitrin_grant.stale: the node changed since observed,
+│                               or is in transition; nothing was performed
 ├── FatalError                  vitrin_handshake.error received; connection dead
 │   ├── InvalidObject ─ InvalidOpcode ─ InvalidArgument ─ Oversized ─
 │   ├── FdViolation ─ PreHandshake ─ VersionUnsupported ─ AuthFailed ─
@@ -228,6 +235,42 @@ use on its own. `Revoked` and `Preempted` (a human intervened) and
 only the flag must not retry a failing core forever.
 `tests/test_refusal_guidance.py` reads `vitrin_grant.refusal` from the IDL and
 fails if any entry lacks either attribute.
+
+## Acting on a node: `actuate` under compare-and-swap (wire version 2)
+
+`grant.actuate(click(node.id), expected_epoch=obs.epoch)` is PRD Doc 2 §18
+step 5 as the SDK spells it. `click(node_id)` and `type_into(node_id, text)`
+(`vitrin_os.actions`) are plain values. `actuate` sends `click_node` on the
+pointer facet or `type_into` on the text facet with the epoch the agent
+observed the node at, then one sync barrier, and returns once the core has
+judged the act. The core performs it only if the node is still as observed
+(`docs/protocol/07-vitrin_actuator_pointer.md`, `08-vitrin_actuator_text.md`).
+
+The epoch comes with the tree. `TreeObservation.epoch` is its `version`, by
+the PRD's name. A `Frame` from `grant.observe()` has `.tree` and `.epoch` too,
+so §18 step 4's `obs = grant.observe()  # obs.tree, obs.epoch` reads as
+written: the first read of either observes the tree (one more `observe`
+use), and both are that observation's. A caller that wants only pixels pays
+for no tree. `frame.epoch` is the version of `frame.tree`, not a claim about
+when the pixels were composed: `frame_ready` carries no epoch.
+
+When the node changed, the core answers `stale` and the SDK raises
+`StaleEpoch` carrying `node_id`, `expected_epoch`, `current_epoch` and
+`retry_after_epoch`. `in_transition` is true when the core named an epoch to
+retry at, which it does only for a node it holds mid-animation: observe again
+until the view's epoch reaches it or the node is no longer in transition,
+whichever comes first. Authority is judged before staleness, so a grant that
+lost its authority raises its `GrantRefused` subclass, never `StaleEpoch`.
+
+**The SDK does not retry** (plan 02, P2.3.6). A retry loop in here would hide
+the false-reject rate that P2.3.7 measures, and the PRD's own pseudocode
+leaves the retry to the agent. `StaleEpoch.retryable` is `False` for the same
+reason: the old act on the old epoch will be refused again.
+
+**The PRD's lines are running code.** `examples/prd-18/steps_4_5.py` carries
+§18 steps 4 and 5 verbatim. `tests/test_prd_18.py` cuts the same lines out
+of `docs/PRD.md` and fails if the two differ in either direction, and runs
+them against the mock core. P2.3.7's gate runs them against the real chain.
 
 ## Layout and launching (wire version 2)
 

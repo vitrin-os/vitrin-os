@@ -295,9 +295,21 @@ class Frame:
     later-version seam. XRGB→RGB conversion deliberately never touches
     ``raw``: it happens only at the presentation boundary, inside
     :meth:`to_png` (see :mod:`vitrin_os.png`).
+
+    **The tree and the epoch (P2.3.6).** PRD Doc 2 §18 step 4 reads
+    ``obs = grant.observe()`` and then ``obs.tree`` and ``obs.epoch``, so a
+    frame from :meth:`Grant.observe` carries both: on the first read of
+    either, the frame's grant observes the semantic tree
+    (:meth:`Grant.observe_tree`, one more use of ``observe``), and both are
+    that observation's. A caller that only wants pixels never pays for a
+    tree. ``epoch`` is the version of ``tree``, so a node found in
+    ``obs.tree`` is compared at the epoch it was found at, which is what
+    :meth:`Grant.actuate` needs. It is **not** a claim that the pixels were
+    composed at that epoch: ``frame_ready`` carries no epoch on the wire, and
+    the frame was captured before the tree was observed.
     """
 
-    __slots__ = ("_raw", "format", "width", "height", "stride")
+    __slots__ = ("_raw", "_grant", "_tree_obs", "format", "width", "height", "stride")
 
     def __init__(
         self, raw: bytes, *, format: Format, width: int, height: int, stride: int
@@ -311,6 +323,8 @@ class Frame:
                 f"buffer holds {len(raw)} bytes, expected stride * height = {stride * height}"
             )
         self._raw = bytes(raw)
+        self._grant: "Grant | None" = None
+        self._tree_obs: TreeObservation | None = None
         self.format = format
         self.width = width
         self.height = height
@@ -345,6 +359,23 @@ class Frame:
     def raw(self) -> bytes:
         """The frame buffer exactly as the wire delivered it."""
         return self._raw
+
+    def _observation(self) -> "TreeObservation":
+        if self._tree_obs is None:
+            if self._grant is None:
+                raise ValueError("this frame was not captured by a grant, so it has no tree")
+            self._tree_obs = self._grant.observe_tree()
+        return self._tree_obs
+
+    @property
+    def tree(self) -> Tree:
+        """The view's semantic tree, observed on first read (see the class)."""
+        return self._observation().tree
+
+    @property
+    def epoch(self) -> int:
+        """The version of :attr:`tree`: the epoch to act on its nodes at."""
+        return self._observation().version
 
     @property
     def size(self) -> int:
@@ -420,6 +451,12 @@ class TreeObservation:
         self.base_version = base_version
         self.size = size
         self._cache = cache
+
+    @property
+    def epoch(self) -> int:
+        """``version``, by the name PRD Doc 2 §18 gives it (``obs.epoch``):
+        the ``expected_epoch`` to act on this tree's nodes at."""
+        return self.version
 
     def ref(self, node: Node) -> NodeRef:
         """Hold ``node`` across later observations of the same view object.
@@ -871,7 +908,9 @@ class Grant(_Proxy):
             raise refusal_error_by_code(
                 refusal.verb, refusal.code, refusal.retry_after_ms, grant_id=self.id
             )
-        return self._conn._verify_frame(view._frames.popleft())
+        frame = self._conn._verify_frame(view._frames.popleft())
+        frame._grant = self
+        return frame
 
     def observe_tree(self, *, accept_synthetic: bool = False) -> TreeObservation:
         """Observe the view's semantic tree (reply-bearing, like :meth:`observe`).

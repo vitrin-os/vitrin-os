@@ -64,6 +64,12 @@ MILESTONE_GATES=(
   test_real_node_stability.py   # M2.3, correctness half (★P2.2.8; with ★P2.2.7):
                                 # a held node resolves to its element or raises
                                 # NodeInvalidated, with zero silent mis-bindings
+  test_real_epoch_cas.py        # M2.4, epoch/CAS half (★P2.3.7, primary; with
+                                # ★P2.4.7 and ★P2.5.5, unwritten): over >= 500
+                                # observe-then-act cycles on an animation-heavy
+                                # page, zero false accepts and at most 5% false
+                                # rejects, each refusal attributed; PRD Doc 2
+                                # §18 steps 4-5 run verbatim inside it
 )
 # Named PROPERTY gates: mock-free, real-app, and equally invisible if they
 # vanish -- but deliberately NOT milestone gates. Kept in a second list rather

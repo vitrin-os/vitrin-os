@@ -28,6 +28,17 @@ b</textarea></label>
 <ul><li>One</li><li>Two</li></ul>
 <details open><summary>More</summary><p>Details text.</p></details>
 </main>
-<script>document.getElementById("mixed").indeterminate = true;</script>
+<script>
+document.getElementById("mixed").indeterminate = true;
+// ?tick=N: the heading's text becomes "tick <ms since the epoch>" every N
+// ms, as every column's app does (VITRIN_A11Y_TICK_MS elsewhere). The
+// coverage matrix reads the time back out of the tree. Without it, nothing
+// on the page changes.
+const tick = Number(new URLSearchParams(location.search).get("tick"));
+if (tick > 0) {
+  const h1 = document.querySelector("h1");
+  setInterval(() => { h1.textContent = "tick " + Date.now(); }, tick);
+}
+</script>
 </body>
 </html>

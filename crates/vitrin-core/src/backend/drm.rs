@@ -326,7 +326,7 @@ impl Error for OutputRefusal {}
 /// 4. `post_dispatch` draws the agent cursor in **output** coordinates
 ///    resolved from `view.focused()`; a second output has no coordinate space
 ///    in that model.
-/// 5. `apply_output_resize` bumps every realm's `layout_generation` from one
+/// 5. `apply_output_resize` moves every realm's view epoch from one
 ///    size (D-018(5)).
 /// 6. `refresh_status` captions the strip with `scenes.focused()` — one
 ///    caption.

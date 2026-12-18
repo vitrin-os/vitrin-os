@@ -72,10 +72,12 @@ class TreeOnTheWire(IntegrationTest):
             (node.bounds.x, node.bounds.y, node.bounds.width, node.bounds.height),
             (10, 20, 80, 30),
         )
-        # Before E2.3 the view's clock moves once per committed tree, and the
-        # mock pushes one before every frame's commit from frame 0: frame n's
-        # tree is the (n+1)th, so the version names the frame.
-        self.assertEqual(first.version, int(root.name.split()[1]) + 1)
+        # The version is the view's epoch (P2.2.3): it moves on every frame,
+        # tree, bind and resize, not once per tree. The mock pushes a tree
+        # with every frame's commit from frame 0, so frame n's tree is served
+        # at an epoch of at least n + 1; the exact number also counts the
+        # frames and the bind, and is not pinned here.
+        self.assertGreaterEqual(first.version, int(root.name.split()[1]) + 1)
 
         # A lookup that finds nothing is a value, not an exception.
         self.assertIsNone(first.tree.find("button", "frame -1"))

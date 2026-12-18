@@ -55,33 +55,32 @@
 //! the realm has a surface. The cost is published in
 //! `docs/book/src/limits.md`.
 //!
-//! # `layout_generation` is not `Scene::generation`
+//! # Geometry and stacking move the realm's view epoch, not `Scene::generation`
 //!
-//! Each realm carries a [`RealmScene::layout_generation`] bumped on
-//! bind/unbind and on a view-size change, separate from the content-only
-//! [`Scene::generation`]. D-018(5) binds E2.3's epoch to (frame content +
-//! view geometry + stacking), so both counters will be needed; folding
-//! geometry into `Scene::generation` instead would make a *bind* look like a
-//! repaint to the damage path (`Scene::commit_with_damage`, and the nested
-//! backend's `TextureKey`), widening damage for the wrong reason. Nothing
-//! reads it yet — see [`RealmScenes::layout_generation`] for why it is here
-//! anyway.
+//! A bind, an unbind and a view-size change each move the affected realms'
+//! view epoch ([`crate::semantic::EpochCause::Stacking`] and
+//! [`crate::semantic::EpochCause::Geometry`], P2.2.3), separate from the
+//! content-only [`Scene::generation`]. D-018(5) defines E2.3's epoch over
+//! (frame content + view geometry + stacking), so one counter has to see all
+//! three. Folding geometry into `Scene::generation` instead would make a
+//! *bind* look like a repaint to the damage path
+//! (`Scene::commit_with_damage`, and the nested backend's `TextureKey`),
+//! widening damage for the wrong reason. Until P2.2.3 this was a separate
+//! `layout_generation` counter that nothing read, landed here so that the
+//! epoch could fold it in without re-plumbing every bind site; it now has.
 
 use std::collections::BTreeMap;
 
 use crate::grants::RealmId;
+use crate::semantic::EpochCause;
 
 use super::Scene;
 
-/// One realm's presentation state: its scene, and the geometry counter that
-/// is deliberately not the scene's.
+/// One realm's presentation state: its scene. A struct rather than a bare
+/// `Scene` so that per-realm presentation state has a home that is not the
+/// scene's own.
 pub(crate) struct RealmScene {
     scene: Scene,
-    /// Bumped when this realm is bound to the output, when it is unbound,
-    /// and when the output's view size changes under it. **Never** bumped by
-    /// a commit — that is [`Scene::generation`]'s job, and the split is
-    /// D-018(5)'s (see the module docs).
-    layout_generation: u64,
 }
 
 /// Every realm's scene, plus which one the output is bound to.
@@ -100,8 +99,8 @@ pub(crate) struct RealmScenes {
     /// serving.
     bound: Option<RealmId>,
     /// The output's view size, as last reported by the backend. Held here
-    /// only so a change can bump every realm's [`RealmScene::layout_generation`];
-    /// nothing composes from it.
+    /// only so a change can move every realm's view epoch; nothing composes
+    /// from it.
     view: (u32, u32),
     /// The scene [`Self::bound`] resolves to when no realm is bound (or the
     /// bound realm somehow has no entry).
@@ -138,7 +137,6 @@ impl RealmScenes {
             .entry(realm.clone())
             .or_insert_with(|| RealmScene {
                 scene: Scene::new(),
-                layout_generation: 0,
             })
             .scene
     }
@@ -192,27 +190,24 @@ impl RealmScenes {
 
     /// Bind the output to `realm`, minting its scene if it has none.
     ///
-    /// Bumps the outgoing realm's and the incoming realm's
-    /// [`RealmScene::layout_generation`] — the "unbind" half is why that
-    /// counter is per realm rather than one session-wide number: a realm's
-    /// geometry changed when it *lost* the output as surely as when it
-    /// gained it. Re-binding the realm already bound is a no-op and bumps
-    /// nothing, so an idle round costs no counter churn.
+    /// Moves the outgoing realm's and the incoming realm's view epoch
+    /// (stacking) — the "unbind" half is why the epoch is per realm rather
+    /// than one session-wide number: a realm's stacking changed when it
+    /// *lost* the output as surely as when it gained it. Re-binding the
+    /// realm already bound is a no-op and moves nothing, so an idle round
+    /// costs no counter churn.
     pub fn bind(&mut self, realm: &RealmId) {
         if self.bound.as_ref() == Some(realm) {
             return;
         }
         if let Some(previous) = self.bound.take() {
             if let Some(entry) = self.scenes.get_mut(&previous) {
-                entry.layout_generation = entry.layout_generation.wrapping_add(1);
+                entry.scene.bump_epoch(EpochCause::Stacking);
             }
         }
         // Mint before the bump so a realm bound before it ever committed
-        // still has an entry to carry the counter.
-        self.scene_mut(realm);
-        if let Some(entry) = self.scenes.get_mut(realm) {
-            entry.layout_generation = entry.layout_generation.wrapping_add(1);
-        }
+        // still has a scene to carry the epoch.
+        self.scene_mut(realm).bump_epoch(EpochCause::Stacking);
         self.bound = Some(realm.clone());
     }
 
@@ -229,7 +224,7 @@ impl RealmScenes {
     /// by the `layout_focus` verb (WS-E.1.4, issue #210), and the runtime
     /// reaches for this only when there is no realm left to move it to.
     ///
-    /// Bumps the outgoing realm's `layout_generation` exactly as `bind` does —
+    /// Moves the outgoing realm's view epoch exactly as `bind` does —
     /// a realm's geometry changed when it lost the output, whether it lost it
     /// to a sibling or to nobody. A no-op when nothing is bound.
     pub fn unbind(&mut self) {
@@ -237,12 +232,12 @@ impl RealmScenes {
             return;
         };
         if let Some(entry) = self.scenes.get_mut(&previous) {
-            entry.layout_generation = entry.layout_generation.wrapping_add(1);
+            entry.scene.bump_epoch(EpochCause::Stacking);
         }
     }
 
-    /// Tell the set the output's view size. Bumps **every** realm's
-    /// `layout_generation` when it actually changed, because every realm
+    /// Tell the set the output's view size. Moves **every** realm's view
+    /// epoch (geometry) when it actually changed, because every realm
     /// composes at the output's size — a resize moves every realm's
     /// geometry, bound or not.
     ///
@@ -255,25 +250,8 @@ impl RealmScenes {
         }
         self.view = view;
         for entry in self.scenes.values_mut() {
-            entry.layout_generation = entry.layout_generation.wrapping_add(1);
+            entry.scene.bump_epoch(EpochCause::Geometry);
         }
-    }
-
-    /// This realm's layout generation, or `None` if it has no scene.
-    ///
-    /// **Nothing in the runtime reads this yet, and that is deliberate.**
-    /// D-018(5) binds E2.3's semantic epoch to (frame content + view
-    /// geometry + stacking); `Scene::generation` covers only the first.
-    /// Landing the geometry counter now, beside the code that actually
-    /// changes geometry, is the difference between E2.3 *folding* this in
-    /// and E2.3 re-plumbing every bind site to find out when geometry moved.
-    /// The risk is named in issue #209 in as many words: an unread counter
-    /// rots, and if E2.3 defines its epoch differently this is dead code
-    /// that looked load-bearing. The tests below are what keep it honest in
-    /// the meantime.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn layout_generation(&self, realm: &RealmId) -> Option<u64> {
-        self.scenes.get(realm).map(|realm| realm.layout_generation)
     }
 }
 
@@ -406,29 +384,32 @@ mod tests {
         );
     }
 
-    /// `layout_generation` moves on bind, on unbind and on a resize — and
-    /// **not** on a commit, which is the whole reason it is not
-    /// `Scene::generation` (D-018(5), decision 4).
+    /// The view epoch moves on bind, on unbind and on a resize, and on a
+    /// commit too (D-018(5): frame content + view geometry + stacking), while
+    /// `Scene::generation` moves on content alone: a bind is not a repaint.
     #[test]
-    fn layout_generation_tracks_geometry_and_never_content() {
+    fn the_view_epoch_tracks_geometry_stacking_and_content() {
         let (a, b) = (realm("realm-a"), realm("realm-b"));
         let mut scenes = RealmScenes::new((64, 48));
         scenes.scene_mut(&a);
         scenes.scene_mut(&b);
         let at = |scenes: &RealmScenes, id: &RealmId| {
             scenes
-                .layout_generation(id)
-                .unwrap_or_else(|| panic!("realm {id} must have a scene, and so a counter"))
+                .scene(id)
+                .unwrap_or_else(|| panic!("realm {id} must have a scene, and so an epoch"))
+                .epoch()
         };
-        let (a0, b0) = (at(&scenes, &a), at(&scenes, &b));
+        let generation =
+            |scenes: &RealmScenes, id: &RealmId| scenes.scene(id).unwrap().generation();
 
-        // A commit is content, not geometry.
+        // A commit is content: both counters move, and only realm A's.
+        let (b0, g0) = (at(&scenes, &b), generation(&scenes, &a));
         commit(&mut scenes, "realm-a", 8, 8);
-        assert_eq!(at(&scenes, &a), a0, "a commit is not a layout change");
-        assert!(
-            scenes.scene(&a).unwrap().generation() > 0,
-            "the content counter is the one that moved"
-        );
+        assert_eq!(at(&scenes, &a), 1, "a commit is frame content (D-018(5))");
+        assert_eq!(at(&scenes, &b), b0);
+        assert!(generation(&scenes, &a) > g0, "and a repaint");
+        let a0 = at(&scenes, &a);
+        let g1 = generation(&scenes, &a);
 
         // Binding bumps the incoming realm only.
         scenes.bind(&a);
@@ -452,14 +433,19 @@ mod tests {
         scenes.set_view_size((80, 48));
         assert_eq!(at(&scenes, &a), a0 + 3);
         assert_eq!(at(&scenes, &b), b0 + 2);
+        // None of that was a repaint.
+        assert_eq!(
+            generation(&scenes, &a),
+            g1,
+            "a bind or a resize is not content"
+        );
     }
 
-    /// A realm nothing has touched has no scene and no counter — the honest
+    /// A realm nothing has touched has no scene and no epoch — the honest
     /// `None` a capture over it turns into `no_surface`.
     #[test]
     fn an_untouched_realm_has_no_scene() {
         let scenes = RealmScenes::new((8, 8));
         assert!(scenes.scene(&realm("realm-z")).is_none());
-        assert!(scenes.layout_generation(&realm("realm-z")).is_none());
     }
 }

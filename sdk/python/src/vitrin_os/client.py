@@ -379,8 +379,10 @@ class TreeObservation:
     ``obs.tree.find(role, name)``. ``version`` is the view's epoch value at
     which the tree was current, in the one number space E2.3's epochs and
     E2.4's ``observed_epoch`` share; ``0`` means the view has stored no tree
-    yet, and ``tree`` is then empty. Before E2.3 the clock moves once per
-    tree the realm's shim commits.
+    yet, and ``tree`` is then empty. The epoch moves on every change to what
+    the view shows (new pixels, a latched tree, the view's geometry and its
+    stacking), so a later observe can carry a higher version and the same
+    tree.
     """
 
     __slots__ = ("tree", "version")

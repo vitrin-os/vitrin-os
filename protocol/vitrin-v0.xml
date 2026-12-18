@@ -1660,8 +1660,10 @@
         observer or the shim.
 
         version is the view's epoch value at which this tree was current:
-        one monotonic per-view counter (E2.3 defines what bumps it), never
-        reused within a session, and the same number space as
+        one monotonic per-view counter, moved by every change to what the
+        view shows (new frame content, a latched tree, the view's geometry
+        and its stacking: D-018(5), P2.2.3), never reused within a
+        session, and the same number space as
         observe_tree.since_version and as E2.4's observed_epoch. There is
         one clock, not a tree clock beside an epoch clock. Version 0 means
         that no tree has been stored for the view: the payload is then the

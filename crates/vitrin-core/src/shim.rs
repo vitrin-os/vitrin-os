@@ -1253,8 +1253,15 @@ impl ShimServer {
         if pending.kind == shim_surface::Kind::Dmabuf {
             // The zero-copy path has no separate "upload" step to limit —
             // the GPU samples the client's own buffer directly — so the
-            // damage hint has nothing to do here.
-            return self.apply_dmabuf(surface_id, pending, importer, send);
+            // damage hint has nothing to do here. A successful import (the
+            // deferred `None`) is new frame content, latched outside the
+            // scene, so it moves the view's epoch here (P2.2.3, D-018(5)); a
+            // refused one leaves the previous content, and the epoch, alone.
+            let outcome = self.apply_dmabuf(surface_id, pending, importer, send)?;
+            if outcome.is_none() {
+                scene.bump_epoch(crate::semantic::EpochCause::Frame);
+            }
+            return Ok(outcome);
         }
 
         // Renderer limits: recoverable too_large, never a kill (and the

@@ -11,8 +11,9 @@
  *
  * PUSH, NOT POLL (PRD Doc 2 §6.2, Newton's model). The mirror is maintained
  * from the bus's own signals -- object:children-changed, state-changed,
- * text-changed and property-change -- and nothing here ever round-trips the
- * bus because an agent observed. The bus is called only to walk (a root at
+ * text-changed, property-change and bounds-changed -- and nothing here ever
+ * round-trips the bus because an agent observed. The bus is called only to
+ * walk (a root at
  * surface map, a subtree a children-changed added), to re-read ONE field
  * whose signal did not fit the mirror (a "refetch"), to climb from a
  * node the app signalled but never announced (UNANNOUNCED CHILDREN, below),
@@ -37,7 +38,7 @@
  *     can be answered before that layout. So every node adopted since the
  *     last frame owes ONE state re-read when the app next commits a frame
  *     (vitrin_a11y_frame_committed): the commit is the app's own statement
- *     that layout is done. Bounded (one read per new node), and triggered
+ *     that layout is done. A node with extents re-reads them then too. Bounded (one read per new node), and triggered
  *     by the app, never by an observer -- still push.
  *   - ATK does not notify an object's FIRST name or description
  *     (atk_object_set_name/_description, GNOME bug 665870), so the bridge
@@ -48,6 +49,32 @@
  *     removal, unless another child was added through "add" since:
  *     GtkContainerAccessible announces a removal only for a child in the
  *     list it re-reads at an "add".
+ *
+ * BOUNDS (P2.1.9's prerequisite). A node that implements Component has its
+ * extents read with GetExtents in window coordinates (a11y_norm.h says why
+ * those are the surface's buffer coordinates here). Two triggers re-read
+ * them, both the app's: bounds-changed, whose own rectangle is never applied
+ * because the bridge chooses its coordinates (at-spi2-atk reports the
+ * screen's), and the post-frame re-read below, since a node's place, like
+ * its SHOWING state, is layout's. An app that moves a node and says neither
+ * keeps its old bounds in the mirror until another re-read of that node.
+ *
+ * LATE RE-READ. Every adopted node also owes one more re-read of its states
+ * and extents VITRIN_A11Y_LATE_MS after the app first answered for it, on a
+ * timer: bounded (one per new node), started by the adoption the app caused,
+ * never by an observer. The post-frame re-read is not enough for Firefox,
+ * which answers it too early or never: measured 2026-12-18 on ESR 140.12
+ * with the semantic gate's page (shim/tests/firefox/pages/semantic-gate.html),
+ * Firefox answered GetExtents for every node of the page with -1,-1,-1,-1
+ * and left SHOWING clear the first time it was asked, held the real values
+ * a moment later (a fresh walk read the button "Charlie" at 520,125
+ * 160x96), and sent no signal and committed no frame in between: the
+ * mirror kept -1 with settles=0. That fits Firefox computing its
+ * accessibility cache's bounds only once a client has asked for them (its
+ * pref accessibility.enable_all_cache_domains computes them all from the
+ * start), so the late re-read asks again after the first answer, not after
+ * adoption. A value that changes later without a signal stays stale, as
+ * below.
  *
  * UNANNOUNCED CHILDREN. A child no children-changed announced does not stay
  * unseen: once shown it sends signals of its own (state-changed,
@@ -141,6 +168,7 @@
 #include <stdint.h>
 
 struct vitrin_shim;
+struct wl_event_source;
 struct vitrin_a11y_node; /* a11y.c */
 struct a11y_read;        /* a11y.c */
 
@@ -169,9 +197,12 @@ struct a11y_read;        /* a11y.c */
  * past it starts none, and the climbs under way usually end at the same
  * ancestor anyway. */
 #define VITRIN_A11Y_MAX_CLIMBS 16
+/* The late re-read's delay (LATE RE-READ, above), counted from the app's
+ * first answer for a node. */
+#define VITRIN_A11Y_LATE_MS 500
 
 struct vitrin_a11y {
-	bool active;   /* the four signal matches are installed */
+	bool active;   /* the five signal matches are installed */
 	bool mapped;   /* a toplevel has mapped: the walk trigger (#326) */
 	const char *dump_path;
 
@@ -187,12 +218,15 @@ struct vitrin_a11y {
 
 	/* Counters, all in the dump's header line. */
 	uint64_t gen;       /* changes applied to the mirror, from any source */
-	uint64_t signals;   /* signals of the four classes received */
+	uint64_t signals;   /* signals of the five classes received */
 	uint64_t applied;   /* ... applied to the mirror from their payload */
 	uint64_t ignored;   /* ... for a node or field the mirror did not hold yet */
 	uint64_t refetches; /* single-field re-reads a non-fitting signal caused */
 	uint64_t settles;   /* post-frame state re-reads of newly adopted nodes */
 	size_t settling;    /* nodes that still owe one */
+	uint64_t lates;     /* late re-reads of newly adopted nodes (LATE RE-READ) */
+	struct wl_event_source *late_timer;
+	bool late_armed;
 	uint64_t walks;     /* root walks started: one per root per embed */
 	uint64_t pushes;    /* coalesced pushes */
 	uint64_t trees;     /* ... normalized and staged as push_tree (P2.1.5) */
@@ -205,7 +239,7 @@ struct vitrin_a11y {
 	uint64_t silent_drops; /* children a re-read found gone, never announced */
 };
 
-/* Install the four signal matches on the private bus. Runs right after the
+/* Install the five signal matches on the private bus. Runs right after the
  * bus is up, before the app exists. A shim without a bus collects nothing
  * and still runs: returns true then too; false only on a failure worth
  * failing bring-up for. */

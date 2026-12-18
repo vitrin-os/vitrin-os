@@ -482,7 +482,7 @@ the adversarial realm-level gate is P2.1.10's.
 found and reporting SKIP without `python3-gi`. It runs the shim with
 [`tests/a11y_fixture.c`](tests/a11y_fixture.c), a GTK 3 app that mutates its
 own accessible tree on command, as its app, scripts 240 seeded mutations across
-the four signal classes the collector subscribes to, and after each one
+four of the signal classes the collector subscribes to, and after each one
 compares the collector's mirror (`--a11y-mirror`) with a fresh full walk of the
 same bus by [`tests/a11y_walk.py`](tests/a11y_walk.py), an independent GDBus
 client. Two of its steps are there for what a real app did to the collector:

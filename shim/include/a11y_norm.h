@@ -36,6 +36,10 @@
  *     Text interface's content to `value`. Each is valid UTF-8 cut to at
  *     most 4096 bytes at a character boundary, with U+FFFC (AT-SPI's
  *     embedded-object placeholder) removed; an empty string is absent.
+ *     And `source_key` (P2.2.1): the bus name, one NUL and the object
+ *     path, the pair the mirror keys the node by, as opaque bytes the core
+ *     only compares. It is what lets the core tell that two trees' records
+ *     came from one accessible, without a word of AT-SPI reaching it.
  *
  *   - bounds: the Component interface's GetExtents in ATSPI_COORD_TYPE_WINDOW,
  *     the toplevel window's own coordinates. The shim's one layout rule
@@ -62,6 +66,9 @@
 #define VITRIN_TREE_MAX_STATES 64u
 #define VITRIN_TREE_MAX_STRING 4096u
 #define VITRIN_TREE_HEADER_LEN 16u
+/* The longest `source_key` (docs/protocol/12-semantic-nodes.md, "The source
+ * key"); a node whose key would be longer is sent without one. */
+#define VITRIN_TREE_MAX_SOURCE_KEY 255u
 
 /* One node as AT-SPI reported it: the raw values the mirror holds. */
 struct vitrin_atspi_node {
@@ -74,6 +81,10 @@ struct vitrin_atspi_node {
 	int32_t extents[4];   /* x, y, width, height in window coordinates */
 	const uint32_t *kids; /* indices into the same array */
 	size_t n_kids;
+	/* The accessible's key in the mirror, which the node's `source_key` is
+	 * made from: bus name, one NUL, object path. Both NULL for a node with
+	 * no source (the synthetic `application` root). */
+	const char *bus, *path;
 };
 
 /* One node in the schema's terms, ready to encode. Strings are counted,
@@ -90,6 +101,8 @@ struct vitrin_tree_node {
 	size_t n_kids;
 	const char *name, *description, *value;
 	size_t name_len, description_len, value_len;
+	const uint8_t *source_key; /* opaque; NULL means absent */
+	size_t source_key_len;
 };
 
 /* A growable output buffer. `failed` latches on allocation failure. */

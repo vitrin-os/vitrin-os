@@ -559,6 +559,9 @@ class NodeProperty(enum.IntEnum):
     DESCRIPTION = 2
     VALUE = 3
     CONFIDENCE = 0x8000
+    #: The shim's opaque name for a node's source (P2.2.1), there for the
+    #: core's node identity. An observer skips it and never uses it as an id.
+    SOURCE_KEY = 0x8001
 
 
 # The canonical_v1 bounds (docs/protocol/12-semantic-nodes.md, "Bounds that

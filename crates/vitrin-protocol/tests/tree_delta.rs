@@ -26,6 +26,7 @@ use proptest::prelude::*;
 use vitrin_protocol::generated::vitrin_view::{NodeProperty, NodeRole, NodeState};
 use vitrin_protocol::tree::{
     delta_is_worth_sending, diff, Bounds, Delta, Node, Op, Patch, Tree, TreeError,
+    MAX_SOURCE_KEY_BYTES,
 };
 
 // --- a small deterministic generator --------------------------------------------
@@ -800,6 +801,35 @@ fn patches_change_present_base_nodes_only() {
         }],
     );
     assert_eq!(apply(&d), Err(TreeError::BadProperties { id: 3 }));
+    // A source key is opaque bytes, NUL included, 1 to 255 of them.
+    let key = |v: Vec<u8>| Patch {
+        set: BTreeMap::from([(NodeProperty::SourceKey.to_wire(), v)]),
+        ..Patch::default()
+    };
+    for ok in [
+        vec![0],
+        vec![0xff; MAX_SOURCE_KEY_BYTES],
+        b":1.2\0/a/7".to_vec(),
+    ] {
+        let d = delta(
+            1,
+            vec![Op::Patch {
+                id: 3,
+                patch: key(ok),
+            }],
+        );
+        assert!(apply(&d).is_ok());
+    }
+    for bad in [vec![], vec![b'k'; MAX_SOURCE_KEY_BYTES + 1]] {
+        let d = delta(
+            1,
+            vec![Op::Patch {
+                id: 3,
+                patch: key(bad),
+            }],
+        );
+        assert_eq!(apply(&d), Err(TreeError::BadProperties { id: 3 }));
+    }
     // A role that is not a node_role entry.
     let role = Patch {
         role: Some(0x7fff),

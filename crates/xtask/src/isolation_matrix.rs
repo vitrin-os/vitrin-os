@@ -102,6 +102,10 @@ const ISOLATION_RS: &str = "crates/vitrin-core/src/spawn/isolation.rs";
 /// rungs is this repository publishing as entered by no test" -- checked
 /// against this corpus by step (7e) of [`render`].
 const CORE_SPAWN_RS: &str = "crates/vitrin-core/src/spawn.rs";
+/// The shim's second Landlock domain, around the app (P2.6.11, #335): its mask
+/// is parsed out of the C, its ceiling out of the header.
+const SHIM_APP_LANDLOCK_C: &str = "shim/src/app_landlock.c";
+const SHIM_APP_LANDLOCK_H: &str = "shim/include/app_landlock.h";
 /// The integration suite. Read as a **directory** rather than as named files,
 /// because the thing step (7e) has to be true of is every test in it,
 /// including the ones written after this line.
@@ -316,6 +320,8 @@ pub struct Sources {
     realm_init_main_rs: String,
     isolation_rs: String,
     core_spawn_rs: String,
+    app_landlock_c: String,
+    app_landlock_h: String,
     harness_py: String,
     /// Every `.py`/`.sh` under [`INTEGRATION_DIR`], as (relative path, text),
     /// sorted by path so a failure names the same file on every machine.
@@ -344,6 +350,8 @@ impl Sources {
             realm_init_main_rs: read(REALM_INIT_MAIN_RS)?,
             isolation_rs: read(ISOLATION_RS)?,
             core_spawn_rs: read(CORE_SPAWN_RS)?,
+            app_landlock_c: read(SHIM_APP_LANDLOCK_C)?,
+            app_landlock_h: read(SHIM_APP_LANDLOCK_H)?,
             harness_py: read(HARNESS_PY)?,
             integration_suite: integration_suite(root)?,
         })
@@ -899,6 +907,158 @@ fn bit_constants(src: &str) -> std::collections::BTreeMap<&str, u64> {
     out
 }
 
+/// The app's **second** Landlock domain (P2.6.11, #335), per rung.
+///
+/// The shim builds it around the app it forks (`shim/src/app_landlock.c`), so
+/// its mask is parsed out of C rather than Rust -- on the same terms as
+/// [`Ladder`]: a shape the parser does not recognise is an error, every bit it
+/// names is cross-checked against the right of the same name in
+/// [`LANDLOCK_RS`], and the C ceiling must be the realm's ceiling.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct AppLadder {
+    /// `handled_access_fs` at rung `i + 1`.
+    pub fs: Vec<u64>,
+    /// Right name -> bit, as the C file declares them (prefix stripped).
+    pub names: Vec<(String, u64)>,
+}
+
+impl AppLadder {
+    pub fn from_source(
+        app_c: &str,
+        app_h: &str,
+        landlock_rs: &str,
+        max_rung: u32,
+    ) -> Result<AppLadder> {
+        // `#define APP_LL_NAME (UINT64_C(1) << K)`, each checked against
+        // `landlock.rs`'s `const NAME: u64 = 1 << K;`.
+        let rust_bits = bit_constants(landlock_rs);
+        let mut names: Vec<(String, u64)> = Vec::new();
+        for line in app_c.lines() {
+            let Some(rest) = line.trim().strip_prefix("#define APP_LL_") else {
+                continue;
+            };
+            let Some((name, rest)) = rest.split_once(" (UINT64_C(1) << ") else {
+                continue;
+            };
+            let shift: u32 = rest
+                .trim_end_matches(')')
+                .trim()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("isolation-matrix: `APP_LL_{name}` in {SHIM_APP_LANDLOCK_C} has no readable shift"))?;
+            let bit = 1u64 << shift;
+            match rust_bits.get(name) {
+                Some(&rust) if rust == bit => {}
+                Some(&rust) => bail!(
+                    "isolation-matrix: `APP_LL_{name}` is bit {bit:#x} in {SHIM_APP_LANDLOCK_C} \
+                     and `{name}` is {rust:#x} in {LANDLOCK_RS}. The two domains would be naming \
+                     different rights by one name; nothing is emitted until they agree."
+                ),
+                None => bail!(
+                    "isolation-matrix: `APP_LL_{name}` in {SHIM_APP_LANDLOCK_C} has no `const \
+                     {name}` in {LANDLOCK_RS} to be checked against."
+                ),
+            }
+            names.push((name.to_string(), bit));
+        }
+        let bit_of = |name: &str| -> Result<u64> {
+            let name = name.trim().strip_prefix("APP_LL_").unwrap_or(name.trim());
+            names
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, b)| *b)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "isolation-matrix: the app domain names `{name}`, which \
+                         {SHIM_APP_LANDLOCK_C} does not declare as `#define APP_LL_{name}`."
+                    )
+                })
+        };
+
+        let ceiling = app_h
+            .lines()
+            .find_map(|l| {
+                l.trim()
+                    .strip_prefix("#define VITRIN_APP_LANDLOCK_BUILD_MAX_RUNG ")
+            })
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "isolation-matrix: `VITRIN_APP_LANDLOCK_BUILD_MAX_RUNG` cannot be read out of \
+                     {SHIM_APP_LANDLOCK_H}."
+                )
+            })?;
+        if ceiling != max_rung {
+            bail!(
+                "isolation-matrix: the shim's app domain stops at rung {ceiling} and the realm's \
+                 ladder at {max_rung}. One session would then ask the two layers for different \
+                 rungs; nothing is emitted until the two ceilings agree."
+            );
+        }
+
+        let body = fn_body(
+            app_c,
+            "uint64_t vitrin_app_landlock_handled(unsigned rung) {",
+        )
+        .context("isolation-matrix: locating `vitrin_app_landlock_handled` in the shim")?;
+        let base_expr = body
+            .split_once("uint64_t mask = ")
+            .and_then(|(_, rest)| rest.split_once(';'))
+            .map(|(expr, _)| expr)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "isolation-matrix: `vitrin_app_landlock_handled` no longer starts with \
+                     `uint64_t mask = ...;`, so its rung-1 mask cannot be read."
+                )
+            })?;
+        let mut base = 0u64;
+        for name in base_expr.split('|') {
+            base |= bit_of(name)?;
+        }
+        let mut movers: Vec<(u32, u64)> = Vec::new();
+        for chunk in body.split("if (rung >= ").skip(1) {
+            let rung: u32 = chunk
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse()
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "isolation-matrix: an `if (rung >= ...)` guard in the app domain is not \
+                         followed by a rung number."
+                    )
+                })?;
+            let name = chunk
+                .split_once("mask |= ")
+                .and_then(|(_, rest)| rest.split_once(';'))
+                .map(|(name, _)| name.to_string())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "isolation-matrix: the app domain's `if (rung >= {rung})` guard does not \
+                         add exactly one named right (`mask |= APP_LL_RIGHT;`)."
+                    )
+                })?;
+            movers.push((rung, bit_of(&name)?));
+        }
+        let fs = (1..=max_rung)
+            .map(|rung| {
+                movers
+                    .iter()
+                    .filter(|(at, _)| rung >= *at)
+                    .fold(base, |mask, (_, bit)| mask | bit)
+            })
+            .collect();
+        Ok(AppLadder { fs, names })
+    }
+
+    /// The names of the rights in `mask`, in bit order.
+    fn rights(&self, mask: u64) -> Vec<&str> {
+        let mut named: Vec<&(String, u64)> =
+            self.names.iter().filter(|(_, b)| mask & b != 0).collect();
+        named.sort_by_key(|(_, b)| *b);
+        named.into_iter().map(|(n, _)| n.as_str()).collect()
+    }
+}
+
 /// The body of a function, from its opening brace to the matching close.
 fn fn_body<'a>(src: &'a str, signature: &str) -> Result<&'a str> {
     let start = src
@@ -1103,6 +1263,16 @@ pub fn render(corpus: &Corpus, sources: &Sources) -> Result<String> {
     constants.cross_check_harness(&sources.harness_py)?;
     let ladder = Ladder::from_source(&sources.landlock_rs, constants.max_rung)?;
     ladder.cross_check(&sources.realm_init_main_rs)?;
+    // (3b) The app's second domain (P2.6.11): parsed out of the shim's C,
+    // cross-checked bit by bit against the ladder above, and held to never
+    // weakening silently.
+    let app = AppLadder::from_source(
+        &sources.app_landlock_c,
+        &sources.app_landlock_h,
+        &sources.landlock_rs,
+        constants.max_rung,
+    )?;
+    app.hold(&ladder, &sources.limits, &sources.integration_suite)?;
 
     // (4) One row per rung this build can ask for, plus exactly one row for
     // the first rung above the ceiling -- the clamp row. A corpus that has
@@ -1501,6 +1671,7 @@ pub fn render(corpus: &Corpus, sources: &Sources) -> Result<String> {
     render_rung_table(&mut p, corpus, &ladder, &constants);
     render_not_bought_table(&mut p, corpus, &domains);
     render_domain_table(&mut p, corpus, &domains);
+    render_app_domain_table(&mut p, &app, &constants);
     render_denial_table(&mut p, corpus);
     render_claim_table(&mut p, corpus);
     render_not_here(&mut p, &constants);
@@ -1594,7 +1765,8 @@ fn render_preamble(p: &mut String, c: &Constants, ladder: &Ladder, domains: &[Do
          \n\
          Produced by `cargo xtask isolation-matrix` from the corpus in\n\
          crates/xtask/src/isolation_matrix.rs, the Landlock ladder parsed out of\n\
-         crates/vitrin-realm-init/src/landlock.rs, and the floor and ceiling read\n\
+         crates/vitrin-realm-init/src/landlock.rs, the app domain's mask parsed out\n\
+         of shim/src/app_landlock.c, and the floor and ceiling read\n\
          from crates/vitrin-realm-init/src/lib.rs. `cargo xtask isolation-matrix\n\
          --check` re-renders and compares byte-for-byte, and CI runs it, so a hand\n\
          edit to this file is a red build -- and so is moving a right to another\n\
@@ -2040,6 +2212,168 @@ fn render_domain_table(p: &mut String, corpus: &Corpus, domains: &[Domain]) {
     );
 }
 
+/// What `docs/book/src/limits.md` must carry for the app domain, verbatim. The
+/// generator refuses to emit when it is gone: the table below states a cost,
+/// and a cost the limits page stopped publishing is a cost nobody reads.
+/// The integration gate that measures the app domain from inside a realm.
+const APP_DOMAIN_GATE: &str = "RealConfinementRuntimeDirSockets";
+
+const APP_DOMAIN_LIMITS_NEEDLE: &str =
+    "beneath its own `$XDG_RUNTIME_DIR` the app can no longer delete, rename or bind anything";
+
+impl AppLadder {
+    /// **Never a silent weakening**, held as a gate rather than a sentence.
+    ///
+    /// At every rung this build can ask for, the app domain must handle
+    /// `REMOVE_FILE` and `MAKE_SOCK` (the two that stop an unlink and a
+    /// rebind), must never drop a right a lower rung handled, and must ask
+    /// for nothing the realm's own ruleset does not also handle at that rung
+    /// -- a bit above the kernel's ABI is `EINVAL`, and the app would not
+    /// start.
+    fn hold(&self, realm: &Ladder, limits: &str, suite: &[(String, String)]) -> Result<()> {
+        let bit = |name: &str| self.names.iter().find(|(n, _)| n == name).map(|(_, b)| *b);
+        let floor = ["REMOVE_FILE", "MAKE_SOCK"];
+        for (i, mask) in self.fs.iter().enumerate() {
+            let rung = i + 1;
+            for name in floor {
+                let b = bit(name).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "isolation-matrix: {SHIM_APP_LANDLOCK_C} no longer declares \
+                         `APP_LL_{name}`, so the app domain cannot withhold it."
+                    )
+                })?;
+                if mask & b == 0 {
+                    bail!(
+                        "isolation-matrix: at rung {rung} the app domain does not handle \
+                         `{name}`, so beneath /run/vitrin the app can again do what it exists to \
+                         stop. That is a silent weakening; nothing is emitted."
+                    );
+                }
+            }
+            if i > 0 && self.fs[i - 1] & !mask != 0 {
+                bail!(
+                    "isolation-matrix: the app domain handles {:#x} at rung {} and {mask:#x} at \
+                     rung {rung} -- a higher rung drops a right. Nothing is emitted.",
+                    self.fs[i - 1],
+                    rung - 1
+                );
+            }
+            if mask & !realm.fs[i] != 0 {
+                bail!(
+                    "isolation-matrix: at rung {rung} the app domain asks for {mask:#x} and the \
+                     realm's own ruleset handles {:#x}. A bit the realm's rung does not know is \
+                     one an ABI-{rung} kernel refuses, and the app would not start.",
+                    realm.fs[i]
+                );
+            }
+        }
+        // The page names the gate that measures this domain; a renamed or
+        // deleted class would leave it citing evidence that no longer runs.
+        if !suite
+            .iter()
+            .any(|(_, text)| text.contains(&format!("class {APP_DOMAIN_GATE}(")))
+        {
+            bail!(
+                "isolation-matrix: no `class {APP_DOMAIN_GATE}(` in {INTEGRATION_DIR}. The app \
+                 domain's section cites it as the measurement; nothing is emitted while it is \
+                 gone."
+            );
+        }
+        if !normalize(limits).contains(&normalize(APP_DOMAIN_LIMITS_NEEDLE)) {
+            bail!(
+                "isolation-matrix: {LIMITS} no longer says {APP_DOMAIN_LIMITS_NEEDLE:?}. The app \
+                 domain's table states that cost; publish it there before rendering it here."
+            );
+        }
+        Ok(())
+    }
+}
+
+fn render_app_domain_table(p: &mut String, app: &AppLadder, c: &Constants) {
+    let mut distinct = app.fs.clone();
+    distinct.dedup();
+    p.push_str("## The app's second domain\n\n");
+    p.push_str(&format!(
+        "A realm runs two Landlock domains. The first is the one every table above\n\
+         describes: `vitrin-realm-init` enters it before the shim's `execve`, so it cannot tell\n\
+         the shim from the app, and it grants `/run/vitrin` the whole writable set because the\n\
+         shim must bind its sockets there. The second is the **shim's** (P2.6.11, issue #335):\n\
+         built after the shim has bound `wayland-0` and `designation.sock`, entered by the app\n\
+         the shim forks and never by the shim. It handles the rights below and grants them on\n\
+         the realm's other writable hierarchies (`vitrin_realm_init::APP_DOMAIN_KEEPS`), so\n\
+         beneath `/run/vitrin` the app loses them and cannot unlink, rename or rebind the\n\
+         sockets there. Nested domains intersect, so it only subtracts.\n\n\
+         Its rung is the session's own — the same `highest`, or the same `--landlock=abi:N`\n\
+         cap — and under `--landlock=off` there is none. `--app-landlock=off` switches it off\n\
+         alone, as the positive control of the gate that measures it.\n\n\
+         The mask is parsed out of `vitrin_app_landlock_handled` in\n\
+         `{SHIM_APP_LANDLOCK_C}`, each right it names is checked against the bit of the same\n\
+         name in `landlock.rs`, and the generator refuses to emit when a rung drops one, when\n\
+         a rung stops withholding `REMOVE_FILE` or `MAKE_SOCK`, or when it asks for a bit the\n\
+         realm's own rung does not handle. **Its {rungs} rung numbers name {masks} distinct\n\
+         masks** — counted, not asserted.\n\n",
+        rungs = spell(app.fs.len()),
+        masks = spell(distinct.len()),
+    ));
+    p.push_str(
+        "| ABI | `handled_access_fs` | withheld beneath `/run/vitrin` | what changes at this rung | vs. this build's floor |\n\
+         |---|---|---|---|---|\n",
+    );
+    let refer = app
+        .names
+        .iter()
+        .find(|(n, _)| n == "REFER")
+        .map(|(_, b)| *b)
+        .unwrap_or(0);
+    for (i, mask) in app.fs.iter().enumerate() {
+        let rung = i as u32 + 1;
+        let withheld = app
+            .rights(*mask)
+            .iter()
+            .map(|n| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let change = if i == 0 {
+            if mask & refer == 0 {
+                "the base rights; `REFER` is not handled, and a domain that does not handle it \
+                 refuses every cross-directory rename and link everywhere — stricter, as the \
+                 realm's own rung 1 is"
+                    .to_string()
+            } else {
+                "the base rights".to_string()
+            }
+        } else if app.fs[i - 1] == *mask {
+            format!("nothing — the same mask as rung {}", rung - 1)
+        } else {
+            let added = app
+                .rights(mask & !app.fs[i - 1])
+                .iter()
+                .map(|n| format!("`{n}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("adds {added}")
+        };
+        let floor = if rung < c.min_abi {
+            format!("below the floor — reachable only through `--landlock=abi:{rung}`")
+        } else {
+            "at or above the floor — a shipped session runs here".to_string()
+        };
+        p.push_str(&format!(
+            "| {rung} | `0x{mask:x}` | {withheld} | {change} | {floor} |\n"
+        ));
+    }
+    p.push('\n');
+    p.push_str(&format!(
+        "What it costs the app is on [the limits page](limits.md): beneath its own\n\
+         `$XDG_RUNTIME_DIR` the app can no longer delete, rename or bind anything. It still\n\
+         connects to every socket there, because `RESOLVE_UNIX` is not handled by this domain.\n\
+         The denials are measured from inside a realm, with this domain switched off in the\n\
+         same run as the positive control, by `{APP_DOMAIN_GATE}` in\n\
+         `tests/integration/test_real_confinement.py` — at the rung the machine running it\n\
+         reports, and at no other.\n\n",
+    ));
+}
+
 fn render_denial_table(p: &mut String, corpus: &Corpus) {
     p.push_str("## What the ruleset denies that the realm's mount table does not\n\n");
     p.push_str(
@@ -2159,7 +2493,10 @@ fn render_runbook(p: &mut String) {
          4. a rung row names no published claim, or a published claim is named by no row;\n\
          5. a claim's needle is no longer on the surface it cites;\n\
          6. a domain has no tier statement, or a tier statement is not on the limits page\n   \
-         verbatim.\n\n\
+         verbatim;\n\
+         7. the app domain in `shim/src/app_landlock.c` cannot be parsed, names a bit that\n   \
+         differs from `landlock.rs`, drops a right at a higher rung, stops withholding\n   \
+         `REMOVE_FILE` or `MAKE_SOCK` at any rung, or its cost is gone from the limits page.\n\n\
          Adding a rung is therefore not an edit to this page: move the right in\n\
          `landlock.rs`, publish what the rung is worth, add the row and its claim to\n\
          `crates/xtask/src/isolation_matrix.rs`, and regenerate.\n",

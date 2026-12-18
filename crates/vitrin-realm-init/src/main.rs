@@ -2332,6 +2332,75 @@ mod tests {
     ///
     /// No fork: `landlock_create_ruleset` and `landlock_add_rule` confine
     /// nothing. Only `restrict_self` does, and this test never calls it.
+    /// **The app's second domain keeps exactly the realm's other writable
+    /// hierarchies** (P2.6.11, #335).
+    ///
+    /// The shim's domain (`shim/src/app_landlock.c`) handles `REMOVE_FILE`,
+    /// `MAKE_SOCK` and `REFER` and grants them beneath the paths the core
+    /// passes as `--app-landlock-keep`, which are
+    /// [`vitrin_realm_init::APP_DOMAIN_KEEPS`]. Two ways that list can be
+    /// wrong, both held here against this crate's own grant table rather than
+    /// against a second copy of it:
+    ///
+    /// - **a keep this ruleset does not grant the three on** would be a
+    ///   hierarchy the second domain claims to leave alone while the first
+    ///   already denies it -- harmless to confinement, false in the ledger;
+    /// - **a writable hierarchy missing from the keeps** would be one the app
+    ///   silently loses delete, rename and bind on. Every row of this table
+    ///   that grants `REMOVE_FILE` must therefore be a keep, or the runtime
+    ///   directory -- the one the second domain exists to withhold it from.
+    ///
+    /// Pure: the table is built, never enforced, so this needs no Landlock.
+    #[test]
+    fn the_app_domain_keeps_every_writable_hierarchy_but_the_runtime_directory() {
+        const REMOVE_FILE: u64 = 1 << 5;
+        const MAKE_SOCK: u64 = 1 << 9;
+        const REFER: u64 = 1 << 13;
+        const THREE: u64 = REMOVE_FILE | MAKE_SOCK | REFER;
+
+        let table =
+            landlock::grants_for_test(&landlock_test_config()).expect("the grant table builds");
+        let rights_of = |path: &str| -> u64 {
+            let want = CString::new(path).expect("a path without NUL");
+            table
+                .iter()
+                .find(|(got, _)| *got == want)
+                .unwrap_or_else(|| panic!("no grant for {path}"))
+                .1
+        };
+        assert!(
+            !vitrin_realm_init::APP_DOMAIN_KEEPS.contains(&vitrin_realm_init::IN_REALM_RUNTIME_DIR),
+            "the runtime directory is the one hierarchy the app domain withholds the three \
+             rights from; keeping it would make that domain protect nothing"
+        );
+        assert_eq!(
+            rights_of(vitrin_realm_init::IN_REALM_RUNTIME_DIR) & THREE,
+            THREE,
+            "the realm's own domain grants the runtime directory all three -- that is the \
+             residual the second domain exists to close, and the shim must still bind there"
+        );
+        for keep in vitrin_realm_init::APP_DOMAIN_KEEPS {
+            assert_eq!(
+                rights_of(keep) & THREE,
+                THREE,
+                "{keep} is an app-domain keep but the realm's ruleset does not grant it \
+                 REMOVE_FILE, MAKE_SOCK and REFER"
+            );
+        }
+        for (path, rights) in &table {
+            if rights & REMOVE_FILE == 0 {
+                continue;
+            }
+            let path = path.to_str().expect("a UTF-8 grant path");
+            assert!(
+                path == vitrin_realm_init::IN_REALM_RUNTIME_DIR
+                    || vitrin_realm_init::APP_DOMAIN_KEEPS.contains(&path),
+                "{path} is writable in the realm (it carries REMOVE_FILE) but is not an \
+                 app-domain keep, so the app would silently lose delete, rename and bind there"
+            );
+        }
+    }
+
     #[test]
     fn a_bind_naming_a_file_gets_rights_the_kernel_accepts() {
         vitrin_skip::skip_unless!(

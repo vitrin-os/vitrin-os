@@ -577,8 +577,16 @@ static int method_embed(sd_bus_message *m, void *userdata, sd_bus_error *error) 
 	b->plugs[idx].path = pp;
 	wlr_log(WLR_INFO, "a11y-bus: embedded %s %s (root %zu of %zu)", bn, pp, idx + 1, b->n_plugs);
 	emit_desktop_children_changed(b, "add", (int)idx, bn, pp);
+	/* The reply goes out before the walk's first read, so the app has its
+	 * Embed answered before it is asked for its children. GTK 4 lists a
+	 * window under its root only once that answer has come back, and says
+	 * nothing when it starts to: asked first, it answered an empty list,
+	 * which the mirror kept in 5 of 12 runs of an app whose Embed came after
+	 * its window mapped (measured 2026-12-18, before a11y.c's climb, which
+	 * may now recover it -- but only if the app signals again). */
+	r = sd_bus_reply_method_return(m, "(so)", b->unique_name, ATSPI_ROOT_PATH);
 	vitrin_a11y_root_embedded(s, bn, pp);
-	return sd_bus_reply_method_return(m, "(so)", b->unique_name, ATSPI_ROOT_PATH);
+	return r;
 }
 
 static void remove_plug(struct vitrin_shim *s, size_t i) {

@@ -1413,9 +1413,6 @@ jobs:
           export VITRIN_SEMANTIC_COVERAGE="${RUNNER_TEMP}/semantic-coverage.md"
           export PYTHONPATH=/work/sdk/python/src
           mkdir -p /run/user/0
-          # Docker bind-mounts three files under /etc, and a realm's bind of
-          # /etc cannot carry locked submounts (EINVAL): unmount them.
-          umount /etc/hosts /etc/hostname /etc/resolv.conf || true
           # SYS_ADMIN stays. The confinement suites drop it, so that a realm's
           # refusals are not passed by a privileged core. This suite measures
           # trees, not confinement, and with SYS_ADMIN the core creates its
@@ -1424,7 +1421,14 @@ jobs:
           # lift that restriction itself: writing
           # kernel.apparmor_restrict_unprivileged_userns from here fails with
           # EIO.
-          python3 -m unittest -v test_semantic_coverage
+          #
+          # Docker bind-mounts three files under /etc, and a realm's bind of
+          # /etc cannot carry locked submounts (EINVAL). The suite unmounts
+          # them in a mount namespace of its own: unmounted in the job's
+          # container, they would take DNS from every step after this one.
+          unshare --mount --propagation private sh -c '
+            umount /etc/hosts /etc/hostname /etc/resolv.conf || true
+            exec python3 -m unittest -v test_semantic_coverage'
 
       - name: The published page is the regenerated page
         run: diff -u docs/book/src/semantic-coverage.md "${RUNNER_TEMP}/semantic-coverage.md"

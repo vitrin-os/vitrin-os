@@ -236,6 +236,10 @@ SUPPORTING_MODULES=(
                                 # instrument #138's gate rides on
   test_tree_walking_skeleton.py # M2.1's walking skeleton: the mock shim's tree,
                                 # served by the core, found by the SDK (#329)
+  test_semantic_coverage.py     # P2.1.8 (#330): the published coverage matrix's
+                                # lint runs here; the five-app regeneration
+                                # runs in CI's semantic-coverage job, which
+                                # has the pinned fixtures, and skips here
 )
 missing=()
 for gate in "${MILESTONE_GATES[@]}" "${PROPERTY_GATES[@]}" "${SUPPORTING_MODULES[@]}"; do

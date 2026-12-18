@@ -525,13 +525,20 @@ each source is pinned:
   reports, in the distribution image the pin names.
 - **Qt 6**: PyPI's PyQt6 wheels, pinned by their sha256.
 - **Chromium**: a Chrome for Testing build, pinned by version and sha256.
+- **GPUI** (the AccessKit column, D-051(3)): a small app in
+  [`tests/toolkits/gpui_form/`](tests/toolkits/gpui_form/), built from
+  crates.io with its checked-in `Cargo.lock` (sha256-pinned) and its own
+  `rust-toolchain.toml`. Its tree reaches the bus through AccessKit's own
+  AT-SPI adapter. It is a cargo workspace of its own, so nothing in it is
+  linked into the shim or the core.
 
 [`tests/toolkits/fetch.sh`](tests/toolkits/fetch.sh) fetches and verifies the
 fixtures. Each one runs the same form
 ([`tests/a11y_gtk4_app.py`](tests/a11y_gtk4_app.py),
-[`tests/toolkits/qt6_app.py`](tests/toolkits/qt6_app.py), and the Firefox
-fixtures' `a11y-form.html` for Chromium) as the real shim's app under the mock
-core, with the toolkit's accessibility switched on. Each fixture has to pass
+[`tests/toolkits/qt6_app.py`](tests/toolkits/qt6_app.py),
+[`tests/toolkits/gpui_form/src/main.rs`](tests/toolkits/gpui_form/src/main.rs),
+and the Firefox fixtures' `a11y-form.html` for Chromium) as the real shim's
+app under the mock core, with the toolkit's accessibility switched on. Each fixture has to pass
 four checks:
 
 1. The build reports the pinned version.

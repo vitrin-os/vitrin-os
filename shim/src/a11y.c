@@ -1318,7 +1318,13 @@ static int on_event(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) 
 			return 0;
 		}
 		int idx = state_index(kind);
-		if (idx < 0) {
+		/* Disabled and hidden are read from the ABSENCE of two states each
+		 * (a11y_norm.c: neither enabled nor sensitive; not visible), and a
+		 * toolkit may announce only one of a pair: Firefox ESR, disabling a
+		 * button from script, leaves the other bit set here and the node
+		 * never reads disabled. So a change to either re-reads the set. */
+		if (idx < 0 || idx == 8 /* enabled */ || idx == 24 /* sensitive */ ||
+				idx == 25 /* showing */ || idx == 30 /* visible */) {
 			refetch(s, n, R_STATES);
 		} else {
 			uint32_t bit = 1u << (idx % 32);

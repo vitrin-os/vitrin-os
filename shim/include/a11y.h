@@ -32,6 +32,16 @@
  * WHAT NO SIGNAL CARRIES, measured against GTK 3 + at-spi2-atk by the
  * convergence test (tests/a11y_converge.py), and what the collector does:
  *
+ *   - Disabled and hidden are each read from the ABSENCE of states
+ *     (a11y_norm.c: neither enabled nor sensitive; not visible), and a
+ *     bridge may signal only one of a pair. Measured 2026-12-19 against
+ *     Firefox ESR on the epoch/CAS gate's page: a button disabled from
+ *     script never read disabled, because the bit the collector flipped
+ *     left its partner set, so an act on it was judged against a button
+ *     the core thought enabled. A state-changed for enabled, sensitive,
+ *     showing or visible therefore re-reads the node's whole state set
+ *     (a refetch) instead of flipping the one bit it names.
+ *
  *   - A node added to a window that is already mapped is mapped at the
  *     app's next layout, and the bridge sends no state-changed:showing for
  *     it -- SHOWING is computed when read. A read issued on children-changed

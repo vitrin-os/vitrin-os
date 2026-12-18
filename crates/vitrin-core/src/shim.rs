@@ -251,10 +251,11 @@ pub(crate) enum ShimViolation {
     /// The frame did not decode as the selected message (bad enum value,
     /// truncated payload, fd-count contradiction, ...).
     Malformed(DecodeError),
-    /// `invalid_tree` (since 2): a `push_tree` whose envelope the IDL
-    /// refuses -- over the size bound, a serial that does not increase
-    /// strictly, an unsealed fd or one shorter than `size`
-    /// ([`crate::semantic::InvalidTree`] names which).
+    /// `invalid_tree` (since 2): a `push_tree` the IDL refuses -- over the
+    /// size bound, a serial that does not increase strictly, an unsealed fd
+    /// or one shorter than `size`, or (since P2.2.4) a payload that breaks a
+    /// rule of the full-tree grammar ([`crate::semantic::InvalidTree`] names
+    /// which).
     InvalidTree(crate::semantic::InvalidTree),
 }
 
@@ -1203,7 +1204,7 @@ impl ShimServer {
             .get_mut(&surface_id)
             .and_then(|state| state.pending_tree.take())
         {
-            let bytes = tree.len();
+            let bytes = tree.bytes.len();
             match scene.commit_tree(tree) {
                 Some(version) => {
                     tracing::trace!(

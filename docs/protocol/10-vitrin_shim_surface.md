@@ -95,11 +95,11 @@ Stages the surface's semantic tree for the next `commit` (P2.1.2). Tree state is
 - **`version`** is the shim's own tree serial for this surface, and MUST increase strictly with every `push_tree` on it. It is **not** the view's epoch: the core stamps that ([`vitrin_view.tree_ready`](06-vitrin_view.md#tree_ready-since-2)), and a native app never sees an epoch.
 - **`format`** is a [`tree_format`](06-vitrin_view.md#tree_format) value. In version 2 the only one is `canonical_v1`.
 
-**The shim normalizes; the core stores and serves.** No AT-SPI vocabulary, no D-Bus types and no parser cross into the core with this message: in E2.1 the core does not parse the payload at all (the epic's normalization split). What the core does check is the envelope.
+**The shim normalizes; the core reads, stores and serves.** No AT-SPI vocabulary and no D-Bus types cross into the core with this message (the epic's normalization split). In E2.1 the core did not parse the payload at all and checked only the envelope. Since P2.2.4 it also **reads** the payload, with the same strict reader every client uses, because it serves deltas between the trees it stores: a tree it could not read could be neither a delta's base nor its result. Reading it at the push refuses a bad tree at its source, the shim that sent it, rather than at an observer.
 
-**Failure modes.** A payload over the size bound, a serial that does not increase strictly, or an unsealed fd or one shorter than `size` is the log-and-close condition `invalid_tree`. A `format` that is not a `tree_format` entry fails decoding before any of these, as every out-of-range enum value does, and the core closes the connection as a malformed message.
+**Failure modes.** A payload over the size bound, a serial that does not increase strictly, an unsealed fd or one shorter than `size`, or (since P2.2.4) a payload that breaks one of the [full-tree rules](12-semantic-nodes.md#the-payload-canonical_v1) is the log-and-close condition `invalid_tree`. The checks run in that order, and the payload is read last, from the core's own copy. A `format` that is not a `tree_format` entry fails decoding before any of these, as every out-of-range enum value does, and the core closes the connection as a malformed message.
 
-**Served status.** `push_tree` is **served since P2.1.6** ([#328](https://github.com/vitrin-os/vitrin-os/issues/328)). The reference core checks the envelope above, copies the payload in, latches it at the next `commit` beside the buffer, and drops it with the surface when the shim connection dies. The first shim that sends it, P2.1.5 ([#327](https://github.com/vitrin-os/vitrin-os/issues/327)), lands with #328, so no shipped shim met a core that did not serve it.
+**Served status.** `push_tree` is **served since P2.1.6** ([#328](https://github.com/vitrin-os/vitrin-os/issues/328)). The reference core checks the envelope above, copies the payload in, reads it (since P2.2.4), latches it at the next `commit` beside the buffer, and drops it with the surface when the shim connection dies. The first shim that sends it, P2.1.5 ([#327](https://github.com/vitrin-os/vitrin-os/issues/327)), lands with #328, so no shipped shim met a core that did not serve it; it writes every payload within the page's bounds, so none is refused by the read.
 
 ## Events
 
@@ -170,7 +170,7 @@ Because `vitrin_shim_surface` is a shim-connection interface, it has no fatal-er
 |---|---|
 | `invalid_buffer` | `attach` with geometry inconsistent with the fd's actual size, a zero dimension, or a stride overflow |
 | `bad_order` | `damage` or `commit` against a never-attached surface; an unknown `buffer_id`; re-attaching a `dmabuf` `buffer_id` that has not yet received `buffer_done` |
-| `invalid_tree` *(since 2)* | `push_tree` with a payload over the size bound, a serial that does not increase strictly, or an unsealed fd or one shorter than `size` |
+| `invalid_tree` *(since 2)* | `push_tree` with a payload over the size bound, a serial that does not increase strictly, an unsealed fd or one shorter than `size`, or (since P2.2.4) a payload that breaks a full-tree rule of [12 — semantic nodes](12-semantic-nodes.md#the-payload-canonical_v1) |
 
 These are conditions a correct shim can always avoid, so they are treated like a client's own object-graph violation — not a recoverable refusal. The dmabuf-import path does have a recoverable outcome, but it is delivered as `buffer_done(status ≠ released)`, not as a connection death.
 

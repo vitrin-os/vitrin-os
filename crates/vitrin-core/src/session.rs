@@ -3904,7 +3904,7 @@ fn dispatch_principal<H: RuntimeHost>(
                 // `realm_is_live` (`serve_facet_use` pairs them), so a dead
                 // shim's tree is unreachable even inside the round it died in;
                 // its scene was cleared by the same teardown anyway.
-                let realm_tree = |realm_id: &RealmId| view.scene(realm_id).map(Scene::tree);
+                let realm_tree = |realm_id: &RealmId| view.scene(realm_id).map(Scene::tree_slot);
                 // **Where the human's own hand currently is** — the realm
                 // physical input follows, which a `layout_focus` holder moves.
                 // The chokepoint consults it for one judgement only:

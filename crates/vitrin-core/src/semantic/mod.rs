@@ -1,34 +1,48 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Semantic trees: the core stores them and serves them, and does nothing
-//! else to them (P2.1.6, issue #328).
+//! Semantic trees: the core reads them, stores them, and serves each
+//! observer the change since the tree it holds (P2.1.6, issue #328; P2.2.4).
 //!
 //! A shim normalizes its app's accessibility tree into the canonical_v1
 //! payload `docs/protocol/12-semantic-nodes.md` specifies and stages it with
-//! `vitrin_shim_surface.push_tree`; the core copies it in, latches it at the
-//! next `commit`, and hands a sealed copy to any principal whose
-//! `observe_tree` the enforcement chokepoint admits. Three pieces, one per
-//! stage:
+//! `vitrin_shim_surface.push_tree`; the core copies it in, reads it, latches
+//! it at the next `commit`, and hands a sealed copy to any principal whose
+//! `observe_tree` the enforcement chokepoint admits: the tree whole, or a
+//! delta against the tree that observer holds. Four pieces, one per stage:
 //!
 //! - [`PendingTree`] is the shim side: one per surface, it checks a push's
 //!   **envelope** (the IDL's `invalid_tree` conditions: the 16 MiB bound, a
 //!   strictly increasing serial, a sealed fd at least `size` long), copies
-//!   the bytes out of the memfd, and holds them until the commit.
+//!   the bytes out of the memfd, reads them ([`ReadTree`]), and holds them
+//!   until the commit.
 //! - [`TreeSlot`] is the view side: one per realm's
 //!   [`Scene`](crate::scene::Scene), it holds the committed tree and the
-//!   view's epoch, and changes the two together ([`epoch`], P2.2.3).
-//! - [`render_tree`] is the serve side: an admitted `observe_tree`'s copy
-//!   into a fresh sealed memfd, plus its B1 digest.
+//!   view's epoch, and changes the two together ([`epoch`], P2.2.3), with
+//!   the trees it showed before, retained as delta bases ([`delta`]).
+//! - [`TreeSlot::answer`] decides the reply to one `observe_tree`: a full
+//!   tree when one of the IDL's resync triggers holds, a delta otherwise
+//!   ([`delta`], P2.2.4).
+//! - [`render_tree`] is the serve side: an admitted `observe_tree`'s answer,
+//!   copied into a fresh sealed memfd, plus its B1 digest.
 //!
-//! # The core does not parse the payload
+//! # The core reads the payload, at push (P2.2.4)
 //!
-//! Not the header, not one record. The payload's grammar is the shim's to
-//! get right and every reader's to check (the page's validity rules end
-//! "Readers check the rest"); what the core owns is that the bytes are
-//! bounded, that they cannot change under it, and that what it serves is
-//! exactly what was committed. A core that parsed would be a core with a
-//! parser in the TCB for a format it has no reason to understand in E2.1,
-//! and E2.2's structural work arrives with its own decision about where
-//! that parser lives.
+//! In E2.1 it did not: a tree was bytes the core bounded, sealed and served
+//! back verbatim, and every reader checked the grammar. A delta changes
+//! that. To diff two trees the core has to read both, and a stored tree that
+//! does not read could be neither a base nor a target, so an observer would
+//! be served it whole for no trigger the IDL names. So the core reads every
+//! push with the same strict reader every client uses
+//! ([`vitrin_protocol::tree`]), and a payload that breaks one rule of the
+//! page is one more `invalid_tree` condition ([`InvalidTree::Malformed`]),
+//! refused at the push that sent it rather than discovered by an observer.
+//! The reader is the reference one from `vitrin-protocol`, written against
+//! the page and held to it by its own property tests; the core keeps no
+//! second parser.
+//!
+//! What a read tree is not, yet: a tree whose ids are identities. They are
+//! the shim's preorder positions until P2.2.1's core-owned identity is on
+//! the serving path; a delta over them is exact, only larger than it will be
+//! (see [`delta`]).
 //!
 //! # No authority code here, and none is wanted
 //!
@@ -38,7 +52,9 @@
 //! to trees because trees go through the same gate, not because this module
 //! asks. [`render_tree`] cannot refuse, cannot allow and cannot speak on the
 //! wire, and the chokepoint's single-path test pins that it has exactly one
-//! caller outside this module: the chokepoint, after admission.
+//! caller outside this module: the chokepoint, after admission. Which reply
+//! an admitted request gets is not authority either: by then the observer
+//! may see the whole tree, and a delta is the same tree, smaller.
 //!
 //! # Which tree, and which version
 //!
@@ -85,17 +101,22 @@ use std::os::unix::fs::FileExt;
 
 use rustix::fs::SealFlags;
 use vitrin_protocol::generated::vitrin_view::{events::TreeReady, TreeFlags};
+use vitrin_protocol::tree::{Tree, TreeError};
 
 use crate::recorder::ObservationDigest;
 
+mod delta;
 mod epoch;
 
-pub(crate) use epoch::{EpochCause, TreeSlot, TreeSnapshot};
+pub(crate) use delta::{AheadOfView, Answer, ServedVersions};
+#[cfg(test)]
+pub(crate) use epoch::TreeSnapshot;
+pub(crate) use epoch::{EpochCause, TreeSlot};
 
 /// The payload bound (`docs/protocol/12-semantic-nodes.md`, "Bounds that
-/// hold the core's memory"): 16 MiB. The only bound the core itself checks
-/// in E2.1, because it is the one that holds the core's memory; the node,
-/// state and property bounds are the reader's to check.
+/// hold the core's memory"): 16 MiB. Checked first and on its own, before
+/// the fd is touched, because it is the one that holds the core's memory;
+/// the node, state and property bounds are the reader's, at [`ReadTree::read`].
 pub(crate) const MAX_TREE_BYTES: u32 = 16 * 1024 * 1024;
 
 /// The empty tree: the canonical_v1 header alone, `node_count` and `root`
@@ -134,6 +155,9 @@ pub(crate) enum InvalidTree {
     /// `size` bytes) and is closed the same way rather than given a meaning
     /// of its own.
     Unreadable(String),
+    /// The payload breaks a rule of `docs/protocol/12-semantic-nodes.md`'s
+    /// full-tree grammar (P2.2.4): the reader's [`TreeError`] names which.
+    Malformed(TreeError),
 }
 
 impl fmt::Display for InvalidTree {
@@ -155,6 +179,9 @@ impl fmt::Display for InvalidTree {
                 write!(f, "the memfd holds {actual} bytes, fewer than size {size}")
             }
             InvalidTree::Unreadable(err) => write!(f, "the payload could not be read: {err}"),
+            InvalidTree::Malformed(err) => {
+                write!(f, "the payload is not a canonical_v1 tree: {err}")
+            }
         }
     }
 }
@@ -170,17 +197,38 @@ pub(crate) struct PendingTree {
     /// The last serial this surface accepted; 0 before the first push, so
     /// the first serial must be at least 1.
     last_serial: u32,
-    staged: Option<Box<[u8]>>,
+    staged: Option<ReadTree>,
+}
+
+/// A payload that passed the strict reader: the bytes as the shim pushed
+/// them, and the tree they encode. `canonical_v1` has one encoding per tree,
+/// so the bytes are the tree's canonical encoding and are what a full-tree
+/// reply serves, untouched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReadTree {
+    pub bytes: Box<[u8]>,
+    pub tree: Tree,
+}
+
+impl ReadTree {
+    /// Read `bytes` as a full tree, rejecting it unless every rule of the
+    /// page holds.
+    pub fn read(bytes: Box<[u8]>) -> Result<Self, TreeError> {
+        let tree = Tree::decode(&bytes)?;
+        Ok(Self { bytes, tree })
+    }
 }
 
 impl PendingTree {
-    /// Check one `push_tree`'s envelope and copy its payload in.
+    /// Check one `push_tree`'s envelope, copy its payload in, and read it.
     ///
     /// The checks run cheapest first, and none reads the payload until all
     /// of them passed: a payload over the bound is refused before the fd is
-    /// touched, so a hostile `size` costs the core nothing. The fd is the
-    /// caller's and closes when the decoded request drops: the core "keeps
-    /// nothing of the fd" (IDL).
+    /// touched, so a hostile `size` costs the core nothing. The payload is
+    /// read last, from the core's own copy, so a writer that kept a mapping
+    /// cannot change what was read. The serial moves only for a push that
+    /// passed every check. The fd is the caller's and closes when the
+    /// decoded request drops: the core "keeps nothing of the fd" (IDL).
     pub fn stage(&mut self, fd: &OwnedFd, size: u32, version: u32) -> Result<(), InvalidTree> {
         if size > MAX_TREE_BYTES {
             return Err(InvalidTree::OverBound { size });
@@ -212,53 +260,98 @@ impl PendingTree {
         );
         file.read_exact_at(&mut bytes, 0)
             .map_err(|err| InvalidTree::Unreadable(err.to_string()))?;
+        let tree = ReadTree::read(bytes.into_boxed_slice()).map_err(InvalidTree::Malformed)?;
         self.last_serial = version;
-        self.staged = Some(bytes.into_boxed_slice());
+        self.staged = Some(tree);
         Ok(())
     }
 
-    /// The staged payload, taken by the `commit` that latches it.
-    pub fn take(&mut self) -> Option<Box<[u8]>> {
+    /// The staged tree, taken by the `commit` that latches it.
+    pub fn take(&mut self) -> Option<ReadTree> {
         self.staged.take()
     }
 }
 
-/// The serve side of an **admitted** `observe_tree`: copy the tree into a
-/// fresh memfd sealed exactly as a capture's is, and digest the bytes the
-/// observer will receive.
+/// What an admitted `observe_tree` delivered: the event to send (its fd is
+/// the fresh sealed copy), and what the recorder states about it.
+#[derive(Debug)]
+pub(crate) struct ServedTree {
+    pub ready: TreeReady,
+    pub digest: ObservationDigest,
+    /// The delta's base, `None` for a full tree.
+    pub base: Option<u32>,
+}
+
+/// Why an admitted `observe_tree` delivered nothing.
+#[derive(Debug)]
+pub(crate) enum ServeTreeError {
+    /// `since_version` is above the view's epoch: the caller closes the
+    /// connection `invalid_argument` (IDL `observe_tree`).
+    Ahead(AheadOfView),
+    /// The copy failed: the caller refuses `internal`.
+    Io(io::Error),
+}
+
+/// The serve side of an **admitted** `observe_tree`: answer it from the
+/// view's slot ([`TreeSlot::answer`]), copy the answer into a fresh memfd
+/// sealed exactly as a capture's is, digest the bytes the observer will
+/// receive, and remember the version in the view object's `served` record.
 ///
 /// The copy goes through [`crate::capture::sealed_frame_memfd`] rather than
 /// a second exporter, so "every byte that leaves this process for an
 /// observer leaves as a sealed copy" stays one function's property. The
 /// digest is taken over the same slice that is written, as
 /// [`crate::capture::render_frame`]'s is, so the recorder's B1 entry and
-/// the delivered tree cannot disagree.
-pub(crate) fn render_tree(tree: TreeSnapshot<'_>) -> io::Result<(TreeReady, ObservationDigest)> {
-    let size = u32::try_from(tree.bytes.len()).map_err(|_| {
-        io::Error::new(
+/// the delivered payload cannot disagree, delta or full.
+///
+/// `served` is updated only once the copy exists, so a request that
+/// delivered nothing leaves the object's record as it was.
+pub(crate) fn render_tree(
+    slot: &TreeSlot,
+    since_version: u32,
+    served: &mut ServedVersions,
+) -> Result<ServedTree, ServeTreeError> {
+    let answer = slot
+        .answer(since_version, served)
+        .map_err(ServeTreeError::Ahead)?;
+    let version = answer.version();
+    let (bytes, flags, base): (&[u8], TreeFlags, Option<u32>) = match &answer {
+        Answer::Full { bytes, why, .. } => {
+            tracing::trace!(since_version, version, ?why, "observe_tree: full tree");
+            (bytes, TreeFlags::default(), None)
+        }
+        Answer::Delta { bytes, base, .. } => (bytes, TreeFlags::DELTA, Some(*base)),
+    };
+    let size = u32::try_from(bytes.len()).map_err(|_| {
+        ServeTreeError::Io(io::Error::new(
             io::ErrorKind::InvalidData,
-            "a stored tree is over the payload bound",
-        )
+            "a tree reply is over the payload bound",
+        ))
     })?;
-    let digest = ObservationDigest::of(tree.bytes);
-    let fd = crate::capture::sealed_frame_memfd(tree.bytes)?;
-    Ok((
-        TreeReady {
+    let digest = ObservationDigest::of(bytes);
+    let fd = crate::capture::sealed_frame_memfd(bytes).map_err(ServeTreeError::Io)?;
+    served.record(version);
+    Ok(ServedTree {
+        ready: TreeReady {
             fd,
             size,
-            version: tree.version,
-            flags: TreeFlags::default(),
+            version,
+            flags,
         },
         digest,
-    ))
+        base,
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::io::Write;
     use std::os::fd::AsFd;
 
     use rustix::fs::MemfdFlags;
+    use vitrin_protocol::generated::vitrin_view::NodeRole;
+    use vitrin_protocol::tree::{Delta, Node};
 
     use super::*;
 
@@ -276,12 +369,37 @@ mod tests {
         memfd(bytes, REQUIRED_SEALS)
     }
 
+    /// The canonical encoding of a one-node tree named `tag`.
+    fn tree_bytes(tag: &str) -> Vec<u8> {
+        let mut node = Node {
+            role: NodeRole::Button.to_wire(),
+            ..Node::default()
+        };
+        node.properties.insert(1, tag.as_bytes().to_vec());
+        Tree {
+            root: 1,
+            nodes: BTreeMap::from([(1, node)]),
+        }
+        .encode()
+    }
+
+    fn stage(pending: &mut PendingTree, bytes: &[u8], serial: u32) -> Result<(), InvalidTree> {
+        pending.stage(&sealed(bytes), bytes.len() as u32, serial)
+    }
+
+    fn read_back(fd: OwnedFd, size: u32) -> Vec<u8> {
+        let mut back = vec![0u8; size as usize];
+        File::from(fd).read_exact_at(&mut back, 0).unwrap();
+        back
+    }
+
     #[test]
     fn the_empty_tree_is_the_pages_worked_example() {
         assert_eq!(
             EMPTY_TREE,
             [0x56, 0x54, 0x52, 0x45, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
+        assert_eq!(Tree::decode(&EMPTY_TREE), Ok(Tree::empty()));
         let slot = TreeSlot::default();
         assert_eq!(
             slot.snapshot(),
@@ -293,53 +411,66 @@ mod tests {
     }
 
     #[test]
-    fn a_pushed_tree_is_copied_in_and_taken_once() {
+    fn a_pushed_tree_is_copied_in_read_and_taken_once() {
         let mut pending = PendingTree::default();
-        pending.stage(&sealed(b"VTRE-one"), 8, 1).unwrap();
+        stage(&mut pending, &tree_bytes("one"), 1).unwrap();
         // A second push before the commit replaces the first.
-        pending.stage(&sealed(b"VTRE-two!"), 9, 2).unwrap();
-        assert_eq!(pending.take().as_deref(), Some(&b"VTRE-two!"[..]));
+        stage(&mut pending, &tree_bytes("two"), 2).unwrap();
+        let taken = pending.take().unwrap();
+        assert_eq!(&*taken.bytes, &tree_bytes("two")[..]);
+        assert_eq!(taken.tree, Tree::decode(&tree_bytes("two")).unwrap());
         assert_eq!(pending.take(), None, "a commit takes the staged tree once");
     }
 
     #[test]
     fn only_size_bytes_are_copied_from_a_longer_memfd() {
         let mut pending = PendingTree::default();
-        pending.stage(&sealed(b"VTRE-and-trailing"), 4, 1).unwrap();
-        assert_eq!(pending.take().as_deref(), Some(&b"VTRE"[..]));
+        let tree = tree_bytes("exact");
+        let mut longer = tree.clone();
+        longer.extend_from_slice(b"and-trailing");
+        pending
+            .stage(&sealed(&longer), tree.len() as u32, 1)
+            .unwrap();
+        assert_eq!(&*pending.take().unwrap().bytes, &tree[..]);
     }
 
     #[test]
     fn every_invalid_tree_condition_is_refused_by_name() {
         let mut pending = PendingTree::default();
+        let good = tree_bytes("x");
+        let size = good.len() as u32;
         assert_eq!(
-            pending.stage(&sealed(b"x"), MAX_TREE_BYTES + 1, 1),
+            pending.stage(&sealed(&good), MAX_TREE_BYTES + 1, 1),
             Err(InvalidTree::OverBound {
                 size: MAX_TREE_BYTES + 1
             })
         );
         assert_eq!(
-            pending.stage(&sealed(b"x"), 1, 0),
+            stage(&mut pending, &good, 0),
             Err(InvalidTree::SerialNotIncreasing {
                 version: 0,
                 last: 0
             }),
             "the first serial must be at least 1"
         );
-        pending.stage(&sealed(b"x"), 1, 5).unwrap();
+        stage(&mut pending, &good, 5).unwrap();
         assert_eq!(
-            pending.stage(&sealed(b"x"), 1, 5),
+            stage(&mut pending, &good, 5),
             Err(InvalidTree::SerialNotIncreasing {
                 version: 5,
                 last: 5
             })
         );
         assert_eq!(
-            pending.stage(&memfd(b"x", SealFlags::empty()), 1, 6),
+            pending.stage(&memfd(&good, SealFlags::empty()), size, 6),
             Err(InvalidTree::Unsealed)
         );
         assert_eq!(
-            pending.stage(&memfd(b"x", SealFlags::SHRINK.union(SealFlags::GROW)), 1, 6),
+            pending.stage(
+                &memfd(&good, SealFlags::SHRINK.union(SealFlags::GROW)),
+                size,
+                6
+            ),
             Err(InvalidTree::Unsealed),
             "a memfd that can still be written is not sealed"
         );
@@ -350,28 +481,90 @@ mod tests {
             "an fd that is not a memfd is refused before it is read"
         );
         assert_eq!(
-            pending.stage(&sealed(b"abc"), 4, 6),
-            Err(InvalidTree::Short { size: 4, actual: 3 })
+            pending.stage(&sealed(&good), size + 1, 6),
+            Err(InvalidTree::Short {
+                size: size + 1,
+                actual: u64::from(size)
+            })
         );
-        // A refused push leaves the serial where the last good one put it.
-        pending.stage(&sealed(b"y"), 1, 6).unwrap();
+        // P2.2.4: the payload must read. Not a tree at all, a tree cut
+        // short, and a tree whose root is not a node of it.
+        assert_eq!(
+            stage(&mut pending, b"VTRE-not-a-tree", 6),
+            Err(InvalidTree::Malformed(
+                Tree::decode(b"VTRE-not-a-tree").unwrap_err()
+            ))
+        );
+        assert!(matches!(
+            stage(&mut pending, &good[..good.len() - 1], 6),
+            Err(InvalidTree::Malformed(_))
+        ));
+        let mut rootless = good.clone();
+        rootless[12] = 9;
+        assert!(matches!(
+            stage(&mut pending, &rootless, 6),
+            Err(InvalidTree::Malformed(_))
+        ));
+        assert_eq!(
+            pending.take().map(|t| t.bytes),
+            Some(good.clone().into_boxed_slice()),
+            "a refused push leaves the last good one staged"
+        );
+        // ... and the serial where the last good one put it.
+        stage(&mut pending, &good, 6).unwrap();
     }
 
     #[test]
-    fn render_tree_serves_a_sealed_copy_and_digests_what_it_sent() {
-        let tree = TreeSnapshot {
-            bytes: b"VTRE some payload",
-            version: 7,
-        };
-        let (ready, digest) = render_tree(tree).unwrap();
-        assert_eq!(ready.size, 17);
-        assert_eq!(ready.version, 7);
-        assert_eq!(ready.flags, TreeFlags::default());
-        let seals = rustix::fs::fcntl_get_seals(ready.fd.as_fd()).unwrap();
+    fn serve_tree_serves_a_sealed_copy_and_digests_what_it_sent() {
+        let mut slot = TreeSlot::default();
+        let mut served = ServedVersions::default();
+        let one = ReadTree::read(tree_bytes("one").into_boxed_slice()).unwrap();
+        let version = slot.latch(one.clone()).unwrap();
+
+        // A full tree: flag clear, the stored bytes, the version remembered.
+        let full = render_tree(&slot, 0, &mut served).unwrap();
+        assert_eq!(full.base, None);
+        assert_eq!(full.ready.version, version);
+        assert_eq!(full.ready.flags, TreeFlags::default());
+        assert_eq!(full.ready.size as usize, one.bytes.len());
+        let seals = rustix::fs::fcntl_get_seals(full.ready.fd.as_fd()).unwrap();
         assert!(seals.contains(REQUIRED_SEALS.union(SealFlags::SEAL)));
-        let mut back = vec![0u8; 17];
-        File::from(ready.fd).read_exact_at(&mut back, 0).unwrap();
-        assert_eq!(back, tree.bytes);
-        assert_eq!(digest, ObservationDigest::of(tree.bytes));
+        let back = read_back(full.ready.fd, full.ready.size);
+        assert_eq!(&back[..], &one.bytes[..]);
+        assert_eq!(full.digest, ObservationDigest::of(&one.bytes));
+        assert!(served.contains(version));
+
+        // A delta: flag set, a VTRD payload against the held version.
+        let two = ReadTree::read(tree_bytes("two").into_boxed_slice()).unwrap();
+        let now = slot.latch(two.clone()).unwrap();
+        let delta = render_tree(&slot, version, &mut served).unwrap();
+        assert_eq!(delta.base, Some(version));
+        assert_eq!(delta.ready.version, now);
+        assert_eq!(delta.ready.flags, TreeFlags::DELTA);
+        let back = read_back(delta.ready.fd, delta.ready.size);
+        assert_eq!(delta.digest, ObservationDigest::of(&back));
+        let decoded = Delta::decode(&back).unwrap();
+        assert_eq!(decoded.apply(&one.tree, version).unwrap(), two.tree);
+        assert!(served.contains(now));
+    }
+
+    #[test]
+    fn serve_tree_from_the_future_delivers_nothing_and_remembers_nothing() {
+        let mut slot = TreeSlot::default();
+        let mut served = ServedVersions::default();
+        let version = slot
+            .latch(ReadTree::read(tree_bytes("one").into_boxed_slice()).unwrap())
+            .unwrap();
+        match render_tree(&slot, version + 1, &mut served) {
+            Err(ServeTreeError::Ahead(ahead)) => assert_eq!(
+                ahead,
+                AheadOfView {
+                    since_version: version + 1,
+                    epoch: version
+                }
+            ),
+            other => panic!("expected Ahead, got {other:?}"),
+        }
+        assert_eq!(served, ServedVersions::default());
     }
 }

@@ -2637,6 +2637,7 @@ mod tests {
                     UseEnv {
                         realm_view: Some(&frame),
                         realm_tree: None,
+                        tree_observer: None,
                         presence: &presence,
                         attention: &RefCell::new(crate::attention::AttentionSignal::detached()),
                         // No human anywhere: preemption is not this test's

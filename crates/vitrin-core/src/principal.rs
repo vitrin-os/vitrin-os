@@ -266,7 +266,9 @@ use vitrin_protocol::generated::PROTOCOL_VERSION;
 
 use crate::capture::RealmViewFrame;
 use crate::designation::AskedFor;
-use crate::enforcement::{Chokepoint, LayoutMode, UseEnv, UseKind, UseRequest};
+use crate::enforcement::{
+    Chokepoint, LayoutMode, UseEnv, UseKind, UseOutcome, UseRequest, UseViolation,
+};
 use crate::grants::{GrantId, GrantTable, InsertError, RealmId};
 use crate::identity::{PresentedCredential, PrincipalIdentity, Verifier, VerifyOutcome};
 use crate::input::{PhysicalPresenceMap, SeatInput, SeatInputKind};
@@ -278,7 +280,7 @@ use crate::recorder::{
     self, auth_cause_class, ActuationDetail, Event, Recorder, RequestedAuthority,
     VERIFIER_UNAVAILABLE_CLASS,
 };
-use crate::semantic::TreeSnapshot;
+use crate::semantic::TreeSlot;
 
 /// The handshake bootstrap object: implicit object 1 on a principal
 /// connection, never created by a message (conventions section 3).
@@ -456,6 +458,13 @@ pub(crate) enum PrincipalViolation {
     /// domain -- the same shape as an enum, whose out-of-range values the
     /// generated decoder already kills a connection for.
     PortOutOfRange { object_id: u32, port: u32 },
+    /// `invalid_argument`: an admitted `vitrin_view.observe_tree` whose
+    /// `since_version` is above the view's epoch, a version the view never
+    /// had (IDL `observe_tree`, P2.2.4). Unlike the three above it is
+    /// raised after the chokepoint admitted the use, from its
+    /// [`UseOutcome::Fatal`]: it reads the view's state, and a holder the
+    /// chain refuses must not learn that state by whether it dies.
+    TreeVersionAhead { object_id: u32, since_version: u32 },
     /// `resource_exhausted`: a documented per-connection bound was
     /// breached ([`MAX_LIVE_REALMS`], object-id exhaustion).
     ResourceExhausted(&'static str),
@@ -483,7 +492,8 @@ impl PrincipalViolation {
             PrincipalViolation::Malformed { source, .. } => source.to_wire_error(),
             PrincipalViolation::ZeroVerbs { .. }
             | PrincipalViolation::ForbiddenControl { .. }
-            | PrincipalViolation::PortOutOfRange { .. } => WireError::InvalidArgument,
+            | PrincipalViolation::PortOutOfRange { .. }
+            | PrincipalViolation::TreeVersionAhead { .. } => WireError::InvalidArgument,
             PrincipalViolation::ResourceExhausted(_) => WireError::ResourceExhausted,
             PrincipalViolation::ServerError { .. } | PrincipalViolation::ConnectionDead => {
                 WireError::Internal
@@ -502,6 +512,7 @@ impl PrincipalViolation {
             | PrincipalViolation::ZeroVerbs { object_id }
             | PrincipalViolation::ForbiddenControl { object_id, .. }
             | PrincipalViolation::PortOutOfRange { object_id, .. }
+            | PrincipalViolation::TreeVersionAhead { object_id, .. }
             | PrincipalViolation::ServerError { object_id, .. } => *object_id,
             _ => HANDSHAKE_ID,
         }
@@ -531,6 +542,10 @@ impl PrincipalViolation {
             }
             PrincipalViolation::PortOutOfRange { port, .. } => {
                 format!("port {port} is outside 1-65535")
+            }
+            // The client's own number, and nothing of the view's clock.
+            PrincipalViolation::TreeVersionAhead { since_version, .. } => {
+                format!("since_version {since_version} is a version this view never had")
             }
             PrincipalViolation::ResourceExhausted(detail) => (*detail).into(),
             PrincipalViolation::ServerError { .. } => "server-side failure".into(),
@@ -601,6 +616,16 @@ impl fmt::Display for PrincipalViolation {
                     f,
                     "invalid_argument: request_connect port {port} outside 1-65535 \
                      on object {object_id}"
+                )
+            }
+            PrincipalViolation::TreeVersionAhead {
+                object_id,
+                since_version,
+            } => {
+                write!(
+                    f,
+                    "invalid_argument: observe_tree since_version {since_version} is ahead \
+                     of the view's epoch on object {object_id}"
                 )
             }
             PrincipalViolation::ResourceExhausted(detail) => {
@@ -925,12 +950,12 @@ pub(crate) struct ServerCtx<'a> {
     /// per message, and the embedder answers straight out of the per-realm
     /// cache it already holds.
     pub realm_view: &'a dyn Fn(&RealmId) -> Option<RealmViewFrame<'a>>,
-    /// **The realm's committed semantic tree** (P2.1.6), by id, beside
+    /// **The realm's semantic tree slot** (P2.1.6, P2.2.4), by id, beside
     /// [`Self::realm_view`] and under the same rule: never read directly by
     /// a use, gated by [`Self::realm_is_live`] in the one place that pairs
     /// them. `None` when the realm has no scene; a scene with no tree
     /// answers the empty tree at version 0 (`semantic::TreeSlot`).
-    pub realm_tree: &'a dyn Fn(&RealmId) -> Option<TreeSnapshot<'a>>,
+    pub realm_tree: &'a dyn Fn(&RealmId) -> Option<&'a TreeSlot>,
     /// **Does this named realm have a live view?**
     ///
     /// `RealmLifecycle::view_is_live` for one realm, asked by id, and the
@@ -1067,6 +1092,15 @@ pub(crate) struct PrincipalServer {
     /// and nowhere else -- is what makes handles sender-constrained
     /// (module docs).
     objects: BTreeMap<u32, ObjectKind>,
+    /// The tree versions each `vitrin_view` object was served (P2.2.4), by
+    /// object id: what `observe_tree`'s trigger 2 reads. Beside the object
+    /// table rather than in it, because an [`ObjectKind`] never changes and
+    /// this record does with every tree served. Bounded twice over: one
+    /// fixed-size record per view object, and view objects only come with
+    /// petitions, which [`MAX_LIVE_PETITIONS`] bounds. Made at an object's
+    /// first `observe_tree`; permanent like the object (version 1 has no
+    /// destructors).
+    observed_trees: BTreeMap<u32, crate::semantic::ServedVersions>,
     /// Live realm handles, against [`MAX_LIVE_REALMS`].
     realm_count: usize,
     /// Petitions ever minted on this connection, against
@@ -1119,6 +1153,7 @@ impl PrincipalServer {
             principal_id: None,
             identity: None,
             objects: BTreeMap::new(),
+            observed_trees: BTreeMap::new(),
             realm_count: 0,
             petition_count: 0,
             launcher_count: 0,
@@ -1327,12 +1362,14 @@ impl PrincipalServer {
                                 self.serve_facet_use(object_id, grant, UseKind::Capture, ctx, send)
                             }
                             // P2.1.6: the same facet, the same verb, the same
-                            // funnel. `since_version` and `options` are
-                            // grammar here (an undefined options bit fails
-                            // the decode, fatal, like every bitfield) and
-                            // change nothing until E2.2 and E2.4.
+                            // funnel. `options` is grammar here (an undefined
+                            // bit fails the decode, fatal, like every
+                            // bitfield) and changes nothing until E2.4.
+                            // `since_version` rides to the admitted arm
+                            // (P2.2.4): whether it is ahead of the view is
+                            // decided there, after authority, never here.
                             view::requests::ObserveTree::OPCODE => {
-                                let (_, _req) =
+                                let (_, req) =
                                     view::requests::ObserveTree::decode(&msg.bytes, msg.fd)
                                         .map_err(|source| PrincipalViolation::Malformed {
                                             object_id,
@@ -1341,7 +1378,9 @@ impl PrincipalServer {
                                 self.serve_facet_use(
                                     object_id,
                                     grant,
-                                    UseKind::ObserveTree,
+                                    UseKind::ObserveTree {
+                                        since_version: req.since_version,
+                                    },
                                     ctx,
                                     send,
                                 )
@@ -1781,9 +1820,19 @@ impl PrincipalServer {
         // A borrow, never a copy: the copy is the chokepoint's, after
         // admission.
         let realm_tree = live_realm.and_then(|realm| (ctx.realm_tree)(realm));
+        // This view object's record of the versions it was served (P2.2.4),
+        // for an `observe_tree` only: the answer reads it and the delivery
+        // adds to it. Made on first use, so an object that never observes a
+        // tree costs nothing.
+        let tree_observer = if matches!(request.kind, UseKind::ObserveTree { .. }) {
+            Some(self.observed_trees.entry(facet_id).or_default())
+        } else {
+            None
+        };
         let env = UseEnv {
             realm_view: realm_view.as_ref(),
             realm_tree,
+            tree_observer,
             presence: ctx.presence,
             attention: ctx.attention,
             physical_realm: ctx.physical_realm,
@@ -1842,6 +1891,20 @@ impl PrincipalServer {
                     verb,
                 });
             }
+        }
+        // Admitted and then fatal (P2.2.4): journaled above like every other
+        // decision, and only now turned into the violation that closes the
+        // connection, through the one fatal funnel every other takes.
+        if let UseOutcome::Fatal { violation, .. } = outcome {
+            return Err(match violation {
+                UseViolation::TreeVersionAhead { since_version } => {
+                    PrincipalViolation::TreeVersionAhead {
+                        object_id: facet_id,
+                        since_version,
+                    }
+                }
+            }
+            .into());
         }
         Ok(())
     }
@@ -2820,6 +2883,11 @@ pub(crate) mod tests {
         /// sibling's, because there were no sibling pixels to serve. See
         /// [`Shared::set_view`].
         views: std::collections::BTreeMap<RealmId, (Vec<u8>, u32, u32)>,
+        /// **Each realm's tree slot** (P2.2.4), the rig's stand-in for the
+        /// slot in the realm's scene: a test latches trees into it to be
+        /// served. A realm with a view and no entry here answers from an
+        /// empty slot, as a scene whose shim pushed no tree does.
+        trees: std::collections::BTreeMap<RealmId, TreeSlot>,
         /// Which realms have a **live view** right now -- the rig's stand-in
         /// for `RealmLifecycle::view_is_live`, asked per realm id exactly as
         /// the runtime asks it (`ServerCtx::realm_is_live`).
@@ -2899,6 +2967,7 @@ pub(crate) mod tests {
                 )]
                 .into_iter()
                 .collect(),
+                trees: std::collections::BTreeMap::new(),
                 // Every realm the rig serves is live by default, so a test
                 // that says nothing about liveness behaves as it did while
                 // "the realm" was the only realm.
@@ -3005,6 +3074,7 @@ pub(crate) mod tests {
             grants,
             now,
             views,
+            trees,
             live_realms,
             physical_realm,
             presence,
@@ -3016,6 +3086,7 @@ pub(crate) mod tests {
             recorder,
             ..
         } = shared;
+        let empty_slot = Box::new(TreeSlot::default());
         let mut sink = |realm: &RealmId, input: SeatInput| actuations.push((realm.clone(), input));
         let mut layout_sink = |act: crate::enforcement::LayoutAct| layout.push(act);
         // The rig's launch sink: record the ask, then answer exactly as the
@@ -3075,13 +3146,13 @@ pub(crate) mod tests {
                 // resolves it from `Runtime::view_cache` (WS-E.1.3).
                 realm_view: &realm_view,
                 // Every realm with a view has a scene and, in this harness,
-                // no shim to push a tree: the empty tree at version 0, which
-                // is what a scene that committed none answers.
+                // no shim to push a tree: an empty slot, which answers the
+                // empty tree at version 0, as a scene that committed none
+                // does.
                 realm_tree: &|realm: &RealmId| {
-                    views.get(realm).map(|_| TreeSnapshot {
-                        bytes: &crate::semantic::EMPTY_TREE,
-                        version: 0,
-                    })
+                    views
+                        .get(realm)
+                        .map(|_| trees.get(realm).unwrap_or(&*empty_slot))
                 },
                 realm_is_live: &realm_is_live,
                 physical_realm: physical_realm.as_ref(),
@@ -3971,6 +4042,268 @@ pub(crate) mod tests {
     /// Encode one `capture_frame` on the standard view facet (id 6).
     fn capture_frame() -> Vec<u8> {
         view::requests::CaptureFrame {}.encode(6)
+    }
+
+    // -- P2.2.4: per-observer deltas over the wire ----------------------------
+
+    /// A one-group tree of `n` buttons, the group named `tag`, read as a push
+    /// is: what a test latches into the rig's slot.
+    fn tree_of(n: u32, tag: &str) -> crate::semantic::ReadTree {
+        use vitrin_protocol::generated::vitrin_view::NodeRole;
+        use vitrin_protocol::tree::{Node, Tree};
+        let mut nodes = std::collections::BTreeMap::new();
+        let mut group = Node {
+            role: NodeRole::Group.to_wire(),
+            children: (2..2 + n).collect(),
+            ..Node::default()
+        };
+        group.properties.insert(1, tag.as_bytes().to_vec());
+        nodes.insert(1, group);
+        for id in 2..2 + n {
+            let mut button = Node {
+                role: NodeRole::Button.to_wire(),
+                ..Node::default()
+            };
+            button
+                .properties
+                .insert(1, format!("button {id}").into_bytes());
+            nodes.insert(id, button);
+        }
+        let tree = Tree { root: 1, nodes };
+        crate::semantic::ReadTree::read(tree.encode().into_boxed_slice()).unwrap()
+    }
+
+    /// Latch `tree` into the well-known realm's slot; returns its version.
+    fn latch(shared: &mut Shared, tree: crate::semantic::ReadTree) -> u32 {
+        shared
+            .trees
+            .entry(RealmId::new(crate::realm::WELL_KNOWN_REALM_ID))
+            .or_default()
+            .latch(tree)
+            .unwrap()
+    }
+
+    /// Send one `observe_tree(since_version)` on the standard view facet and
+    /// read the `tree_ready` it must produce: `(version, flags, payload)`.
+    fn observe_tree(
+        server: &mut PrincipalServer,
+        core: &mut Connection,
+        client: &mut Connection,
+        verifier: &dyn Verifier,
+        shared: &mut Shared,
+        since_version: u32,
+    ) -> (u32, view::TreeFlags, Vec<u8>) {
+        use std::os::unix::fs::FileExt;
+        client
+            .send_message(
+                &view::requests::ObserveTree {
+                    since_version,
+                    options: view::ObserveOptions::default(),
+                }
+                .encode(6),
+                None,
+            )
+            .unwrap();
+        process_n(server, core, verifier, shared, 1).expect("dispatch the observe_tree");
+        let msg = recv_event(client, "a tree_ready");
+        assert_eq!(
+            msg.header.object_id, 6,
+            "tree_ready addresses the view facet"
+        );
+        let (_, ready) = view::events::TreeReady::decode(&msg.bytes, msg.fd).unwrap();
+        let mut payload = vec![0u8; ready.size as usize];
+        std::fs::File::from(ready.fd)
+            .read_exact_at(&mut payload, 0)
+            .unwrap();
+        (ready.version, ready.flags, payload)
+    }
+
+    /// **P2.2.4 over the wire:** the first `observe_tree` is a full tree; the
+    /// next, from the version it returned, is a delta against it that turns
+    /// the observer's tree into exactly the current one; the same version
+    /// again after nothing changed in the tree is the empty delta. The
+    /// journal names each delta's base.
+    #[test]
+    fn observe_tree_serves_each_view_object_a_delta_against_the_tree_it_holds() {
+        use vitrin_protocol::tree::{Delta, Tree};
+        let verifier = demo_verifier();
+        let (mut server, mut core, mut client, mut shared) = granted_rig(&verifier, 0, 0);
+        let first = tree_of(40, "first");
+        let v1 = latch(&mut shared, first.clone());
+
+        let (version, flags, payload) = observe_tree(
+            &mut server,
+            &mut core,
+            &mut client,
+            &verifier,
+            &mut shared,
+            0,
+        );
+        assert_eq!((version, flags), (v1, view::TreeFlags::default()));
+        assert_eq!(
+            &payload[..],
+            &first.bytes[..],
+            "the full tree, byte for byte"
+        );
+        let held = Tree::decode(&payload).unwrap();
+
+        let second = tree_of(41, "second");
+        let v2 = latch(&mut shared, second.clone());
+        let (version, flags, payload) = observe_tree(
+            &mut server,
+            &mut core,
+            &mut client,
+            &verifier,
+            &mut shared,
+            v1,
+        );
+        assert_eq!((version, flags), (v2, view::TreeFlags::DELTA));
+        assert!(payload.len() < second.bytes.len(), "smaller than the tree");
+        let delta = Delta::decode(&payload).unwrap();
+        assert_eq!((delta.base_version, delta.version), (v1, v2));
+        assert_eq!(delta.apply(&held, v1).unwrap(), second.tree);
+
+        // Nothing changed in the tree: the empty delta, never a full tree.
+        let (version, flags, payload) = observe_tree(
+            &mut server,
+            &mut core,
+            &mut client,
+            &verifier,
+            &mut shared,
+            v2,
+        );
+        assert_eq!((version, flags), (v2, view::TreeFlags::DELTA));
+        assert!(Delta::decode(&payload).unwrap().ops.is_empty());
+
+        let entries = shared.log();
+        let uses = crate::recorder::tests::of_kind(&entries, "use_decision");
+        let trees: Vec<_> = uses.iter().filter(|e| !e.is_null("tree")).collect();
+        assert_eq!(trees.len(), 3);
+        assert!(
+            trees[0].is_null("tree.base_version"),
+            "a full tree has no base"
+        );
+        assert_eq!(trees[1].u64("tree.base_version"), u64::from(v1));
+        assert_eq!(trees[1].u64("tree.version"), u64::from(v2));
+        assert_eq!(trees[2].u64("tree.base_version"), u64::from(v2));
+    }
+
+    /// **P2.2.4 acceptance, over the wire:** a `since_version` from the
+    /// future closes the connection `invalid_argument`, and the journal says
+    /// the admitted use was fatal. Nothing is delivered first.
+    #[test]
+    fn observe_tree_from_the_future_closes_the_connection_invalid_argument() {
+        let verifier = demo_verifier();
+        let (mut server, mut core, mut client, mut shared) = granted_rig(&verifier, 0, 0);
+        let v1 = latch(&mut shared, tree_of(3, "t"));
+        client
+            .send_message(
+                &view::requests::ObserveTree {
+                    since_version: v1 + 1,
+                    options: view::ObserveOptions::default(),
+                }
+                .encode(6),
+                None,
+            )
+            .unwrap();
+        let result = process_n(&mut server, &mut core, &verifier, &mut shared, 1);
+        expect_violation(result, "since_version");
+        let err = expect_error(&mut client, WireError::InvalidArgument);
+        assert_eq!(err.object_id, 6, "the error cites the view facet");
+        assert!(
+            err.message.contains(&(v1 + 1).to_string()),
+            "the message names the client's own number: {}",
+            err.message
+        );
+        let entries = shared.log();
+        let uses = crate::recorder::tests::of_kind(&entries, "use_decision");
+        let last = uses.last().expect("the fatal use is journaled");
+        assert_eq!(last.str("decision"), "fatal");
+        assert_eq!(last.str("violation"), "tree_version_ahead");
+        assert_eq!(last.u64("since_version"), u64::from(v1 + 1));
+        assert!(last.is_null("tree"), "nothing was delivered");
+    }
+
+    /// **Authority first:** a holder whose grant is revoked asks with a
+    /// `since_version` from the future and is refused `revoked`, like any
+    /// other observe, and its connection lives. Whether a number is ahead of
+    /// the view's clock is answered only to an admitted use.
+    #[test]
+    fn a_refused_observe_tree_learns_nothing_of_the_views_clock() {
+        let verifier = demo_verifier();
+        let (mut server, mut core, mut client, mut shared) = granted_rig(&verifier, 0, 0);
+        latch(&mut shared, tree_of(3, "t"));
+        shared.grants.revoke(server.grant_row_id(4).unwrap());
+        client
+            .send_message(
+                &view::requests::ObserveTree {
+                    since_version: u32::MAX,
+                    options: view::ObserveOptions::default(),
+                }
+                .encode(6),
+                None,
+            )
+            .unwrap();
+        process_n(&mut server, &mut core, &verifier, &mut shared, 1)
+            .expect("a refusal is not fatal");
+        expect_refused(&mut client, 4, Verb::OBSERVE, Refusal::Revoked);
+    }
+
+    /// Two view objects are two observers (`observe_tree`'s trigger 2): a
+    /// version served to one is answered with a full tree on the other.
+    #[test]
+    fn a_version_served_to_one_view_object_is_a_full_tree_on_another() {
+        let verifier = demo_verifier();
+        let (mut server, mut core, mut client, mut shared) = granted_rig(&verifier, 0, 0);
+        let v1 = latch(&mut shared, tree_of(30, "first"));
+        let (version, _, _) = observe_tree(
+            &mut server,
+            &mut core,
+            &mut client,
+            &verifier,
+            &mut shared,
+            0,
+        );
+        assert_eq!(version, v1);
+        // A second petition on the same connection: a second view facet.
+        let second = petition_at(9);
+        client.send_message(&second.encode(3), None).unwrap();
+        process_n(&mut server, &mut core, &verifier, &mut shared, 1).unwrap();
+        expect_consent_state(&mut client, second.consent, ConsentState::Closed);
+        assert_eq!(
+            expect_resolved(&mut client, second.grant).outcome,
+            Outcome::Granted
+        );
+        let v2 = latch(&mut shared, tree_of(31, "second"));
+        client
+            .send_message(
+                &view::requests::ObserveTree {
+                    since_version: v1,
+                    options: view::ObserveOptions::default(),
+                }
+                .encode(second.view),
+                None,
+            )
+            .unwrap();
+        process_n(&mut server, &mut core, &verifier, &mut shared, 1).unwrap();
+        let msg = recv_event(&mut client, "a tree_ready");
+        assert_eq!(msg.header.object_id, second.view);
+        let (_, ready) = view::events::TreeReady::decode(&msg.bytes, msg.fd).unwrap();
+        assert_eq!(
+            (ready.version, ready.flags),
+            (v2, view::TreeFlags::default()),
+            "the second object was never served v1: a full tree"
+        );
+        // The first object, from the same version, gets the delta.
+        let (version, flags, _) = observe_tree(
+            &mut server,
+            &mut core,
+            &mut client,
+            &verifier,
+            &mut shared,
+            v1,
+        );
+        assert_eq!((version, flags), (v2, view::TreeFlags::DELTA));
     }
 
     /// Encode one pointer `move` on the standard pointer facet (id 7).

@@ -1261,6 +1261,59 @@ jobs:
             echo "\`shim/ci/install-deps.sh\` (see its header, decision D11)."
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # The toolkit fixtures of the accessibility coverage matrix (P2.1.11, #333).
+  # GTK 4, Qt 6 and Chromium, each pinned in shim/tests/toolkits/toolkits.pin,
+  # each run as the real shim's app under mock_core, each required to reach
+  # the shim as a mapped, non-empty tree. A job of its own because it
+  # downloads about 300 MB of toolkits the shim job does not need. The
+  # container is the GTK 4 pin's distribution image (VITRIN_TOOLKITS_RUNNER):
+  # fetch.sh fails if the two ever disagree. Nothing here is skipped: a
+  # fixture that does not build or reports another version fails the job.
+  a11y-toolkits:
+    name: a11y-toolkits (GTK 4, Qt 6, Chromium through the real shim)
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    timeout-minutes: 40
+    steps:
+      - name: Install C toolchain and git
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc git ca-certificates
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Meson + wlroots subproject build dependencies
+        run: bash shim/ci/install-deps.sh
+
+      - name: Install the toolkit fixtures' distribution packages
+        run: bash shim/tests/toolkits/install-deps.sh
+
+      - name: Cache the pinned toolkits (keyed on the pin itself)
+        uses: actions/cache@v4
+        with:
+          path: shim/.toolkits
+          key: a11y-toolkits-${{ hashFiles('shim/tests/toolkits/toolkits.pin', 'shim/tests/toolkits/fetch.sh') }}
+
+      - name: Fetch and verify the pinned toolkits
+        run: bash shim/tests/toolkits/fetch.sh
+
+      - name: Build the shim
+        run: |
+          meson setup "${RUNNER_TEMP}/shim-build" shim
+          meson compile -C "${RUNNER_TEMP}/shim-build"
+
+      - name: Toolkit fixtures through the real shim
+        run: meson test -C "${RUNNER_TEMP}/shim-build" --setup toolkits --suite a11y-toolkits --print-errorlogs --verbose
+
+      - name: Upload the coverage matrix's fixture input
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: a11y-toolkits
+          path: ${{ runner.temp }}/shim-build/a11y-toolkits.json
+          if-no-files-found: ignore
+
   wlcs-advisory:
     name: "wlcs-advisory (xdg-shell + seat, ADVISORY: never blocks a PR)"
     runs-on: ubuntu-latest

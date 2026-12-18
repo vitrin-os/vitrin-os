@@ -29,11 +29,13 @@ from collections import deque
 from typing import Callable, Iterable, NoReturn
 
 from . import messages, png, protocol
+from .actions import Click, NodeAct, TypeInto
 from .errors import (
     ConnectionClosed,
     MalformedTree,
     ObjectIdsExhausted,
     ServerContractViolation,
+    StaleEpoch,
     fatal_error_by_code,
     refusal_error_by_code,
     resolution_error_by_outcome,
@@ -51,6 +53,7 @@ from .messages import (
     PowerboxRefusedEvent,
     RefusedEvent,
     ResolvedEvent,
+    StaleEvent,
     TreeReadyEvent,
 )
 from .protocol import (
@@ -586,6 +589,8 @@ class Grant(_Proxy):
         super().__init__(conn, oid)
         self._resolved: ResolvedEvent | None = None
         self._refusals: deque[RefusedEvent] = deque()
+        # `stale` answers (P2.3.2), in request order; never coalesced.
+        self._stales: deque[StaleEvent] = deque()
         self._consent_states: list[ConsentState] = []
         # Facets are attached by Realm.request_grant right after minting.
         self.consent: _ConsentProxy
@@ -626,6 +631,8 @@ class Grant(_Proxy):
                     f"server sent undefined refusal code {event.code}"
                 )
             self._refusals.append(event)
+        elif isinstance(event, StaleEvent):
+            self._stales.append(event)
 
     # -- petition lifecycle -------------------------------------------------
 
@@ -664,6 +671,65 @@ class Grant(_Proxy):
     def consent_state(self) -> ConsentState | None:
         """The latest prompt-visibility state, if any was delivered."""
         return self._consent_states[-1] if self._consent_states else None
+
+    # -- node-addressed acts (P2.3.6) ----------------------------------------
+
+    def actuate(self, action: NodeAct, *, expected_epoch: int) -> None:
+        """Act on one node, under compare-and-swap on ``expected_epoch``.
+
+        PRD Doc 2 §18 step 5: ``grant.actuate(click(node.id),
+        expected_epoch=obs.epoch)``. ``action`` is a
+        :func:`~vitrin_os.actions.click` (``click_node`` on the pointer facet,
+        needs ``actuate.pointer``) or a :func:`~vitrin_os.actions.type_into`
+        (``type_into`` on the text facet, needs ``actuate.text``).
+        ``expected_epoch`` is the version of the tree the node was found in:
+        the act is performed only if that node is still as it was then, and
+        not mid-move.
+
+        Sends the request and one sync barrier, so it returns once the core
+        has judged the act. Returns ``None`` when the act was performed.
+        Raises :class:`~vitrin_os.errors.StaleEpoch` when the core answered
+        ``stale`` (nothing was delivered), and the typed
+        :class:`~vitrin_os.errors.GrantRefused` when it refused the use.
+
+        **It does not retry** (P2.3.6). Retrying inside the SDK would hide the
+        false-reject rate P2.3.7 measures and turn it into a latency nobody
+        sees, so the agent decides, as the PRD's pseudocode does: catch
+        ``StaleEpoch``, observe again, find the element afresh.
+        """
+        if isinstance(action, Click):
+            frame = messages.encode_click_node(
+                self.pointer.id, node_id=action.node_id, expected_epoch=expected_epoch
+            )
+            verb = Verb.ACTUATE_POINTER
+        elif isinstance(action, TypeInto):
+            frame = messages.encode_type_into(
+                self.text.id,
+                node_id=action.node_id,
+                text=action.text,
+                expected_epoch=expected_epoch,
+            )
+            verb = Verb.ACTUATE_TEXT
+        else:
+            raise TypeError(f"actuate takes click(...) or type_into(...), not {action!r}")
+        self._conn._send(frame)
+        self._conn._barrier(self)
+        # Every node-addressed act answered `stale` is answered, in request
+        # order, before the barrier's `done`; this call sent exactly one.
+        stale = None
+        while self._stales:
+            event = self._stales.popleft()
+            if event.node_id == action.node_id and event.verb == verb:
+                stale = event
+        if stale is not None:
+            raise StaleEpoch(
+                verb=stale.verb,
+                node_id=stale.node_id,
+                expected_epoch=expected_epoch,
+                current_epoch=stale.current_epoch,
+                retry_after_epoch=stale.retry_after_epoch,
+                grant_id=self.id,
+            )
 
     # -- layout --------------------------------------------------------------
 

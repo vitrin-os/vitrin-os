@@ -4415,6 +4415,18 @@ fn seat_target<'r>(
 /// reset". Serving `layout_focus` made that false, which is what makes this
 /// arm's drain load-bearing rather than defensive.
 ///
+/// # The epoch (P2.3.8)
+///
+/// Both acts move the view epoch of every realm whose view they change,
+/// which is D-018(5)'s "a layout mutation MUST bump it". `focus` does it
+/// through `bind_output`: [`crate::scene::RealmScenes::bind`] moves the epoch
+/// of the realm that gains the output and of the one that loses it
+/// (stacking), on every backend. `set_fullscreen` does it below, with
+/// geometry, when the `configure` it sends changes the realm's size. A
+/// windowed act, and a fullscreen act at the size the realm already has,
+/// change no view and move no epoch. That keeps false rejects out without
+/// letting any false accept in.
+///
 /// # What no layout act can reach
 ///
 /// The consent surface, the trust indicator and the agent-cursor sprite are
@@ -4491,7 +4503,19 @@ fn apply_layout<H: RuntimeHost>(host: &mut H, acts: Vec<LayoutAct>) {
                 if mode != LayoutMode::Fullscreen {
                     continue;
                 }
-                reconfigure_realm(&realm, entry, view_geom);
+                // The view's geometry changes here, at the act, so the
+                // realm's epoch moves here too, before the app has answered
+                // the `configure` with a single pixel (P2.3.8, D-018(5)).
+                // Otherwise an agent's node reference would stay current
+                // until the app happened to repaint, and a click could land
+                // at coordinates a third party's arrangement had already
+                // moved out from under it. Geometry, so every node in the
+                // view is stale to an earlier observation. When the size was
+                // already the output's, nothing changed and nothing moves.
+                if reconfigure_realm(&realm, entry, view_geom) {
+                    view.scene_mut(&realm)
+                        .bump_epoch(crate::semantic::EpochCause::Geometry);
+                }
             }
         }
     }
@@ -4694,9 +4718,19 @@ fn apply_launches<H: RuntimeHost>(host: &mut H, launches: Vec<PendingLaunch>) {
 /// runtime condition, not an authority answer — the shim's death is the
 /// transport's to classify — so it is logged and swallowed here, exactly as
 /// the seat delivery path does.
-fn reconfigure_realm(realm: &RealmId, entry: &mut RealmRuntime, geom: crate::view::ViewGeometry) {
+///
+/// Returns whether a new size was sent: `true` only when the shim was told a
+/// size it had not been told before, which is when the realm's view geometry
+/// changes. [`apply_layout`] moves the realm's view epoch on exactly that
+/// answer (P2.3.8). An unchanged size, a realm with no live shim and a failed
+/// send are all `false`, because none of them changes what an agent sees.
+fn reconfigure_realm(
+    realm: &RealmId,
+    entry: &mut RealmRuntime,
+    geom: crate::view::ViewGeometry,
+) -> bool {
     let Some(server) = entry.server.as_mut() else {
-        return;
+        return false;
     };
     let outbox = &entry.outbox;
     let mut send = |frame: &[u8]| outbox.send(frame);
@@ -4705,17 +4739,23 @@ fn reconfigure_realm(realm: &RealmId, entry: &mut RealmRuntime, geom: crate::vie
     // what the app reports (issue #304).
     let (w, h) = geom.usable();
     match server.reconfigure(geom, &mut send) {
-        Ok(true) => tracing::info!(
-            %realm, w, h,
-            "the realm's view now tracks the output"
-        ),
+        Ok(true) => {
+            tracing::info!(
+                %realm, w, h,
+                "the realm's view now tracks the output"
+            );
+            true
+        }
         // Already that size: the two arrangements are indistinguishable
         // here and the IDL says so.
-        Ok(false) => {}
-        Err(err) => tracing::warn!(
-            %realm, %err,
-            "re-configuring the realm failed; the shim's death is the transport's to classify"
-        ),
+        Ok(false) => false,
+        Err(err) => {
+            tracing::warn!(
+                %realm, %err,
+                "re-configuring the realm failed; the shim's death is the transport's to classify"
+            );
+            false
+        }
     }
 }
 
@@ -4757,6 +4797,8 @@ pub(crate) fn apply_output_resize<H: RuntimeHost>(host: &mut H, size: (u32, u32)
         if entry.arrangement != LayoutMode::Fullscreen {
             continue;
         }
+        // The epoch has already moved: `set_view_size` above moved every
+        // realm's (geometry), whatever its arrangement.
         reconfigure_realm(realm_id, entry, geom);
     }
 }
@@ -14483,6 +14525,241 @@ mod tests {
             view_geom().usable(),
             "a windowed realm must be left alone: the core imposes no size on it, so the \
              resize is exactly the moment the two modes stop being indistinguishable"
+        );
+    }
+
+    // -- layout under the epoch (P2.3.8) --------------------------------------
+
+    /// The pointer facet [`send_petition_for`] mints.
+    const POINTER_FACET: u32 = 7;
+
+    /// Latch a one-button tree into `realm`'s scene: the button at (10, 20),
+    /// 80 x 30 in buffer coordinates, so it overlaps a [`VIEW`]-sized
+    /// surface and a click on it has somewhere to land. The app's behaviour,
+    /// driven in-process exactly as [`commit_into`] drives its pixels.
+    fn latch_button_tree(rig: &mut Rig, realm: &RealmId) {
+        let tree =
+            crate::semantic::ReadTree::read(vitrin_mock_shim::button_tree("ok").into_boxed_slice())
+                .expect("the mock shim's button tree reads");
+        rig.host
+            .view
+            .scenes
+            .scene_mut(realm)
+            .commit_tree(tree)
+            .expect("the view's clock is not spent");
+    }
+
+    /// A second principal holding `observe` + `actuate_pointer` over
+    /// realm-a: the agent whose cached reference a layout act invalidates.
+    fn pointer_agent(rig: &mut Rig) -> Connection {
+        let mut client = agent(&rig.socket);
+        send_preamble_as(&mut client, OTHER_IDENTITY, OTHER_TOKEN, "realm-a");
+        send_petition_for(&mut client, Verb::OBSERVE | Verb::ACTUATE_POINTER);
+        rig.pump(Duration::from_millis(400));
+        assert_eq!(await_resolution(&mut client), Outcome::Granted);
+        client
+    }
+
+    /// Observe over the wire: the served tree's root (the button) by its
+    /// core id, and the epoch the tree was served at.
+    fn observe_button(rig: &mut Rig, client: &mut Connection) -> (u32, u32) {
+        observe_tree(client);
+        rig.pump(Duration::from_millis(200));
+        match next_tree_terminal(client) {
+            TreeTerminal::Tree { bytes, version } => {
+                let tree = vitrin_protocol::tree::Tree::decode(&bytes).expect("the tree reads");
+                (tree.root, version)
+            }
+            other => panic!("observe_tree was not served: {other:?}"),
+        }
+    }
+
+    fn send_click_node(client: &mut Connection, node_id: u32, expected_epoch: u32) {
+        use vitrin_protocol::generated::vitrin_actuator_pointer::requests::ClickNode;
+        client
+            .send_message(
+                &ClickNode {
+                    node_id,
+                    expected_epoch,
+                }
+                .encode(POINTER_FACET),
+                None,
+            )
+            .expect("click_node");
+    }
+
+    /// The next `stale` on the agent's grant, skipping anything else.
+    fn next_stale(client: &mut Connection) -> vitrin_grant::events::Stale {
+        for _ in 0..32 {
+            let msg = client
+                .recv_message()
+                .expect("client receive")
+                .expect("the core must not have hung up");
+            if (msg.header.object_id, msg.header.opcode)
+                == (GRANT_ID, vitrin_grant::events::Stale::OPCODE)
+            {
+                return vitrin_grant::events::Stale::decode(&msg.bytes, msg.fd)
+                    .expect("a well-formed stale")
+                    .1;
+            }
+        }
+        panic!("no stale arrived");
+    }
+
+    /// What the journal says the agent's `click_node`s did, in order, and
+    /// every emulated event that reached realm-a's shim, in order. Motion is
+    /// not journaled (`input::record_seat_delivery` keeps the log free of
+    /// it), so a performed click shows as its press and release. Both are
+    /// deliverable only with the pointer over the surface, so they also say
+    /// the move landed there.
+    fn click_node_record(rig: &mut Rig) -> (Vec<String>, Vec<String>) {
+        let entries = rig.entries();
+        let decisions = crate::recorder::tests::of_kind(&entries, "use_decision")
+            .into_iter()
+            .filter(|e| e.str("verb") == "actuate_pointer" && e.str("input.action") == "click_node")
+            .map(|e| e.str("decision").to_string())
+            .collect();
+        let delivered = crate::recorder::tests::of_kind(&entries, "seat_delivered")
+            .into_iter()
+            .filter(|e| e.str("realm") == "realm-a" && e.str("origin") == "emulated")
+            .map(|e| e.str("event").to_string())
+            .collect();
+        (decisions, delivered)
+    }
+
+    /// **P2.3.8's acceptance: a third party's fullscreen makes a held node
+    /// reference stale.** A real client holding `layout_arrange` fullscreens
+    /// realm-a between another principal's `observe` and its `click_node`,
+    /// and the click is answered `stale` and delivers nothing, where before
+    /// P2.3.8 it was admitted at the pre-arrangement coordinates (the app
+    /// had not repainted, so nothing had moved the epoch). The positive
+    /// control runs first: the same observe-then-click with no layout
+    /// change is performed, so the stale answer is the arrangement's doing.
+    ///
+    /// The realm is windowed and the output enlarged before anything is
+    /// observed. That is the one way `set_fullscreen` changes a realm's
+    /// size in this rig (the two modes are indistinguishable while the
+    /// sizes are equal), and the resize's own epoch move lands before the
+    /// observation, so it cannot be what makes the click stale.
+    #[test]
+    fn a_third_partys_fullscreen_between_observe_and_click_is_stale() {
+        let _fd = crate::capture::tests::fd_lock();
+        let (mut rig, a, _b) = two_realm_rig("layout-epoch-fullscreen");
+        commit_into(&mut rig, &a, VIEW.0, VIEW.1, 0x11);
+        latch_button_tree(&mut rig, &a);
+        let mut holder = layout_holder(&mut rig, DEMO_IDENTITY, TOKEN, "realm-a");
+        send_set_fullscreen(
+            &mut holder,
+            vitrin_protocol::generated::vitrin_layout_arrange::Mode::Windowed,
+        );
+        rig.pump(Duration::from_millis(200));
+        apply_output_resize(&mut rig.host, (VIEW.0 * 2, VIEW.1 + 8));
+        rig.pump(Duration::from_millis(200));
+        let mut agent = pointer_agent(&mut rig);
+
+        // Control: observe, no layout change, click. Performed.
+        let (button, observed) = observe_button(&mut rig, &mut agent);
+        send_click_node(&mut agent, button, observed);
+        rig.pump(Duration::from_millis(200));
+
+        // The race: observe, a third party's fullscreen, click.
+        let (button, observed) = observe_button(&mut rig, &mut agent);
+        send_set_fullscreen(
+            &mut holder,
+            vitrin_protocol::generated::vitrin_layout_arrange::Mode::Fullscreen,
+        );
+        rig.pump(Duration::from_millis(200));
+        let now = rig
+            .host
+            .view
+            .scene(&a)
+            .expect("realm-a has a scene")
+            .epoch();
+        assert!(now > observed, "the fullscreen moved realm-a's epoch");
+        send_click_node(&mut agent, button, observed);
+        rig.pump(Duration::from_millis(200));
+        let stale = next_stale(&mut agent);
+        assert_eq!(
+            (
+                stale.verb,
+                stale.node_id,
+                stale.current_epoch,
+                stale.retry_after_epoch
+            ),
+            (Verb::ACTUATE_POINTER, button, now, 0)
+        );
+
+        let (decisions, delivered) = click_node_record(&mut rig);
+        assert_eq!(decisions, ["allowed", "stale"]);
+        assert_eq!(
+            delivered,
+            ["button", "button"],
+            "the control's press and release, and nothing from the stale click"
+        );
+    }
+
+    /// **Focus is under the epoch too**, through the binding: moving the
+    /// output to realm-b moves realm-a's epoch, because realm-a's stacking
+    /// changed when it lost the output. An agent holding a reference into
+    /// realm-a from before the move is answered `stale`. The control, the
+    /// same sequence with a focus that changes nothing (the output is
+    /// already on realm-b), is performed.
+    #[test]
+    fn a_third_partys_focus_between_observe_and_click_is_stale() {
+        let _fd = crate::capture::tests::fd_lock();
+        let (mut rig, a, b) = two_realm_rig("layout-epoch-focus");
+        commit_into(&mut rig, &a, VIEW.0, VIEW.1, 0x11);
+        commit_into(&mut rig, &b, VIEW.0, VIEW.1, 0x99);
+        latch_button_tree(&mut rig, &a);
+        assert_eq!(
+            rig.host.view.focused(),
+            Some(&a),
+            "fixture check: the output starts on realm-a"
+        );
+        let mut holder = layout_holder(&mut rig, DEMO_IDENTITY, TOKEN, "realm-b");
+        let mut agent = pointer_agent(&mut rig);
+
+        // The race: observe realm-a, a third party moves the output to
+        // realm-b, click into realm-a.
+        let (button, observed) = observe_button(&mut rig, &mut agent);
+        send_focus(&mut holder);
+        rig.pump(Duration::from_millis(200));
+        assert_eq!(rig.host.view.focused(), Some(&b));
+        let now = rig
+            .host
+            .view
+            .scene(&a)
+            .expect("realm-a has a scene")
+            .epoch();
+        assert!(now > observed, "losing the output moved realm-a's epoch");
+        send_click_node(&mut agent, button, observed);
+        rig.pump(Duration::from_millis(200));
+        let stale = next_stale(&mut agent);
+        assert_eq!((stale.node_id, stale.current_epoch), (button, now));
+
+        // Control: the output is already on realm-b, so a second focus
+        // changes nothing and moves no epoch. Observe, focus, click.
+        let (button, observed) = observe_button(&mut rig, &mut agent);
+        send_focus(&mut holder);
+        rig.pump(Duration::from_millis(200));
+        assert_eq!(
+            rig.host
+                .view
+                .scene(&a)
+                .expect("realm-a has a scene")
+                .epoch(),
+            observed,
+            "a focus that moves nothing moves no epoch"
+        );
+        send_click_node(&mut agent, button, observed);
+        rig.pump(Duration::from_millis(200));
+
+        let (decisions, delivered) = click_node_record(&mut rig);
+        assert_eq!(decisions, ["stale", "allowed"]);
+        assert_eq!(
+            delivered,
+            ["button", "button"],
+            "the control's press and release only"
         );
     }
 

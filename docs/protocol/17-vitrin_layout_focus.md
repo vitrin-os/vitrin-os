@@ -110,6 +110,15 @@ consented to — the authority-over-a-name mistake
 
 Focusing the realm that is already focused is legal and is a no-op.
 
+**The view's epoch.** A focus that moves the output moves the
+[view epoch](06-vitrin_view.md) of **both** realms, the one that gains the
+output and the one that loses it, because each one's stacking changed
+(D-018(5)). An agent holding a node reference into either from an earlier
+observation is answered [`vitrin_grant.stale`](04-vitrin_grant.md#stale) on its
+next [`click_node`](07-vitrin_actuator_pointer.md#click_node-since-2) or
+[`type_into`](08-vitrin_actuator_text.md#type_into-since-2), and nothing is
+delivered. The no-op focus moves nothing.
+
 **Delivery class:** **fire-and-forget**. There is no terminal event, and
 refusals MAY be coalesced per the [delivery
 classification](00-conventions.md#6-delivery-classification). Not

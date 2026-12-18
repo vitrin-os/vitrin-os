@@ -102,7 +102,7 @@ ARTICLE_STEPS = [
     ("page", ("click", "button", "Next page"), "browse:page:4"),
     ("scroll", ("scroll", 3), "browse:scroll:"),
     ("scroll", ("scroll", 3), "browse:scroll:"),
-    ("scroll", ("scroll", -6), "browse:scroll:0"),
+    ("scroll", ("scroll", -3), "browse:scroll:"),
 ]
 
 
@@ -251,11 +251,20 @@ class RealSemanticDeltaSize(FirefoxRealm):
                 driver.pointer.move(x, y)
                 driver.pointer.scroll(Axis.VERTICAL, 120 * how[1])
 
-            def ready(t, prev=prev, want=want):
+            def ready(t, prev=prev, want=want, how=how):
                 m = text_of(t, "browse:")
                 if m is None or m == prev:
                     return False
-                return m.startswith(want) if want.endswith(":") else m == want
+                if how[0] != "scroll":
+                    return m == want
+                # A scroll is over when the page reports an offset on the
+                # side the wheel turned: how far one notch goes is
+                # Firefox's, not the session's.
+                if not m.startswith(want):
+                    return False
+                was = int(prev.rsplit(":", 1)[1]) if prev and prev.startswith(want) else 0
+                now = int(m.rsplit(":", 1)[1])
+                return now > was if how[1] > 0 else now < was
 
             obs = self.settle(driver, ready, QUIET_S, STEP_S, f"the article step {want!r}")
             self._measure(measured, rows, "article", cls, text_of(obs.tree, "browse:"))
@@ -266,10 +275,15 @@ class RealSemanticDeltaSize(FirefoxRealm):
     def test_median_delta_is_at_most_8_kb(self):
         rows: list[dict] = []
         t0 = time.monotonic()
-        spine = self._corpus(rows)
-        self.assertEqual(spine[0], "vitrind")
-        self.assertTrue(spine[2].startswith("firefox"))
-        self._article(rows)
+        try:
+            spine = self._corpus(rows)
+            self.assertEqual(spine[0], "vitrind")
+            self.assertTrue(spine[2].startswith("firefox"))
+            self._article(rows)
+        except BaseException:
+            # A session that stopped part way still says what it measured.
+            print("[delta-size] stopped after these steps: " + json.dumps(rows), flush=True)
+            raise
         took = time.monotonic() - t0
 
         corpus = [r for r in rows if r["part"] == "corpus"]

@@ -118,8 +118,9 @@ targets look for panics and round-trip divergence, which libFuzzer catches on
 stable. [`fuzz/README.md`](../fuzz/README.md) explains the trade and when it
 would stop being a good one.
 
-**The shim.** `meson test -C shim/build --suite vitrin-shim` runs its own
-tests. Remember that the shim is outside the TCB; what matters is what it can
+**The shim.** `meson test -C shim/build --suite vitrin-shim --no-suite a11y-toolkits`
+runs its own tests. The excluded suite holds the toolkit fixtures, which need
+downloads first (`shim/README.md` says how to run them). Remember that the shim is outside the TCB; what matters is what it can
 do to the core.
 
 One of those suites, `designation-relay`, fails where CPU is scarce, for

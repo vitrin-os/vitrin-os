@@ -486,7 +486,9 @@ against the same source, and fails if a second paragraph starts counting.
 
 `a11y-toolkits` (P2.1.11) is declared in that list but left out of a plain
 `meson test`: the default test setup excludes its suite, because it needs about
-300 MB of toolkits fetched first. It is
+300 MB of toolkits fetched first. Naming the project's suite
+(`--suite vitrin-shim`) selects it again, so such a run adds
+`--no-suite a11y-toolkits`. It is
 [`tests/a11y_toolkits.py`](tests/a11y_toolkits.py), the fixture stage of the
 accessibility coverage matrix. Each fixture is pinned in
 [`tests/toolkits/toolkits.pin`](tests/toolkits/toolkits.pin), which says how

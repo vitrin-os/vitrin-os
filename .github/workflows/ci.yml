@@ -1139,7 +1139,11 @@ jobs:
           # --suite vitrin-shim: only this project's tests, not the vendored
           # subprojects' suites (the wlroots wrap pulls in pixman/libliftoff,
           # whose slow exhaustive tests otherwise run here and time out).
-          meson test -C "${RUNNER_TEMP}/shim-build" --suite vitrin-shim --print-errorlogs
+          # --no-suite a11y-toolkits: naming the project's suite selects every
+          # test in it, which overrides the default setup's exclusion, and the
+          # toolkit fixtures run in the a11y-toolkits job, where they are
+          # fetched (P2.1.11).
+          meson test -C "${RUNNER_TEMP}/shim-build" --suite vitrin-shim --no-suite a11y-toolkits --print-errorlogs
 
       - name: Headless acceptance (exact globals + weston-terminal blind)
         # The P1.6.1 acceptance criteria, machine-checked: wayland-info lists

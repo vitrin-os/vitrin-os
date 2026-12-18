@@ -1079,7 +1079,9 @@ endif
 # (P2.1.8, reading a11y-toolkits.json) fails rather than printing "not tested".
 #
 # Because it needs the fetched toolkits, a plain `meson test` leaves it out
-# (the default setup excludes its suite). Run it with
+# (the default setup excludes its suite). Naming the project's own suite
+# (`--suite vitrin-shim`) selects it again, so such a run adds
+# `--no-suite a11y-toolkits`, as the shim CI job does. Run it with
 #   meson test -C BUILD --setup toolkits --suite a11y-toolkits
 # as the a11y-toolkits CI job does.
 test(

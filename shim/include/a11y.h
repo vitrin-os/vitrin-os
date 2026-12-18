@@ -15,8 +15,10 @@
  * round-trips the bus because an agent observed. The bus is called only to
  * walk (a root at
  * surface map, a subtree a children-changed added), to re-read ONE field
- * whose signal did not fit the mirror (a "refetch"), and to climb from a
- * node the app signalled but never announced (UNANNOUNCED CHILDREN, below).
+ * whose signal did not fit the mirror (a "refetch"), to climb from a
+ * node the app signalled but never announced (UNANNOUNCED CHILDREN, below),
+ * and to re-read a child list a signal says may have lost a child without
+ * a word (SILENT REMOVALS, below).
  * An agent's latency is therefore never a function of D-Bus round trips.
  *
  * WHY A SIGNAL CAN BE APPLIED WITHOUT A LOCK-STEP WITH THE WALK. A signal is
@@ -91,24 +93,62 @@
  * only once its Embed is answered, and says nothing when it starts to;
  * a11y_bus.c answers the Embed before the walk's first read for that reason.
  *
+ * SILENT REMOVALS. Firefox ESR 140.12's chrome drops nodes and never sends
+ * children-changed:remove for them; the content process's removals are
+ * announced. dbus-monitor on the private bus, 2026-12-18, three runs on two
+ * pages: every chrome removal was one of three shapes, and each leaves a
+ * trace the collector now follows:
+ *
+ *   - REPLACED AT ITS INDEX: children-changed:add names the new child at
+ *     the old one's index and nothing names the old one (the toolbar's
+ *     Stop and Reload buttons). So an applied add also owes one re-read of
+ *     the parent's child list.
+ *   - AN EMBEDDED CHILD LEAVES A HYPERTEXT: text-changed:delete of one
+ *     U+FFFC on the parent, no children-changed (the urlbar box's empty
+ *     button). So a text-changed whose run holds U+FFFC, either way, owes
+ *     the same re-read: that character stands for an embedded child.
+ *   - UNDER A SIBLING, IN THE SAME CHANGE: no signal at all, on the node,
+ *     its parent or its siblings (the "Not Secure" label under "View site
+ *     information", which left with the urlbar box's button; the image
+ *     beside it lost its description "Connection is not secure" the same
+ *     way). So a re-read that finds a child gone that no removal announced
+ *     -- a SILENT DROP, counted -- also re-reads, once, each remaining
+ *     child's states, name and description, and the child list of each
+ *     that has children: the change that dropped one without a word is the
+ *     kind that changes its siblings without a word too.
+ *
+ * Each such re-read is QUIET: one call, `pending` does not count it, so a
+ * push never waits for one -- the mirror it corrects is whole. (Measured:
+ * counted, a child-list re-read sent just before Firefox went busy at
+ * start-up held back its first full push by up to 7 s, long enough for the
+ * coverage matrix to take a 2-node tree as settled.) The reads its reply
+ * starts, for a child it newly lists, are counted as at any walk. No
+ * child-list re-read is sent while one for the same node is on its way (the
+ * ordering argument above makes that safe). Each is triggered by the app's
+ * own signal, or by a drop its signal led to: still push, and bounded by
+ * what the app does. Before this, the mirror kept 13 such nodes in each of
+ * 8 runs on solid.html and 3 to 5 in the coverage matrix's, so its Firefox
+ * column moved from run to run; with it, the mirror's nodes equal a fresh
+ * walk's on both pages (tests/a11y_silent.py replays the three shapes).
+ *
  * What stays silent at the source, and no push model sees: a first name or
- * description (ATK, above), and a removal or a state change no signal
- * announces -- GTK 3's packed child above, and Firefox, which in the same
- * measurement dropped chrome nodes during start-up without a signal (the
- * mirror kept 13 a fresh walk no longer finds, in each of 8 runs) and set
- * ATSPI_STATE_OPAQUE on five without one (every field still differing, in
- * the two runs examined node by node). The mirror holds what
- * it last read until another change to the same node or its parent causes
- * a re-read. Only a periodic re-walk would catch them, and that is polling.
- * They are recorded here for P2.1.8's coverage matrix (#330), which
- * measures real apps, and the fixture sidesteps them on purpose
- * (tests/a11y_fixture.c and tests/a11y_converge.py say how).
+ * description (ATK, above); a removal no signal and no drop leads to --
+ * GTK 3's packed child above, until its parent's next add or a climb; and
+ * a state change no signal announces -- Firefox set ATSPI_STATE_OPAQUE on
+ * five chrome nodes without one (every field still differing, in the two
+ * runs examined node by node). The mirror holds what it last read until
+ * another change to the same node or its parent causes a re-read. Only a
+ * periodic re-walk would catch them, and that is polling. They are
+ * recorded here for P2.1.8's coverage matrix (#330), which measures real
+ * apps, and the fixture sidesteps them on purpose (tests/a11y_fixture.c
+ * and tests/a11y_converge.py say how).
  *
  * COALESCING (D-019's argument, applied to the bus). Every change marks the
  * mirror dirty; the mirror is pushed at most ONCE per dispatch round of the
  * bus -- the point at which vitrin_a11y_bus_pump has drained everything the
- * socket held -- and never while a read is outstanding, so a half-walked
- * tree is never pushed. A storm of a thousand signals in one round is one
+ * socket held -- and never while a read is outstanding (a quiet re-read,
+ * SILENT REMOVALS, does not count: it corrects a whole tree), so a
+ * half-walked tree is never pushed. A storm of a thousand signals in one round is one
  * push. A push normalizes the mirror (a11y_norm.h, P2.1.5) and stages it
  * as `push_tree` for the next commit the shim sends (upstream.h); when
  * asked for, it also writes a dump.
@@ -195,6 +235,8 @@ struct vitrin_a11y {
 	unsigned climbs;    /* climbs under way: at most VITRIN_A11Y_MAX_CLIMBS */
 	bool climb_cap_logged;
 	uint64_t refreshes; /* nodes a climb re-read whole */
+	uint64_t rechecks;  /* quiet re-reads for SILENT REMOVALS */
+	uint64_t silent_drops; /* children a re-read found gone, never announced */
 };
 
 /* Install the five signal matches on the private bus. Runs right after the

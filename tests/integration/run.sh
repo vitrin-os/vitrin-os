@@ -55,6 +55,9 @@ MILESTONE_GATES=(
   test_demo.py                  # M1.5 exit gate (#110)
   test_real_ransomware.py       # M2.5, ransomware half (#193, ★P2.6.9; with ★P2.7.6 #200)
   test_real_semantic_firefox.py # M2.2, semantic half (#331, ★P2.1.9; with ★P2.1.10 #332)
+  test_real_a11y_isolation.py   # M2.2, isolation half (#332, ★P2.1.10; with ★P2.1.9 #331):
+                                # no route from a realm reaches the host session's
+                                # accessibility bus
 )
 # Named PROPERTY gates: mock-free, real-app, and equally invisible if they
 # vanish -- but deliberately NOT milestone gates. Kept in a second list rather
@@ -233,6 +236,10 @@ SUPPORTING_MODULES=(
                                 # instrument #138's gate rides on
   test_tree_walking_skeleton.py # M2.1's walking skeleton: the mock shim's tree,
                                 # served by the core, found by the SDK (#329)
+  test_semantic_coverage.py     # P2.1.8 (#330): the published coverage matrix's
+                                # lint runs here; the five-app regeneration
+                                # runs in CI's semantic-coverage job, which
+                                # has the pinned fixtures, and skips here
 )
 missing=()
 for gate in "${MILESTONE_GATES[@]}" "${PROPERTY_GATES[@]}" "${SUPPORTING_MODULES[@]}"; do

@@ -1,0 +1,574 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The semantic coverage matrix, generated rather than written (P2.1.8, #330).
+
+E2.1's exit criterion asks for "a coverage matrix (checked cells, not prose)"
+for five toolkits. This module is that matrix's only author. It boots each
+column's app **in a realm** under the shipped `vitrind` and the real
+`vitrin-shim`, reads the app's tree the way an agent does (the Python SDK's
+`observe_tree`, over a real socket), measures a fixed capability axis, and
+renders docs/book/src/semantic-coverage.md. Nothing on that page is typed by
+hand: CI's `semantic-coverage` job regenerates it and diffs it against the
+published copy, so any drift fails.
+
+Two halves, so the lint runs everywhere and the measurement runs only where
+its fixtures are:
+
+* `PublishedPage` (always runs) is the lint. Every cell of the published page
+  must be a measured number in one of the grammars `CELL_FORMS` names, or the
+  literal `not tested [n]` whose reason is footnote n. Free prose in a cell
+  fails it, and so does a missing column, a missing row or a hand edit to the
+  generated header.
+* `Regenerate` boots the five apps. It runs only when VITRIN_SEMANTIC_COVERAGE
+  names the file to write (CI's `semantic-coverage` job sets it); otherwise it
+  skips and says where the matrix is generated. It needs everything the
+  toolkit fixtures need (shim/tests/toolkits/fetch.sh, its pinned image) plus
+  the pinned Firefox ESR, and a missing or wrong fixture FAILS it: the
+  generation never degrades a column to "not tested" (P2.1.11's criterion).
+
+Run it by hand:
+    VITRIN_C_SHIM_BIN=shim/build/vitrin-shim \\
+    VITRIN_SEMANTIC_COVERAGE=docs/book/src/semantic-coverage.md \\
+    PYTHONPATH=sdk/python/src python3 -m unittest test_semantic_coverage
+from tests/integration/.
+
+What a cell is, row by row (also rendered under the table, from DEFINITIONS):
+
+* tree-present: the node count of the app's settled tree as `observe_tree`
+  serves it. Settled: the same shape (node count, multiset of roles, count of
+  named nodes) in two observations SETTLE_S apart. 0 means the agent got no
+  tree within LIMIT_S.
+* roles-mapped: nodes whose role is not `unknown`, over all nodes.
+* names-present: nodes with a non-empty name, over all nodes.
+* actionable nodes: nodes whose role is one of ACTIONABLE_ROLES.
+* live-update latency: each app rewrites its heading to `tick <ms since the
+  epoch>` every TICK_MS (VITRIN_A11Y_TICK_MS, or `?tick=` for the two
+  browsers). The harness polls `observe_tree` every POLL_S and takes, for each
+  of the first TICKS values it sees, the time it first saw it minus the time
+  written into it. The cell is the median, rounded up to the next rung of
+  LATENCY_LADDER_MS so that a regenerated page is byte-identical while the
+  number underneath moves by milliseconds. Apps and harness read the same
+  kernel clock: a realm has no time namespace.
+
+The apps are the toolkit fixtures' (shim/tests/toolkits/toolkits.pin), so a
+column names software a reader can reproduce, plus the pinned Firefox ESR.
+Each column's header carries its pinned version.
+"""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import re
+import shutil
+import signal
+import statistics
+import sys
+import tempfile
+import time
+import unittest
+
+from harness import (  # noqa: E402
+    IN_REALM_HOME,
+    CoreFailed,
+    REPO,
+    IntegrationTest,
+    require_binaries,
+    whole_realm_grant,
+)
+
+require_binaries()
+
+from vitrin_os import errors  # noqa: E402  (needs PYTHONPATH, which run.sh sets)
+
+SHIM_TESTS = REPO / "shim" / "tests"
+PAGE = REPO / "docs" / "book" / "src" / "semantic-coverage.md"
+FORM_PAGE = SHIM_TESTS / "firefox" / "pages" / "a11y-form.html"
+FF_DIR = SHIM_TESTS / "firefox"
+TOOLKITS_PIN = SHIM_TESTS / "toolkits" / "toolkits.pin"
+
+REALM_SIZE = "1024x768"
+SETTLE_S = 3.0
+LIMIT_S = 150.0
+POLL_S = 0.02
+TICK_MS = 500
+TICKS = 9
+TICK_WINDOW_S = 30.0
+#: Coarse on purpose: the page is diffed byte for byte, and a median that
+#: moves by tens of milliseconds between runs must land on the same rung.
+LATENCY_LADDER_MS = (250, 1000, 5000)
+#: Boot attempts per app. Only a `helper_timeout` refusal is retried: the
+#: core refuses a realm whose confinement helper takes over 250 ms, which a
+#: loaded machine can cause, and the matrix measures trees, not spawn time.
+BOOTS = 5
+
+#: Roles an agent can act on: press, toggle, follow, type into or pick from.
+ACTIONABLE_ROLES = frozenset({
+    "button", "default_button", "check_box", "radio_button", "switch", "link",
+    "text_input", "multiline_text_input", "search_input", "password_input",
+    "email_input", "number_input", "phone_number_input", "url_input",
+    "date_input", "date_time_input", "week_input", "month_input", "time_input",
+    "combo_box", "editable_combo_box", "spin_button", "slider", "color_well",
+    "menu_item", "menu_item_check_box", "menu_item_radio", "menu_list_option",
+    "list_box_option", "tree_item", "tab", "disclosure_triangle",
+})
+
+#: The fixed capability axis, in page order: (row label, record key).
+ROWS = (
+    ("tree-present (nodes)", "nodes"),
+    ("roles-mapped", "roles_mapped"),
+    ("names-present", "names_present"),
+    ("actionable nodes", "actionable"),
+    ("live-update latency", "latency"),
+)
+
+#: The columns, in page order: (key, the toolkit it stands for).
+COLUMNS = (
+    ("firefox", "Firefox ESR"),
+    ("chromium", "Chromium"),
+    ("gtk4", "GTK 4"),
+    ("qt6", "Qt 6"),
+    ("gpui", "AccessKit (GPUI)"),
+)
+
+#: Every form a cell may take. Anything else is prose, and the lint fails it.
+CELL_FORMS = (
+    re.compile(r"^\d+$"),                      # a count
+    re.compile(r"^\d+/\d+$"),                  # a fraction, both terms shown
+    re.compile(r"^≤ \d+ ms$"),                 # a latency rung
+    re.compile(r"^> \d+ ms$"),                 # past the top rung
+    re.compile(r"^not tested \[\d+\]$"),       # a footnoted reason
+)
+
+DEFINITIONS = (
+    ("tree-present (nodes)",
+     "the node count of the app's settled tree as `observe_tree` serves it to an agent. "
+     "Settled: the same node count, multiset of roles and count of named nodes in two "
+     f"observations {SETTLE_S:g} s apart. 0: no tree within {LIMIT_S:g} s."),
+    ("roles-mapped", "nodes whose role is not `unknown`, over all nodes."),
+    ("names-present", "nodes with a non-empty name, over all nodes."),
+    ("actionable nodes",
+     "nodes whose role is one of: " + ", ".join(f"`{r}`" for r in sorted(ACTIONABLE_ROLES))
+     + "."),
+    ("live-update latency",
+     f"the app rewrites its heading to `tick <ms since the epoch>` every {TICK_MS} ms. "
+     f"The harness polls `observe_tree` every {POLL_S * 1000:g} ms and, for each of the "
+     f"first {TICKS} values it sees, subtracts the time written into it from the time it "
+     "first saw it. The cell is the median, rounded up to the next of "
+     + ", ".join(f"{m} ms" for m in LATENCY_LADDER_MS)
+     + f"; `> {LATENCY_LADDER_MS[-1]} ms` when it is past the last, or when fewer than "
+     f"{TICKS} values were measured within {TICK_WINDOW_S:g} s. The first value seen is "
+     "not measured: it may have been written before the first poll."),
+)
+
+HEADER = """<!-- GENERATED FILE -- DO NOT EDIT.
+
+Produced by tests/integration/test_semantic_coverage.py, which boots each
+column's app in a realm under the shipped vitrind and the real vitrin-shim and
+measures the tree an agent gets. CI's semantic-coverage job regenerates this
+page and diffs it, so a hand edit is a red build. Regenerate it with the
+command in that module's docstring.
+-->
+"""
+
+INTRO = """# Semantic coverage matrix
+
+What an agent gets from each toolkit's accessibility tree through Vitrin: the
+app runs in a realm, its tree crosses the shim's private accessibility bus,
+the shim normalizes and pushes it, and the core serves it to an agent's
+`observe_tree`. Every cell below was measured on that path, with no mock on
+any seam, and every cell is a number or `not tested` with a footnoted reason.
+The apps all show the same form (a heading, a link, text fields, check boxes,
+radio buttons, a combo box, buttons, a list and a disclosure), pinned as
+shim/tests/toolkits/toolkits.pin and shim/tests/firefox/firefox-esr.pin say.
+"""
+
+
+def read_pin(path: pathlib.Path) -> dict[str, str]:
+    pin = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        m = re.match(r"^([A-Z0-9_]+)=(\S*)\s*$", line)
+        if m:
+            pin[m.group(1)] = m.group(2)
+    return pin
+
+
+# -- the page ------------------------------------------------------------------
+
+
+def latency_cell(samples_ms: list[float]) -> str:
+    if len(samples_ms) < TICKS:
+        return f"> {LATENCY_LADDER_MS[-1]} ms"
+    median = statistics.median(samples_ms)
+    for rung in LATENCY_LADDER_MS:
+        if median <= rung:
+            return f"≤ {rung} ms"
+    return f"> {LATENCY_LADDER_MS[-1]} ms"
+
+
+def render(records: dict[str, dict]) -> str:
+    """The page, from one record per column. Pure: the lint re-renders nothing."""
+    notes: list[str] = []
+
+    def cell(rec: dict, key: str) -> str:
+        reason = rec.get("not_tested", {}).get(key)
+        if reason is not None:
+            if reason not in notes:
+                notes.append(reason)
+            return f"not tested [{notes.index(reason) + 1}]"
+        return str(rec[key])
+
+    head = "| Capability | " + " | ".join(
+        f"{title}<br>{records[key]['version']}" for key, title in COLUMNS) + " |"
+    rule = "|---|" + "---|" * len(COLUMNS)
+    rows = ["| " + label + " | " + " | ".join(cell(records[k], key) for k, _ in COLUMNS) + " |"
+            for label, key in ROWS]
+    out = [HEADER, INTRO, head, rule, *rows, "", "## What each row measures", ""]
+    out += [f"- **{label}**: {text}" for label, text in DEFINITIONS]
+    out += ["", "## Not tested", ""]
+    if notes:
+        out += [f"{i}. {n}" for i, n in enumerate(notes, 1)]
+    else:
+        out.append("Every cell above was measured.")
+    return "\n".join(out) + "\n"
+
+
+def lint(text: str) -> list[str]:
+    """Everything wrong with a page, as messages; [] for a page that passes."""
+    problems = []
+    if not text.startswith(HEADER):
+        problems.append("the generated-file header is missing or was edited")
+    table = [line for line in text.splitlines() if line.startswith("|")]
+    if len(table) != 2 + len(ROWS):
+        return problems + [f"the table has {len(table)} lines, not {2 + len(ROWS)}"]
+    head = [c.strip() for c in table[0].strip("|").split("|")]
+    for (_, title), got in zip(COLUMNS, head[1:]):
+        if not got.startswith(title + "<br>") or got == title + "<br>":
+            problems.append(f"column {got!r} is not {title!r} with its pinned version")
+    if len(head) != 1 + len(COLUMNS):
+        problems.append(f"{len(head) - 1} columns, not {len(COLUMNS)}")
+    notes = re.findall(r"^(\d+)\. \S", text, re.M)
+    for (label, _), line in zip(ROWS, table[2:]):
+        cells = [c.strip() for c in line.strip("|").split("|")]
+        if cells[0] != label:
+            problems.append(f"row {cells[0]!r} where {label!r} belongs")
+        for col, c in zip(COLUMNS, cells[1:]):
+            if not any(f.match(c) for f in CELL_FORMS):
+                problems.append(f"{label} / {col[1]}: {c!r} is prose, not a measured cell")
+            m = re.match(r"^not tested \[(\d+)\]$", c)
+            if m and m.group(1) not in notes:
+                problems.append(f"{label} / {col[1]}: footnote {m.group(1)} has no reason")
+    for label, _ in DEFINITIONS:
+        if f"- **{label}**: " not in text:
+            problems.append(f"no measurement definition for {label!r}")
+    return problems
+
+
+class PublishedPage(unittest.TestCase):
+    """The lint: the published page's cells are measurements, not prose."""
+
+    def test_the_published_page_has_only_measured_cells(self):
+        self.assertTrue(PAGE.is_file(), f"{PAGE} is missing: the matrix is unpublished")
+        self.assertEqual(lint(PAGE.read_text(encoding="utf-8")), [])
+
+    def test_the_lint_rejects_prose_and_unexplained_gaps(self):
+        # The lint is watched failing on every shape it exists to refuse.
+        good = render({k: {"version": "1.0", "nodes": 3, "roles_mapped": "3/3",
+                           "names_present": "2/3", "actionable": 1, "latency": "≤ 50 ms"}
+                       for k, _ in COLUMNS})
+        self.assertEqual(lint(good), [])
+        self.assertTrue(lint(good.replace("| 2/3 |", "| mostly |", 1)))
+        self.assertTrue(lint(good.replace("| 2/3 |", "| not tested |", 1)))
+        self.assertTrue(lint(good.replace("| 2/3 |", "| not tested [7] |", 1)))
+        self.assertTrue(lint(good.replace("<br>1.0", "<br>", 1)))
+        self.assertTrue(lint(good.replace("GENERATED FILE", "generated file")))
+        self.assertTrue(lint(good.replace("| actionable nodes |", "| clickable |")))
+        gap = render({k: {"version": "1.0", "nodes": 0, "roles_mapped": None,
+                          "names_present": None, "actionable": 0, "latency": None,
+                          "not_tested": {"roles_mapped": "no tree", "names_present": "no tree",
+                                         "latency": "no tree"}}
+                      for k, _ in COLUMNS})
+        self.assertEqual(lint(gap), [])
+        self.assertIn("1. no tree", gap)
+
+
+# -- the five apps -------------------------------------------------------------
+#
+# Each returns (pinned version for the column header, Core keyword arguments).
+# Every one is a hard failure when its fixture is missing or is not the pinned
+# build: the generation never writes "not tested" for a fixture it could not run.
+
+WLR_ENV = {
+    "WLR_BACKENDS": "headless",
+    "WLR_RENDERER": "pixman",
+    "WLR_RENDERER_ALLOW_SOFTWARE": "1",
+    "WLR_LIBINPUT_NO_DEVICES": "1",
+}
+
+
+class FixtureMissing(Exception):
+    pass
+
+
+def _exe(path: pathlib.Path, how: str) -> str:
+    if not (path.is_file() and os.access(path, os.X_OK)):
+        raise FixtureMissing(f"no {path}: {how}")
+    return str(path)
+
+
+def _out(argv: list[str]) -> str:
+    import subprocess
+
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise FixtureMissing(f"{argv[0]} failed: {r.stderr.strip()[-300:]}")
+    return r.stdout.strip()
+
+
+def app_firefox(pin, work: pathlib.Path):
+    import subprocess
+
+    fetch = FF_DIR / "fetch-esr.sh"
+    binary = subprocess.run(["bash", str(fetch), "--print"], capture_output=True,
+                            text=True).stdout.strip()
+    _exe(pathlib.Path(binary or "/nonexistent"), "run shim/tests/firefox/fetch-esr.sh")
+    if subprocess.run(["bash", str(fetch), "--verify-only"], capture_output=True).returncode:
+        raise FixtureMissing("the pinned Firefox fails fetch-esr.sh --verify-only")
+    version = read_pin(FF_DIR / "firefox-esr.pin")["VITRIN_FIREFOX_VERSION"]
+    profile = work / "data" / "vitrin" / "realms" / "realm-0"
+    shutil.copy(FF_DIR / "profile.user.js", profile / "user.js")
+    env = dict(WLR_ENV, MOZ_ENABLE_WAYLAND="1", GDK_BACKEND="wayland", MOZ_ACCELERATED="0",
+               LIBGL_ALWAYS_SOFTWARE="1", MOZ_CRASHREPORTER_DISABLE="1")
+    return version, dict(
+        command=str(pathlib.Path(binary).resolve()),
+        args=["--profile", IN_REALM_HOME, "--no-remote",
+              FORM_PAGE.resolve().as_uri() + f"?tick={TICK_MS}"],
+        env=env, binds=(str(FORM_PAGE.resolve().parent),))
+
+
+def app_chromium(pin, work):
+    version = pin["VITRIN_CHROME_VERSION"]
+    chrome = _exe(REPO / pin["VITRIN_TOOLKITS_DIR"] / f"chrome-{version}" / "chrome-linux64"
+                  / "chrome", "run shim/tests/toolkits/fetch.sh chromium")
+    if f" {version}" not in _out([chrome, "--version"]):
+        raise FixtureMissing(f"the unpacked Chrome is not {version}")
+    # The flags are a11y_toolkits.py's, which says why each is there.
+    return version, dict(
+        command=chrome,
+        args=["--ozone-platform=wayland", "--force-renderer-accessibility", "--no-sandbox",
+              "--disable-gpu", "--disable-dev-shm-usage", "--no-first-run",
+              "--no-default-browser-check", "--disable-extensions",
+              "--disable-component-update", "--disable-background-networking",
+              f"--user-data-dir={IN_REALM_HOME}/chrome-profile",
+              FORM_PAGE.resolve().as_uri() + f"?tick={TICK_MS}"],
+        env=dict(WLR_ENV, ACCESSIBILITY_ENABLED="1"),
+        binds=(str(FORM_PAGE.resolve().parent),))
+
+
+def app_gtk4(pin, work):
+    got = _out([sys.executable, "-I", "-c",
+                "import gi; gi.require_version('Gtk', '4.0'); from gi.repository import Gtk;"
+                "print('%d.%d.%d' % (Gtk.get_major_version(), Gtk.get_minor_version(),"
+                " Gtk.get_micro_version()))"])
+    if got != pin["VITRIN_GTK4_VERSION"]:
+        raise FixtureMissing(f"GTK 4 is {got}, the pin says {pin['VITRIN_GTK4_VERSION']}")
+    return got, dict(
+        command="/usr/bin/python3",
+        args=[str(SHIM_TESTS / "a11y_gtk4_app.py")],
+        env=dict(WLR_ENV, GDK_BACKEND="wayland", GSK_RENDERER="cairo",
+                 VITRIN_A11Y_TICK_MS=str(TICK_MS)),
+        binds=(str(SHIM_TESTS),))
+
+
+def app_qt6(pin, work):
+    venv = REPO / pin["VITRIN_TOOLKITS_DIR"] / "qt6-venv"
+    py = _exe(venv / "bin" / "python", "run shim/tests/toolkits/fetch.sh qt6")
+    want = f"{pin['VITRIN_QT6_VERSION']} {pin['VITRIN_PYQT6_VERSION']}"
+    got = _out([py, "-I", "-c", "from PyQt6.QtCore import qVersion, PYQT_VERSION_STR;"
+                "print(qVersion(), PYQT_VERSION_STR)"])
+    if got != want:
+        raise FixtureMissing(f"PyQt6 reports {got!r}, the pin says {want!r}")
+    site = _out([py, "-I", "-c", "import PyQt6, os; print(os.path.dirname(os.path.dirname("
+                 "PyQt6.__file__)))"])
+    # The system interpreter with the venv's site-packages on its path: the
+    # realm execs the command it is given, and a venv is found from the path
+    # the interpreter was started by, which the realm does not keep.
+    return pin["VITRIN_QT6_VERSION"], dict(
+        command="/usr/bin/python3",
+        args=[str(SHIM_TESTS / "toolkits" / "qt6_app.py")],
+        env=dict(WLR_ENV, QT_QPA_PLATFORM="wayland", QT_LINUX_ACCESSIBILITY_ALWAYS_ON="1",
+                 PYTHONPATH=site, VITRIN_A11Y_TICK_MS=str(TICK_MS)),
+        binds=(str(SHIM_TESTS), str(venv)))
+
+
+def app_gpui(pin, work):
+    app = _exe(REPO / pin["VITRIN_TOOLKITS_DIR"] / "gpui-target" / "debug" / "vitrin-gpui-form",
+               "run shim/tests/toolkits/fetch.sh gpui")
+    want = ("gpui {0}, gpui_platform_linux {0}, accesskit {1}, accesskit_unix {2}".format(
+        pin["VITRIN_GPUI_VERSION"], pin["VITRIN_GPUI_ACCESSKIT_VERSION"],
+        pin["VITRIN_GPUI_ACCESSKIT_UNIX_VERSION"]))
+    got = _out([app, "--version"])
+    if got != want:
+        raise FixtureMissing(f"the GPUI fixture was built from {got!r}, the pin says {want!r}")
+    return (f"gpui {pin['VITRIN_GPUI_VERSION']}, accesskit {pin['VITRIN_GPUI_ACCESSKIT_VERSION']}",
+            dict(command=app, args=[], env=dict(WLR_ENV, VITRIN_A11Y_TICK_MS=str(TICK_MS)),
+                 binds=()))
+
+
+APPS = {"firefox": app_firefox, "chromium": app_chromium, "gtk4": app_gtk4,
+        "qt6": app_qt6, "gpui": app_gpui}
+
+
+# -- measuring one ---------------------------------------------------------------
+
+TICK_NAME = re.compile(r"^tick (\d+)$")
+
+
+def shape(tree) -> tuple:
+    roles = sorted(n.role.name.lower() for n in tree)
+    named = sum(1 for n in tree if n.name)
+    return (len(tree), tuple(roles), named)
+
+
+def observe(grant):
+    """One observation, or None while the realm has no surface yet.
+
+    A use refused `RateLimited` waits out the core's hint and counts as no
+    observation, as an agent would: the latency poll asks faster than the
+    observe verb's bucket refills, and that bound is part of what an agent
+    gets.
+    """
+    try:
+        return grant.observe_tree()
+    except errors.NoSurface:
+        return None
+    except errors.RateLimited as e:
+        time.sleep(max(e.retry_after_ms, 1) / 1000)
+        return None
+
+
+def measure(grant) -> dict:
+    start, prev, settled = time.monotonic(), None, None
+    while time.monotonic() - start < LIMIT_S:
+        obs = observe(grant)
+        cur = shape(obs.tree) if obs is not None else None
+        if cur is not None and cur[0] > 0 and cur == prev:
+            settled = obs.tree
+            break
+        prev = cur
+        time.sleep(SETTLE_S)
+    if settled is None:
+        gap = "the agent got no settled tree"
+        return {"nodes": 0, "roles_mapped": None, "names_present": None, "actionable": 0,
+                "latency": None, "not_tested": {k: gap for k in
+                                                ("roles_mapped", "names_present", "latency")}}
+    nodes = list(settled)
+    total = len(nodes)
+    rec = {
+        "nodes": total,
+        "roles_mapped": f"{sum(1 for n in nodes if n.role.name.lower() != 'unknown')}/{total}",
+        "names_present": f"{sum(1 for n in nodes if n.name)}/{total}",
+        "actionable": sum(1 for n in nodes if n.role.name.lower() in ACTIONABLE_ROLES),
+    }
+    seen: dict[int, float] = {}
+    deadline = time.monotonic() + TICK_WINDOW_S
+    while len(seen) < TICKS + 1 and time.monotonic() < deadline:
+        obs = observe(grant)
+        now_ms = time.time_ns() / 1e6
+        if obs is not None:
+            for n in obs.tree:
+                m = TICK_NAME.match(n.name or "")
+                if m and int(m.group(1)) not in seen:
+                    seen[int(m.group(1))] = now_ms
+        time.sleep(POLL_S)
+    # The first value seen may predate the first poll; it says nothing about
+    # latency, so it is dropped (and replaced by one more tick).
+    samples = sorted((seen[t] - t for t in sorted(seen)[1:]))
+    rec["latency_ms"] = [round(s, 1) for s in samples]
+    rec["latency"] = latency_cell(samples)
+    return rec
+
+
+class Regenerate(IntegrationTest):
+    """Boot the five apps in realms, measure, and write the page."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.out = os.environ.get("VITRIN_SEMANTIC_COVERAGE")
+        if not self.out:
+            self.skipTest("VITRIN_SEMANTIC_COVERAGE is unset: the matrix is generated by CI's "
+                          "semantic-coverage job, which needs the pinned toolkit fixtures")
+        shim = os.environ.get("VITRIN_C_SHIM_BIN")
+        if not shim or not os.access(shim, os.X_OK):
+            self.fail(f"VITRIN_C_SHIM_BIN={shim!r} names no built C shim; the matrix "
+                      "measures the real shim and refuses to run without it")
+        self.shim_bin = pathlib.Path(shim)
+
+    def measure_app(self, key: str, pin: dict) -> dict:
+        # The suite's per-test deadline (IntegrationTest) covers one app, not
+        # five in a row: each app gets its own, as long as its worst case.
+        signal.alarm(int(LIMIT_S + TICK_WINDOW_S + 120))
+        work = pathlib.Path(tempfile.mkdtemp(prefix=f"vitrin-cov-{key}-"))
+        self.addCleanup(shutil.rmtree, work, ignore_errors=True)
+        rt = work / "rt"
+        profile = rt / "data" / "vitrin" / "realms" / "realm-0"
+        profile.mkdir(parents=True)
+        # 0700 down the chain: the core audits every component of the
+        # realm's storage it did not create itself.
+        for part in (rt, rt / "data", rt / "data" / "vitrin", profile.parent, profile):
+            part.chmod(0o700)
+        version, spec = APPS[key](pin, rt)
+        env = spec["env"]
+        for attempt in range(1, BOOTS + 1):
+            try:
+                core = self.core(
+                    size=REALM_SIZE,
+                    shim=str(self.shim_bin),
+                    command=spec["command"],
+                    args=spec["args"],
+                    env_allow=tuple(env),
+                    extra_env=env,
+                    binds=spec["binds"],
+                    runtime_dir=str(rt),
+                    log_file=str(work / "core.log"),
+                )
+                break
+            except CoreFailed as e:
+                if "helper_timeout" not in str(e) or attempt == BOOTS:
+                    raise
+                print(f"semantic-coverage: {key}: helper_timeout, boot {attempt} of {BOOTS}",
+                      file=sys.stderr, flush=True)
+                time.sleep(2.0 * attempt)
+        conn = core.connect()
+        try:
+            grant = whole_realm_grant(conn, verbs=("observe",))
+            rec = measure(grant)
+        finally:
+            conn.close()
+            core.terminate()
+        rec["version"] = version
+        print(f"semantic-coverage: {key} ({version}): {rec}", file=sys.stderr, flush=True)
+        return rec
+
+    def test_the_matrix_is_regenerated(self):
+        pin = read_pin(TOOLKITS_PIN)
+        only = [k for k in os.environ.get("VITRIN_SEMANTIC_COVERAGE_ONLY", "").split(",") if k]
+        records = {}
+        for key, _ in COLUMNS:
+            if only and key not in only:
+                continue
+            try:
+                records[key] = self.measure_app(key, pin)
+            except FixtureMissing as e:
+                self.fail(f"{key}: {e}. A fixture that cannot run fails the matrix; it is "
+                          "never published as 'not tested'.")
+        if only:
+            self.skipTest(f"VITRIN_SEMANTIC_COVERAGE_ONLY={only}: measured, page not written")
+        page = render(records)
+        self.assertEqual(lint(page), [])
+        tmp = pathlib.Path(self.out + ".part")
+        tmp.write_text(page, encoding="utf-8")
+        os.replace(tmp, self.out)
+
+
+if __name__ == "__main__":
+    unittest.main()

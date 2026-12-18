@@ -546,10 +546,11 @@ grant.pointer.click(640, 84)</pre>
           one entry, <code>vitrin</code>, and the abstract socket the bus also
           listens on is scoped to the realm's own network namespace —
           unless an operator names a host path in <code>binds</code>. That is
-          the confinement doing it, not this absence, and it is <em>derived from
-          the mount table rather than measured</em>: the adversarial probe that
-          would attempt every route from inside a realm to the host's
-          accessibility bus has still not been written.
+          the confinement doing it, not this absence, and since P2.1.10 it is
+          <em>measured rather than derived</em>: a hostile probe running as a
+          realm's app attempts six routes to a host accessibility stack and
+          reaches none, while the same app at <code>--isolation=off</code>
+          reaches it through five in the same run.
           The semantic tree Phase 2 builds for <em>agents</em> is derived from
           accessibility technology and is <strong>not a substitute for
           it</strong> — different consumer, different transport, and only under a

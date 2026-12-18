@@ -5,11 +5,20 @@ The same form as shim/tests/firefox/pages/a11y-form.html, built from GTK 4's
 own widgets, so the four fixtures name the same things through four
 toolkits. Nothing in it changes over time, so a recording settles. GTK 4
 speaks AT-SPI itself (no ATK bridge), which is what this fixture is for.
+
+VITRIN_A11Y_TICK_MS=N makes the heading's text `tick <ms since the epoch>`
+every N ms, as every column's app does under that variable: the coverage
+matrix (tests/integration/test_semantic_coverage.py) reads the time back out
+of the tree to measure how long a change takes to reach an agent. Unset,
+nothing changes.
 """
+import os
+import time
+
 import gi
 
 gi.require_version("Gtk", "4.0")
-from gi.repository import Gtk  # noqa: E402
+from gi.repository import GLib, Gtk  # noqa: E402
 
 
 def row(box, label, widget):
@@ -27,6 +36,10 @@ def build(app):
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
     head = Gtk.Label(label="Sign in")
     box.append(head)
+    tick_ms = int(os.environ.get("VITRIN_A11Y_TICK_MS") or 0)
+    if tick_ms > 0:
+        GLib.timeout_add(tick_ms, lambda: head.set_label("tick %d" % (time.time_ns() // 1000000))
+                         or True)
     box.append(Gtk.LinkButton(uri="https://example.invalid/help", label="Help"))
     user = Gtk.Entry(text="ayse")
     user.update_property([Gtk.AccessibleProperty.REQUIRED], [True])

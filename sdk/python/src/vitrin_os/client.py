@@ -392,9 +392,16 @@ class TreeObservation:
     ``base_version`` is the version the reply's delta applied to, or
     ``None`` when the reply was a full tree (P2.2.5). It says how the tree
     arrived, never what it is: ``tree`` is whole either way.
+
+    ``size`` is the byte count of the payload the reply carried, the
+    ``tree_ready`` event's ``size``: a delta's bytes when it was a delta, the
+    full tree's when it was not. It is what this observation cost on the
+    wire, and what P2.2.7's delta-size measurement reads
+    (``docs/benchmarks/semantic-deltas.md``). ``None`` for an observation
+    built by hand rather than read off the wire.
     """
 
-    __slots__ = ("_cache", "base_version", "tree", "version")
+    __slots__ = ("_cache", "base_version", "size", "tree", "version")
 
     def __init__(
         self,
@@ -403,10 +410,12 @@ class TreeObservation:
         cache: TreeCache | None = None,
         *,
         base_version: int | None = None,
+        size: int | None = None,
     ) -> None:
         self.tree = tree
         self.version = version
         self.base_version = base_version
+        self.size = size
         self._cache = cache
 
     def ref(self, node: Node) -> NodeRef:
@@ -1476,9 +1485,11 @@ class Connection:
             os.close(fd)
         if delta:
             tree = cache.take_delta(payload, event.version, accept_synthetic=accept_synthetic)
-            return TreeObservation(tree, event.version, cache, base_version=since_version)
+            return TreeObservation(
+                tree, event.version, cache, base_version=since_version, size=event.size
+            )
         tree = cache.take_full(payload, event.version, accept_synthetic=accept_synthetic)
-        return TreeObservation(tree, event.version, cache)
+        return TreeObservation(tree, event.version, cache, size=event.size)
 
     # -- lifecycle ----------------------------------------------------------
 

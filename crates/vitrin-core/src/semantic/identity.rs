@@ -15,7 +15,7 @@
 //! | Tier | Evidence | Carries an id when |
 //! |---|---|---|
 //! | 1. source key | the shim's `source_key`: the toolkit's own object, as opaque bytes the core only compares | the key is in both trees, once in each, and the role is equal |
-//! | 2. fingerprint | the node's own content (role, name, value, its children's roles and names) and the same for every ancestor up to the nearest one tier 1 carried, or the root | the fingerprint occurs exactly once in the old tree and exactly once in the new |
+//! | 2. fingerprint | the node's own content (role, name, value, its children's roles and names) and the same for every ancestor up to the nearest one tier 1 carried, or the root | the fingerprint occurs exactly once in the old tree and exactly once in the new, and the node is no twin: its fingerprint without anchors is unique in its own tree too |
 //! | 3. invalidation | nothing resolves | never: the old id is invalidated, the node gets a fresh id |
 //!
 //! **Why the key needs the role too.** An equal key says the toolkit still
@@ -73,6 +73,16 @@
 //! re-render: nothing in the tree distinguishes them, so the core carries
 //! the id. Neither could an observer reading the tree, but an agent holding
 //! the id is now pointed at the replacement.
+//!
+//! **Anchors match; they never disambiguate.** The anchored fingerprint
+//! is what has to be equal across the two trees, but a node is bindable
+//! only if its fingerprint **without** anchors is unique in its own tree as
+//! well. Otherwise anchoring defeats the twin rule: in a table whose rows
+//! differ only in their cells' values, the rows tier 1 carried set their
+//! cells apart, and the cells of the one row that was not carried would
+//! look unique by elimination and bind to whatever new row sits in the
+//! same slot. The corpus caught exactly that (a row the collector lost,
+//! its cells bound to the row appended after it) before this rule existed.
 //!
 //! **Uniqueness is counted over the whole tree**, not over the nodes tier 1
 //! left unbound. A node whose twin was bound by key is still a twin: an
@@ -190,6 +200,19 @@ impl Identity {
             let mut interner = Interner::default();
             let old_fp = fingerprints(old, &old_anchor, &mut interner);
             let new_fp = fingerprints(&tree, &new_anchor, &mut interner);
+            // And without anchors: a node is bindable only if it is told
+            // apart from every other node of its own tree by content and
+            // place alone. Anchors may match across trees, but they must
+            // never make a twin look unique: a key-carried twin's anchor
+            // sets its subtree apart, and would leave the subtree of an
+            // uncarried twin "unique" by elimination.
+            let no_anchor = |len| vec![None; len];
+            let old_plain = once(&fingerprints(
+                old,
+                &no_anchor(old.nodes.len()),
+                &mut interner,
+            ));
+            let new_plain = once(&fingerprints(&tree, &no_anchor(n), &mut interner));
             let mut once_in_old: HashMap<u32, Option<usize>> = HashMap::new();
             for (o, &f) in old_fp.iter().enumerate() {
                 once_in_old
@@ -202,11 +225,11 @@ impl Identity {
                 *count_new.entry(f).or_default() += 1;
             }
             for (i, &f) in new_fp.iter().enumerate() {
-                if carried[i].is_some() || count_new[&f] != 1 {
+                if carried[i].is_some() || count_new[&f] != 1 || !new_plain[i] {
                     continue;
                 }
                 if let Some(Some(o)) = once_in_old.get(&f) {
-                    if !taken[*o] {
+                    if !taken[*o] && old_plain[*o] {
                         carried[i] = Some((old_ids[*o], Tier::Fingerprint));
                         taken[*o] = true;
                     }
@@ -247,6 +270,15 @@ impl Identity {
             invalidated,
         })
     }
+}
+
+/// For each node, whether its fingerprint occurs exactly once in `fps`.
+fn once(fps: &[u32]) -> Vec<bool> {
+    let mut count: HashMap<u32, u32> = HashMap::new();
+    for &f in fps {
+        *count.entry(f).or_default() += 1;
+    }
+    fps.iter().map(|f| count[f] == 1).collect()
 }
 
 /// Source key -> node index, for the keys that occur exactly once. A key
@@ -548,6 +580,41 @@ mod tests {
         );
     }
 
+    /// The corpus's table case: rows that differ only in a cell's value
+    /// are twins. Two survive by key, one is lost, one is appended. The
+    /// survivors' anchors set their cells apart, but the lost row's cells
+    /// must not bind to the appended row's cells by elimination.
+    #[test]
+    fn anchors_never_make_a_twin_look_unique() {
+        use NodeRole::{Cell, Row, Table};
+        // Each row's cell and button keys derive from the row's own key.
+        let keyed = |row: &'static str| -> [&'static str; 3] {
+            match row {
+                "Dee" => ["Dee", "Dee.a", "Dee.b"],
+                "Bob" => ["Bob", "Bob.a", "Bob.b"],
+                "Cid" => ["Cid", "Cid.a", "Cid.b"],
+                _ => ["Eve", "Eve.a", "Eve.b"],
+            }
+        };
+        let rows = |names: [&'static str; 3]| {
+            let mut v = vec![(0, Window, "app", "app"), (1, Table, "", "tb")];
+            for name in names {
+                let [row, cell, button] = keyed(name);
+                v.push((2, Row, "", row));
+                v.push((3, Cell, "", cell));
+                v.push((4, Button, "Remove", button));
+            }
+            v
+        };
+        let mut id = Identity::new();
+        let first = id.rebind(tree(&rows(["Dee", "Bob", "Cid"]))).unwrap();
+        let r = id.rebind(tree(&rows(["Dee", "Bob", "Eve"]))).unwrap();
+        assert_eq!(r.tiers[8..], [Tier::Fresh; 3], "Eve's row, cell and button");
+        for gone in &first.ids[8..] {
+            assert!(r.invalidated.contains(gone), "Cid's nodes are invalidated");
+        }
+    }
+
     /// Uniqueness is counted over the whole tree: a twin bound by key still
     /// makes its fingerprint ambiguous for the unbound one.
     #[test]
@@ -802,8 +869,8 @@ mod corpus {
             by_fingerprint,
             false_ids: 0,
         };
-        assert_eq!(tallies["text"], published(8, 36, 272, 272, 0));
-        assert_eq!(tallies["sibling"], published(8, 35, 250, 250, 0));
-        assert_eq!(tallies["rerender"], published(8, 33, 273, 33, 123));
+        assert_eq!(tallies["text"], published(8, 36, 278, 278, 0));
+        assert_eq!(tallies["sibling"], published(8, 35, 265, 265, 0));
+        assert_eq!(tallies["rerender"], published(8, 33, 268, 33, 129));
     }
 }

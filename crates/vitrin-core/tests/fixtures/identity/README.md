@@ -71,21 +71,31 @@ that moves one has to move this table too.
 
 | Class | Traces | Tree pairs | Opportunities | Carried by source key | Carried by fingerprint | Re-identified | False identifications |
 |---|---|---|---|---|---|---|---|
-| `text` | 8 | 36 | 272 | 272 | 0 | 272 (100%) | **0** |
-| `sibling` | 8 | 35 | 250 | 250 | 0 | 250 (100%) | **0** |
-| `rerender` | 8 | 33 | 273 | 33 | 123 | 156 (57.1%) | **0** |
+| `text` | 8 | 36 | 278 | 278 | 0 | 278 (100%) | **0** |
+| `sibling` | 8 | 35 | 265 | 265 | 0 | 265 (100%) | **0** |
+| `rerender` | 8 | 33 | 268 | 33 | 129 | 162 (60.4%) | **0** |
 
 What each tier holds, what it costs, and where it degrades:
 
 | Tier | Carries an id when | Measured | Degrades to invalidation when | What it cannot see |
 |---|---|---|---|---|
 | 1. source key | `source_key` is in both trees, once in each, and the role is equal | all of `text` and `sibling`. In `rerender` it carries only `#app`, the one element the page does not rebuild | the toolkit makes a new object for the element: every node a re-render rebuilds | an object the toolkit or the page reuses for another logical element of the same role. A framework that patches a list item by index instead of by key keeps the DOM node, so the key carries the id to the other item. The corpus has no such trace: Firefox sends no signal when a description changes, so the ground truth cannot follow a relabelled node |
-| 2. fingerprint | the node's own content (role, name, value, its children's roles and names) and every ancestor's content up to the nearest tier-1 anchor are unchanged, and occur once in each tree | 123 of `rerender`'s 273 opportunities | the node's text, name or value changed. A parent gained, lost or reordered a child, so the parent and everything below it is invalidated (todo add/remove, form validation, table sort). Two identical siblings are twins and stay ambiguous (the duplicate todo items) | an element replaced, in the same place, by another that agrees in every field the fingerprint reads. Nothing in the tree tells them apart |
-| 3. invalidation | nothing resolves | the other 117 `rerender` opportunities | always explicit: the old id is reported as invalidated and never reused | — |
+| 2. fingerprint | the node's own content (role, name, value, its children's roles and names) and every ancestor's content up to the nearest tier-1 anchor are unchanged and occur once in each tree, and the node is no twin (unique in its own tree without anchors) | 129 of `rerender`'s 268 opportunities | the node's text, name or value changed. A parent gained, lost or reordered a child, so the parent and everything below it is invalidated (todo add/remove, form validation, table sort). Two identical siblings are twins and stay ambiguous (the duplicate todo items) | an element replaced, in the same place, by another that agrees in every field the fingerprint reads. Nothing in the tree tells them apart |
+| 3. invalidation | nothing resolves | the other 106 `rerender` opportunities | always explicit: the old id is reported as invalidated and never reused | — |
 
-**A collector miss shows in the numbers.** In several `rerender` steps, the
-mirror lacks a node that Firefox built in the re-render. For example, the
-counter's heading and button are missing from the counter's step 01,
-although the page's DOM has them in every step. A missing node and its re-render both
-count as misses above. Identity is not what drops them: the core received
-no such node.
+**Collector misses show in the numbers.** Some steps' mirrors lack a node
+that the page's DOM has. In `rerender/counter`, one of the heading, the
+button and the count is missing from step 00. In `sibling/table-rows`, row
+Cid is missing from step 03, one step before the page removes it. A node
+the core never received counts as a miss above. Identity is not what drops
+it.
+
+**The corpus caught a design error.** Before the no-twin rule, tier 2
+anchored at key-carried ancestors and counted uniqueness only on the
+anchored fingerprint. In `sibling/table-rows` step 03 that produced two
+false identifications. The rows differ only in their cells' values, so
+they are twins. The rows that survived by key set their cells apart, and
+the cells of the row the collector lost looked unique by elimination: they
+bound to the cells of row Eve, appended in the same step. The rule that
+fixes it is in `identity.rs`, and the case is a unit test there
+(`anchors_never_make_a_twin_look_unique`).

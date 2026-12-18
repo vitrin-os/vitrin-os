@@ -1093,7 +1093,8 @@ test(
 )
 
 # The toolkit fixtures of the accessibility coverage matrix (P2.1.11, #333):
-# GTK 4, Qt 6 and Chromium, each pinned in tests/toolkits/toolkits.pin and
+# GTK 4, Qt 6, Chromium and a GPUI app (AccessKit), each pinned in
+# tests/toolkits/toolkits.pin and
 # fetched by tests/toolkits/fetch.sh, each run as the real shim's app under
 # mock_core. Built unconditionally and never skipped: a fixture whose build is
 # missing or reports another version FAILS, so the matrix generation behind it
@@ -1118,7 +1119,7 @@ test(
   depends: [shim_exe, mock_core, a11y_normalize],
   suite: 'a11y-toolkits',
   is_parallel: false,
-  # Three apps, each up to LIMIT (150 s) to settle; Chromium is the slowest.
+  # Four apps, each up to LIMIT (150 s) to settle; Chromium is the slowest.
   timeout: 900,
 )
 add_test_setup('default', exclude_suites: ['a11y-toolkits'], is_default: true)

@@ -6,7 +6,7 @@
 # parses it, and a human reads it. Each version lives here and nowhere else.
 #
 # A matrix cell names software a reader can reproduce, so each fixture is
-# pinned as exactly as its source allows. The three sources differ, and the
+# pinned as exactly as its source allows. The four sources differ, and the
 # pins differ with them:
 #
 #   GTK 4     The distribution's build. No upstream GTK binary exists to
@@ -38,6 +38,25 @@
 #             flags that turn it on are in a11y_toolkits.py, beside the
 #             command they belong to.
 #
+#   GPUI      Built here from crates.io: GPUI ships no binary, and an
+#             AccessKit app is whatever its author compiles. The column
+#             D-051(3) added for the toolkit whose tree reaches AT-SPI through
+#             AccessKit's own adapter (accesskit_unix), as a GPUI app's does.
+#             The source is shim/tests/toolkits/gpui_form: Cargo.toml asks for
+#             gpui and gpui_platform at exactly VITRIN_GPUI_VERSION, its
+#             Cargo.lock fixes every crate under them by version and by the
+#             checksum crates.io serves, and fetch.sh refuses a lockfile that
+#             does not hash to VITRIN_GPUI_LOCK_SHA256 and builds with
+#             --locked. The compiler is pinned by gpui_form/rust-toolchain.toml
+#             (fetch.sh checks it names VITRIN_GPUI_RUST). The binary prints
+#             the versions its lockfile resolved, and a11y_toolkits.py compares
+#             them with the four below. GPUI 0.3.0 uses AccessKit 0.24, one
+#             release behind the 0.25.2 Vitrin's schema is pinned to
+#             (docs/protocol/12-semantic-nodes.md). The tree crosses as AT-SPI,
+#             so the shim's normalizer, not AccessKit, decides the roles; the
+#             difference is recorded, not hidden. Rendering is wgpu on Mesa's
+#             lavapipe (mesa-vulkan-drivers), a Vulkan device on the CPU.
+#
 # UPGRADING IS A DELIBERATE ACT. Change the values below, run fetch.sh and
 # a11y_toolkits.py, and read the counts it prints against the previous run's.
 
@@ -64,3 +83,11 @@ VITRIN_PYQT6_SIP_SHA256=c3bbc6d119c581d3f90a5c3cfc97025e6ae2ccc5bfc87a2fa68fe3d7
 VITRIN_CHROME_VERSION=159.0.8154.112
 VITRIN_CHROME_URL=https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/linux64/chrome-linux64.zip
 VITRIN_CHROME_SHA256=6b10f4a9d82f26bff4c2ad4884f3ff955245de7cd8c9ec0745eee485fdd2f4eb
+
+# GPUI: the fixture's own crate pins, its lockfile and its compiler.
+VITRIN_GPUI_VERSION=0.3.0
+VITRIN_GPUI_ACCESSKIT_VERSION=0.24.1
+VITRIN_GPUI_ACCESSKIT_UNIX_VERSION=0.22.1
+VITRIN_GPUI_RUST=1.100.0
+# sha256 of shim/tests/toolkits/gpui_form/Cargo.lock
+VITRIN_GPUI_LOCK_SHA256=24d1b2bc8d46ba36f72935a31c167a7f0d90bd5effa0f95587ef9c4afba6217f

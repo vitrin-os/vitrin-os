@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MPL-2.0
+#
+# The AccessKit (GPUI) app of the accessibility coverage matrix (P2.1.11,
+# issue #333; the column D-051(3) added). A test fixture and nothing else:
+# shim/tests/toolkits/fetch.sh builds it, shim/tests/a11y_toolkits.py runs it
+# as the real shim's app. It is never a member of the repository's Cargo
+# workspace (the empty [workspace] table below makes this directory its own),
+# so nothing in it is ever linked into vitrind or vitrin-shim.
+#
+# Pinned like the other fixtures (toolkits.pin): `gpui` and `gpui_platform`
+# by exact version here, every crate under them by the checked-in Cargo.lock
+# (fetch.sh builds with --locked), and the compiler by rust-toolchain.toml
+# beside this file.
+[package]
+name = "vitrin-gpui-form"
+version = "0.0.0"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+gpui = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland"] }
+# Wayland only: the shim is a Wayland compositor, and dropping x11 keeps the
+# fixture off libxcb and libxkbcommon-x11.
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland"] }
+
+[profile.dev]
+# Built once per CI cache key and only run, never debugged: no debug info
+# keeps the target directory and the link small.
+debug = false

@@ -273,13 +273,24 @@ struct a11y_read {
 	 * while it is on its way. The reads its reply starts (a newly listed
 	 * child's fields) are counted, as at any walk. */
 	bool quiet;
+	/* A relayout sweep's re-read (a11y.h, MOVED WITHOUT A WORD): quiet, and
+	 * counted in `sweeping` from its enqueue to its free, so one sweep is on
+	 * the bus at a time. */
+	bool sweep;
 	char *bus;
 	char *path;
 	struct a11y_read *next; /* the queue, while it waits */
 };
 
+static void sweep_ended(struct vitrin_shim *s);
+
+/* Every read ends here: answered, dropped unsent, refused, or taken by a
+ * closing connection. */
 static void read_call_free(void *userdata) {
 	struct a11y_read *c = userdata;
+	if (c->sweep && c->s->a11y.sweeping > 0 && --c->s->a11y.sweeping == 0) {
+		sweep_ended(c->s);
+	}
 	free(c->bus);
 	free(c->path);
 	free(c);
@@ -388,8 +399,8 @@ static void pump(struct vitrin_shim *s) {
 
 /* Queue one async read. `pending` counts it from here, so a push still
  * waits for every read the walk has asked for, queued or on the bus. */
-static void enqueue(struct vitrin_shim *s, const char *bus, const char *path, enum read_kind kind,
-		unsigned retries, unsigned steps, bool quiet) {
+static void enqueue_read(struct vitrin_shim *s, const char *bus, const char *path,
+		enum read_kind kind, unsigned retries, unsigned steps, bool quiet, bool sweep) {
 	struct vitrin_a11y *a = &s->a11y;
 	if (s->a11y_bus.bus == NULL) {
 		return;
@@ -411,17 +422,26 @@ static void enqueue(struct vitrin_shim *s, const char *bus, const char *path, en
 	c->kind = kind;
 	c->retries = retries;
 	c->steps = steps;
-	c->quiet = quiet;
+	c->quiet = quiet || sweep;
+	c->sweep = sweep;
+	if (sweep) {
+		a->sweeping++;
+	}
 	if (a->queue_tail != NULL) {
 		a->queue_tail->next = c;
 	} else {
 		a->queue_head = c;
 	}
 	a->queue_tail = c;
-	if (!quiet) {
+	if (!c->quiet) {
 		a->pending++;
 	}
 	pump(s);
+}
+
+static void enqueue(struct vitrin_shim *s, const char *bus, const char *path, enum read_kind kind,
+		unsigned retries, unsigned steps, bool quiet) {
+	enqueue_read(s, bus, path, kind, retries, steps, quiet, false);
 }
 
 static void issue(struct vitrin_shim *s, const char *bus, const char *path, enum read_kind kind) {
@@ -661,6 +681,58 @@ static int on_late_timer(void *data) {
 	return 0;
 }
 
+/* ---- the relayout sweep (a11y.h, MOVED WITHOUT A WORD) ---- */
+
+/* The shim composed new pixels from the app: (re)start the sweep's clock, so it runs
+ * VITRIN_A11Y_RELAYOUT_MS after the app's last frame, and never more than
+ * VITRIN_A11Y_RELAYOUT_MAX_MS after the first frame it waits for. */
+static void relayout_arm(struct vitrin_shim *s) {
+	struct vitrin_a11y *a = &s->a11y;
+	if (a->relayout_timer == NULL || a->len == 0) {
+		return;
+	}
+	uint64_t now = now_ms();
+	if (a->relayout_first == 0) {
+		a->relayout_first = now;
+	}
+	uint64_t due = now + VITRIN_A11Y_RELAYOUT_MS;
+	uint64_t cap = a->relayout_first + VITRIN_A11Y_RELAYOUT_MAX_MS;
+	if (due > cap) {
+		due = cap;
+	}
+	/* 0 would disarm the timer: a sweep already due runs on the next turn. */
+	wl_event_source_timer_update(a->relayout_timer, due > now ? (int)(due - now) : 1);
+}
+
+static int on_relayout_timer(void *data) {
+	struct vitrin_shim *s = data;
+	struct vitrin_a11y *a = &s->a11y;
+	if (a->sweeping > 0) {
+		/* The app drew again while the last sweep was on the bus; some of
+		 * its answers may predate that frame. One more, once it ends. */
+		a->relayout_again = true;
+		return 0;
+	}
+	a->relayout_first = 0;
+	a->relayouts++;
+	for (size_t i = 0; i < a->cap; i++) {
+		struct vitrin_a11y_node *n = a->slots[i];
+		if (n != NULL && n != TOMB && (n->have & HAVE_EXTENTS) && n->component) {
+			enqueue_read(s, n->bus, n->path, R_EXTENTS, 0, 0, true, true);
+		}
+	}
+	vitrin_a11y_bus_pump(s);
+	return 0;
+}
+
+static void sweep_ended(struct vitrin_shim *s) {
+	struct vitrin_a11y *a = &s->a11y;
+	if (a->relayout_again && a->relayout_timer != NULL) {
+		a->relayout_again = false;
+		wl_event_source_timer_update(a->relayout_timer, 1);
+	}
+}
+
 static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_message *m) {
 	struct vitrin_a11y *a = &s->a11y;
 	struct vitrin_a11y_node *n = lookup(a, c->bus, c->path);
@@ -682,7 +754,8 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 				wlr_log(WLR_INFO, "a11y: the bus refused a read past its reply limit; "
 						  "re-queued (logged once)");
 			}
-			enqueue(s, c->bus, c->path, c->kind, c->retries + 1, c->steps, c->quiet);
+			enqueue_read(s, c->bus, c->path, c->kind, c->retries + 1, c->steps, c->quiet,
+				c->sweep);
 			return;
 		}
 		a->errors++;
@@ -807,12 +880,19 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 	case R_EXTENTS: {
 		int32_t e[4] = {0, 0, 0, 0};
 		r = sd_bus_message_read(m, "(iiii)", &e[0], &e[1], &e[2], &e[3]);
-		if (r > 0 && (!n->extents_ok || memcmp(e, n->ext, sizeof(e)) != 0)) {
+		bool moved = r > 0 && (!n->extents_ok || memcmp(e, n->ext, sizeof(e)) != 0);
+		if (moved) {
 			memcpy(n->ext, e, sizeof(e));
 			n->extents_ok = true;
 			a->gen++;
+			if (c->sweep) {
+				a->moved++;
+			}
 		}
 		n->have |= HAVE_EXTENTS;
+		if (c->sweep && r > 0 && !moved) {
+			return; /* a sweep that finds nothing moved costs no push */
+		}
 		break;
 	}
 	case R_TEXT: {
@@ -1301,6 +1381,11 @@ bool vitrin_a11y_init(struct vitrin_shim *s) {
 		wlr_log(WLR_ERROR, "a11y: cannot add the late re-read's timer to the event loop");
 		return false;
 	}
+	a->relayout_timer = wl_event_loop_add_timer(s->loop, on_relayout_timer, s);
+	if (a->relayout_timer == NULL) {
+		wlr_log(WLR_ERROR, "a11y: cannot add the relayout sweep's timer to the event loop");
+		return false;
+	}
 	a->active = true;
 	wlr_log(WLR_INFO, "a11y: collector subscribed to children-changed, state-changed, "
 			  "text-changed, property-change, bounds-changed; mirror dump %s",
@@ -1351,7 +1436,7 @@ void vitrin_a11y_surface_mapped(struct vitrin_shim *s) {
  *
  *   # a11y-mirror gen=.. pending=.. signals=.. applied=.. ignored=..
  *     refetches=.. settles=.. lates=.. rechecks=.. silent_drops=.. walks=..
- *     pushes=.. errors=..   (one line)
+ *     pushes=.. errors=.. relayouts=.. moved=..   (one line)
  *   then, for each embedded root in (bus, path) byte order, its subtree in
  *   child order, one node per line, indented two spaces per level:
  *   <bus> <path> role=<u> states=<8 hex>.<8 hex> name=<q> desc=<q> text=<q|->
@@ -1454,14 +1539,15 @@ static void write_dump(struct vitrin_shim *s) {
 	fprintf(f,
 		"# a11y-mirror gen=%llu pending=%u signals=%llu applied=%llu ignored=%llu "
 		"refetches=%llu settles=%llu lates=%llu rechecks=%llu silent_drops=%llu walks=%llu "
-		"pushes=%llu errors=%llu\n",
+		"pushes=%llu errors=%llu relayouts=%llu moved=%llu\n",
 		(unsigned long long)a->gen, a->pending, (unsigned long long)a->signals,
 		(unsigned long long)a->applied, (unsigned long long)a->ignored,
 		(unsigned long long)a->refetches, (unsigned long long)a->settles,
 		(unsigned long long)a->lates, (unsigned long long)a->rechecks,
 		(unsigned long long)a->silent_drops,
 		(unsigned long long)a->walks,
-		(unsigned long long)a->pushes, (unsigned long long)a->errors);
+		(unsigned long long)a->pushes, (unsigned long long)a->errors,
+		(unsigned long long)a->relayouts, (unsigned long long)a->moved);
 	struct vitrin_a11y_plug roots[VITRIN_A11Y_MAX_PLUGS];
 	size_t n_roots = b->n_plugs;
 	memcpy(roots, b->plugs, n_roots * sizeof(roots[0]));
@@ -1657,11 +1743,22 @@ void vitrin_a11y_finish(struct vitrin_shim *s) {
 		a->late_timer = NULL;
 	}
 	a->late_armed = false;
+	if (a->relayout_timer != NULL) {
+		wl_event_source_remove(a->relayout_timer);
+		a->relayout_timer = NULL;
+	}
+	a->relayout_first = 0;
+	a->relayout_again = false;
+	a->sweeping = 0;
 	a->active = false;
 	a->pending = 0;
 	a->inflight = 0;
 	a->climbs = 0;
 	a->settling = 0;
+}
+
+void vitrin_a11y_frame_drawn(struct vitrin_shim *s) {
+	relayout_arm(s);
 }
 
 void vitrin_a11y_frame_committed(struct vitrin_shim *s) {

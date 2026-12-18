@@ -15,6 +15,8 @@ The public shape mirrors PRD Document 2 section 18:
                                verbs=("observe", "actuate.pointer", "actuate.text"))
     grant.await_consent()
     frame = grant.observe()
+    obs = grant.observe_tree()
+    node = obs.tree.find(role="button", name="Search")
     grant.pointer.click(x, y)
     grant.text.type("hello\\n")
 """
@@ -48,6 +50,7 @@ from .messages import (
     PowerboxRefusedEvent,
     RefusedEvent,
     ResolvedEvent,
+    TreeReadyEvent,
 )
 from .protocol import (
     BTN_LEFT,
@@ -61,11 +64,13 @@ from .protocol import (
     Persistence,
     PowerboxRefusal,
     Refusal,
+    TreeFlags,
     Verb,
 )
 from .transport import Transport
+from .tree import Tree, decode_tree
 
-__all__ = ["connect", "Connection", "Realm", "Grant", "Frame"]
+__all__ = ["connect", "Connection", "Realm", "Grant", "Frame", "TreeObservation"]
 
 
 def _parse_verbs(verbs: int | Verb | Iterable[str | Verb]) -> int:
@@ -190,10 +195,13 @@ class _ViewProxy(_Proxy):
         super().__init__(conn, oid)
         self._grant = grant
         self._frames: deque[FrameReadyEvent] = deque()
+        self._trees: deque[TreeReadyEvent] = deque()
 
     def _handle_event(self, event: Event) -> None:
         if isinstance(event, FrameReadyEvent):
             self._frames.append(event)
+        elif isinstance(event, TreeReadyEvent):
+            self._trees.append(event)
 
 
 class PointerActuator(_Proxy):
@@ -358,6 +366,31 @@ class Frame:
             f"<Frame {self.width}x{self.height} {self.format.name.lower()} "
             f"stride={self.stride}>"
         )
+
+
+class TreeObservation:
+    """One observed semantic tree: the PRD's ``obs``, with ``obs.tree``.
+
+    Returned by :meth:`Grant.observe_tree`. Like :class:`Frame` it is a plain
+    value object and owns no descriptor: the ``tree_ready`` memfd was
+    verified, read and closed before this exists.
+
+    ``tree`` is the decoded :class:`~vitrin_os.tree.Tree`; look nodes up with
+    ``obs.tree.find(role, name)``. ``version`` is the view's epoch value at
+    which the tree was current, in the one number space E2.3's epochs and
+    E2.4's ``observed_epoch`` share; ``0`` means the view has stored no tree
+    yet, and ``tree`` is then empty. Before E2.3 the clock moves once per
+    tree the realm's shim commits.
+    """
+
+    __slots__ = ("tree", "version")
+
+    def __init__(self, tree: Tree, version: int) -> None:
+        self.tree = tree
+        self.version = version
+
+    def __repr__(self) -> str:
+        return f"<TreeObservation version={self.version} {len(self.tree)} nodes>"
 
 
 class _LauncherFacet(_Proxy):
@@ -730,6 +763,47 @@ class Grant(_Proxy):
                 refusal.verb, refusal.code, refusal.retry_after_ms, grant_id=self.id
             )
         return self._conn._verify_frame(view._frames.popleft())
+
+    def observe_tree(self, *, accept_synthetic: bool = False) -> TreeObservation:
+        """Observe the view's semantic tree (reply-bearing, like :meth:`observe`).
+
+        Sends ``observe_tree`` and blocks until its terminal event:
+        ``tree_ready`` (returned as a :class:`TreeObservation`, whose
+        ``tree`` has ``find``/``find_all``) or ``refused(observe, ...)``
+        (raised as the typed exception). It is a use of the ``observe`` verb
+        through the same chokepoint and rate bucket as a capture, so a grant
+        that can capture can observe a tree and no new verb is involved.
+
+        ``accept_synthetic`` (E2.4) asks for nodes inferred from pixels as
+        well as app-reported ones. **It defaults off**, and it is here now so
+        that E2.4 fills a slot rather than changing a default: without it, a
+        reply carrying a synthetic node or the ``synthetic`` tree flag is
+        refused by this SDK, because the observer did not agree to see one.
+
+        Always a full tree: the request says ``since_version`` 0, because
+        this SDK holds no tree to apply an E2.2 delta to, and a reply
+        flagged ``delta`` is therefore a contract violation.
+
+        A payload that is not well-formed raises
+        :class:`~vitrin_os.errors.MalformedTree` and **leaves the connection
+        open**: the core serves the shim's bytes unparsed, so a malformed
+        tree is the confined app side's fault (see that class).
+        """
+        view = self._view
+        options = protocol.ObserveOptions.ACCEPT_SYNTHETIC if accept_synthetic else 0
+        self._conn._send(
+            messages.encode_observe_tree(view.id, since_version=0, options=int(options))
+        )
+        self._conn._run_until(
+            lambda: view._trees or self._first_refusal(Verb.OBSERVE) is not None
+        )
+        refusal = self._first_refusal(Verb.OBSERVE)
+        if not view._trees and refusal is not None:
+            self._refusals.remove(refusal)
+            raise refusal_error_by_code(
+                refusal.verb, refusal.code, refusal.retry_after_ms, grant_id=self.id
+            )
+        return self._conn._verify_tree(view._trees.popleft(), accept_synthetic=accept_synthetic)
 
     def _first_refusal(self, verb: Verb) -> RefusedEvent | None:
         for refusal in self._refusals:
@@ -1251,6 +1325,68 @@ class Connection:
             stride=event.stride,
         )
 
+    # -- tree contract (vitrin_view.tree_ready) -----------------------------
+
+    def _verify_tree(self, event: TreeReadyEvent, *, accept_synthetic: bool) -> TreeObservation:
+        """Verify what the core owes about a tree, then decode the payload.
+
+        Two parties, two sanctions. The memfd and the ``tree_ready``
+        arguments are the **core's**: a fresh copy sealed against shrinking,
+        growing and writing, exactly ``size`` bytes, within the 16 MiB bound,
+        flags this observer can read, and the empty tree at version 0. A
+        breach is a :class:`ServerContractViolation` and closes the
+        connection, as a bad frame does. The payload's bytes are the
+        **shim's**, served unparsed (E2.1): a payload that is not
+        well-formed raises :class:`MalformedTree` and the connection lives.
+        The fd is closed on every path.
+        """
+        fd = event.fd
+        try:
+            unknown = event.flags & ~protocol.TREE_FLAGS_MASK
+            if unknown:
+                raise ServerContractViolation(f"tree_ready sets undefined flags {unknown:#x}")
+            if event.flags & TreeFlags.DELTA:
+                raise ServerContractViolation(
+                    "tree_ready is flagged delta, but this observer asked with "
+                    "since_version 0 and holds no tree to apply it to"
+                )
+            if event.flags & TreeFlags.SYNTHETIC and not accept_synthetic:
+                raise ServerContractViolation(
+                    "tree_ready is flagged synthetic, but this observer did not "
+                    "ask with accept_synthetic"
+                )
+            if event.size > protocol.MAX_TREE_BYTES:
+                raise ServerContractViolation(
+                    f"tree_ready size {event.size} is over the "
+                    f"{protocol.MAX_TREE_BYTES}-byte bound"
+                )
+            actual_size = os.fstat(fd).st_size
+            if actual_size != event.size:
+                raise ServerContractViolation(
+                    f"tree memfd size {actual_size} != tree_ready size {event.size}"
+                )
+            seals = fcntl.fcntl(fd, fcntl.F_GET_SEALS)
+            required = protocol.REQUIRED_TREE_SEALS
+            if seals & required != required:
+                raise ServerContractViolation(
+                    f"tree memfd seals {seals:#x} lack the required "
+                    f"SHRINK|GROW|WRITE set {required:#x}"
+                )
+            payload = _read_whole(fd, event.size)
+            if event.version == 0 and payload != _EMPTY_TREE:
+                raise ServerContractViolation(
+                    "tree_ready version 0 means no tree is stored, but the "
+                    "payload is not the empty tree"
+                )
+        except ServerContractViolation:
+            self._transport.close()
+            raise
+        finally:
+            os.close(fd)
+        return TreeObservation(
+            decode_tree(payload, accept_synthetic=accept_synthetic), event.version
+        )
+
     # -- lifecycle ----------------------------------------------------------
 
     @property
@@ -1265,6 +1401,25 @@ class Connection:
 
     def __exit__(self, *exc_info: object) -> None:
         self.close()
+
+
+# The empty tree's whole payload: the header with node_count and root 0
+# (docs/protocol/12-semantic-nodes.md), which is what a view with no stored
+# tree serves at version 0.
+_EMPTY_TREE = protocol.TREE_MAGIC + bytes([1, 0, 0, 0]) + bytes(8)
+
+
+def _read_whole(fd: int, size: int) -> bytes:
+    """Read exactly ``size`` bytes from the start of ``fd`` (positional reads)."""
+    chunks: list[bytes] = []
+    offset = 0
+    while offset < size:
+        chunk = os.pread(fd, size - offset, offset)
+        if not chunk:
+            raise ServerContractViolation(f"tree memfd ended at byte {offset}, expected {size}")
+        chunks.append(chunk)
+        offset += len(chunk)
+    return b"".join(chunks)
 
 
 def connect(

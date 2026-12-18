@@ -13,17 +13,19 @@ from __future__ import annotations
 import struct
 
 import pytest
-
 import vectors
-from vitrin_os import messages, protocol
+
+from vitrin_os import ServerContractViolation, messages, protocol
 from vitrin_os.messages import (
     AttentionEvent,
     DesignatedEvent,
     FrameReadyEvent,
     LaunchedEvent,
     PowerboxRefusedEvent,
+    TreeReadyEvent,
     decode_event,
 )
+from vitrin_os.tree import decode_tree
 from vitrin_os.wire import HEADER_SIZE, MessageDecoder, fixed_to_float, unpack_header
 
 
@@ -300,9 +302,9 @@ def test_golden_powerbox_refused_is_event_one_and_not_the_grants_refusal() -> No
 
 
 # ---------------------------------------------------------------------------
-# The semantic tree (P2.1.2, #324). See the block in vectors.py for why these
-# are asserted against the test-side builder here and against the SDK codec
-# only from P2.1.7 (#329) on.
+# The semantic tree (P2.1.2, #324). The first two tests hold the test-side
+# builder to the bytes; the rest hold the SDK's codec and its independent
+# payload deserializer (P2.1.7, #329) to them.
 # ---------------------------------------------------------------------------
 
 
@@ -340,3 +342,45 @@ def test_golden_tree_payloads_match_the_page() -> None:
     button = b"VTRE" + struct.pack("<IIII", 1, 1, 1, len(record)) + record
     assert vectors.GOLDEN_TREE_PAYLOAD_BUTTON == button
     assert len(button) == 70 and len(record) == 50
+
+
+def test_golden_observe_tree_is_the_sdk_encoding() -> None:
+    assert (
+        messages.encode_observe_tree(5, since_version=7, options=0)
+        == vectors.GOLDEN_OBSERVE_TREE
+    )
+
+
+def test_observe_tree_refuses_an_undefined_option_bit_before_the_wire() -> None:
+    # A set unknown bit is fatal invalid_argument server-side; the encoder
+    # refuses it rather than costing the caller its connection.
+    with pytest.raises(ValueError, match="observe_options"):
+        messages.encode_observe_tree(5, since_version=0, options=2)
+    accepted = messages.encode_observe_tree(5, since_version=0, options=1)
+    assert accepted[HEADER_SIZE:] == vectors.u32(0) + vectors.u32(1)
+
+
+def test_golden_tree_ready_decodes_through_the_sdk_table() -> None:
+    object_id, size, opcode, fd_count = unpack_header(vectors.GOLDEN_TREE_READY)
+    assert (object_id, size, opcode, fd_count) == (5, len(vectors.GOLDEN_TREE_READY), 1, 1)
+    event = decode_event("vitrin_view", opcode, vectors.GOLDEN_TREE_READY[HEADER_SIZE:], fd=99)
+    assert event == TreeReadyEvent(fd=99, size=70, version=3, flags=0)
+    # fd_count 1 is part of the signature: the same body without a
+    # descriptor is a contract violation, not a tree.
+    with pytest.raises(ServerContractViolation, match="fd count"):
+        decode_event("vitrin_view", opcode, vectors.GOLDEN_TREE_READY[HEADER_SIZE:], fd=None)
+
+
+def test_golden_payloads_decode_through_the_independent_deserializer() -> None:
+    empty = decode_tree(vectors.GOLDEN_TREE_PAYLOAD_EMPTY)
+    assert len(empty) == 0 and empty.root is None
+    button = decode_tree(vectors.GOLDEN_TREE_PAYLOAD_BUTTON)
+    node = button.root
+    assert node is not None and len(button) == 1
+    assert node.id == 1
+    assert node.role == protocol.NodeRole.BUTTON == 18
+    assert node.states == frozenset()
+    assert (node.bounds.x, node.bounds.y, node.bounds.width, node.bounds.height) == (10, 20, 80, 30)
+    assert node.children == ()
+    assert node.name == "OK"
+    assert node.description is None and node.value is None and node.confidence is None

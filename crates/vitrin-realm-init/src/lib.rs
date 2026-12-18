@@ -146,8 +146,8 @@ pub const IN_REALM_WAYLAND_SOCKET: &str = "/run/vitrin/wayland-0";
 /// the collector trusts with one of its own -- measured from inside a realm,
 /// with that domain switched off in the same run as the positive control
 /// (`tests/integration/test_real_confinement.py`,
-/// `RealConfinementRuntimeDirSockets`). Until the shim binds this path itself,
-/// that gate binds a stand-in here from outside the realm, and says so.
+/// `RealConfinementRuntimeDirSockets`). Since P2.1.3 that gate measures the
+/// shim's own bus socket here, and fails if the shim did not bind it.
 pub const IN_REALM_A11Y_BUS: &str = "/run/vitrin/a11y-bus";
 
 /// **Reserved** (P2.6.7, #191): the path the shim's designation relay binds,

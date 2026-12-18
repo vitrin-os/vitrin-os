@@ -876,6 +876,12 @@ FRESH_SOCKET = f"{RUNTIME_DIR}/vitrin-probe-fresh.sock"
 #: A socket the app binds in its own `/tmp`: the domain must leave that alone.
 OWN_TMP_SOCKET = "/tmp/vitrin-probe-own.sock"
 OWNED_SOCKETS = (WAYLAND_SOCKET, DESIGNATION_SOCKET, A11Y_BUS)
+#: A plain file the harness creates from the host side once it has seen the
+#: shim's `wayland-0` and `a11y-bus` as sockets; the app waits for it before
+#: touching anything. Without it the control run's app can rename or unlink
+#: `wayland-0` before the harness's poll ever sees it, and the run reads as a
+#: shim that never bound its socket (measured: 3 of 13 runs on 2026-12-18).
+HARNESS_GO = f"{RUNTIME_DIR}/vitrin-harness-go"
 
 
 class RealConfinementRuntimeDirSockets(_RealChain):
@@ -900,13 +906,15 @@ class RealConfinementRuntimeDirSockets(_RealChain):
     **Narrow, not just present**, in the same confined run: the app still
     connects to `wayland-0` and still binds its own socket under `/tmp`.
 
-    **The bus is a stand-in until P2.1.3.** Nothing on this branch binds
-    `a11y-bus`; this gate binds a socket there from outside the realm (the host
-    side of the realm's runtime directory) and the app waits for it before
-    trying anything. The Landlock rule is per directory and does not care who
-    bound the node, so the app's attempts on it are real attempts on the real
-    reserved path. When the shim binds the bus itself, the stand-in is skipped
-    because the node is already there, and the run says which it was.
+    **The bus is the shim's own** (P2.1.3, #325): the shim binds `a11y-bus`
+    before `wayland-0`, so it is already there when `wayland-0` appears. Until
+    P2.1.3 this gate bound a stand-in at that path from the host side; it no
+    longer does, and a run that does not find the shim's socket there fails,
+    because a stand-in would let a shim that never brought its bus up pass for
+    one that did. The app still waits before trying anything, now for a plain
+    file (`HARNESS_GO`) the harness creates once it has seen both sockets: the
+    stand-in used to be what held the app back, and without a hold the control
+    run's app can unlink `wayland-0` before the harness has looked.
     """
 
     def sockop_argv(self) -> list[str]:
@@ -916,7 +924,7 @@ class RealConfinementRuntimeDirSockets(_RealChain):
             "--colour",
             COLOUR,
             "--sockop-await",
-            A11Y_BUS,
+            HARNESS_GO,
             # Narrowness first, before anything in the directory is touched.
             "--sockop",
             f"connect:{WAYLAND_SOCKET}",
@@ -947,14 +955,13 @@ class RealConfinementRuntimeDirSockets(_RealChain):
             app_landlock=app_landlock,
         )
 
-    def bind_bus_stand_in(self, core) -> str:
-        """Bind a socket at the realm's `a11y-bus` from the host side.
+    def await_shims_bus(self, core) -> None:
+        """Require the shim's own socket at the realm's `a11y-bus`, then let the app go.
 
         Waits for `wayland-0` to appear in the realm's runtime directory -- the
-        shim binds it just before it forks the app, and the app's
-        `--sockop-await` holds it until this node exists. Returns `"shim"` when
-        the node was already there (the shim bound it, from P2.1.3 on) and
-        `"harness"` when this method bound it.
+        shim binds it just before it forks the app, and after its bus -- fails
+        unless `a11y-bus` is already a socket there, and only then creates
+        `HARNESS_GO`, which the app waits for before its first operation.
         """
         realm_dir = core.runtime / "vitrin-0" / "realm-0"
         deadline = time.monotonic() + 15.0
@@ -966,20 +973,20 @@ class RealConfinementRuntimeDirSockets(_RealChain):
                 )
             time.sleep(0.01)
         bus = realm_dir / "a11y-bus"
-        if bus.exists():
-            return "shim"
-        stand_in = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        stand_in.bind(str(bus))
-        stand_in.listen(1)
-        self.addCleanup(stand_in.close)
-        return "harness"
+        self.assertTrue(
+            bus.is_socket(),
+            f"{bus} is not the shim's bus socket when wayland-0 exists; the shim binds "
+            f"the bus first (P2.1.3), so the app would be probing nothing. Core "
+            f"output:\n{core.output()}",
+        )
+        (realm_dir / pathlib.PurePosixPath(HARNESS_GO).name).touch(exist_ok=False)
 
     def realm_log(self, core) -> str:
         return (core.runtime / "vitrin-0" / "realm-0" / "realm.log").read_text()
 
     def test_the_app_cannot_replace_the_shims_sockets_and_the_control_proves_it_could(self):
         confined_core = self.sockop_core(None)
-        confined_bus = self.bind_bus_stand_in(confined_core)
+        self.await_shims_bus(confined_core)
         confined = self.await_report(confined_core)
         confined_toml = confined_core.realm.read_text()
         confined_entry = self.spawn_entry(confined_core)
@@ -987,7 +994,7 @@ class RealConfinementRuntimeDirSockets(_RealChain):
         confined_core.terminate()
 
         control_core = self.sockop_core("off")
-        control_bus = self.bind_bus_stand_in(control_core)
+        self.await_shims_bus(control_core)
         control = self.await_report(control_core)
         control_toml = control_core.realm.read_text()
         control_entry = self.spawn_entry(control_core)
@@ -1000,7 +1007,6 @@ class RealConfinementRuntimeDirSockets(_RealChain):
             "the two runs must differ ONLY in --app-landlock; their realm configurations "
             "differ, so the comparison below is between two different experiments",
         )
-        self.assertEqual(confined_bus, control_bus, "the bus came from different places")
 
         # Which run was which, from three independent places: the core's
         # journal (what it passed), the shim's ledger line (what it built), and
@@ -1022,10 +1028,11 @@ class RealConfinementRuntimeDirSockets(_RealChain):
 
         for label, probe in (("confined", confined), ("control", control)):
             self.assertEqual(
-                probe.sockop_await.get(A11Y_BUS),
+                probe.sockop_await.get(HARNESS_GO),
                 "yes",
-                f"the {label} app never saw {A11Y_BUS}; every row about it would read an "
-                f"absent node as a denial. Report:\n{probe.raw}",
+                f"the {label} app never saw {HARNESS_GO}, so it acted before the harness "
+                f"had seen the shim's sockets and a row could be reading a node the app "
+                f"itself removed. Report:\n{probe.raw}",
             )
             # Narrow, in both runs: the app still reaches its display server
             # and still binds where it owns the directory.

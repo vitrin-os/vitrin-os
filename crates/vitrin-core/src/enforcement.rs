@@ -352,7 +352,7 @@ use crate::input::{PhysicalPresenceMap, SeatInput, SeatInputKind};
 use crate::petitions::PetitionRegistry;
 use crate::realm::MintedRealmId;
 use crate::recorder::{ObservedFrame, ObservedTree};
-use crate::semantic::{self, NodeScope};
+use crate::semantic::{self, InvalidationCounts, Moved, NodeScope};
 
 /// Nanoseconds per second, for exact integer bucket arithmetic.
 const NANOS_PER_SEC: u64 = 1_000_000_000;
@@ -1069,13 +1069,17 @@ pub(crate) enum UseOutcome {
     /// not as an act at `expected_epoch` requires. Nothing was delivered,
     /// no token was spent and no `once` rung burnt, so it admitted nothing.
     /// `retry_after_epoch` is nonzero iff the target is in transition
-    /// (P2.3.4).
+    /// (P2.3.4). `cause` says why and `counts` is the view's invalidation
+    /// work so far (P2.3.7's attribution), both for the flight recorder
+    /// alone: neither is on the wire.
     Stale {
         grant: GrantId,
         node: u32,
         expected_epoch: u32,
         current_epoch: u32,
         retry_after_epoch: u32,
+        cause: Moved,
+        counts: InvalidationCounts,
     },
     /// **Admitted, and then fatal** (P2.2.4): the chain said yes and step 6
     /// committed, and only the admitted operation could tell that the
@@ -1197,6 +1201,8 @@ enum Denial {
         act: NodeAct,
         current_epoch: u32,
         retry_after_epoch: u32,
+        cause: Moved,
+        counts: InvalidationCounts,
     },
     EpochAhead {
         grant: GrantId,
@@ -1222,10 +1228,13 @@ enum Cas {
     Current { point: Option<(f64, f64)> },
     /// Not performed; `current_epoch` is the view's epoch now, and
     /// `retry_after_epoch` the epoch the target is expected to settle at
-    /// when it is in transition, else 0 (P2.3.4).
+    /// when it is in transition, else 0 (P2.3.4); `cause` and `counts`
+    /// are what [`UseOutcome::Stale`] records.
     Stale {
         current_epoch: u32,
         retry_after_epoch: u32,
+        cause: Moved,
+        counts: InvalidationCounts,
     },
     /// `expected_epoch` is above the view's epoch.
     Ahead,
@@ -1480,12 +1489,16 @@ impl Chokepoint {
                     Cas::Stale {
                         current_epoch,
                         retry_after_epoch,
+                        cause,
+                        counts,
                     } => {
                         break 'decide Err(Denial::Stale {
                             grant: allowed.grant_id,
                             act,
                             current_epoch,
                             retry_after_epoch,
+                            cause,
+                            counts,
                         })
                     }
                     Cas::Ahead => {
@@ -1620,6 +1633,8 @@ impl Chokepoint {
                 act,
                 current_epoch,
                 retry_after_epoch,
+                cause,
+                counts,
             }) => {
                 self.voice_stale(
                     req.grant_wire_id,
@@ -1635,6 +1650,8 @@ impl Chokepoint {
                     expected_epoch: act.expected_epoch,
                     current_epoch,
                     retry_after_epoch,
+                    cause,
+                    counts,
                 });
             }
             // No terminal: the connection closes on this outcome, as on
@@ -2368,6 +2385,8 @@ fn compare_and_swap(act: NodeAct, need: NodeNeed, env: &UseEnv<'_>) -> Cas {
         return Cas::Stale {
             current_epoch: act.expected_epoch,
             retry_after_epoch: 0,
+            cause: Moved::gone(),
+            counts: InvalidationCounts::default(),
         };
     };
     let view_epoch = slot.epoch();
@@ -2377,19 +2396,24 @@ fn compare_and_swap(act: NodeAct, need: NodeNeed, env: &UseEnv<'_>) -> Cas {
     // A node in transition is refused whatever its epoch, and every stale
     // answer about it names when it is expected to settle (P2.3.4).
     let settle = slot.settle_epoch(act.node);
-    let stale = Cas::Stale {
+    // Why, for the flight recorder alone (P2.3.7): read once the answer is
+    // stale, and never part of deciding it.
+    let stale = |cause: fn(Moved) -> Moved| Cas::Stale {
         current_epoch: view_epoch,
         retry_after_epoch: settle.unwrap_or(0),
+        cause: cause(slot.stale_cause(act.node, act.expected_epoch)),
+        counts: slot.invalidation_counts(),
     };
+    let moved: fn(Moved) -> Moved = |m| m;
     match slot.node_epoch(act.node) {
         Some(own) if own <= act.expected_epoch => {}
-        _ => return stale,
+        _ => return stale(moved),
     }
     if settle.is_some() {
-        return stale;
+        return stale(moved);
     }
     let Some(tree) = slot.tree() else {
-        return stale;
+        return stale(moved);
     };
     match need {
         NodeNeed::Point => {
@@ -2406,7 +2430,7 @@ fn compare_and_swap(act: NodeAct, need: NodeNeed, env: &UseEnv<'_>) -> Cas {
                 Some(r) => Cas::Current {
                     point: Some((f64::from(r.x + r.width / 2), f64::from(r.y + r.height / 2))),
                 },
-                None => stale,
+                None => stale(Moved::unpointable),
             }
         }
         NodeNeed::Focus => {
@@ -2418,7 +2442,7 @@ fn compare_and_swap(act: NodeAct, need: NodeNeed, env: &UseEnv<'_>) -> Cas {
                 .map(|(&id, _)| id);
             match (holders.next(), holders.next()) {
                 (Some(only), None) if only == act.node => Cas::Current { point: None },
-                _ => stale,
+                _ => stale(Moved::unfocused),
             }
         }
     }
@@ -3005,6 +3029,9 @@ mod tests {
         // with (P2.3.4): a second reader would be a second place that
         // decided a node was not to be acted on.
         let settle_read = format!("settle_{}", "epoch");
+        // ... and so is why a stale answer was stale (P2.3.7): it reads the
+        // node's epoch to say so, and a second reader could decide on it.
+        let cause_read = format!("stale_{}", "cause");
         let comparison = format!("compare_and_{}", "swap");
         let stale_event = format!("events::{}tale", "S");
 
@@ -3058,6 +3085,13 @@ mod tests {
             Rule {
                 what: "settle-epoch read",
                 needle: &settle_read,
+                excused: &[],
+                home: "semantic/epoch.rs",
+                in_enforcement: 1,
+            },
+            Rule {
+                what: "stale-cause read",
+                needle: &cause_read,
                 excused: &[],
                 home: "semantic/epoch.rs",
                 in_enforcement: 1,
@@ -4317,7 +4351,15 @@ mod tests {
         let again = fx.slot.epoch();
         // The view's last span, since the field has none of its own.
         stale_retry(&fx.use_(type_into(field, again)), field, again, again + span);
-        stale_retry(&fx.use_(click(field, again)), field, again, again + span);
+        let used = fx.use_(click(field, again));
+        stale_retry(&used, field, again, again + span);
+        // What the flight recorder is told (P2.3.7): why, and the view's
+        // counters, which saw both transitions and the one settle.
+        let UseOutcome::Stale { cause, counts, .. } = used.outcome else {
+            unreachable!("stale_retry checked it")
+        };
+        assert_eq!(cause.labels().collect::<Vec<_>>(), ["in_transition"]);
+        assert_eq!((counts.transitions, counts.settled), (2, 1));
     }
 
     /// An `expected_epoch` above the view's epoch is fatal, decided by the

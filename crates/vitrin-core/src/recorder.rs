@@ -1856,9 +1856,16 @@ impl Event<'_> {
                     // voiced). The node and the expected epoch are in the
                     // `epoch` object below; the view's epoch it was judged
                     // at is here, so a replay can re-check the decision.
+                    // So are the answer's settle estimate (P2.3.4) and why
+                    // it was stale, with the view's invalidation counters
+                    // at that moment (P2.3.7), neither of which is on the
+                    // wire.
                     UseOutcome::Stale {
                         grant,
                         current_epoch,
+                        retry_after_epoch,
+                        cause,
+                        counts,
                         ..
                     } => {
                         field_str(out, "decision", "stale");
@@ -1866,6 +1873,9 @@ impl Event<'_> {
                         field_null(out, "refusal");
                         field_null(out, "refusal_voiced");
                         field_u64(out, "current_epoch", u64::from(current_epoch));
+                        field_u64(out, "retry_after_epoch", u64::from(retry_after_epoch));
+                        write_cause(out, cause);
+                        write_invalidations(out, counts);
                         write_frame(out, None);
                         write_tree(out, None);
                     }
@@ -2350,6 +2360,53 @@ fn write_epoch_reference(out: &mut String, detail: Option<ActuationDetail>) {
             field_null(out, "expected");
             field_null(out, "target");
         }
+    }
+    close_object(out);
+}
+
+/// `cause` -- why a `stale` use was stale (P2.3.7's attribution): the
+/// labels of [`Moved`](crate::semantic::Moved), in its order. PRD Doc 2 §7's
+/// classes that set the node's own epoch past the expected one
+/// (`geometry`, `role`, `enabled_visible`, `text`, `reparent`), or
+/// `inserted` when that epoch is the node's insertion under a fresh id;
+/// `layout` when the view's geometry or stacking changed after it;
+/// `in_transition`; `gone` when no stored tree holds the node; `no_point`
+/// for a click whose node has no point in the view; `not_focused` for a
+/// `type_into` whose node is not the one focused node. Diagnostic: the
+/// compare-and-swap never decides on it.
+fn write_cause(out: &mut String, cause: crate::semantic::Moved) {
+    key(out, "cause");
+    out.push('[');
+    for (i, label) in cause.labels().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_string(out, label);
+    }
+    out.push(']');
+}
+
+/// `invalidations` -- the view's per-node invalidation counters (P2.3.1's
+/// instrumentation) at the moment of a `stale` decision, cumulative over
+/// the view's life, so the difference between two entries is the work
+/// between them.
+fn write_invalidations(out: &mut String, c: crate::semantic::InvalidationCounts) {
+    open_object(out, "invalidations");
+    for (k, v) in [
+        ("geometry", c.geometry),
+        ("role", c.role),
+        ("enabled_visible", c.enabled_visible),
+        ("text", c.text),
+        ("reparent", c.reparent),
+        ("unlisted", c.unlisted),
+        ("kept", c.kept),
+        ("inserted", c.inserted),
+        ("removed", c.removed),
+        ("layout", c.layout),
+        ("transitions", c.transitions),
+        ("settled", c.settled),
+    ] {
+        field_u64(out, k, v);
     }
     close_object(out);
 }

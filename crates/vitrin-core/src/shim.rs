@@ -251,6 +251,11 @@ pub(crate) enum ShimViolation {
     /// The frame did not decode as the selected message (bad enum value,
     /// truncated payload, fd-count contradiction, ...).
     Malformed(DecodeError),
+    /// `invalid_tree` (since 2): a `push_tree` whose envelope the IDL
+    /// refuses -- over the size bound, a serial that does not increase
+    /// strictly, an unsealed fd or one shorter than `size`
+    /// ([`crate::semantic::InvalidTree`] names which).
+    InvalidTree(crate::semantic::InvalidTree),
 }
 
 impl fmt::Display for ShimViolation {
@@ -271,6 +276,7 @@ impl fmt::Display for ShimViolation {
                 write!(f, "unknown opcode {opcode} on object {object_id}")
             }
             ShimViolation::Malformed(e) => write!(f, "malformed message: {e}"),
+            ShimViolation::InvalidTree(detail) => write!(f, "invalid_tree: {detail}"),
         }
     }
 }
@@ -349,6 +355,9 @@ struct SurfaceState {
     ever_attached: bool,
     pending_buffer: Option<PendingBuffer>,
     pending_damage: Vec<DamageRect>,
+    /// The semantic tree staged by `push_tree` (P2.1.6): double-buffered
+    /// like the buffer and the damage, latched by the same `commit`.
+    pending_tree: crate::semantic::PendingTree,
 }
 
 /// The zero-copy buffer the core is currently holding (P1.3.5): a
@@ -797,6 +806,12 @@ impl ShimServer {
                     self.handle_commit(object_id, scene, importer, send)?;
                     Ok(true)
                 }
+                shim_surface::requests::PushTree::OPCODE => {
+                    let (_, req) = shim_surface::requests::PushTree::decode(&msg.bytes, msg.fd)
+                        .map_err(ShimViolation::from)?;
+                    self.handle_push_tree(object_id, req)?;
+                    Ok(false)
+                }
                 _ => Err(ShimViolation::UnknownOpcode { object_id, opcode }.into()),
             }
         } else if self.seat_id == Some(object_id) {
@@ -923,6 +938,35 @@ impl ShimServer {
             });
         }
         self.watermark = id;
+        Ok(())
+    }
+
+    /// `push_tree` (P2.1.6): check the envelope and copy the payload in as
+    /// this surface's pending tree. Nothing reaches the scene until
+    /// `commit`, so a tree is never served for pixels that are not yet
+    /// latched. Legal before the first `attach`: it only stages, and the
+    /// commit that would latch it is the request the `bad_order` razor
+    /// guards. The fd closes when `req` drops at the end of this call --
+    /// the core keeps nothing of it (IDL).
+    fn handle_push_tree(
+        &mut self,
+        surface_id: u32,
+        req: shim_surface::requests::PushTree,
+    ) -> Result<(), ShimViolation> {
+        let state = self
+            .surfaces
+            .get_mut(&surface_id)
+            .expect("dispatch routed on a known surface id");
+        state
+            .pending_tree
+            .stage(&req.fd, req.size, req.version)
+            .map_err(ShimViolation::InvalidTree)?;
+        tracing::trace!(
+            surface = surface_id,
+            size = req.size,
+            serial = req.version,
+            "shim push_tree staged"
+        );
         Ok(())
     }
 
@@ -1146,6 +1190,34 @@ impl ShimServer {
                     let event = shim_surface::events::BufferDone { buffer_id, status };
                     send(&event.encode(surface_id))?;
                 }
+            }
+        }
+
+        // The staged tree latches with the same commit (P2.1.6). After the
+        // buffer, so a commit that closes the connection on a lying buffer
+        // latches nothing of the tree either. A commit with no new push keeps
+        // the committed tree (IDL). Re-borrowed: `apply_buffer` needed
+        // `self` whole.
+        if let Some(tree) = self
+            .surfaces
+            .get_mut(&surface_id)
+            .and_then(|state| state.pending_tree.take())
+        {
+            let bytes = tree.len();
+            match scene.commit_tree(tree) {
+                Some(version) => {
+                    tracing::trace!(
+                        surface = surface_id,
+                        bytes,
+                        version,
+                        "semantic tree latched"
+                    )
+                }
+                None => tracing::error!(
+                    surface = surface_id,
+                    "this view has committed 2^32 trees and its version clock is spent; \
+                     serving the empty tree rather than reusing a version"
+                ),
             }
         }
 

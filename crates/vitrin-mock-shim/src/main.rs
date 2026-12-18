@@ -21,7 +21,7 @@
 //! by construction: its mode flags are matched anywhere in argv (the scan
 //! below ignores the `--` separator and the app path, which match none of
 //! them), so a harness places the fixture flags it wants -- `--serve`,
-//! `--seat`, `--animate N`, `--spawn-app` -- in the app-argument tail and
+//! `--seat`, `--animate N`, `--tree`, `--spawn-app` -- in the app-argument tail and
 //! this binary honors them. It deliberately does **not** exec the app named
 //! after `--`: execing the real app is the wlroots shim's job (#104), and
 //! this fixture animates a synthetic buffer instead.
@@ -191,6 +191,10 @@ fn main() -> ExitCode {
     // silently when the core hangs up or kills this process: a shim that
     // panicked on its core disappearing would be testing the fixture's
     // error handling instead of the core's death path.
+    // `--tree` (P2.1.6): push a synthetic semantic tree with every frame
+    // the animation commits, so the core has a tree to store and serve.
+    shim.push_trees = flag("--tree");
+
     if let Some(frames) = value("--animate") {
         let _ = shim.run_paced_animation(frames);
     }

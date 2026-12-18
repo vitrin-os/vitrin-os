@@ -279,7 +279,8 @@ use crate::identity::PrincipalIdentity;
 use crate::input::{PhysicalPresenceMap, SeatInput, SeatInputKind};
 use crate::petitions::PetitionRegistry;
 use crate::realm::MintedRealmId;
-use crate::recorder::ObservedFrame;
+use crate::recorder::{ObservedFrame, ObservedTree};
+use crate::semantic;
 
 /// Nanoseconds per second, for exact integer bucket arithmetic.
 const NANOS_PER_SEC: u64 = 1_000_000_000;
@@ -334,6 +335,14 @@ pub(crate) struct UseRequest<'a> {
 pub(crate) enum UseKind {
     /// `vitrin_view.capture_frame` (reply-bearing).
     Capture,
+    /// `vitrin_view.observe_tree` (reply-bearing, since version 2; P2.1.6):
+    /// the view's semantic tree. The same verb as a capture and the same
+    /// classification on every predicate below, because it is the same act
+    /// -- observing the realm this grant names -- delivered in a second
+    /// form. Carries nothing: `since_version` changes nothing before E2.2
+    /// and the one `observe_options` bit changes nothing before E2.4, and a
+    /// variant that held them would be fields no arm reads.
+    ObserveTree,
     /// `vitrin_actuator_pointer.move`/`button`/`scroll` (fire-and-forget).
     Pointer(SeatInputKind),
     /// `vitrin_actuator_text.type` (fire-and-forget).
@@ -450,7 +459,7 @@ impl UseKind {
     /// field of the flight recorder's `use_decision` entry).
     pub fn verb(&self) -> Verb {
         match self {
-            UseKind::Capture => Verb::OBSERVE,
+            UseKind::Capture | UseKind::ObserveTree => Verb::OBSERVE,
             UseKind::Pointer(_) => Verb::ACTUATE_POINTER,
             UseKind::Text(_) => Verb::ACTUATE_TEXT,
             UseKind::Launch => Verb::REALM_LAUNCH,
@@ -475,7 +484,11 @@ impl UseKind {
     fn coalescible(&self) -> bool {
         !matches!(
             self,
-            UseKind::Capture | UseKind::Launch | UseKind::Designate(_) | UseKind::Egress
+            UseKind::Capture
+                | UseKind::ObserveTree
+                | UseKind::Launch
+                | UseKind::Designate(_)
+                | UseKind::Egress
         )
     }
 
@@ -617,6 +630,14 @@ pub(crate) struct UseEnv<'a> {
     /// `no_surface` judgement (capture and actuation alike) and the
     /// capture/clamp source.
     pub realm_view: Option<&'a RealmViewFrame<'a>>,
+    /// The same realm's committed semantic tree (P2.1.6), resolved on the
+    /// same line as [`Self::realm_view`], from the same realm id, behind the
+    /// same liveness filter -- `None` exactly when that realm has no live
+    /// view, so a dead realm's tree is as unreachable as its pixels. Read by
+    /// one arm only, an admitted `observe_tree`; the `no_surface` gate reads
+    /// [`Self::realm_view`] for a tree as for a frame, so the two uses of
+    /// the observe verb cannot disagree about whether a realm is vacant.
+    pub realm_tree: Option<crate::semantic::TreeSnapshot<'a>>,
     /// Physical-input presence **per realm**, fed at the input router's hook
     /// point: the `preempted` judgement. Which realm's entry that judgement
     /// reads is chosen at the gate, from [`Self::grant_realm`] or
@@ -877,6 +898,12 @@ pub(crate) enum UseOutcome {
         /// admitted capture, `None` for an actuation, which delivers no
         /// frame to identify.
         frame: Option<ObservedFrame>,
+        /// The delivered tree's identity (B1, P2.1.6) -- `Some` for an
+        /// admitted `observe_tree`, `None` for every other use. A field of
+        /// its own beside `frame` rather than a second meaning of it, so the
+        /// recorder's `frame` member keeps describing pixels and nothing
+        /// else.
+        tree: Option<ObservedTree>,
         /// Whether this admission consumed a `once` rung's single use --
         /// the active-to-spent grant lifecycle transition, reported at the
         /// instant it happens.
@@ -1339,6 +1366,7 @@ impl Chokepoint {
                                 bytes: u64::from(frame.stride) * u64::from(frame.height),
                                 digest,
                             }),
+                            tree: None,
                             spent_once,
                             attention_claimed,
                         })
@@ -1348,6 +1376,55 @@ impl Chokepoint {
                         // `internal`, recoverable, uncoalesced (a capture
                         // terminal is never coalesced).
                         tracing::warn!(%err, "capture failed after admission; refusing internal");
+                        let voiced = self.voice_refusal(
+                            req.grant_wire_id,
+                            verb,
+                            Refuse::code(Refusal::Internal),
+                            false,
+                            now,
+                            send,
+                        )?;
+                        Ok(UseOutcome::Refused {
+                            code: Refusal::Internal,
+                            voiced,
+                        })
+                    }
+                }
+            }
+            UseKind::ObserveTree => {
+                // P2.1.6: the tree the realm's shim committed, or the empty
+                // tree at version 0 when it has committed none. `None` is
+                // unreachable: the chain refused `no_surface` above at the
+                // same `now`, from the same liveness answer this was resolved
+                // behind. Surfaced as `internal`, never a fabricated tree.
+                let rendered = match env.realm_tree {
+                    Some(tree) => semantic::render_tree(tree),
+                    None => Err(std::io::Error::other(
+                        "observe_tree admitted with no live view",
+                    )),
+                };
+                match rendered {
+                    Ok((ready, digest)) => {
+                        // Exactly one terminal per request, in request
+                        // order: the tree, in its fresh sealed memfd. The
+                        // server's copy of the fd drops with `ready`.
+                        send(&ready.encode(req.facet_id), Some(ready.fd.as_fd()))?;
+                        Ok(UseOutcome::Admitted {
+                            grant: allowed.grant_id,
+                            frame: None,
+                            // B1: the delivered tree, identified by the
+                            // digest taken over the very bytes just sent.
+                            tree: Some(ObservedTree {
+                                bytes: u64::from(ready.size),
+                                version: ready.version,
+                                digest,
+                            }),
+                            spent_once,
+                            attention_claimed,
+                        })
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "observe_tree failed after admission; refusing internal");
                         let voiced = self.voice_refusal(
                             req.grant_wire_id,
                             verb,
@@ -1402,6 +1479,7 @@ impl Chokepoint {
                 (env.actuations)(realm, SeatInput::emulated(kind));
                 Ok(UseOutcome::Admitted {
                     grant: allowed.grant_id,
+                    tree: None,
                     // An actuation delivers no observation to identify.
                     frame: None,
                     spent_once,
@@ -1447,6 +1525,7 @@ impl Chokepoint {
                 (env.layout)(act);
                 Ok(UseOutcome::Admitted {
                     grant: allowed.grant_id,
+                    tree: None,
                     // A layout act delivers no observation to identify.
                     frame: None,
                     spent_once,
@@ -1493,6 +1572,7 @@ impl Chokepoint {
                         send(&event.encode(req.facet_id), None)?;
                         Ok(UseOutcome::Admitted {
                             grant: allowed.grant_id,
+                            tree: None,
                             // A launch delivers no observation to identify.
                             // Deliberately not the new realm's first frame:
                             // launching confers nothing over what was
@@ -1638,6 +1718,7 @@ impl Chokepoint {
                         // observation, and this one delivered nothing at all.
                         Ok(UseOutcome::Admitted {
                             grant: allowed.grant_id,
+                            tree: None,
                             frame: None,
                             spent_once,
                             attention_claimed,
@@ -1826,8 +1907,9 @@ mod tests {
     /// for the name. A hand-written list alone would let a new variant slip
     /// in unclassified -- which is the shape of the defect these tests
     /// exist to catch.
-    const USE_KIND_NAMES: [&str; 8] = [
+    const USE_KIND_NAMES: [&str; 9] = [
         "Capture",
+        "ObserveTree",
         "Pointer",
         "Text",
         "Launch",
@@ -1841,13 +1923,14 @@ mod tests {
     fn use_kind_name(kind: &UseKind) -> &'static str {
         match kind {
             UseKind::Capture => USE_KIND_NAMES[0],
-            UseKind::Pointer(_) => USE_KIND_NAMES[1],
-            UseKind::Text(_) => USE_KIND_NAMES[2],
-            UseKind::Launch => USE_KIND_NAMES[3],
-            UseKind::LayoutFocus => USE_KIND_NAMES[4],
-            UseKind::LayoutArrange(_) => USE_KIND_NAMES[5],
-            UseKind::Designate(_) => USE_KIND_NAMES[6],
-            UseKind::Egress => USE_KIND_NAMES[7],
+            UseKind::ObserveTree => USE_KIND_NAMES[1],
+            UseKind::Pointer(_) => USE_KIND_NAMES[2],
+            UseKind::Text(_) => USE_KIND_NAMES[3],
+            UseKind::Launch => USE_KIND_NAMES[4],
+            UseKind::LayoutFocus => USE_KIND_NAMES[5],
+            UseKind::LayoutArrange(_) => USE_KIND_NAMES[6],
+            UseKind::Designate(_) => USE_KIND_NAMES[7],
+            UseKind::Egress => USE_KIND_NAMES[8],
         }
     }
 
@@ -1923,6 +2006,12 @@ mod tests {
             // vacant realm, and names no realm: observation is concurrent
             // by design and the high-rate path skips the realm-name clone.
             (UseKind::Capture, vec!["refused_by_a_vacant_realm"]),
+            // A tree observation is a capture in a second form (P2.1.6):
+            // the same verb, so the same row. Reply-bearing, refused by a
+            // vacant realm (a realm with no live view has no tree to serve
+            // that is not stale), and naming no realm, so the observe path
+            // stays free of the realm-name clone for trees too.
+            (UseKind::ObserveTree, vec!["refused_by_a_vacant_realm"]),
             (UseKind::Pointer(motion), actuation.to_vec()),
             (UseKind::Text(typed), actuation.to_vec()),
             // A launch: reply-bearing, NEVER refused by a vacant realm ("a
@@ -2280,6 +2369,12 @@ mod tests {
         // (4) The capture mechanics entry has exactly one caller outside
         // its home module: the chokepoint, after admission.
         let capture_entry = format!("render_{}", "frame");
+        // (4b) The tree mechanics entry (P2.1.6), on the same terms as
+        // the capture entry: exactly one caller outside its home module,
+        // the chokepoint, after admission. Serving a tree is an observe-verb
+        // use, and a second caller would be a tree leaving this process
+        // that nothing judged.
+        let tree_entry = format!("render_{}", "tree");
         // (5) Emulated input is minted at exactly one site outside the
         // input module: the chokepoint, after admission.
         let emulated_ctor = format!("{}mulated", "e");
@@ -2308,6 +2403,13 @@ mod tests {
                 needle: &capture_entry,
                 excused: &[],
                 home: "capture.rs",
+                in_enforcement: 1,
+            },
+            Rule {
+                what: "tree mechanics entry",
+                needle: &tree_entry,
+                excused: &[],
+                home: "semantic/mod.rs",
                 in_enforcement: 1,
             },
             Rule {
@@ -2605,6 +2707,7 @@ mod tests {
                     // (`refused_by_a_vacant_realm` is false for it), and a
                     // test that supplied one could not tell the difference.
                     realm_view: None,
+                    realm_tree: None,
                     presence: &presence,
                     attention: &std::cell::RefCell::new(
                         crate::attention::AttentionSignal::detached(),

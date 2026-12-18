@@ -99,7 +99,7 @@ Stages the surface's semantic tree for the next `commit` (P2.1.2). Tree state is
 
 **Failure modes.** A payload over the size bound, a serial that does not increase strictly, or an unsealed fd or one shorter than `size` is the log-and-close condition `invalid_tree`. A `format` that is not a `tree_format` entry fails decoding before any of these, as every out-of-range enum value does, and the core closes the connection as a malformed message.
 
-**Served status.** `push_tree` is **not served before P2.1.6** ([#328](https://github.com/vitrin-os/vitrin-os/issues/328)), which stores the tree. Until then a core treats it as an unknown opcode and closes the connection. The first shim that sends it, P2.1.5 ([#327](https://github.com/vitrin-os/vitrin-os/issues/327)), lands with #328, so no shipped shim meets the gap.
+**Served status.** `push_tree` is **served since P2.1.6** ([#328](https://github.com/vitrin-os/vitrin-os/issues/328)). The reference core checks the envelope above, copies the payload in, latches it at the next `commit` beside the buffer, and drops it with the surface when the shim connection dies. The first shim that sends it, P2.1.5 ([#327](https://github.com/vitrin-os/vitrin-os/issues/327)), lands with #328, so no shipped shim met a core that did not serve it.
 
 ## Events
 

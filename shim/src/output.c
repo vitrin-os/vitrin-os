@@ -59,6 +59,7 @@
 #include <wlr/types/wlr_scene.h>
 #include <wlr/util/log.h>
 
+#include "a11y.h"
 #include "server.h"
 #include "upstream.h"
 
@@ -149,6 +150,9 @@ static void output_frame(struct wl_listener *listener, void *data) {
 
 	bool forwarded = true;
 	if ((st.committed & WLR_OUTPUT_STATE_BUFFER) != 0) {
+		/* New pixels from the app, from any of its surfaces: a node may have
+		 * moved without a word (a11y.h, MOVED WITHOUT A WORD). */
+		vitrin_a11y_frame_drawn(s);
 		/* The scene reports damage in output-buffer-local coordinates --
 		 * the same space as the buffer we are about to attach -- so it
 		 * travels upstream verbatim. When it is absent the forwarder falls

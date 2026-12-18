@@ -18,12 +18,13 @@ and checks that the app's tree reaches the shim:
                tree with at least MIN_MAPPED nodes of a known role, among
                them the form's check boxes and its buttons.
 
-PUSH and MAP measure different things. The collector currently mirrors only
-part of what an app exposes (f-1218-10 on the findings desk; Firefox and
-GTK 4 push one or two nodes), so a deep pushed tree is not demanded yet.
-PUSH proves the pushed path works for each toolkit. MAP proves the shim maps
-each toolkit's tree once it has it. The JSON records both counts, so the
-coverage matrix (P2.1.8) can show the gap.
+PUSH and MAP measure different things. PUSH proves the pushed path works
+for each toolkit; it demands a non-empty tree, not a whole one, because
+whether the collector's mirror keeps up with an app is the convergence
+tests' question (a11y-mirror-convergence, a11y-mirror-gtk4), not this
+one's. MAP proves the shim maps each toolkit's tree once it has it. The
+JSON records the pushed, walked and mapped counts, so the coverage matrix
+(P2.1.8) shows any gap between them.
 
 On success it writes --out, one record per toolkit with its pinned version.
 On any failure it writes nothing, removes a stale --out, and exits 1, so the

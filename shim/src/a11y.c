@@ -45,6 +45,9 @@
 #define ATSPI_IFACE_COMPONENT "org.a11y.atspi.Component"
 #define ATSPI_IFACE_EVENT_OBJECT "org.a11y.atspi.Event.Object"
 #define DBUS_IFACE_PROPERTIES "org.freedesktop.DBus.Properties"
+/* U+FFFC OBJECT REPLACEMENT CHARACTER in UTF-8: a hypertext's stand-in for
+ * an embedded child. */
+#define OBJECT_REPLACEMENT "\xEF\xBF\xBC"
 /* AtspiCoordType: relative to the toplevel window (a11y_norm.h says why
  * that is the surface's buffer space here). */
 #define ATSPI_COORD_TYPE_WINDOW 1u
@@ -87,6 +90,7 @@ struct vitrin_a11y_node {
 	bool late;       /* owes the late re-read (a11y.h, LATE RE-READ) */
 	uint64_t late_at; /* ... due then (CLOCK_MONOTONIC ms); 0 until first read */
 	bool refreshing; /* a climb is re-reading it whole; cleared at its child list */
+	bool rechecking; /* its child list is being re-read (a11y.h, SILENT REMOVALS) */
 };
 
 #define TOMB ((struct vitrin_a11y_node *)1)
@@ -264,6 +268,11 @@ struct a11y_read {
 	enum read_kind kind;
 	unsigned retries; /* times the daemon has refused it (LimitsExceeded) */
 	unsigned steps;   /* R_PARENT: how far up the climb has come */
+	/* A re-read for SILENT REMOVALS (a11y.h): not counted in `pending`,
+	 * because the mirror it corrects is already whole and may be pushed
+	 * while it is on its way. The reads its reply starts (a newly listed
+	 * child's fields) are counted, as at any walk. */
+	bool quiet;
 	char *bus;
 	char *path;
 	struct a11y_read *next; /* the queue, while it waits */
@@ -333,7 +342,7 @@ static void send_read(struct vitrin_shim *s, struct a11y_read *c) {
 	sd_bus_message_unref(m);
 	if (r < 0) {
 		a->errors++;
-		if (a->pending > 0) {
+		if (!c->quiet && a->pending > 0) {
 			a->pending--;
 		}
 		if (c->kind == R_PARENT && a->climbs > 0) {
@@ -367,7 +376,7 @@ static void pump(struct vitrin_shim *s) {
 		}
 		c->next = NULL;
 		if (c->kind != R_PARENT && lookup(a, c->bus, c->path) == NULL) {
-			if (a->pending > 0) {
+			if (!c->quiet && a->pending > 0) {
 				a->pending--;
 			}
 			read_call_free(c);
@@ -380,7 +389,7 @@ static void pump(struct vitrin_shim *s) {
 /* Queue one async read. `pending` counts it from here, so a push still
  * waits for every read the walk has asked for, queued or on the bus. */
 static void enqueue(struct vitrin_shim *s, const char *bus, const char *path, enum read_kind kind,
-		unsigned retries, unsigned steps) {
+		unsigned retries, unsigned steps, bool quiet) {
 	struct vitrin_a11y *a = &s->a11y;
 	if (s->a11y_bus.bus == NULL) {
 		return;
@@ -402,18 +411,27 @@ static void enqueue(struct vitrin_shim *s, const char *bus, const char *path, en
 	c->kind = kind;
 	c->retries = retries;
 	c->steps = steps;
+	c->quiet = quiet;
 	if (a->queue_tail != NULL) {
 		a->queue_tail->next = c;
 	} else {
 		a->queue_head = c;
 	}
 	a->queue_tail = c;
-	a->pending++;
+	if (!quiet) {
+		a->pending++;
+	}
 	pump(s);
 }
 
 static void issue(struct vitrin_shim *s, const char *bus, const char *path, enum read_kind kind) {
-	enqueue(s, bus, path, kind, 0, 0);
+	enqueue(s, bus, path, kind, 0, 0, false);
+}
+
+/* A quiet read (struct a11y_read). */
+static void reread(struct vitrin_shim *s, struct vitrin_a11y_node *n, enum read_kind kind) {
+	s->a11y.rechecks++;
+	enqueue(s, n->bus, n->path, kind, 0, 0, true);
 }
 
 /* Read every field of one node; the reply to its child list walks on. */
@@ -429,6 +447,19 @@ static void fetch_node(struct vitrin_shim *s, struct vitrin_a11y_node *n) {
 static void refetch(struct vitrin_shim *s, struct vitrin_a11y_node *n, enum read_kind kind) {
 	s->a11y.refetches++;
 	issue(s, n->bus, n->path, kind);
+}
+
+/* Re-read one node's child list, because the app may have dropped a child
+ * without saying so (a11y.h, SILENT REMOVALS). Quiet, so it never holds a
+ * push back. None while one is already on its way: by the ordering
+ * argument in a11y.h, a read the app has not answered yet is answered after
+ * the signal that asks for this one, so it already carries the change. */
+static void recheck(struct vitrin_shim *s, struct vitrin_a11y_node *n) {
+	if (n->rechecking || n->refreshing || !(n->have & HAVE_KIDS)) {
+		return;
+	}
+	n->rechecking = true;
+	reread(s, n, R_KIDS);
 }
 
 /* Bounded strdup: at most VITRIN_A11Y_MAX_STRING bytes, cut back to the
@@ -461,6 +492,8 @@ static bool set_string(struct vitrin_a11y *a, char **field, const char *v) {
 	*field = copy;
 	return true;
 }
+
+static bool ref_equal(const struct a11y_ref *ref, const char *bus, const char *path);
 
 static bool is_null_ref(const char *path) {
 	return strcmp(path, ATSPI_NULL_PATH) == 0;
@@ -527,6 +560,19 @@ static int read_kids(struct vitrin_shim *s, struct vitrin_a11y_node *n, sd_bus_m
 		free_refs(kids, len);
 		return 0;
 	}
+	/* A child the mirror held that the app no longer lists left with no
+	 * removal announced: an announced one would have patched the list
+	 * already (a11y.h, SILENT REMOVALS). */
+	size_t dropped = 0;
+	if (n->have & HAVE_KIDS) {
+		for (size_t i = 0; i < n->n_kids; i++) {
+			bool kept = false;
+			for (size_t j = 0; j < len && !kept; j++) {
+				kept = ref_equal(&kids[j], n->kids[i].bus, n->kids[i].path);
+			}
+			dropped += !kept;
+		}
+	}
 	free_refs(n->kids, n->n_kids);
 	n->kids = kids;
 	n->n_kids = len;
@@ -536,7 +582,26 @@ static int read_kids(struct vitrin_shim *s, struct vitrin_a11y_node *n, sd_bus_m
 	/* `n` stays valid through adopt (insert never frees a node) but not
 	 * through sweep, so copy the list's refs before walking them. */
 	for (size_t i = 0; i < len; i++) {
-		adopt(s, kids[i].bus, kids[i].path);
+		struct vitrin_a11y_node *k = lookup(&s->a11y, kids[i].bus, kids[i].path);
+		if (k == NULL) {
+			adopt(s, kids[i].bus, kids[i].path);
+		} else if (dropped > 0) {
+			/* The change that dropped a child without a word is the kind
+			 * that changes its siblings without a word too: re-read, once,
+			 * what the mirror shows of each (its states, name and
+			 * description), and its child list where it has one. */
+			reread(s, k, R_STATES);
+			reread(s, k, R_NAME);
+			reread(s, k, R_DESC);
+			if (k->n_kids > 0) {
+				recheck(s, k);
+			}
+		}
+	}
+	if (dropped > 0) {
+		s->a11y.silent_drops += dropped;
+		wlr_log(WLR_DEBUG, "a11y: %s %s no longer lists %zu child(ren) it never "
+				   "announced removing", n->bus, n->path, dropped);
 	}
 	sweep(s);
 	return 0;
@@ -602,7 +667,9 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 	if (n == NULL) {
 		return; /* swept while the read was in flight */
 	}
-	if (c->kind == R_KIDS) {
+	if (c->kind == R_KIDS && c->quiet) {
+		n->rechecking = false;
+	} else if (c->kind == R_KIDS) {
 		n->refreshing = false;
 	}
 	if (sd_bus_message_is_method_error(m, NULL)) {
@@ -615,10 +682,13 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 				wlr_log(WLR_INFO, "a11y: the bus refused a read past its reply limit; "
 						  "re-queued (logged once)");
 			}
-			enqueue(s, c->bus, c->path, c->kind, c->retries + 1, c->steps);
+			enqueue(s, c->bus, c->path, c->kind, c->retries + 1, c->steps, c->quiet);
 			return;
 		}
 		a->errors++;
+		if (c->quiet) {
+			return; /* what the mirror holds stays */
+		}
 		wlr_log(WLR_DEBUG, "a11y: %s of %s %s failed: %s", read_names[c->kind], c->bus,
 			c->path, ename);
 		/* A field the app cannot answer for is recorded as empty, so the
@@ -811,7 +881,7 @@ static void climb_from(struct vitrin_shim *s, const char *bus, const char *path)
 		return;
 	}
 	a->climbs++;
-	enqueue(s, bus, path, R_PARENT, 0, 0);
+	enqueue(s, bus, path, R_PARENT, 0, 0, false);
 }
 
 /* One step of a climb: the app's answer to "who is your parent". */
@@ -823,7 +893,7 @@ static void climb_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 				strcmp(e->name, "org.freedesktop.DBus.Error.LimitsExceeded") == 0 &&
 				c->retries < VITRIN_A11Y_MAX_RETRIES) {
 			a->retries++;
-			enqueue(s, c->bus, c->path, R_PARENT, c->retries + 1, c->steps);
+			enqueue(s, c->bus, c->path, R_PARENT, c->retries + 1, c->steps, false);
 			return; /* the climb goes on */
 		}
 		a->errors++;
@@ -858,7 +928,7 @@ static void climb_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 		return; /* deeper than any tree the mirror keeps */
 	}
 	a->climbs++;
-	enqueue(s, pbus, ppath, R_PARENT, 0, c->steps + 1);
+	enqueue(s, pbus, ppath, R_PARENT, 0, c->steps + 1, false);
 }
 
 static int on_read_reply(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
@@ -869,7 +939,7 @@ static int on_read_reply(sd_bus_message *m, void *userdata, sd_bus_error *ret_er
 	if (a->inflight > 0) {
 		a->inflight--;
 	}
-	if (a->pending > 0) {
+	if (!c->quiet && a->pending > 0) {
 		a->pending--;
 	}
 	if (c->kind == R_PARENT) {
@@ -1098,11 +1168,14 @@ static int on_event(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) 
 			 * copied first so a failed apply can still refetch. */
 			char *nb = strdup(sender), *np = strdup(path);
 			applied = apply_children(s, n, kind, d1, cbus, cpath);
-			if (!applied && nb != NULL && np != NULL) {
-				struct vitrin_a11y_node *still = lookup(a, nb, np);
-				if (still != NULL) {
-					refetch(s, still, R_KIDS);
-				}
+			struct vitrin_a11y_node *still =
+				nb != NULL && np != NULL ? lookup(a, nb, np) : NULL;
+			if (!applied && still != NULL) {
+				refetch(s, still, R_KIDS);
+			} else if (applied && still != NULL && has_prefix(kind, "add")) {
+				/* An add can stand for a replacement whose removal the
+				 * app never sent (a11y.h, SILENT REMOVALS). */
+				recheck(s, still);
 			}
 			free(nb);
 			free(np);
@@ -1135,6 +1208,12 @@ static int on_event(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) 
 				sd_bus_message_enter_container(m, 'v', "s") > 0 &&
 				sd_bus_message_read(m, "s", &chunk) > 0) {
 			applied = apply_text(a, n, insert, d1, d2, chunk);
+			/* U+FFFC stands for an embedded child in a hypertext: one
+			 * entering or leaving the text is one entering or leaving
+			 * the child list, announced or not (a11y.h). */
+			if (strstr(chunk, OBJECT_REPLACEMENT) != NULL) {
+				recheck(s, n);
+			}
 		}
 		if (!applied) {
 			refetch(s, n, R_TEXT);
@@ -1271,7 +1350,8 @@ void vitrin_a11y_surface_mapped(struct vitrin_shim *s) {
  * there independently:
  *
  *   # a11y-mirror gen=.. pending=.. signals=.. applied=.. ignored=..
- *     refetches=.. settles=.. lates=.. walks=.. pushes=.. errors=..   (one line)
+ *     refetches=.. settles=.. lates=.. rechecks=.. silent_drops=.. walks=..
+ *     pushes=.. errors=..   (one line)
  *   then, for each embedded root in (bus, path) byte order, its subtree in
  *   child order, one node per line, indented two spaces per level:
  *   <bus> <path> role=<u> states=<8 hex>.<8 hex> name=<q> desc=<q> text=<q|->
@@ -1373,11 +1453,13 @@ static void write_dump(struct vitrin_shim *s) {
 	}
 	fprintf(f,
 		"# a11y-mirror gen=%llu pending=%u signals=%llu applied=%llu ignored=%llu "
-		"refetches=%llu settles=%llu lates=%llu walks=%llu pushes=%llu errors=%llu\n",
+		"refetches=%llu settles=%llu lates=%llu rechecks=%llu silent_drops=%llu walks=%llu "
+		"pushes=%llu errors=%llu\n",
 		(unsigned long long)a->gen, a->pending, (unsigned long long)a->signals,
 		(unsigned long long)a->applied, (unsigned long long)a->ignored,
 		(unsigned long long)a->refetches, (unsigned long long)a->settles,
-		(unsigned long long)a->lates,
+		(unsigned long long)a->lates, (unsigned long long)a->rechecks,
+		(unsigned long long)a->silent_drops,
 		(unsigned long long)a->walks,
 		(unsigned long long)a->pushes, (unsigned long long)a->errors);
 	struct vitrin_a11y_plug roots[VITRIN_A11Y_MAX_PLUGS];

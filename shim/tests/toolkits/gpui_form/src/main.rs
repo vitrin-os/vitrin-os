@@ -20,6 +20,14 @@
 //! exports, and that is part of it.
 //!
 //! `--version` prints the versions Cargo.lock resolved (build.rs) and exits.
+//!
+//! `VITRIN_A11Y_TICK_MS=N` makes the heading's text `tick <ms since the
+//! epoch>` every N ms, as every column's app does under that variable: the
+//! coverage matrix (tests/integration/test_semantic_coverage.py) reads the
+//! time back out of the tree to measure how long a change takes to reach
+//! an agent. Unset, nothing changes and a walk settles.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     App, Bounds, Context, FontWeight, Role, SharedString, Stateful, Toggled, Window,
@@ -29,7 +37,32 @@ use gpui::{
 /// The window's title, as every column's app names it.
 const TITLE: &str = "Vitrin form";
 
-struct Form;
+struct Form {
+    heading: SharedString,
+}
+
+impl Form {
+    fn new(cx: &mut Context<Self>) -> Self {
+        let tick = std::env::var("VITRIN_A11Y_TICK_MS").ok().and_then(|v| v.parse().ok());
+        if let Some(ms) = tick.filter(|&ms: &u64| ms > 0) {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(ms)).await;
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                    let updated = this.update(cx, |form, cx| {
+                        form.heading = format!("tick {}", now.as_millis()).into();
+                        cx.notify();
+                    });
+                    if updated.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        Self { heading: "Sign in".into() }
+    }
+}
 
 /// A labelled control: a row holding the visible label and the control, which
 /// carries the same text as its accessible name (GPUI has no labelled-by).
@@ -73,9 +106,9 @@ impl Render for Form {
                     .id("heading")
                     .role(Role::Heading)
                     .aria_level(1)
-                    .aria_label("Sign in")
+                    .aria_label(self.heading.clone())
                     .font_weight(FontWeight::BOLD)
-                    .child("Sign in"),
+                    .child(self.heading.clone()),
             )
             .child(
                 div()
@@ -208,7 +241,7 @@ fn main() {
                 app_id: Some("vitrin-gpui-form".into()),
                 ..Default::default()
             },
-            |_window, cx| cx.new(|_| Form),
+            |_window, cx| cx.new(Form::new),
         );
         // A window that does not open leaves no tree to walk: say why on
         // stderr (the shim's log) and exit, rather than idle until the

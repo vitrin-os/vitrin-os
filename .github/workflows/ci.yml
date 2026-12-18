@@ -1274,10 +1274,11 @@ jobs:
   # fetch.sh fails if the two ever disagree. Nothing here is skipped: a
   # fixture that does not build or reports another version fails the job.
   a11y-toolkits:
-    name: a11y-toolkits (GTK 4, Qt 6, Chromium through the real shim)
+    name: a11y-toolkits (GTK 4, Qt 6, Chromium, GPUI through the real shim)
     runs-on: ubuntu-latest
     container: ubuntu:26.04
-    timeout-minutes: 40
+    # A cold cache builds the GPUI fixture from source (about 620 crates).
+    timeout-minutes: 75
     steps:
       - name: Install C toolchain and git
         run: |
@@ -1297,7 +1298,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: shim/.toolkits
-          key: a11y-toolkits-${{ hashFiles('shim/tests/toolkits/toolkits.pin', 'shim/tests/toolkits/fetch.sh') }}
+          key: a11y-toolkits-${{ hashFiles('shim/tests/toolkits/toolkits.pin', 'shim/tests/toolkits/fetch.sh', 'shim/tests/toolkits/gpui_form/**') }}
 
       - name: Fetch and verify the pinned toolkits
         run: bash shim/tests/toolkits/fetch.sh

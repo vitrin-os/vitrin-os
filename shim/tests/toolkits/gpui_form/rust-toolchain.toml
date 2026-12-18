@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MPL-2.0
+#
+# The compiler the GPUI fixture is built with. Its own pin, not the
+# repository's (../../../../rust-toolchain.toml, 1.94.1): gpui 0.3.0 uses
+# `cfg_select!` and edition 2024 features the repository's pin predates, and
+# moving the repository's pin would regenerate the codegen tree for a fixture.
+# rustup reads the nearest rust-toolchain.toml, so cargo run here uses this one.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"

@@ -11,6 +11,11 @@
 #             libraries those wheels expect the host to have.
 #   Chromium  unzip and curl for the pinned zip, and the system libraries
 #             Chrome for Testing links against.
+#   GPUI      rustup, which installs the compiler gpui_form/rust-toolchain.toml
+#             names; a C toolchain and the -dev packages GPUI's crates build
+#             against (fontconfig and freetype for its fonts; xkbcommon comes
+#             with shim/ci/install-deps.sh); and Mesa's lavapipe with the
+#             Vulkan loader, the CPU device wgpu renders on in a headless shim.
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=5 update -qq
@@ -19,4 +24,6 @@ apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=5 install -y -qq \
 	unzip curl ca-certificates \
 	libnss3 libatk-bridge2.0-0t64 libcups2t64 libgbm1 libasound2t64 \
 	libxcomposite1 libxdamage1 libxrandr2 libxkbcommon0 libdrm2 \
-	libxkbcommon-x11-0 libxcb-cursor0 libegl1 libgl1 libfontconfig1 libdbus-1-3
+	libxkbcommon-x11-0 libxcb-cursor0 libegl1 libgl1 libfontconfig1 libdbus-1-3 \
+	rustup build-essential pkg-config libfontconfig-dev libfreetype-dev \
+	libvulkan1 mesa-vulkan-drivers

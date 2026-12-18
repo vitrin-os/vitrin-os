@@ -32,7 +32,7 @@ matrix generation behind it fails too (the issue's third criterion).
 
 Usage:
   a11y_toolkits.py SHIM MOCK_CORE NORMALIZE [--out JSON] [TOOLKIT ...]
-TOOLKIT is gtk4, qt6 or chromium; the default is all three. fetch.sh must
+TOOLKIT is gtk4, qt6, chromium or gpui; the default is all four. fetch.sh must
 have run first. VITRIN_A11Y_KEEP=1 keeps each run's logs.
 """
 import argparse
@@ -96,7 +96,7 @@ def output(argv, what):
         raise FixtureError("%s: %s" % (what, e)) from None
 
 
-# -- the three fixtures --------------------------------------------------------
+# -- the four fixtures ---------------------------------------------------------
 #
 # Each returns (pinned version string, provenance, app argv, extra env).
 
@@ -177,7 +177,31 @@ def chromium(pin, rt):
             {"ACCESSIBILITY_ENABLED": "1"})
 
 
-FIXTURES = {"gtk4": gtk4, "qt6": qt6, "chromium": chromium}
+def gpui(pin, rt):
+    app = os.path.join(ROOT, pin["VITRIN_TOOLKITS_DIR"], "gpui-target", "debug", "vitrin-gpui-form")
+    if not os.access(app, os.X_OK):
+        raise FixtureError("no GPUI fixture at %s: run shim/tests/toolkits/fetch.sh gpui" % app)
+    # The versions Cargo.lock resolved, baked in by build.rs: what was built,
+    # not what Cargo.toml asked for.
+    got = output([app, "--version"], "vitrin-gpui-form --version")
+    want = ("gpui %s, gpui_platform_linux %s, accesskit %s, accesskit_unix %s"
+            % (pin["VITRIN_GPUI_VERSION"], pin["VITRIN_GPUI_VERSION"],
+               pin["VITRIN_GPUI_ACCESSKIT_VERSION"], pin["VITRIN_GPUI_ACCESSKIT_UNIX_VERSION"]))
+    if got != want:
+        raise FixtureError("the GPUI fixture was built from %r, the pin says %r" % (got, want))
+    return ("GPUI %s (AccessKit %s)" % (pin["VITRIN_GPUI_VERSION"],
+                                        pin["VITRIN_GPUI_ACCESSKIT_VERSION"]),
+            "%s; built from crates.io with Cargo.lock (sha256-pinned), Rust %s"
+            % (got, pin["VITRIN_GPUI_RUST"]),
+            [app],
+            # Nothing to switch on: accesskit_unix exports the tree once the
+            # session bus says org.a11y.Status.IsEnabled, which the shim's
+            # does. Nothing to switch off: wgpu finds Mesa's lavapipe, a
+            # Vulkan device on the CPU, by itself.
+            {})
+
+
+FIXTURES = {"gtk4": gtk4, "qt6": qt6, "chromium": chromium, "gpui": gpui}
 
 
 # -- running one -----------------------------------------------------------------

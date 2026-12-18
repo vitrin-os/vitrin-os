@@ -8,6 +8,8 @@
 #                                            from a zip whose sha256 matched
 #   qt6-venv/                                a venv holding exactly the
 #                                            pinned PyQt6 wheels
+#   gpui-target/debug/vitrin-gpui-form       the GPUI fixture, built with
+#                                            --locked from gpui_form/
 # GTK 4 comes from the distribution, so nothing is fetched for it. Its
 # version is checked here so a wrong runner fails before any fixture runs.
 #
@@ -15,7 +17,7 @@
 # fails exits non-zero. Nothing is skipped, because a fixture that cannot be
 # built has to fail the matrix (the issue's third criterion).
 #
-# Usage: shim/tests/toolkits/fetch.sh [gtk4] [qt6] [chromium]   (default: all)
+# Usage: shim/tests/toolkits/fetch.sh [gtk4] [qt6] [chromium] [gpui]   (default: all)
 set -Eeuo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -97,12 +99,37 @@ fetch_chromium() {
 	say "chromium $got"
 }
 
-(($# > 0)) || set -- gtk4 qt6 chromium
+fetch_gpui() {
+	local src="$HERE/gpui_form" bin="$DIR/gpui-target/debug/vitrin-gpui-form" got want
+	echo "$VITRIN_GPUI_LOCK_SHA256  $src/Cargo.lock" | sha256sum -c --status ||
+		die "gpui_form/Cargo.lock does not hash to VITRIN_GPUI_LOCK_SHA256: $(sha256sum "$src/Cargo.lock")"
+	grep -qx "channel = \"$VITRIN_GPUI_RUST\"" "$src/rust-toolchain.toml" ||
+		die "gpui_form/rust-toolchain.toml does not name Rust $VITRIN_GPUI_RUST"
+	command -v cargo >/dev/null || die "cargo is needed to build the GPUI fixture (rustup)"
+	# From inside gpui_form: rustup takes the toolchain from the nearest
+	# rust-toolchain.toml to the working directory, not to --manifest-path.
+	(
+		cd "$src"
+		if command -v rustup >/dev/null; then
+			rustup toolchain install --no-self-update --profile minimal "$VITRIN_GPUI_RUST" >/dev/null || exit 1
+		fi
+		[[ "$(rustc --version)" == "rustc $VITRIN_GPUI_RUST "* ]] ||
+			{ echo "rustc here is '$(rustc --version)', not $VITRIN_GPUI_RUST" >&2; exit 1; }
+		CARGO_TARGET_DIR="$DIR/gpui-target" cargo build --locked --quiet
+	) || die "the GPUI fixture did not build"
+	want="gpui $VITRIN_GPUI_VERSION, gpui_platform_linux $VITRIN_GPUI_VERSION, accesskit $VITRIN_GPUI_ACCESSKIT_VERSION, accesskit_unix $VITRIN_GPUI_ACCESSKIT_UNIX_VERSION"
+	got="$("$bin" --version)" || die "$bin --version failed"
+	[[ "$got" == "$want" ]] || die "the GPUI fixture was built from '$got', the pin says '$want'"
+	say "gpui $got (Rust $VITRIN_GPUI_RUST)"
+}
+
+(($# > 0)) || set -- gtk4 qt6 chromium gpui
 for t in "$@"; do
 	case "$t" in
 	gtk4) fetch_gtk4 ;;
 	qt6) fetch_qt6 ;;
 	chromium) fetch_chromium ;;
-	*) die "unknown toolkit '$t' (gtk4, qt6, chromium)" ;;
+	gpui) fetch_gpui ;;
+	*) die "unknown toolkit '$t' (gtk4, qt6, chromium, gpui)" ;;
 	esac
 done

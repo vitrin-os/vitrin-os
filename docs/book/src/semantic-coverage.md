@@ -20,10 +20,10 @@ shim/tests/toolkits/toolkits.pin and shim/tests/firefox/firefox-esr.pin say.
 
 | Capability | Firefox ESR<br>140.12.0esr | Chromium<br>159.0.8154.112 | GTK 4<br>4.22.4 | Qt 6<br>6.12.1 | AccessKit (GPUI)<br>gpui 0.3.0, accesskit 0.24.1 |
 |---|---|---|---|---|---|
-| tree-present (nodes) | 115 | 323 | 60 | 29 | 31 |
-| roles-mapped | 115/115 | 323/323 | 60/60 | 29/29 | 31/31 |
-| names-present | 69/115 | 92/323 | 30/60 | 23/29 | 26/31 |
-| actionable nodes | 38 | 95 | 17 | 11 | 13 |
+| tree-present (nodes) | 110 | 323 | 60 | 29 | 31 |
+| roles-mapped | 110/110 | 323/323 | 60/60 | 29/29 | 31/31 |
+| names-present | 65/110 | 92/323 | 30/60 | 23/29 | 26/31 |
+| actionable nodes | 35 | 95 | 17 | 11 | 13 |
 | live-update latency | ≤ 250 ms | ≤ 250 ms | ≤ 250 ms | > 5000 ms | ≤ 250 ms |
 
 ## What each row measures

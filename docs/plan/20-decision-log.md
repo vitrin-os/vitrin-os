@@ -1719,6 +1719,18 @@ Three findings from that run carry the reasoning below, and they have three diff
 > `app-realm-is-handed-the-shims-three-sockets`, the row the block above names
 > under its old id.
 
+> **RE-RUN 2026-12-18 FOR P2.1.3
+> ([#325](https://github.com/vitrin-os/vitrin-os/issues/325)): THREE IS NOW A
+> READING.** Everything above stands as written, the block above included;
+> this one records the walk that block said was owed. Run on P2.1.3 with
+> P2.6.11 merged in, on a host that starts realms (Arch, kernel
+> `7.3.9-arch1-1`, Landlock ABI 11, debug `vitrind`, real `vitrin-shim`; one
+> run, test green): both confined arms walked to exactly three sockets,
+> `wayland-0` and `a11y-bus` connected and `designation.sock` answered
+> `EPROTOTYPE`. Four other cells of that walk's table moved, each traced to
+> its branch by running the same instrument on each alone, and
+> `tests/integration/README.md` publishes them with the run.
+
 > **SPENT 2026-09-11 BY P2.6.8
 > ([#192](https://github.com/vitrin-os/vitrin-os/issues/192), recorded as
 > D-048): DECISION 2'S "THAT FEATURE DOES NOT EXIST IN THE TREE YET" IS NOW

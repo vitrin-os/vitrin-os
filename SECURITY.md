@@ -343,17 +343,23 @@ does not spend a weekend on something the project already says out loud:
   (`crates/vitrin-realm-init/src/main.rs`, `CLONE_FLAGS`) — takes the
   abstract-socket namespace with it, because abstract sockets are scoped to a
   network namespace. That hedge is a mechanism hedge, and the evidentiary one
-  belongs beside it rather than instead of it: the closure is read off the
-  realm's mount table and the namespace inodes the core verifies at spawn, not
-  off any probe. **No test in the tree attempts the bus from inside a realm** —
-  `tests/integration/test_real_confinement.py` says in as many words that it
-  asserts nothing about a realm reaching the session bus by other means, and
-  P2.1.10's adversarial probe, which would attempt every route from inside a
-  realm to the host session's bus, does not exist (E2.1,
-  `docs/plan/02-phase-2-semantic-epochs.md`). On a page about reporting
-  vulnerabilities that distinction is the whole point: "the kernel closed it"
-  and "nobody has tried to open it" are different claims, and only the first is
-  being made here. So a report here has to name the isolation mode it was taken
+  belongs beside it: **since P2.1.10
+  ([#332](https://github.com/vitrin-os/vitrin-os/issues/332)) a test attempts
+  the bus from inside a realm.** `tests/integration/test_real_a11y_isolation.py`
+  runs a hostile probe as a realm's app against the shipped binaries and tries
+  six routes — the composed environment, every readable `/proc/<pid>/environ`,
+  the well-known runtime-directory bus paths and a walk of the runtime trees, the
+  abstract-socket namespace, `org.a11y.Bus` activation on any bus it reaches, and
+  the registry's owner — against a host accessibility stack the harness stands up
+  for the run with both host addresses allow-listed into the realm. Confined, it
+  reaches no bus but the realm's own; at `--isolation=off`, in the same run, the
+  same app reaches the host through five of the six. On a page about reporting
+  vulnerabilities the difference matters: "the kernel closed it" was the claim
+  before, and "it was attempted, from inside, and failed where an unconfined
+  attempt succeeded" is the claim now — for those six routes, and no more. The
+  environment route is closed by the shim rather than the kernel, and
+  `docs/book/src/limits.md` (`no-accessibility`) publishes which route is in
+  which tier. So a report here has to name the isolation mode it was taken
   under — and naming `default` is not sufficient on its own. The `binds` key
   names any absolute path outside `/` and `/home`, so an operator who binds the
   host's runtime directory into a realm puts the bus socket back inside it

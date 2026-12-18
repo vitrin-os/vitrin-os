@@ -353,7 +353,7 @@ pub mod events {
         pub size: u32,
         /// the view's epoch value at which this tree was current; 0 for no tree stored
         pub version: u32,
-        /// how to read the payload; zero before E2.2 and E2.4
+        /// how to read the payload: a full tree or a delta, and whether it carries synthetic nodes
         pub flags: crate::generated::vitrin_view::TreeFlags,
     }
 
@@ -602,7 +602,7 @@ impl TreeFormat {
 pub struct TreeFlags(u32);
 
 impl TreeFlags {
-    /// reserved for E2.2: the payload is a delta against observe_tree.since_version, not a full tree
+    /// the payload is a delta against observe_tree.since_version (magic VTRD), not a full tree (magic VTRE)
     pub const DELTA: TreeFlags = TreeFlags(1);
     /// reserved for E2.4: the tree carries nodes inferred from pixels (node_state synthetic)
     pub const SYNTHETIC: TreeFlags = TreeFlags(2);

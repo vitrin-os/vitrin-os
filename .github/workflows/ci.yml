@@ -1405,21 +1405,6 @@ jobs:
           chmod -R go-w /work
           chmod 0755 /work
 
-      - name: Grant unprivileged user namespaces, so the realms can start
-        # The same remedy the rust and integration jobs take, from inside the
-        # container this time: the suite below drops SYS_ADMIN, which makes
-        # the core an unprivileged creator of user namespaces, and a stock
-        # Ubuntu runner restricts those (the realm's first mount answers
-        # EACCES). This container may write the host's knob because it has
-        # SYS_ADMIN and systempaths=unconfined. The same caveat applies: from
-        # here on the runner is not a stock Ubuntu machine.
-        run: |
-          knob=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
-          if [ -e "$knob" ]; then
-            echo 0 > "$knob"
-            echo "$knob: $(cat "$knob")"
-          fi
-
       - name: Regenerate the matrix in realms
         working-directory: /work/tests/integration
         run: |
@@ -1429,11 +1414,17 @@ jobs:
           export PYTHONPATH=/work/sdk/python/src
           mkdir -p /run/user/0
           # Docker bind-mounts three files under /etc, and a realm's bind of
-          # /etc cannot carry locked submounts (EINVAL). Unmount them, then
-          # drop SYS_ADMIN so the suite runs with what a host user would have.
+          # /etc cannot carry locked submounts (EINVAL): unmount them.
           umount /etc/hosts /etc/hostname /etc/resolv.conf || true
-          setpriv --bounding-set -sys_admin --inh-caps -sys_admin \
-            python3 -m unittest -v test_semantic_coverage
+          # SYS_ADMIN stays. The confinement suites drop it, so that a realm's
+          # refusals are not passed by a privileged core. This suite measures
+          # trees, not confinement, and with SYS_ADMIN the core creates its
+          # user namespaces as a privileged process, which this runner's
+          # AppArmor userns restriction leaves alone. The container cannot
+          # lift that restriction itself: writing
+          # kernel.apparmor_restrict_unprivileged_userns from here fails with
+          # EIO.
+          python3 -m unittest -v test_semantic_coverage
 
       - name: The published page is the regenerated page
         run: diff -u docs/book/src/semantic-coverage.md "${RUNNER_TEMP}/semantic-coverage.md"

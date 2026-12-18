@@ -1636,15 +1636,20 @@
         failure, fatal invalid_argument, as for every bitfield).
 
         Served status: served since P2.1.6 (#328), which closed the
-        conformance gap D-047 recorded for this request. The reference
-        core admits it at the same chokepoint, under the same grant
-        bucket, as capture_frame, and serves the tree the realm's shim
-        last committed, or the empty tree at version 0 when it has
-        committed none. A realm with no live view is refused no_surface,
-        exactly as a capture is, never served a stale tree. Deltas are not
-        served yet: until P2.2.4 the reference core answers every
-        observe_tree with a full tree and does not compare since_version
-        with its clock, a conformance gap stated here rather than hidden.
+        conformance gap D-047 recorded for this request, and with deltas
+        since P2.2.4. The reference core admits it at the same chokepoint,
+        under the same grant bucket, as capture_frame, and serves the tree
+        the realm's shim last committed, or the empty tree at version 0
+        when it has committed none, whole or as a delta by the triggers
+        above. A realm with no live view is refused no_surface, exactly as
+        a capture is, never served a stale tree. Its bounds: per view, at
+        most 8 past trees and at most 16 MiB of them are retained as delta
+        bases, beside the current tree, and the history is dropped with
+        the surface; per vitrin_view object, the last 8 versions it was
+        served are remembered, and an older one is answered as not served.
+        Whether since_version is ahead of the view is decided after the
+        chokepoint admits the use, so a holder it refuses is refused as
+        for any other observe and learns nothing of the view's epoch.
       </description>
       <arg name="since_version" type="uint" summary="the tree version this observer holds, or 0 for none"/>
       <arg name="options" type="uint" enum="observe_options" summary="observe_options bits; undefined bits MUST be zero"/>
@@ -2883,19 +2888,25 @@
         epoch, which the core stamps. The core copies the payload in and
         keeps nothing of the fd.
 
-        The shim normalizes; the core stores and serves. The core does not
-        parse the payload in E2.1. A payload over the page's size bound, a
-        serial that does not increase, or an unsealed fd or one shorter
-        than size is the log-and-close condition invalid_tree. A format
-        value that is not a tree_format entry fails decoding, as every
-        out-of-range enum value does, and closes the connection as a
+        The shim normalizes; the core reads, stores and serves. A payload
+        over the page's size bound, a serial that does not increase, an
+        unsealed fd or one shorter than size, or (since P2.2.4) a payload
+        that breaks one of the page's full-tree rules is the log-and-close
+        condition invalid_tree. The core reads the payload because it
+        serves deltas between the trees it stores, and a tree it cannot
+        read could be neither a delta's base nor its result; reading it at
+        the push refuses it at its source rather than at an observer. A
+        format value that is not a tree_format entry fails decoding, as
+        every out-of-range enum value does, and closes the connection as a
         malformed message.
 
         Served status: served since P2.1.6 (#328). The reference core
-        checks the envelope above, copies the payload in, latches it at
-        the next commit, and drops it with the surface when the shim
-        connection dies. P2.1.5 (#327), the first shim that sends it,
-        lands with #328, so no shipped shim met a core that did not.
+        checks the envelope above, copies the payload in, reads it (since
+        P2.2.4), latches it at the next commit, and drops it with the
+        surface when the shim connection dies. P2.1.5 (#327), the first
+        shim that sends it, lands with #328, so no shipped shim met a core
+        that did not, and it writes the payload with the page's bounds, so
+        none is refused by the read.
       </description>
       <arg name="fd" type="fd" summary="sealed memfd holding the tree payload"/>
       <arg name="size" type="uint" summary="payload length in bytes"/>

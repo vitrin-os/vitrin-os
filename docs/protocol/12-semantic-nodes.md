@@ -204,9 +204,11 @@ which is what lets the set grow inside `canonical_v1`.
 
 **Bounds that hold the core's memory, not just a reader's.** A payload is at
 most **16 MiB** (16 777 216 bytes), at most **65 536** nodes, at most **64**
-states and **64** properties per node. The core checks the size in E2.1 (it
-does not parse the payload: the shim normalizes, the core stores and serves).
-A shim that exceeds it is closed with `invalid_tree`. Readers check the rest.
+states and **64** properties per node. The core checks the size first, before
+it reads a byte, and since P2.2.4 it reads every pushed payload with the rules
+above, because it serves deltas between the trees it stores. A shim that
+exceeds a bound or breaks a rule is closed with `invalid_tree`. Readers still
+check everything: the core is one reader, not a guarantee to the others.
 
 **The empty tree** is the header alone, 16 bytes: `node_count` and `root` both
 `0`. A view for which no tree has been stored serves it, with `tree_ready`
@@ -362,7 +364,9 @@ tree when, and only when, one of them holds, and a delta otherwise:
    the core no longer retains the tree it served at that version. The core
    states its retained history's two bounds, a version count and a byte
    budget, and when either is exceeded it drops the oldest version rather
-   than growing (P2.2.4);
+   than growing (P2.2.4; the reference core's are on
+   [`observe_tree`](06-vitrin_view.md#observe_tree-since-2): 8 past trees
+   and 16 MiB per view, and the last 8 versions served per view object);
 3. the tree served at `since_version` describes another surface than the one
    the view shows now, so no node id carries over;
 4. the delta has at least one op and its encoding is not smaller than the

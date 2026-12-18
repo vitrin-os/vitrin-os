@@ -108,9 +108,11 @@
 //!
 //! **Trees too (P2.1.6).** An admitted `observe_tree` carries a `tree`
 //! object instead: `format` (`"canonical_v1"`), `bytes`, `version` (the
-//! `tree_ready.version` served), `digest_alg` and `digest`, the digest taken
-//! inside [`crate::semantic::render_tree`] over the exact bytes the sealed
-//! memfd carries, on the same terms as a frame's. Every other entry has
+//! `tree_ready.version` served), `base_version` (P2.2.4: the version a delta
+//! was taken against, `null` for a full tree), `digest_alg` and `digest`,
+//! the digest taken inside [`crate::semantic::render_tree`] over the exact
+//! bytes the sealed memfd carries, delta or full, on the same terms as a
+//! frame's. Every other entry has
 //! `"tree": null`, and a tree entry has `"frame": null`: the two members say
 //! which kind of observation was delivered, and neither is overloaded with
 //! the other's meaning. `epoch.observed` stays `null` for a tree as well:
@@ -500,6 +502,10 @@ pub(crate) struct ObservedTree {
     /// `tree_ready.version`: the view's version at which the tree was
     /// current, 0 for the empty tree served when none is stored.
     pub version: u32,
+    /// The version a delta was taken against (P2.2.4), `None` for a full
+    /// tree: with it, a reader of the journal knows which earlier entry the
+    /// observer's tree was built on.
+    pub base_version: Option<u32>,
     pub digest: ObservationDigest,
 }
 
@@ -582,7 +588,7 @@ impl ActuationDetail {
             // reason a capture has a `frame`: what an observation did is
             // identified by what it delivered.
             UseKind::Capture
-            | UseKind::ObserveTree
+            | UseKind::ObserveTree { .. }
             | UseKind::Launch
             | UseKind::LayoutFocus
             | UseKind::Designate(_)
@@ -1780,6 +1786,27 @@ impl Event<'_> {
                         write_frame(out, None);
                         write_tree(out, None);
                     }
+                    // **`fatal`** (P2.2.4): admitted, then the request
+                    // proved to name something no correct client sends, and
+                    // the connection closes. Nothing was delivered.
+                    UseOutcome::Fatal {
+                        grant, violation, ..
+                    } => {
+                        field_str(out, "decision", "fatal");
+                        field_display(out, "grant_id", grant);
+                        field_null(out, "refusal");
+                        field_null(out, "refusal_voiced");
+                        match violation {
+                            crate::enforcement::UseViolation::TreeVersionAhead {
+                                since_version,
+                            } => {
+                                field_str(out, "violation", "tree_version_ahead");
+                                field_u64(out, "since_version", u64::from(since_version));
+                            }
+                        }
+                        write_frame(out, None);
+                        write_tree(out, None);
+                    }
                     UseOutcome::Refused { code, voiced } => {
                         field_str(out, "decision", "refused");
                         // The row the use was judged against, when one
@@ -2181,6 +2208,10 @@ fn write_tree(out: &mut String, tree: Option<ObservedTree>) {
             field_str(out, "format", TREE_FORMAT);
             field_u64(out, "bytes", t.bytes);
             field_u64(out, "version", u64::from(t.version));
+            match t.base_version {
+                Some(base) => field_u64(out, "base_version", u64::from(base)),
+                None => field_null(out, "base_version"),
+            }
             field_str(out, "digest_alg", DIGEST_ALG);
             field_str(out, "digest", &t.digest.to_hex());
             close_object(out);

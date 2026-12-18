@@ -283,12 +283,21 @@ impl Scene {
     /// Latch a committed semantic tree (the shim server's `commit`, when a
     /// `push_tree` was staged). Returns the version it is served at; `None`
     /// only when the view's clock is spent ([`crate::semantic::TreeSlot::latch`]).
-    pub fn commit_tree(&mut self, tree: Box<[u8]>) -> Option<u32> {
+    pub fn commit_tree(&mut self, tree: crate::semantic::ReadTree) -> Option<u32> {
         self.tree.latch(tree)
     }
 
-    /// What `observe_tree` serves for this realm: the committed tree, or
-    /// the empty tree at version 0 when none is stored.
+    /// The view's tree slot, which answers an `observe_tree` (P2.2.4): the
+    /// committed tree, the trees retained as delta bases, and the epoch.
+    pub fn tree_slot(&self) -> &crate::semantic::TreeSlot {
+        &self.tree
+    }
+
+    /// The committed tree, or the empty tree at version 0 when none is
+    /// stored: what a full-tree `observe_tree` serves. The serving path asks
+    /// [`Self::tree_slot`], which also answers deltas (P2.2.4); tests read
+    /// the stored tree here.
+    #[cfg(test)]
     pub fn tree(&self) -> crate::semantic::TreeSnapshot<'_> {
         self.tree.snapshot()
     }

@@ -339,10 +339,11 @@ pub(crate) enum UseKind {
     /// the view's semantic tree. The same verb as a capture and the same
     /// classification on every predicate below, because it is the same act
     /// -- observing the realm this grant names -- delivered in a second
-    /// form. Carries nothing: `since_version` changes nothing before E2.2
-    /// and the one `observe_options` bit changes nothing before E2.4, and a
-    /// variant that held them would be fields no arm reads.
-    ObserveTree,
+    /// form. Carries `since_version`, which chooses between a delta and a
+    /// full tree after admission (P2.2.4) and is read by no authority step:
+    /// a delta is the same tree, smaller. The one `observe_options` bit
+    /// changes nothing before E2.4, so it is not carried.
+    ObserveTree { since_version: u32 },
     /// `vitrin_actuator_pointer.move`/`button`/`scroll` (fire-and-forget).
     Pointer(SeatInputKind),
     /// `vitrin_actuator_text.type` (fire-and-forget).
@@ -459,7 +460,7 @@ impl UseKind {
     /// field of the flight recorder's `use_decision` entry).
     pub fn verb(&self) -> Verb {
         match self {
-            UseKind::Capture | UseKind::ObserveTree => Verb::OBSERVE,
+            UseKind::Capture | UseKind::ObserveTree { .. } => Verb::OBSERVE,
             UseKind::Pointer(_) => Verb::ACTUATE_POINTER,
             UseKind::Text(_) => Verb::ACTUATE_TEXT,
             UseKind::Launch => Verb::REALM_LAUNCH,
@@ -485,7 +486,7 @@ impl UseKind {
         !matches!(
             self,
             UseKind::Capture
-                | UseKind::ObserveTree
+                | UseKind::ObserveTree { .. }
                 | UseKind::Launch
                 | UseKind::Designate(_)
                 | UseKind::Egress
@@ -630,14 +631,21 @@ pub(crate) struct UseEnv<'a> {
     /// `no_surface` judgement (capture and actuation alike) and the
     /// capture/clamp source.
     pub realm_view: Option<&'a RealmViewFrame<'a>>,
-    /// The same realm's committed semantic tree (P2.1.6), resolved on the
-    /// same line as [`Self::realm_view`], from the same realm id, behind the
-    /// same liveness filter -- `None` exactly when that realm has no live
+    /// The same realm's semantic tree slot (P2.1.6; P2.2.4: its committed
+    /// tree, the trees retained as delta bases, and its epoch), resolved on
+    /// the same line as [`Self::realm_view`], from the same realm id, behind
+    /// the same liveness filter -- `None` exactly when that realm has no live
     /// view, so a dead realm's tree is as unreachable as its pixels. Read by
     /// one arm only, an admitted `observe_tree`; the `no_surface` gate reads
     /// [`Self::realm_view`] for a tree as for a frame, so the two uses of
     /// the observe verb cannot disagree about whether a realm is vacant.
-    pub realm_tree: Option<crate::semantic::TreeSnapshot<'a>>,
+    pub realm_tree: Option<&'a crate::semantic::TreeSlot>,
+    /// The versions the requesting `vitrin_view` object was served (P2.2.4):
+    /// `Some` for an `observe_tree`, whose answer depends on them and adds
+    /// to them, `None` for every other use. The object's own record, never
+    /// another object's: a version served to one observer is not one the
+    /// other holds (`observe_tree`'s trigger 2).
+    pub tree_observer: Option<&'a mut crate::semantic::ServedVersions>,
     /// Physical-input presence **per realm**, fed at the input router's hook
     /// point: the `preempted` judgement. Which realm's entry that judgement
     /// reads is chosen at the gate, from [`Self::grant_realm`] or
@@ -949,6 +957,31 @@ pub(crate) enum UseOutcome {
     /// was actually emitted (`false` = coalesced away under the delivery
     /// classification's MAY-bounds -- possible only for actuations).
     Refused { code: Refusal, voiced: bool },
+    /// **Admitted, and then fatal** (P2.2.4): the chain said yes and step 6
+    /// committed, and only the admitted operation could tell that the
+    /// request named something a correct client never sends. No terminal is
+    /// sent; the embedder closes the connection with the violation's wire
+    /// error.
+    ///
+    /// Why after admission and not at decode, where every other fatal
+    /// argument is caught: the check reads the view's state, and a holder
+    /// the chain would refuse must learn nothing of that state, not even by
+    /// whether its connection survives. The same order C3 states for
+    /// staleness: authority first.
+    Fatal {
+        grant: GrantId,
+        violation: UseViolation,
+        spent_once: bool,
+        attention_claimed: bool,
+    },
+}
+
+/// What made an admitted use fatal ([`UseOutcome::Fatal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UseViolation {
+    /// `observe_tree` named a `since_version` above the view's epoch: a
+    /// version the view never had (IDL, fatal `invalid_argument`).
+    TreeVersionAhead { since_version: u32 },
 }
 
 /// What an admission reports, whether its terminal was produced or is owed.
@@ -980,6 +1013,12 @@ impl UseOutcome {
                 ..
             }
             | UseOutcome::Owed {
+                grant,
+                spent_once,
+                attention_claimed,
+                ..
+            }
+            | UseOutcome::Fatal {
                 grant,
                 spent_once,
                 attention_claimed,
@@ -1391,39 +1430,59 @@ impl Chokepoint {
                     }
                 }
             }
-            UseKind::ObserveTree => {
-                // P2.1.6: the tree the realm's shim committed, or the empty
-                // tree at version 0 when it has committed none. `None` is
-                // unreachable: the chain refused `no_surface` above at the
-                // same `now`, from the same liveness answer this was resolved
-                // behind. Surfaced as `internal`, never a fabricated tree.
-                let rendered = match env.realm_tree {
-                    Some(tree) => semantic::render_tree(tree),
-                    None => Err(std::io::Error::other(
-                        "observe_tree admitted with no live view",
-                    )),
+            UseKind::ObserveTree { since_version } => {
+                // P2.1.6, P2.2.4: the reply the view's slot answers for this
+                // object's `since_version` -- the tree whole, or a delta
+                // against the one it holds. `None` is unreachable: the chain
+                // refused `no_surface` above at the same `now`, from the same
+                // liveness answer this was resolved behind, and the embedder
+                // hands every `observe_tree` its object's record. Surfaced as
+                // `internal`, never a fabricated tree.
+                let served = match (env.realm_tree, env.tree_observer) {
+                    (Some(slot), Some(observer)) => {
+                        semantic::render_tree(slot, since_version, observer)
+                    }
+                    _ => Err(semantic::ServeTreeError::Io(std::io::Error::other(
+                        "observe_tree admitted with no live view or no observer record",
+                    ))),
                 };
-                match rendered {
-                    Ok((ready, digest)) => {
+                match served {
+                    Ok(served) => {
                         // Exactly one terminal per request, in request
                         // order: the tree, in its fresh sealed memfd. The
-                        // server's copy of the fd drops with `ready`.
+                        // server's copy of the fd drops with `served`.
+                        let ready = &served.ready;
                         send(&ready.encode(req.facet_id), Some(ready.fd.as_fd()))?;
                         Ok(UseOutcome::Admitted {
                             grant: allowed.grant_id,
                             frame: None,
-                            // B1: the delivered tree, identified by the
+                            // B1: the delivered payload, identified by the
                             // digest taken over the very bytes just sent.
                             tree: Some(ObservedTree {
                                 bytes: u64::from(ready.size),
                                 version: ready.version,
-                                digest,
+                                base_version: served.base,
+                                digest: served.digest,
                             }),
                             spent_once,
                             attention_claimed,
                         })
                     }
-                    Err(err) => {
+                    // A version the view never had: the IDL's fatal
+                    // `invalid_argument`, decided only now, after the chain
+                    // admitted the use, so a holder the chain refuses learns
+                    // nothing about the view's clock. No terminal: the
+                    // connection closes, which the embedder does on this
+                    // outcome.
+                    Err(semantic::ServeTreeError::Ahead(ahead)) => Ok(UseOutcome::Fatal {
+                        grant: allowed.grant_id,
+                        violation: UseViolation::TreeVersionAhead {
+                            since_version: ahead.since_version,
+                        },
+                        spent_once,
+                        attention_claimed,
+                    }),
+                    Err(semantic::ServeTreeError::Io(err)) => {
                         tracing::warn!(%err, "observe_tree failed after admission; refusing internal");
                         let voiced = self.voice_refusal(
                             req.grant_wire_id,
@@ -1923,7 +1982,7 @@ mod tests {
     fn use_kind_name(kind: &UseKind) -> &'static str {
         match kind {
             UseKind::Capture => USE_KIND_NAMES[0],
-            UseKind::ObserveTree => USE_KIND_NAMES[1],
+            UseKind::ObserveTree { .. } => USE_KIND_NAMES[1],
             UseKind::Pointer(_) => USE_KIND_NAMES[2],
             UseKind::Text(_) => USE_KIND_NAMES[3],
             UseKind::Launch => USE_KIND_NAMES[4],
@@ -2011,7 +2070,10 @@ mod tests {
             // vacant realm (a realm with no live view has no tree to serve
             // that is not stale), and naming no realm, so the observe path
             // stays free of the realm-name clone for trees too.
-            (UseKind::ObserveTree, vec!["refused_by_a_vacant_realm"]),
+            (
+                UseKind::ObserveTree { since_version: 0 },
+                vec!["refused_by_a_vacant_realm"],
+            ),
             (UseKind::Pointer(motion), actuation.to_vec()),
             (UseKind::Text(typed), actuation.to_vec()),
             // A launch: reply-bearing, NEVER refused by a vacant realm ("a
@@ -2708,6 +2770,7 @@ mod tests {
                     // test that supplied one could not tell the difference.
                     realm_view: None,
                     realm_tree: None,
+                    tree_observer: None,
                     presence: &presence,
                     attention: &std::cell::RefCell::new(
                         crate::attention::AttentionSignal::detached(),

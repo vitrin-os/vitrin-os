@@ -70,7 +70,8 @@
 //! specify; at one change per frame at 60 Hz it is more than two years of
 //! one session.
 
-use super::EMPTY_TREE;
+use super::delta::TreeHistory;
+use super::{ReadTree, EMPTY_TREE};
 
 /// What moved a view's epoch. Carried to the trace log only: every cause
 /// moves the same counter by the same step.
@@ -108,10 +109,24 @@ impl ViewEpoch {
 
 /// One view's epoch and its committed tree, changed together. Lives in the
 /// realm's [`Scene`](crate::scene::Scene), beside the pixels it describes.
+///
+/// Beside them, the trees the view showed before ([`TreeHistory`], P2.2.4),
+/// which change in the same calls: a latch retires the tree it replaces, and
+/// whatever empties the slot empties the history. So the history can never
+/// hold a tree the slot did not show, nor outlive the surface it described.
 #[derive(Debug, Default)]
 pub(crate) struct TreeSlot {
-    current: Option<Box<[u8]>>,
+    current: Option<Current>,
+    history: TreeHistory,
     epoch: ViewEpoch,
+}
+
+/// The stored tree, and the first version it was current at: it stays
+/// current, re-stamped, until the next latch or until the slot empties.
+#[derive(Debug)]
+struct Current {
+    tree: ReadTree,
+    since: u32,
 }
 
 impl TreeSlot {
@@ -119,14 +134,20 @@ impl TreeSlot {
     /// step. Returns the version it is served at, or `None` when the epoch is
     /// spent, in which case the slot empties rather than serving a tree
     /// under a reused number.
-    pub fn latch(&mut self, tree: Box<[u8]>) -> Option<u32> {
+    pub fn latch(&mut self, tree: ReadTree) -> Option<u32> {
         match self.epoch.bump(EpochCause::Tree) {
             Some(version) => {
-                self.current = Some(tree);
+                if let Some(old) = self.current.replace(Current {
+                    tree,
+                    since: version,
+                }) {
+                    // Current from its latch until the step before this one.
+                    self.history.retire(old.since, version - 1, old.tree.bytes);
+                }
                 Some(version)
             }
             None => {
-                self.current = None;
+                self.empty();
                 None
             }
         }
@@ -138,7 +159,7 @@ impl TreeSlot {
     pub fn bump(&mut self, cause: EpochCause) -> Option<u32> {
         let moved = self.epoch.bump(cause);
         if moved.is_none() {
-            self.current = None;
+            self.empty();
         }
         moved
     }
@@ -151,8 +172,27 @@ impl TreeSlot {
     /// The shim connection is gone: its tree goes with its pixels. The epoch
     /// stays (the caller moves it for the frame change), so the next shim's
     /// first tree is served at a later version, never a reused one.
+    ///
+    /// The history goes too: a tree of a surface that is gone is never a
+    /// delta base for the next surface's (`observe_tree`'s trigger 3).
     pub fn clear(&mut self) {
+        self.empty();
+    }
+
+    fn empty(&mut self) {
         self.current = None;
+        self.history.clear();
+    }
+
+    /// The stored tree and the first version it was current at, `None` when
+    /// no tree is stored.
+    pub(super) fn current(&self) -> Option<(&ReadTree, u32)> {
+        self.current.as_ref().map(|c| (&c.tree, c.since))
+    }
+
+    /// The trees the view showed before this one.
+    pub(super) fn history(&self) -> &TreeHistory {
+        &self.history
     }
 
     /// What `observe_tree` serves for this view right now: the committed
@@ -160,8 +200,8 @@ impl TreeSlot {
     /// none is stored. Both halves come from this one borrow.
     pub fn snapshot(&self) -> TreeSnapshot<'_> {
         match &self.current {
-            Some(bytes) => TreeSnapshot {
-                bytes,
+            Some(current) => TreeSnapshot {
+                bytes: &current.tree.bytes,
                 version: self.epoch.current(),
             },
             None => TreeSnapshot {
@@ -197,18 +237,32 @@ mod tests {
     use crate::scene::SurfaceContent;
     use crate::semantic::PendingTree;
 
+    /// A one-node tree named `tag`, read as a push is.
+    fn named(tag: &str) -> ReadTree {
+        let mut node = Node {
+            role: NodeRole::Button.to_wire(),
+            ..Node::default()
+        };
+        node.properties.insert(1, tag.as_bytes().to_vec());
+        let tree = Tree {
+            root: 1,
+            nodes: BTreeMap::from([(1, node)]),
+        };
+        ReadTree::read(tree.encode().into_boxed_slice()).unwrap()
+    }
+
     #[test]
     fn every_cause_moves_the_one_counter() {
         let mut slot = TreeSlot::default();
         assert_eq!(slot.epoch(), 0);
         assert_eq!(slot.bump(EpochCause::Frame), Some(1));
-        assert_eq!(slot.latch(Box::from(&b"a"[..])), Some(2));
+        assert_eq!(slot.latch(named("a")), Some(2));
         assert_eq!(slot.bump(EpochCause::Geometry), Some(3));
         assert_eq!(slot.bump(EpochCause::Stacking), Some(4));
         assert_eq!(
             slot.snapshot(),
             TreeSnapshot {
-                bytes: b"a",
+                bytes: &named("a").bytes,
                 version: 4
             },
             "a tree is served at the view's epoch, so a layout move re-stamps it"
@@ -218,9 +272,15 @@ mod tests {
     #[test]
     fn the_epoch_survives_a_cleared_slot() {
         let mut slot = TreeSlot::default();
-        assert_eq!(slot.latch(Box::from(&b"a"[..])), Some(1));
-        assert_eq!(slot.latch(Box::from(&b"b"[..])), Some(2));
+        assert_eq!(slot.latch(named("a")), Some(1));
+        assert_eq!(slot.latch(named("b")), Some(2));
+        assert_eq!(slot.history().retained().0, 1, "a is retained as a base");
         slot.clear();
+        assert_eq!(
+            slot.history().retained(),
+            (0, 0),
+            "and goes with the surface"
+        );
         assert_eq!(
             slot.snapshot(),
             TreeSnapshot {
@@ -230,7 +290,7 @@ mod tests {
             "a dead shim's tree is never served"
         );
         assert_eq!(
-            slot.latch(Box::from(&b"c"[..])),
+            slot.latch(named("c")),
             Some(3),
             "the next shim's first tree is a new version, never a reused one"
         );
@@ -240,9 +300,11 @@ mod tests {
     fn a_spent_epoch_empties_the_slot_rather_than_wrapping() {
         let mut slot = TreeSlot {
             current: None,
-            epoch: ViewEpoch(u32::MAX - 2),
+            history: TreeHistory::default(),
+            epoch: ViewEpoch(u32::MAX - 3),
         };
-        assert_eq!(slot.latch(Box::from(&b"last"[..])), Some(u32::MAX - 1));
+        assert_eq!(slot.latch(named("before")), Some(u32::MAX - 2));
+        assert_eq!(slot.latch(named("last")), Some(u32::MAX - 1));
         assert_eq!(slot.bump(EpochCause::Frame), Some(u32::MAX));
         assert_eq!(
             slot.snapshot().version,
@@ -255,8 +317,9 @@ mod tests {
             &EMPTY_TREE,
             "spent: the tree is dropped"
         );
+        assert_eq!(slot.history().retained(), (0, 0), "and every base with it");
         assert_eq!(slot.snapshot().version, 0);
-        assert_eq!(slot.latch(Box::from(&b"over"[..])), None);
+        assert_eq!(slot.latch(named("over")), None);
         assert_eq!(slot.snapshot().version, 0);
         assert_eq!(slot.epoch(), u32::MAX, "and the counter never wraps");
     }
@@ -349,9 +412,20 @@ mod tests {
     ///   (version 0, "no tree stored", is the IDL's sentinel and is checked
     ///   against the model instead);
     /// - every step that changes what a view shows strictly moves that view's
-    ///   epoch, and a step that changes nothing moves none.
+    ///   epoch, and a step that changes nothing moves none;
+    /// - (P2.2.4) every observer that keeps the tree it was answered, and asks
+    ///   again from that version, reconstructs exactly the tree the view
+    ///   shows, whether the answer was a delta or a full tree, across pushes,
+    ///   layout moves and shim deaths; and deltas, full trees and resyncs all
+    ///   occur, so the property is not met vacuously. (Few deltas carry ops:
+    ///   these trees are 1 to 12 nodes with unrelated ids, so a changed tree
+    ///   is mostly cheaper whole, trigger 4. `delta.rs`'s tests take the
+    ///   large-tree side.)
     #[test]
     fn ten_thousand_interleavings_of_push_and_observe() {
+        use crate::semantic::{Answer, ServedVersions};
+        use vitrin_protocol::tree::Delta;
+        let (mut deltas, mut changes, mut fulls, mut resyncs) = (0u32, 0u32, 0u32, 0u32);
         let realms = [RealmId::new("realm-a"), RealmId::new("realm-b")];
         for seed in 0..10_000u64 {
             let mut rng = Rng(seed);
@@ -364,6 +438,9 @@ mod tests {
             let mut seen: [[u32; 2]; 3] = [[0; 2]; 3];
             // (realm, version) -> the bytes served at it
             let mut named: HashMap<(usize, u32), Box<[u8]>> = HashMap::new();
+            // observer -> realm -> the tree it holds, built from its answers
+            let mut holds: [[Option<(u32, Tree)>; 2]; 3] = Default::default();
+            let mut served: [[ServedVersions; 2]; 3] = Default::default();
 
             for step in 0..40 {
                 let r = rng.below(2);
@@ -392,9 +469,10 @@ mod tests {
                         let m = &mut models[r];
                         m.epoch += 1;
                         if let Some(tree) = m.pending.take() {
-                            assert_eq!(scene.commit_tree(tree.clone()), Some(m.epoch + 1));
+                            let bytes = tree.bytes.clone();
+                            assert_eq!(scene.commit_tree(tree), Some(m.epoch + 1));
                             m.epoch += 1;
-                            m.tree = Some(tree);
+                            m.tree = Some(bytes);
                         }
                         moved[r] = true;
                     }
@@ -484,9 +562,48 @@ mod tests {
                                 "seed {seed} step {step}: one version, two trees"
                             );
                         }
-                        if let Err(err) = Tree::decode(snap.bytes) {
-                            panic!("seed {seed} step {step}: served an inconsistent tree: {err}");
-                        }
+                        let shown = match Tree::decode(snap.bytes) {
+                            Ok(tree) => tree,
+                            Err(err) => panic!(
+                                "seed {seed} step {step}: served an inconsistent tree: {err}"
+                            ),
+                        };
+                        // The same observer, asking the way an SDK does.
+                        let held = &mut holds[observer][r];
+                        let since = held.as_ref().map_or(0, |(v, _)| *v);
+                        let answer = scene
+                            .tree_slot()
+                            .answer(since, &served[observer][r])
+                            .unwrap_or_else(|a| {
+                                panic!("seed {seed} step {step}: a held version is ahead: {a:?}")
+                            });
+                        let rebuilt = match &answer {
+                            Answer::Full { bytes, .. } => {
+                                fulls += 1;
+                                if since != 0 {
+                                    resyncs += 1;
+                                }
+                                Tree::decode(bytes).unwrap()
+                            }
+                            Answer::Delta { bytes, .. } => {
+                                deltas += 1;
+                                let (_, base) = held.as_ref().expect("a delta needs a base");
+                                let delta = Delta::decode(bytes).unwrap();
+                                if !delta.ops.is_empty() {
+                                    changes += 1;
+                                }
+                                delta.apply(base, since).unwrap_or_else(|e| {
+                                    panic!("seed {seed} step {step}: delta refused: {e:?}")
+                                })
+                            }
+                        };
+                        assert_eq!(
+                            rebuilt, shown,
+                            "seed {seed} step {step}: observer {observer} rebuilt another tree"
+                        );
+                        assert_eq!(answer.version(), snap.version, "seed {seed} step {step}");
+                        served[observer][r].record(answer.version());
+                        *held = (answer.version() != 0).then(|| (answer.version(), rebuilt));
                     }
                 }
                 for (i, id) in realms.iter().enumerate() {
@@ -503,5 +620,10 @@ mod tests {
                 }
             }
         }
+        assert!(
+            deltas > 1_000 && changes > 100 && fulls > 10_000 && resyncs > 1_000,
+            "the interleavings exercise deltas ({deltas}, {changes} of them with ops), \
+             full trees ({fulls}) and resyncs from a held version ({resyncs})"
+        );
     }
 }

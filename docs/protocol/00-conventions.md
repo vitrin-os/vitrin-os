@@ -605,7 +605,7 @@ as a wire code):
 | `invalid_buffer` | geometry inconsistent with the fd's actual size, a zero dimension, or a stride overflow in `attach` |
 | `bad_order` | `damage` or `commit` against a surface that has never been attached, an unknown `buffer_id`, or re-attaching a dmabuf `buffer_id` that has not yet received `buffer_done` |
 | `already_initialized` | a second `get_seat` on a session |
-| `invalid_tree` *(since 2)* | `push_tree` with a payload over the size bound of [12 — semantic nodes](12-semantic-nodes.md#the-payload-canonical_v1), a serial that does not increase strictly, or an unsealed fd or one shorter than `size` (a `format` outside `tree_format` fails decoding first, like every out-of-range enum value) |
+| `invalid_tree` *(since 2)* | `push_tree` with a payload over the size bound of [12 — semantic nodes](12-semantic-nodes.md#the-payload-canonical_v1), a serial that does not increase strictly, an unsealed fd or one shorter than `size`, or (since P2.2.4) a payload that breaks one of that page's full-tree rules (a `format` outside `tree_format` fails decoding first, like every out-of-range enum value) |
 
 ### 5.3 Recoverable errors
 

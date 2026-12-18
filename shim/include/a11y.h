@@ -73,9 +73,9 @@
  * the two runs examined node by node). The mirror holds what
  * it last read until another change to the same node or its parent causes
  * a re-read. Only a periodic re-walk would catch them, and that is polling.
- * They are recorded here for P2.1.9's coverage matrix, which measures real
- * apps, and the fixture sidesteps them on purpose (tests/a11y_fixture.c and
- * tests/a11y_converge.py say how).
+ * They are recorded here for P2.1.8's coverage matrix (#330), which
+ * measures real apps, and the fixture sidesteps them on purpose
+ * (tests/a11y_fixture.c and tests/a11y_converge.py say how).
  *
  * COALESCING (D-019's argument, applied to the bus). Every change marks the
  * mirror dirty; the mirror is pushed at most ONCE per dispatch round of the

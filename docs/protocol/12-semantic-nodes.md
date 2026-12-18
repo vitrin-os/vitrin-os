@@ -120,7 +120,7 @@ extension after golden delta vectors have shipped. Three are reserved:
 
 | Slot | Where | For | Meaning |
 |---|---|---|---|
-| `in_transition` | `node_state` `0x8000` | E2.3 (P2.3.4) | the node is mid-transition (an animation, a reflow) and its geometry is not final. A node-addressed actuation aimed at it is answered [`vitrin_grant.stale`](04-vitrin_grant.md#stale) whatever its epoch, with `retry_after_epoch` naming when the core expects it to settle. The reference shim sets it while its relayout sweep finds the node moved and the app still drawing (`shim/include/a11y.h`, IN TRANSITION); entering or leaving it moves no node epoch |
+| `in_transition` | `node_state` `0x8000` | E2.3 (P2.3.4) | the node is mid-transition (an animation, a reflow) and its geometry is not final. A node-addressed actuation aimed at it is answered [`vitrin_grant.stale`](04-vitrin_grant.md#stale) whatever its epoch, with `retry_after_epoch` naming when the core expects it to settle. The reference shim sets it from the relayout sweep that finds the node moved until two sweeps in a row find it where it was (`shim/include/a11y.h`, IN TRANSITION); entering or leaving it moves no node epoch |
 | `synthetic` | `node_state` `0x8001` | E2.4 (Q3) | the node was inferred from pixels by the VLM fallback, not reported by the app; an agent sees it only with `accept_synthetic` |
 | `confidence` | node property id `0x8000` | E2.4 (Q3) | the inference confidence of a `synthetic` node |
 

@@ -10,8 +10,7 @@ button slides "Mover" 660 px on a 1.2 s linear transition of its `left`.
 
 1. The actor presses Go with `click_node` (Go never moves) and a watcher
    grant observes until the tree marks Mover `in_transition`: the collector's
-   relayout sweep saw it move while Firefox drew (shim/include/a11y.h, IN
-   TRANSITION).
+   relayout sweep saw it move (shim/include/a11y.h, IN TRANSITION).
 2. The actor acts on Mover with `expected_epoch` the version of the very
    tree that marks it. The core must refuse: `stale`, nothing delivered, and
    a `retry_after_epoch` above `current_epoch` naming when it expects Mover
@@ -21,9 +20,8 @@ button slides "Mover" 660 px on a 1.2 s linear transition of its `left`.
    acts once more at the version observed: the **first retry**. If it is
    stale too, it waits again on the new answer, until the act lands.
 
-A slide the collector never marks (it is shorter than a forced sweep can
-catch) is counted and does not make a trial; the gate needs TRIALS marked
-ones.
+A slide the collector never marks (no sweep fell inside it) is counted and
+does not make a trial; the gate needs TRIALS marked ones.
 
 # Ground truth is the page's
 

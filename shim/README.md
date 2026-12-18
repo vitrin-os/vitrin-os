@@ -337,8 +337,8 @@ meson test -C build          # header-compiles, loader-independence, idle-inhibi
                              # xdg-conformance, focus-succession, wire-designation,
                              # designation-receive, designation-relay, inventories,
                              # a11y-private-bus, a11y-mirror-convergence,
-                             # a11y-normalize-golden, a11y-mirror-gtk4,
-                             # a11y-toolkits
+                             # a11y-silent-removals, a11y-normalize-golden,
+                             # a11y-mirror-gtk4, a11y-toolkits
 
 # Build the vendored wlroots from source (e.g. CI, or no system wlroots-0.19),
 # taking wlroots' own dependencies from the system:
@@ -494,6 +494,19 @@ every push to reach the mock core as a `push_tree` whose envelope the mock
 accepts, and the last tree to carry one node per node of the converged mirror.
 A repo-authored fixture under the mock core makes it a component test; the
 gate for unmodified apps is P2.1.9's.
+
+`a11y-silent-removals` (P2.1.8) is [`tests/a11y_silent.py`](tests/a11y_silent.py):
+a minimal AT-SPI app written in Python on GDBus, run by the shim as its app,
+that drops nodes the way Firefox ESR 140's chrome was measured to -- a child
+replaced at its index with only the new one announced, an embedded child
+leaving a hypertext with only its U+FFFC deleted, and in the same change a
+label and a description under a sibling with no signal at all (`SILENT
+REMOVALS` in [`include/a11y.h`](include/a11y.h)) -- and requires the mirror to
+converge to a fresh walk after each, with the drops counted. It is a replay and
+not the GTK 3 fixture because GTK's newly added children signal before their
+add, which starts a climb that re-reads the list anyway: a collector without
+the re-reads passes that, and fails this. Also a component test; it reports
+SKIP without `python3-gi`.
 
 `a11y-mirror-gtk4` (P2.1.4) is
 [`tests/a11y_gtk4_converge.py`](tests/a11y_gtk4_converge.py): the same

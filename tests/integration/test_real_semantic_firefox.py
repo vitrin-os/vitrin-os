@@ -371,7 +371,8 @@ class RealSemanticFirefox(IntegrationTest):
                 time.sleep(2.0 * attempt)
 
     def _spine(self, core):
-        """`vitrind -> vitrin-shim -> firefox`, the shim matched by inode."""
+        """`vitrind -> vitrin-shim -> firefox`, the shim matched by inode, and
+        the shim's private accessibility bus a real `dbus-daemon` it spawned."""
         found = await_shims(core.pid, timeout=20.0)
         shim_pid = found[0] if found else None
         self.assertIsNotNone(
@@ -385,7 +386,13 @@ class RealSemanticFirefox(IntegrationTest):
         )
         ff_pid = descendant_named(shim_pid, "firefox", timeout=40.0)
         self.assertIsNotNone(ff_pid, "the C shim never fork/exec'd firefox")
-        return shim_pid, ff_pid
+        bus_pid = descendant_named(shim_pid, "dbus-daemon", timeout=20.0)
+        self.assertIsNotNone(
+            bus_pid,
+            "the C shim spawned no dbus-daemon: the tree this gate reads comes over the "
+            "shim's private accessibility bus (P2.1.3), and that bus is a real dbus-daemon",
+        )
+        return shim_pid, ff_pid, bus_pid
 
     # -- the tree -------------------------------------------------------------
 
@@ -539,8 +546,8 @@ class RealSemanticFirefox(IntegrationTest):
 
     def test_find_returns_the_element_a_click_on_its_bounds_proves(self):
         core = self.real_core()
-        shim_pid, ff_pid = self._spine(core)
-        spine = (comm_of(core.pid), comm_of(shim_pid), comm_of(ff_pid))
+        shim_pid, ff_pid, bus_pid = self._spine(core)
+        spine = (comm_of(core.pid), comm_of(shim_pid), comm_of(ff_pid), comm_of(bus_pid))
         self.assertEqual(spine[0], "vitrind")
         self.assertTrue(spine[2].startswith("firefox"))
 
@@ -632,7 +639,8 @@ class RealSemanticFirefox(IntegrationTest):
 
         print(
             f"\n[semantic-firefox] spine {spine[0]} -> the C shim (comm {spine[1]!r}, matched "
-            f"by inode) -> {spine[2]} (pids {core.pid} -> {shim_pid} -> {ff_pid})\n"
+            f"by inode) -> {spine[2]} (pids {core.pid} -> {shim_pid} -> {ff_pid}); the private "
+            f"bus is {spine[3]!r} (pid {bus_pid}), under the shim\n"
             f"[semantic-firefox] tree version {obs.version}, {len(tree)} nodes; "
             f"find{TARGET} -> bounds {bounds[TARGET]} (buffer); window {bounds['window']}; "
             f"view offset {offset}\n"

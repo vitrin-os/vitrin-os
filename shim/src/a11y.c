@@ -70,7 +70,8 @@ struct vitrin_a11y_node {
 	struct a11y_ref *kids;
 	size_t n_kids;
 	bool mark;
-	bool settle; /* owes one state re-read after the next frame (a11y.h) */
+	bool settle;     /* owes one state re-read after the next frame (a11y.h) */
+	bool refreshing; /* a climb is re-reading it whole; cleared at its child list */
 };
 
 #define TOMB ((struct vitrin_a11y_node *)1)
@@ -236,17 +237,25 @@ static void sweep(struct vitrin_shim *s) {
 
 /* ---- part 2: reads -------------------------------------------------------- */
 
-enum read_kind { R_ROLE, R_STATES, R_NAME, R_DESC, R_IFACES, R_TEXT, R_KIDS };
+enum read_kind { R_ROLE, R_STATES, R_NAME, R_DESC, R_IFACES, R_TEXT, R_KIDS, R_PARENT };
 
-struct read_call {
+static const char *const read_names[] = {
+	"GetRole", "GetState", "Name", "Description", "GetInterfaces", "GetText", "GetChildren",
+	"Parent",
+};
+
+struct a11y_read {
 	struct vitrin_shim *s;
 	enum read_kind kind;
+	unsigned retries; /* times the daemon has refused it (LimitsExceeded) */
+	unsigned steps;   /* R_PARENT: how far up the climb has come */
 	char *bus;
 	char *path;
+	struct a11y_read *next; /* the queue, while it waits */
 };
 
 static void read_call_free(void *userdata) {
-	struct read_call *c = userdata;
+	struct a11y_read *c = userdata;
 	free(c->bus);
 	free(c->path);
 	free(c);
@@ -254,17 +263,16 @@ static void read_call_free(void *userdata) {
 
 static int on_read_reply(sd_bus_message *m, void *userdata, sd_bus_error *ret_error);
 
-/* Issue one async read. The slot floats on the bus, so a connection that
- * closes takes every outstanding read with it, and the destroy callback
- * frees what each carried. */
-static void issue(struct vitrin_shim *s, const char *bus, const char *path, enum read_kind kind) {
+/* Put one queued read on the bus. The slot floats on the bus, so a
+ * connection that closes takes every outstanding read with it, and the
+ * destroy callback frees what each carried. */
+static void send_read(struct vitrin_shim *s, struct a11y_read *c) {
+	struct vitrin_a11y *a = &s->a11y;
 	sd_bus *conn = s->a11y_bus.bus;
-	if (conn == NULL) {
-		return;
-	}
 	sd_bus_message *m = NULL;
+	const char *bus = c->bus, *path = c->path;
 	int r;
-	switch (kind) {
+	switch (c->kind) {
 	case R_ROLE:
 		r = sd_bus_message_new_method_call(conn, &m, bus, path, ATSPI_IFACE_ACCESSIBLE, "GetRole");
 		break;
@@ -281,10 +289,10 @@ static void issue(struct vitrin_shim *s, const char *bus, const char *path, enum
 		break;
 	case R_NAME:
 	case R_DESC:
+	case R_PARENT:
 		r = sd_bus_message_new_method_call(conn, &m, bus, path, DBUS_IFACE_PROPERTIES, "Get");
 		if (r >= 0) {
-			r = sd_bus_message_append(m, "ss", ATSPI_IFACE_ACCESSIBLE,
-				kind == R_NAME ? "Name" : "Description");
+			r = sd_bus_message_append(m, "ss", ATSPI_IFACE_ACCESSIBLE, read_names[c->kind]);
 		}
 		break;
 	case R_TEXT:
@@ -296,33 +304,94 @@ static void issue(struct vitrin_shim *s, const char *bus, const char *path, enum
 	default:
 		r = -EINVAL;
 	}
-	struct read_call *c = NULL;
-	if (r >= 0) {
-		c = calloc(1, sizeof(*c));
-		if (c == NULL || (c->bus = strdup(bus)) == NULL || (c->path = strdup(path)) == NULL) {
-			r = -ENOMEM;
-		}
-	}
 	sd_bus_slot *slot = NULL;
 	if (r >= 0) {
-		c->s = s;
-		c->kind = kind;
 		r = sd_bus_call_async(conn, &slot, m, on_read_reply, c, 0);
 	}
 	sd_bus_message_unref(m);
 	if (r < 0) {
-		if (c != NULL) {
-			read_call_free(c);
+		a->errors++;
+		if (a->pending > 0) {
+			a->pending--;
 		}
-		s->a11y.errors++;
+		if (c->kind == R_PARENT && a->climbs > 0) {
+			a->climbs--;
+		}
 		wlr_log(WLR_ERROR, "a11y: could not ask %s %s for its state (%s)", bus, path,
 			strerror(-r));
+		read_call_free(c);
 		return;
 	}
 	sd_bus_slot_set_destroy_callback(slot, read_call_free);
 	sd_bus_slot_set_floating(slot, 1);
 	sd_bus_slot_unref(slot);
-	s->a11y.pending++;
+	a->inflight++;
+}
+
+/* Move queued reads onto the bus while fewer than VITRIN_A11Y_MAX_INFLIGHT
+ * are there (a11y.h says why there is a bound). A read whose node was swept
+ * while it waited is dropped unsent -- except a climb's, whose node is by
+ * definition one the mirror does not hold. */
+static void pump(struct vitrin_shim *s) {
+	struct vitrin_a11y *a = &s->a11y;
+	if (s->a11y_bus.bus == NULL) {
+		return; /* the queue is freed by vitrin_a11y_finish */
+	}
+	while (a->inflight < VITRIN_A11Y_MAX_INFLIGHT && a->queue_head != NULL) {
+		struct a11y_read *c = a->queue_head;
+		a->queue_head = c->next;
+		if (a->queue_head == NULL) {
+			a->queue_tail = NULL;
+		}
+		c->next = NULL;
+		if (c->kind != R_PARENT && lookup(a, c->bus, c->path) == NULL) {
+			if (a->pending > 0) {
+				a->pending--;
+			}
+			read_call_free(c);
+			continue;
+		}
+		send_read(s, c);
+	}
+}
+
+/* Queue one async read. `pending` counts it from here, so a push still
+ * waits for every read the walk has asked for, queued or on the bus. */
+static void enqueue(struct vitrin_shim *s, const char *bus, const char *path, enum read_kind kind,
+		unsigned retries, unsigned steps) {
+	struct vitrin_a11y *a = &s->a11y;
+	if (s->a11y_bus.bus == NULL) {
+		return;
+	}
+	struct a11y_read *c = calloc(1, sizeof(*c));
+	if (c == NULL || (c->bus = strdup(bus)) == NULL || (c->path = strdup(path)) == NULL) {
+		if (c != NULL) {
+			read_call_free(c);
+		}
+		a->errors++;
+		if (kind == R_PARENT && a->climbs > 0) {
+			a->climbs--;
+		}
+		wlr_log(WLR_ERROR, "a11y: could not ask %s %s for its state (%s)", bus, path,
+			strerror(ENOMEM));
+		return;
+	}
+	c->s = s;
+	c->kind = kind;
+	c->retries = retries;
+	c->steps = steps;
+	if (a->queue_tail != NULL) {
+		a->queue_tail->next = c;
+	} else {
+		a->queue_head = c;
+	}
+	a->queue_tail = c;
+	a->pending++;
+	pump(s);
+}
+
+static void issue(struct vitrin_shim *s, const char *bus, const char *path, enum read_kind kind) {
+	enqueue(s, bus, path, kind, 0, 0);
 }
 
 /* Read every field of one node; the reply to its child list walks on. */
@@ -450,20 +519,31 @@ static int read_kids(struct vitrin_shim *s, struct vitrin_a11y_node *n, sd_bus_m
 	return 0;
 }
 
-static int on_read_reply(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
-	(void)ret_error;
-	struct read_call *c = userdata;
-	struct vitrin_shim *s = c->s;
+static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_message *m) {
 	struct vitrin_a11y *a = &s->a11y;
-	if (a->pending > 0) {
-		a->pending--;
-	}
 	struct vitrin_a11y_node *n = lookup(a, c->bus, c->path);
 	if (n == NULL) {
-		return 0; /* swept while the read was in flight */
+		return; /* swept while the read was in flight */
+	}
+	if (c->kind == R_KIDS) {
+		n->refreshing = false;
 	}
 	if (sd_bus_message_is_method_error(m, NULL)) {
+		const sd_bus_error *e = sd_bus_message_get_error(m);
+		const char *ename = e != NULL && e->name != NULL ? e->name : "?";
+		/* The daemon's refusal, not the app's answer: ask again. */
+		if (strcmp(ename, "org.freedesktop.DBus.Error.LimitsExceeded") == 0 &&
+				c->retries < VITRIN_A11Y_MAX_RETRIES) {
+			if (a->retries++ == 0) {
+				wlr_log(WLR_INFO, "a11y: the bus refused a read past its reply limit; "
+						  "re-queued (logged once)");
+			}
+			enqueue(s, c->bus, c->path, c->kind, c->retries + 1, c->steps);
+			return;
+		}
 		a->errors++;
+		wlr_log(WLR_DEBUG, "a11y: %s of %s %s failed: %s", read_names[c->kind], c->bus,
+			c->path, ename);
 		/* A field the app cannot answer for is recorded as empty, so the
 		 * node still completes: the walker reads the same error and prints
 		 * the same empty value. */
@@ -489,9 +569,11 @@ static int on_read_reply(sd_bus_message *m, void *userdata, sd_bus_error *ret_er
 		case R_DESC:
 			n->have |= HAVE_DESC;
 			break;
+		case R_PARENT:
+			break; /* climb_reply's, never here */
 		}
 		a->dirty = true;
-		return 0;
+		return;
 	}
 
 	int r = 0;
@@ -565,6 +647,8 @@ static int on_read_reply(sd_bus_message *m, void *userdata, sd_bus_error *ret_er
 	case R_KIDS:
 		r = read_kids(s, n, m);
 		break;
+	case R_PARENT:
+		break; /* climb_reply's, never here */
 	}
 	if (r < 0) {
 		a->errors++;
@@ -573,6 +657,116 @@ static int on_read_reply(sd_bus_message *m, void *userdata, sd_bus_error *ret_er
 			c->bus, c->path, strerror(-r));
 	}
 	a->dirty = true;
+}
+
+/* ---- the climb (a11y.h, "UNANNOUNCED CHILDREN") ---- */
+
+/* Re-read a node the mirror holds, every field and its child list, because
+ * a node under it signalled without ever having been announced. What the
+ * new list names is walked by read_kids, as at a first walk. */
+static void refresh(struct vitrin_shim *s, struct vitrin_a11y_node *n) {
+	if (n->refreshing) {
+		return; /* a re-read is already on its way; it will see this too */
+	}
+	n->refreshing = true;
+	s->a11y.refreshes++;
+	wlr_log(WLR_DEBUG, "a11y: re-reading %s %s whole: a node under it signalled unannounced",
+		n->bus, n->path);
+	fetch_node(s, n);
+}
+
+/* A signal from (bus, path), a node the mirror does not hold: start a climb
+ * from it towards the nearest ancestor the mirror does hold. Only for an
+ * app whose root the collector has walked; before the walk, an unknown node
+ * is every node, and the walk will read it anyway. */
+static void climb_from(struct vitrin_shim *s, const char *bus, const char *path) {
+	struct vitrin_a11y *a = &s->a11y;
+	const struct vitrin_a11y_bus *b = &s->a11y_bus;
+	bool walked = false;
+	for (size_t i = 0; i < b->n_plugs && !walked; i++) {
+		walked = strcmp(b->plugs[i].bus_name, bus) == 0 &&
+			 lookup(a, b->plugs[i].bus_name, b->plugs[i].path) != NULL;
+	}
+	if (!walked) {
+		return;
+	}
+	if (a->climbs >= VITRIN_A11Y_MAX_CLIMBS) {
+		if (!a->climb_cap_logged) {
+			wlr_log(WLR_INFO, "a11y: %d climbs already under way; a signal from %s %s "
+					  "starts none (logged once)",
+				VITRIN_A11Y_MAX_CLIMBS, bus, path);
+			a->climb_cap_logged = true;
+		}
+		return;
+	}
+	a->climbs++;
+	enqueue(s, bus, path, R_PARENT, 0, 0);
+}
+
+/* One step of a climb: the app's answer to "who is your parent". */
+static void climb_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_message *m) {
+	struct vitrin_a11y *a = &s->a11y;
+	if (sd_bus_message_is_method_error(m, NULL)) {
+		const sd_bus_error *e = sd_bus_message_get_error(m);
+		if (e != NULL && e->name != NULL &&
+				strcmp(e->name, "org.freedesktop.DBus.Error.LimitsExceeded") == 0 &&
+				c->retries < VITRIN_A11Y_MAX_RETRIES) {
+			a->retries++;
+			enqueue(s, c->bus, c->path, R_PARENT, c->retries + 1, c->steps);
+			return; /* the climb goes on */
+		}
+		a->errors++;
+		if (a->climbs > 0) {
+			a->climbs--;
+		}
+		return;
+	}
+	const char *pbus = NULL, *ppath = NULL;
+	int r = sd_bus_message_enter_container(m, 'v', "(so)");
+	if (r > 0) {
+		r = sd_bus_message_read(m, "(so)", &pbus, &ppath);
+	}
+	if (a->climbs > 0) {
+		a->climbs--;
+	}
+	if (r <= 0) {
+		a->errors++;
+		return;
+	}
+	/* A parent on another connection is the desktop's (the registry's), or
+	 * another app's: no node of this app above it can be in the mirror. */
+	if (strcmp(pbus, c->bus) != 0 || is_null_ref(ppath)) {
+		return;
+	}
+	struct vitrin_a11y_node *n = lookup(a, pbus, ppath);
+	if (n != NULL) {
+		refresh(s, n);
+		return;
+	}
+	if (c->steps + 1 >= A11Y_MAX_DEPTH) {
+		return; /* deeper than any tree the mirror keeps */
+	}
+	a->climbs++;
+	enqueue(s, pbus, ppath, R_PARENT, 0, c->steps + 1);
+}
+
+static int on_read_reply(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
+	(void)ret_error;
+	struct a11y_read *c = userdata;
+	struct vitrin_shim *s = c->s;
+	struct vitrin_a11y *a = &s->a11y;
+	if (a->inflight > 0) {
+		a->inflight--;
+	}
+	if (a->pending > 0) {
+		a->pending--;
+	}
+	if (c->kind == R_PARENT) {
+		climb_reply(s, c, m);
+	} else {
+		apply_reply(s, c, m);
+	}
+	pump(s);
 	return 0;
 }
 
@@ -770,6 +964,7 @@ static int on_event(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) 
 		a->ignored++;
 		wlr_log(WLR_DEBUG, "a11y: %s:%s from %s %s: no such node in the mirror", member,
 			loggable(kind, safe), sender, path);
+		climb_from(s, sender, path);
 		return 0;
 	}
 	char type = 0;
@@ -1087,8 +1282,16 @@ void vitrin_a11y_finish(struct vitrin_shim *s) {
 	free(a->slots);
 	a->slots = NULL;
 	a->cap = a->len = a->tombs = 0;
+	while (a->queue_head != NULL) {
+		struct a11y_read *c = a->queue_head;
+		a->queue_head = c->next;
+		read_call_free(c);
+	}
+	a->queue_tail = NULL;
 	a->active = false;
 	a->pending = 0;
+	a->inflight = 0;
+	a->climbs = 0;
 	a->settling = 0;
 }
 

@@ -93,6 +93,7 @@ class Driver:
         self.sent = 0
         self.counts = {c: 0 for c in CLASSES}
         self.serial = 0
+        self.packed = 0
 
     def send(self, line):
         if self.fd is None:
@@ -120,15 +121,26 @@ class Driver:
         r = self.rng
         n = len(self.kids)
         if cls == "children-changed":
-            if n > 1 and (n >= 10 or r.random() < 0.45):
-                i = r.randrange(n)
+            # A packed child's removal is silent until a later add has put
+            # it in GtkContainerAccessible's list (a11y.h): never removed
+            # before that, as a real app's silent removal is not something
+            # a push mirror can see.
+            removable = [i for i, k in enumerate(self.kids) if k != "packed"]
+            if len(removable) > 1 and (n >= 10 or r.random() < 0.45):
+                i = r.choice(removable)
                 del self.kids[i]
                 return "remove %d" % i
-            kind = r.choice(["check", "label"])
+            kind = r.choice(["check", "label", "pack"])
+            if kind == "pack":
+                # Not announced by the bridge: the climb's case (a11y.h).
+                self.packed += 1
+                self.kids.append("packed")
+                return "pack-check %s" % self.word()
+            self.kids = ["check" if k == "packed" else k for k in self.kids]
             self.kids.append(kind)
             return "add-%s %s" % (kind, self.word())
         if cls == "state-changed":
-            checks = [i for i, k in enumerate(self.kids) if k == "check"]
+            checks = [i for i, k in enumerate(self.kids) if k in ("check", "packed")]
             if checks and r.random() < 0.6:
                 return "toggle %d" % r.choice(checks)
             return "sensitive %d" % r.randrange(n)
@@ -207,6 +219,17 @@ def run(ctx, args, core):
     print("OK: the initial walk converged (%d nodes, walks=%d)" % (len(walk), header["walks"]))
 
     d = Driver(ctx, conn, args.seed)
+    # One child list grows by WIDE at once: six reads a node is 180 reads,
+    # past the bus daemon's 128 pending replies a connection, which the
+    # collector's read queue keeps it under (a11y.h, VITRIN_A11Y_MAX_INFLIGHT).
+    # A collector that crossed it got LimitsExceeded back and recorded empty
+    # fields, which no fresh walk matches.
+    WIDE = 30
+    d.send("add-many %d" % WIDE)
+    d.kids = ["check" if k == "packed" else k for k in d.kids] + ["label"] * WIDE
+    header, walk = converge(ctx, conn, "a child list grown by %d at once" % WIDE)
+    print("OK: a child list grown by %d at once converged (%d nodes)" % (WIDE, len(walk)))
+
     bursts = []
     for k in range(args.mutations):
         cls = CLASSES[k % 4] if k < 8 else d.rng.choice(CLASSES)
@@ -232,6 +255,12 @@ def run(ctx, args, core):
              % header["walks"], ctx)
     if header["refetches"] == 0:
         fail("no signal was ever re-read: the refetch path went unexercised", ctx)
+    if d.packed == 0:
+        fail("no unannounced child was added: the climb went unexercised", ctx)
+    with open(os.path.join(ctx["rt"], "shim.log"), errors="replace") as f:
+        climbed = sum(1 for line in f if "signalled unannounced" in line)
+    if climbed == 0:
+        fail("%d unannounced children converged with no climb in the log" % d.packed, ctx)
     if header["applied"] < args.mutations:
         fail("only %d signals were applied from their payload for %d mutations"
              % (header["applied"], args.mutations), ctx)
@@ -247,6 +276,8 @@ def run(ctx, args, core):
           "refetches=%d pushes=%d errors=%d"
           % tuple(header[k] for k in ("signals", "applied", "ignored", "refetches",
                                       "pushes", "errors")))
+    print("OK: %d unannounced children were found by a climb (%d re-reads)"
+          % (d.packed, climbed))
     print("OK: %d bursts coalesced: %s" % (len(bursts), ", ".join(
         "%d signals in %d pushes" % b for b in bursts)))
     d.send("quit")

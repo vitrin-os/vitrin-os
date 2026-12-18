@@ -1053,3 +1053,22 @@ if gtk3.found()
 else
   message('GTK 3 not found: the a11y-mirror-convergence test is not built')
 endif
+
+# The same collector against GTK 4, which speaks AT-SPI itself with no ATK
+# bridge (a11y.h says what that changes). Also a COMPONENT test, of a
+# repo-authored app under mock_core.c. Nothing here is compiled: the app is
+# Python, so the test is declared everywhere and reports SKIP (exit 77)
+# where python3-gi or GTK 4's typelib is missing, as on CI's runners today.
+test(
+  'a11y-mirror-gtk4',
+  find_program('python3'),
+  args: [
+    files('tests/a11y_gtk4_converge.py'),
+    shim_exe,
+    mock_core,
+    files('tests/a11y_gtk4_fixture.py'),
+  ],
+  depends: [shim_exe, mock_core],
+  # Three runs of a few seconds each; 20 s each is the convergence budget.
+  timeout: 180,
+)

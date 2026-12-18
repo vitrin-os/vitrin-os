@@ -156,10 +156,11 @@ reader does. `obs.ref(node)` holds a node across observations: it resolves
 to the same node in the newest tree, with its new geometry when it moved,
 and raises `NodeInvalidated` once the element is gone. It never answers with
 whatever now sits where the node was. The guarantee that one id means one
-element is the core's: until P2.2.1's core-owned identity is on the serving
-path, ids are the shim's positions, and a held reference that now names a
-node of another role raises `NodeInvalidated` too, the one re-binding a
-reader can see for itself. `tests/test_tree_cache.py` replays the delta
+element is the core's (P2.2.1): the core serves its own node ids, carries
+one across trees only when it can tell the element is the same, and never
+reissues one it dropped. The SDK adds the one check a reader can make for
+itself: a held reference that now names a node of another role raises
+`NodeInvalidated` too. `tests/test_tree_cache.py` replays the delta
 vectors `crates/vitrin-protocol` writes (`tests/golden/tree_deltas.txt`)
 and requires the cache's tree to be the core's, byte for byte and by
 SHA-256, after every step.

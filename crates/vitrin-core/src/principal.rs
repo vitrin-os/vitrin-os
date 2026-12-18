@@ -4047,10 +4047,13 @@ pub(crate) mod tests {
     // -- P2.2.4: per-observer deltas over the wire ----------------------------
 
     /// A one-group tree of `n` buttons, the group named `tag`, read as a push
-    /// is: what a test latches into the rig's slot.
+    /// is: what a test latches into the rig's slot. Every node carries a
+    /// source key naming its position, so the core keeps each id from one
+    /// tree to the next (P2.2.1) and its core ids equal these payload ids.
     fn tree_of(n: u32, tag: &str) -> crate::semantic::ReadTree {
-        use vitrin_protocol::generated::vitrin_view::NodeRole;
+        use vitrin_protocol::generated::vitrin_view::{NodeProperty, NodeRole};
         use vitrin_protocol::tree::{Node, Tree};
+        let key = NodeProperty::SourceKey.to_wire();
         let mut nodes = std::collections::BTreeMap::new();
         let mut group = Node {
             role: NodeRole::Group.to_wire(),
@@ -4058,6 +4061,7 @@ pub(crate) mod tests {
             ..Node::default()
         };
         group.properties.insert(1, tag.as_bytes().to_vec());
+        group.properties.insert(key, b"group".to_vec());
         nodes.insert(1, group);
         for id in 2..2 + n {
             let mut button = Node {
@@ -4067,6 +4071,7 @@ pub(crate) mod tests {
             button
                 .properties
                 .insert(1, format!("button {id}").into_bytes());
+            button.properties.insert(key, format!("k{id}").into_bytes());
             nodes.insert(id, button);
         }
         let tree = Tree { root: 1, nodes };

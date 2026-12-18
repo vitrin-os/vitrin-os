@@ -242,6 +242,50 @@ pub fn synthetic_tree(n: u32) -> Vec<u8> {
     button_tree(&format!("frame {n}"))
 }
 
+/// The tree the fixture pushes with frame `n` under `--tree-list` (P2.2.1):
+/// a list named `frame n` (source key `list`) holding, in order,
+///
+/// - `n % 3` items `pad 0`, `pad 1`, ... (keys `pad-0`, ...), so the items
+///   after them move by position from one frame to the next;
+/// - `keep` (key `keep`), in every frame;
+/// - `item n` (key `item-n`), in frame `n` only.
+///
+/// The shim numbers records by preorder position, as every shim does, so
+/// `keep` is record `2 + n % 3` and `item n` the one after it: a test that
+/// holds `keep` across frames sees the core's id stay while the shim's
+/// moves, and a test that holds `item n` sees it go. Which is exactly what
+/// the core's node identity has to get right before a reference can stand
+/// for an element.
+pub fn list_tree(n: u32) -> Vec<u8> {
+    use vitrin_protocol::generated::vitrin_view::{NodeProperty, NodeRole};
+    use vitrin_protocol::tree::{Node, Tree};
+    let named = |role: NodeRole, name: String, key: String| {
+        let mut node = Node {
+            role: role.to_wire(),
+            ..Node::default()
+        };
+        node.properties
+            .insert(NodeProperty::Name.to_wire(), name.into_bytes());
+        node.properties
+            .insert(NodeProperty::SourceKey.to_wire(), key.into_bytes());
+        node
+    };
+    let mut items: Vec<Node> = (0..n % 3)
+        .map(|k| named(NodeRole::ListItem, format!("pad {k}"), format!("pad-{k}")))
+        .collect();
+    items.push(named(NodeRole::ListItem, "keep".into(), "keep".into()));
+    items.push(named(
+        NodeRole::ListItem,
+        format!("item {n}"),
+        format!("item-{n}"),
+    ));
+    let mut list = named(NodeRole::List, format!("frame {n}"), "list".into());
+    list.children = (2..2 + items.len() as u32).collect();
+    let mut nodes = std::collections::BTreeMap::from([(1, list)]);
+    nodes.extend((2..).zip(items));
+    Tree { root: 1, nodes }.encode()
+}
+
 /// A memfd holding exactly `bytes`, **sealed** against shrinking, growing
 /// and writing (and against further sealing): what `push_tree` requires,
 /// unlike an attach's buffer.
@@ -284,6 +328,9 @@ pub struct MockShim {
     /// [`synthetic_tree`]`(n)` before frame `n`'s commit (P2.1.6), so each
     /// committed frame has a committed tree beside it.
     pub push_trees: bool,
+    /// With [`push_trees`](Self::push_trees), push [`list_tree`]`(n)`
+    /// instead (P2.2.1).
+    pub list_trees: bool,
     next_buffer_id: u32,
     /// The last `push_tree` serial sent; the next is one more.
     tree_serial: u32,
@@ -318,6 +365,7 @@ impl MockShim {
             surface_id,
             seat_id: None,
             push_trees: false,
+            list_trees: false,
             next_buffer_id: 1,
             tree_serial: 0,
         })
@@ -546,7 +594,12 @@ impl MockShim {
         for n in 0..frames {
             let buffer_id = self.attach_frame(n)?;
             if self.push_trees {
-                self.push_tree(&synthetic_tree(n))?;
+                let tree = if self.list_trees {
+                    list_tree(n)
+                } else {
+                    synthetic_tree(n)
+                };
+                self.push_tree(&tree)?;
             }
             self.commit()?;
             let mut frame_done = false;
@@ -609,6 +662,20 @@ mod tests {
         ];
         assert_eq!(button_tree("OK"), expected);
         assert_ne!(synthetic_tree(0), synthetic_tree(1));
+    }
+
+    #[test]
+    fn list_tree_renumbers_keep_and_carries_its_frames_item() {
+        use vitrin_protocol::generated::vitrin_view::NodeProperty;
+        use vitrin_protocol::tree::Tree;
+        for n in 0..6 {
+            let tree = Tree::decode(&list_tree(n)).expect("a well-formed payload");
+            let name = |id: u32| tree.nodes[&id].properties[&NodeProperty::Name.to_wire()].clone();
+            let keep = 2 + n % 3;
+            assert_eq!(name(keep), b"keep", "frame {n}");
+            assert_eq!(name(keep + 1), format!("item {n}").into_bytes());
+            assert_eq!(tree.nodes.len() as u32, keep + 1);
+        }
     }
 
     #[test]

@@ -39,6 +39,7 @@ __all__ = [
     "ObjectIdsExhausted",
     "MalformedTree",
     "AmbiguousMatch",
+    "NodeInvalidated",
     "FatalError",
     "InvalidObject",
     "InvalidOpcode",
@@ -105,8 +106,11 @@ class ObjectIdsExhausted(VitrinError):
 class MalformedTree(VitrinError):
     """A semantic tree payload that is not well-formed ``canonical_v1``.
 
-    Raised by :func:`vitrin_os.tree.decode_tree`, and by
-    :meth:`~vitrin_os.client.Grant.observe_tree` for the payload it received.
+    Raised by :func:`vitrin_os.tree.decode_tree`, by
+    :class:`~vitrin_os.tree.TreeCache` for a delta it refuses whole (the held
+    tree is unchanged), and by :meth:`~vitrin_os.client.Grant.observe_tree`
+    for the payload it received; that one resyncs a refused delta with a full
+    tree first.
     The message names the rule of docs/protocol/12-semantic-nodes.md the
     payload broke. The whole payload is rejected: there is no partial tree
     and no "best effort" (fail closed).
@@ -136,6 +140,28 @@ class AmbiguousMatch(VitrinError, LookupError):
     def __init__(self, message: str, matches: tuple[object, ...]) -> None:
         super().__init__(message)
         self.matches = matches
+
+
+class NodeInvalidated(VitrinError, LookupError):
+    """A node an agent holds is not in the view's tree any more.
+
+    Raised by :class:`~vitrin_os.tree.NodeRef` when the node it names was
+    removed between two observations (P2.2.5): the element is gone, and the
+    SDK does not answer with whatever now stands where it was. A node that
+    only moved, was restyled or was renamed is still the same node and
+    resolves, with its new geometry. ``node_id`` is the id held and
+    ``version`` the tree version it was looked up in.
+
+    **What to do:** observe again and look the element up afresh
+    (``find``), and treat that as a new decision, not a retry of the old one.
+    An agent that acts on "whatever is there now" acts with the human's
+    authority on an element it never chose.
+    """
+
+    def __init__(self, message: str, *, node_id: int, version: int) -> None:
+        super().__init__(message)
+        self.node_id = node_id
+        self.version = version
 
 
 # ---------------------------------------------------------------------------

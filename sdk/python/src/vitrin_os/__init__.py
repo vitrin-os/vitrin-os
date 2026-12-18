@@ -28,6 +28,7 @@ from .errors import (
     InvalidOpcode,
     LayoutHeld,
     MalformedTree,
+    NodeInvalidated,
     NoSurface,
     NotGranted,
     ObjectIdsExhausted,
@@ -72,7 +73,7 @@ from .protocol import (
     Refusal,
     Verb,
 )
-from .tree import Bounds, Node, Tree, decode_tree
+from .tree import Bounds, Node, NodeRef, Tree, TreeCache, decode_tree
 
 __version__ = "0.1.0a0"
 
@@ -85,6 +86,8 @@ __all__ = [
     # the semantic tree (observe_tree, find)
     "TreeObservation",
     "Tree",
+    "TreeCache",
+    "NodeRef",
     "Node",
     "Bounds",
     "decode_tree",
@@ -96,6 +99,7 @@ __all__ = [
     "ServerContractViolation",
     "ObjectIdsExhausted",
     "MalformedTree",
+    "NodeInvalidated",
     "AmbiguousMatch",
     "FatalError",
     "InvalidObject",

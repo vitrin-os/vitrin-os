@@ -138,10 +138,31 @@ no bounds yet.
 **Two failures, two sanctions.** What the core owes about a tree (a sealed
 memfd of the stated size, flags the SDK can read, the empty tree at version
 0) is checked like a frame's contract and a breach closes the connection.
-The payload's bytes are the shim's, served unparsed, so a payload that
-breaks a rule of `canonical_v1` raises `MalformedTree` and the connection
-**lives**: closing it would hand any app a way to cut off every agent
-observing it.
+The payload's bytes are the shim's, so a payload that breaks a rule of
+`canonical_v1` raises `MalformedTree` and the connection **lives**: closing
+it would hand any app a way to cut off every agent observing it. (Since
+P2.2.4 the reference core reads a tree at push and refuses a malformed one
+there, so this is the SDK's own guard, not the only one.)
+
+**Incremental, and a held node never re-binds (P2.2.5).** Each view object
+keeps the tree it was last served and asks with its version as
+`since_version`; the core answers with a delta against it or, when one of
+the resync triggers of `docs/protocol/12-semantic-nodes.md` holds, with a
+full tree. `obs.tree` is the whole tree either way (a delta's result passes
+every rule of a full tree before it is kept), and `obs.base_version` says
+which it was (`None` for a full tree). A delta that breaks a rule is refused
+whole and the SDK asks once more with `since_version` 0, as the page says a
+reader does. `obs.ref(node)` holds a node across observations: it resolves
+to the same node in the newest tree, with its new geometry when it moved,
+and raises `NodeInvalidated` once the element is gone. It never answers with
+whatever now sits where the node was. The guarantee that one id means one
+element is the core's: until P2.2.1's core-owned identity is on the serving
+path, ids are the shim's positions, and a held reference that now names a
+node of another role raises `NodeInvalidated` too, the one re-binding a
+reader can see for itself. `tests/test_tree_cache.py` replays the delta
+vectors `crates/vitrin-protocol` writes (`tests/golden/tree_deltas.txt`)
+and requires the cache's tree to be the core's, byte for byte and by
+SHA-256, after every step.
 
 **`accept_synthetic` ships now, defaulted off** (E2.4's nodes inferred from
 pixels). Without it, a synthetic node or the `synthetic` tree flag is
@@ -166,6 +187,9 @@ VitrinError
 ├── ServerContractViolation     server broke framing or the frame contract
 │                               (bad frame_ready memfd, missing seals, ...)
 ├── ObjectIdsExhausted          client id watermark ran out of [2, 0xfeffffff]
+├── MalformedTree               a tree or delta payload broke a canonical_v1 rule
+├── AmbiguousMatch              find() matched more than one node, nth= not given
+├── NodeInvalidated             a held node (obs.ref) is gone from the view's tree
 ├── FatalError                  vitrin_handshake.error received; connection dead
 │   ├── InvalidObject ─ InvalidOpcode ─ InvalidArgument ─ Oversized ─
 │   ├── FdViolation ─ PreHandshake ─ VersionUnsupported ─ AuthFailed ─

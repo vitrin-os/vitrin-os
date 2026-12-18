@@ -6,8 +6,10 @@ tested here is the SDK's half of `observe_tree` / `tree_ready`: the request
 bytes, the pairing with `refused(observe, ...)`, the memfd contract the core
 owes, and the split between a core that breaks its contract (the connection
 closes) and a payload that is malformed (the connection lives, because the
-core serves the shim's bytes unparsed). This is a component test; it is not
-evidence about any real core.
+core serves the shim's bytes unparsed). Since P2.2.5 also the incremental
+half: the version the SDK asks with, a delta applied, a refused delta
+resynced with one more request, and a held node across observations. This is
+a component test; it is not evidence about any real core.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ import vectors
 
 from vitrin_os import (
     MalformedTree,
+    NodeInvalidated,
     NodeRole,
     RateLimited,
     ServerContractViolation,
@@ -33,6 +36,9 @@ from vitrin_os.protocol import Refusal, Verb
 
 BUTTON = vectors.GOLDEN_TREE_PAYLOAD_BUTTON
 EMPTY = vectors.GOLDEN_TREE_PAYLOAD_EMPTY
+UNCHANGED = vectors.GOLDEN_DELTA_PAYLOAD_UNCHANGED  # base 3, version 5
+RENAMED = vectors.GOLDEN_DELTA_PAYLOAD_RENAMED  # base 3, version 4: "OK" -> "Done"
+DELTA = 1
 
 
 def _connect(server):
@@ -62,6 +68,7 @@ def _tree_steps(
     version: int = 1,
     flags: int = 0,
     size: int | None = None,
+    since_version: int = 0,
     options: int = 0,
     seals: int | None = None,
 ) -> list[tuple]:
@@ -72,7 +79,10 @@ def _tree_steps(
         answer = ("send_memfd", reply, content)  # all four seals, as a frame
     else:
         answer = ("send_fd", reply, _memfd(content, seals))
-    return [("expect", flows.observe_tree_frame(options=options)), answer]
+    return [
+        ("expect", flows.observe_tree_frame(since_version=since_version, options=options)),
+        answer,
+    ]
 
 
 def test_observe_tree_finds_the_node(server) -> None:
@@ -216,7 +226,13 @@ def test_the_tree_fd_is_closed_after_a_good_observe(server) -> None:
     # The mocked core runs in this process, so a raw descriptor count also
     # counts its sockets; what is asserted is that no tree memfd survives,
     # once the core's thread has finished and closed its own copies.
-    server.run([*flows.granted_steps(), *_tree_steps(BUTTON), *_tree_steps(BUTTON, version=2)])
+    server.run(
+        [
+            *flows.granted_steps(),
+            *_tree_steps(BUTTON),
+            *_tree_steps(BUTTON, version=2, since_version=1),
+        ]
+    )
     conn = _connect(server)
     grant = conn.request_grant().await_consent()
     grant.observe_tree()
@@ -224,3 +240,147 @@ def test_the_tree_fd_is_closed_after_a_good_observe(server) -> None:
     conn.close()
     server.join()
     assert _mock_memfds() == []
+
+
+# ---------------------------------------------------------------------------
+# Incremental observation (P2.2.5)
+# ---------------------------------------------------------------------------
+
+
+def test_a_later_observe_asks_with_the_version_held_and_applies_the_delta(server) -> None:
+    server.run(
+        [
+            *flows.granted_steps(),
+            *_tree_steps(BUTTON, version=3),
+            *_tree_steps(RENAMED, version=4, flags=DELTA, since_version=3),
+            *_tree_steps(
+                b"VTRD" + struct.pack("<IIIII", 1, 4, 5, 1, 0),  # base 4, version 5, no ops
+                version=5,
+                flags=DELTA,
+                since_version=4,
+            ),
+        ]
+    )
+    conn = _connect(server)
+    grant = conn.request_grant().await_consent()
+    first = grant.observe_tree()
+    assert first.base_version is None and first.tree.root.name == "OK"
+    held = first.ref(first.tree.root)
+    second = grant.observe_tree()
+    assert second.version == 4 and second.base_version == 3
+    assert second.tree.find("button", "Done") is not None
+    assert second.tree.find("button", "OK") is None
+    # The held node is the same node, renamed, in the same place.
+    assert held.resolve().name == "Done" and held.bounds.center == (50, 35)
+    # Nothing changed: the empty delta re-stamps the tree at the new version.
+    third = grant.observe_tree()
+    assert third.version == 5 and third.base_version == 4
+    assert third.tree.root.name == "Done"
+    conn.close()
+
+
+def test_a_refused_delta_is_resynced_with_one_full_tree(server) -> None:
+    # The delta names base 3, and this view object holds version 2: refused
+    # whole, then one more request with since_version 0, as the page says.
+    server.run(
+        [
+            *flows.granted_steps(),
+            *_tree_steps(BUTTON, version=2),
+            *_tree_steps(RENAMED, version=4, flags=DELTA, since_version=2),
+            *_tree_steps(BUTTON, version=4, since_version=0),
+        ]
+    )
+    conn = _connect(server)
+    grant = conn.request_grant().await_consent()
+    grant.observe_tree()
+    obs = grant.observe_tree()
+    assert obs.version == 4 and obs.base_version is None
+    assert obs.tree.root.name == "OK"
+    assert not conn.closed
+    conn.close()
+
+
+def test_a_full_tree_after_a_full_resync_that_is_malformed_still_raises(server) -> None:
+    # The resync is one request, not a loop: a malformed full tree after a
+    # refused delta is MalformedTree, and the connection lives.
+    bad = BUTTON[:-1] + b"\x00"
+    server.run(
+        [
+            *flows.granted_steps(),
+            *_tree_steps(BUTTON, version=3),
+            # op_count 9, and no ops follow: refused whole.
+            *_tree_steps(
+                UNCHANGED[:-4] + struct.pack("<I", 9), version=5, flags=DELTA, since_version=3
+            ),
+            *_tree_steps(bad, version=5, since_version=0),
+            *_tree_steps(BUTTON, version=6, since_version=0),
+        ]
+    )
+    conn = _connect(server)
+    grant = conn.request_grant().await_consent()
+    grant.observe_tree()
+    with pytest.raises(MalformedTree):
+        grant.observe_tree()
+    assert not conn.closed
+    # Nothing is held after that, so the next observe asks for a full tree.
+    assert grant.observe_tree().version == 6
+    conn.close()
+
+
+def test_a_removed_node_raises_node_invalidated_after_a_later_observe(server) -> None:
+    removed = (
+        b"VTRD"
+        + struct.pack("<IIIII", 1, 3, 4, 0, 1)  # base 3, version 4, root 0, 1 op
+        + struct.pack("<III", 8, 2, 1)  # op_len 8, remove, id 1
+    )
+    server.run(
+        [
+            *flows.granted_steps(),
+            *_tree_steps(BUTTON, version=3),
+            *_tree_steps(removed, version=4, flags=DELTA, since_version=3),
+        ]
+    )
+    conn = _connect(server)
+    grant = conn.request_grant().await_consent()
+    obs = grant.observe_tree()
+    ok = obs.ref(obs.tree.find("button", "OK"))
+    later = grant.observe_tree()
+    assert len(later.tree) == 0 and later.base_version == 3
+    with pytest.raises(NodeInvalidated) as raised:
+        ok.resolve()
+    assert raised.value.node_id == 1 and raised.value.version == 4
+    conn.close()
+
+
+def test_changing_accept_synthetic_asks_for_a_full_tree(server) -> None:
+    server.run(
+        [
+            *flows.granted_steps(),
+            *_tree_steps(BUTTON, version=3),
+            *_tree_steps(BUTTON, version=3, since_version=0, options=1),
+            *_tree_steps(UNCHANGED, version=5, flags=DELTA, since_version=3, options=1),
+        ]
+    )
+    conn = _connect(server)
+    grant = conn.request_grant().await_consent()
+    grant.observe_tree()
+    assert grant.observe_tree(accept_synthetic=True).base_version is None
+    assert grant.observe_tree(accept_synthetic=True).base_version == 3
+    conn.close()
+
+
+def test_a_version_older_than_the_one_held_closes_the_connection(server) -> None:
+    server.run(
+        [
+            *flows.granted_steps(),
+            *_tree_steps(BUTTON, version=3),
+            *_tree_steps(BUTTON, version=2, since_version=3),
+            ("linger",),
+        ]
+    )
+    conn = _connect(server)
+    grant = conn.request_grant().await_consent()
+    grant.observe_tree()
+    with pytest.raises(ServerContractViolation, match="older than"):
+        grant.observe_tree()
+    assert conn.closed

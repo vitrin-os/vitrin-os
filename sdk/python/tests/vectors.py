@@ -257,3 +257,18 @@ GOLDEN_TREE_PAYLOAD_BUTTON = bytes.fromhex(
     "00000000" "00000000"  # no states, no children
     "01000000" "01000000" "02000000" "4f4b"  # name (1), 2 bytes, "OK"
 )
+
+# The two worked deltas of 12-semantic-nodes.md, "The delta payload", both
+# against the one-button tree above held at version 3 (P2.2.5).
+GOLDEN_DELTA_PAYLOAD_UNCHANGED = bytes.fromhex(
+    "56545244" "01000000" "03000000" "05000000"  # "VTRD", format 1, base 3, version 5
+    "01000000" "00000000"  # root 1, no ops
+)
+GOLDEN_DELTA_PAYLOAD_RENAMED = bytes.fromhex(
+    "56545244" "01000000" "03000000" "04000000"  # "VTRD", format 1, base 3, version 4
+    "01000000" "01000000"  # root 1, 1 op
+    "20000000"  # op_len 32
+    "04000000" "01000000" "00000000"  # patch, id 1, fields: none
+    "01000000" "01000000" "04000000" "446f6e65"  # set name (1), 4 bytes, "Done"
+    "00000000"  # unset none
+)

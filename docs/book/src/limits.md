@@ -57,7 +57,16 @@ and that was false. Read from `crates/vitrin-realm-init/src/landlock.rs`'s
   directories, regular files, FIFOs and symlinks. A toolkit that keeps a
   private socket or renames a file into place there — AT-SPI's peer-to-peer
   socket under `$XDG_RUNTIME_DIR/at-spi2-*` is the known one — now fails at
-  that step. The domain's per-rung mask is a generated table on
+  that step. Measured once by hand with P2.1.3's bus live (2026-12-18, Arch
+  kernel 7.3.9, Landlock ABI 11, a GTK 3 app on `at-spi2-atk`, not held by a
+  test): asked for its peer-to-peer address the way a screen reader asks
+  (`GetApplicationBusAddress`), the app answers an empty string, logs that it
+  could not bind `/run/vitrin/at-spi2-*/socket` (`EACCES`) and leaves the
+  empty directory behind; under `--app-landlock=off` the same app answers the
+  socket's address. The bridge opens that socket only when a client asks for
+  it, and nothing else in the app failed: what is lost is the private channel
+  an assistive tool may ask for, which is then left with the bus. The domain's
+  per-rung mask is a generated table on
   [the matrix page](isolation-matrix.md); `vitrind --app-landlock=off` turns it
   off alone, warns at startup, and journals `app_domain: false` per realm.
 - **`WRITE_FILE` and nothing else on four more**: `/proc` (real software writes

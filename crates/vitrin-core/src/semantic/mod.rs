@@ -15,7 +15,7 @@
 //!   the bytes out of the memfd, and holds them until the commit.
 //! - [`TreeSlot`] is the view side: one per realm's
 //!   [`Scene`](crate::scene::Scene), it holds the committed tree and the
-//!   view's version clock.
+//!   view's epoch, and changes the two together ([`epoch`], P2.2.3).
 //! - [`render_tree`] is the serve side: an admitted `observe_tree`'s copy
 //!   into a fresh sealed memfd, plus its B1 digest.
 //!
@@ -50,13 +50,12 @@
 //! stale tree is not servable by two separate mechanisms.
 //!
 //! `tree_ready.version` is "the view's epoch value at which this tree was
-//! current: one monotonic per-view counter (E2.3 defines what bumps it),
-//! never reused within a session". Until E2.3 the only thing that bumps it
-//! is a committed tree, so it counts the trees this view has committed:
-//! the first is version 1, and 0 stays reserved for "no tree stored". The
-//! counter lives in the slot, which lives in the realm's scene, which the
-//! session never drops, so a shim that dies and comes back continues the
-//! count rather than restarting it.
+//! current: one monotonic per-view counter, never reused within a session".
+//! That counter is [`epoch`]'s (P2.2.3): it moves on new pixels, on a latched
+//! tree, on the view's geometry and on its stacking, and it lives in the
+//! slot beside the tree it stamps, which lives in the realm's scene, which
+//! the session never drops. So a shim that dies and comes back continues
+//! the count rather than restarting it.
 //!
 //! **What the version is not:** the shim's own push serial. That one is per
 //! shim connection and the IDL says so ("it is not the view's epoch, which
@@ -69,10 +68,11 @@
 //! served from the scene, though, while a capture is served from the
 //! session's view cache, which refreshes at the next composite. Inside one
 //! dispatch round a `capture_frame` can therefore still see the previous
-//! frame while `observe_tree` already sees the new tree. Joining the two
-//! under one epoch is what E2.3 is for; until then the version says which
-//! tree an observer holds, and nothing claims a tree and a frame are of the
-//! same instant.
+//! frame while `observe_tree` already sees the new tree. Both move the one
+//! view epoch, but `frame_ready` carries no epoch on the wire: pairing a
+//! frame with the epoch it was composed at is E2.3's. Until then the version
+//! says which tree an observer holds, and nothing claims a tree and a frame
+//! are of the same instant.
 
 pub(crate) mod identity;
 pub(crate) mod payload;
@@ -87,6 +87,10 @@ use rustix::fs::SealFlags;
 use vitrin_protocol::generated::vitrin_view::{events::TreeReady, TreeFlags};
 
 use crate::recorder::ObservationDigest;
+
+mod epoch;
+
+pub(crate) use epoch::{EpochCause, TreeSlot, TreeSnapshot};
 
 /// The payload bound (`docs/protocol/12-semantic-nodes.md`, "Bounds that
 /// hold the core's memory"): 16 MiB. The only bound the core itself checks
@@ -217,73 +221,6 @@ impl PendingTree {
     pub fn take(&mut self) -> Option<Box<[u8]>> {
         self.staged.take()
     }
-}
-
-/// One view's committed tree and its version clock. Lives in the realm's
-/// [`Scene`](crate::scene::Scene), beside the pixels it describes.
-#[derive(Debug, Default)]
-pub(crate) struct TreeSlot {
-    current: Option<Box<[u8]>>,
-    /// The version of the last tree latched, and the clock the next one
-    /// reads: never reset, so never reused within a session.
-    clock: u32,
-}
-
-impl TreeSlot {
-    /// Latch a committed tree. Returns its version, or `None` in the one
-    /// case it cannot be given one: the clock is spent.
-    ///
-    /// That takes 2^32 committed trees on one view, which no session lives
-    /// to see, and it is still answered rather than wrapped: a wrapped clock
-    /// would reuse a version the IDL says is never reused, so the slot
-    /// empties instead and serves the empty tree at version 0, which is
-    /// true.
-    pub fn latch(&mut self, tree: Box<[u8]>) -> Option<u32> {
-        match self.clock.checked_add(1) {
-            Some(next) => {
-                self.clock = next;
-                self.current = Some(tree);
-                Some(next)
-            }
-            None => {
-                self.current = None;
-                None
-            }
-        }
-    }
-
-    /// The shim connection is gone: its tree goes with its pixels. The clock
-    /// stays, so the next shim's first tree is a new version.
-    pub fn clear(&mut self) {
-        self.current = None;
-    }
-
-    /// What `observe_tree` serves for this view right now: the committed
-    /// tree at its version, or the empty tree at version 0 when none is
-    /// stored.
-    pub fn snapshot(&self) -> TreeSnapshot<'_> {
-        match &self.current {
-            Some(bytes) => TreeSnapshot {
-                bytes,
-                version: self.clock,
-            },
-            None => TreeSnapshot {
-                bytes: &EMPTY_TREE,
-                version: 0,
-            },
-        }
-    }
-}
-
-/// A borrowed view of one committed tree, what the chokepoint is handed
-/// for an `observe_tree` exactly as it is handed a
-/// [`RealmViewFrame`](crate::capture::RealmViewFrame) for a capture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TreeSnapshot<'a> {
-    pub bytes: &'a [u8],
-    /// `tree_ready.version`: the view's version at which this tree was
-    /// current, 0 for the empty tree served when none is stored.
-    pub version: u32,
 }
 
 /// The serve side of an **admitted** `observe_tree`: copy the tree into a
@@ -418,40 +355,6 @@ mod tests {
         );
         // A refused push leaves the serial where the last good one put it.
         pending.stage(&sealed(b"y"), 1, 6).unwrap();
-    }
-
-    #[test]
-    fn the_version_clock_survives_a_cleared_slot() {
-        let mut slot = TreeSlot::default();
-        assert_eq!(slot.latch(Box::from(&b"a"[..])), Some(1));
-        assert_eq!(slot.latch(Box::from(&b"b"[..])), Some(2));
-        assert_eq!(slot.snapshot().version, 2);
-        slot.clear();
-        assert_eq!(
-            slot.snapshot(),
-            TreeSnapshot {
-                bytes: &EMPTY_TREE,
-                version: 0
-            },
-            "a dead shim's tree is never served"
-        );
-        assert_eq!(
-            slot.latch(Box::from(&b"c"[..])),
-            Some(3),
-            "the next shim's first tree is a new version, never a reused one"
-        );
-    }
-
-    #[test]
-    fn a_spent_clock_empties_the_slot_rather_than_wrapping() {
-        let mut slot = TreeSlot {
-            current: None,
-            clock: u32::MAX - 1,
-        };
-        assert_eq!(slot.latch(Box::from(&b"last"[..])), Some(u32::MAX));
-        assert_eq!(slot.latch(Box::from(&b"over"[..])), None);
-        assert_eq!(slot.snapshot().version, 0);
-        assert_eq!(slot.snapshot().bytes, &EMPTY_TREE);
     }
 
     #[test]

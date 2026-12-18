@@ -177,9 +177,9 @@ struct TextureKey {
     /// between them would compare equal and leave the previous realm's
     /// texture on the human's screen until something unrelated changed.
     ///
-    /// Deliberately **not** the realm's `layout_generation`: that counter is
-    /// D-018(5)'s and issue #209 lands it unread on purpose, so the texture
-    /// cache does not become its first consumer by accident. The identity of
+    /// Deliberately **not** the realm's view epoch: that counter is
+    /// D-018(5)'s, an agent-facing number that also moves on trees, and the
+    /// texture cache has no business re-uploading on one. The identity of
     /// the bound realm is the fact this key needs, and it is the one it
     /// carries. (This is what costs [`TextureKey`] its `Copy`: a `RealmId`
     /// owns a `String`.)
@@ -1965,7 +1965,7 @@ fn run_inner(
         .indicator;
     // Read before `backend` moves into the state: the scene set is seeded
     // with the window's size so the very first `Resized` that reports the
-    // same size is correctly a no-op for `layout_generation`.
+    // same size is correctly a no-op for every realm's view epoch.
     let backend_size = backend.window_size();
     let mut state = NestedState {
         view: NestedView {
@@ -3099,7 +3099,7 @@ impl session::Presenter for NestedView {
     /// The host window is the output here, so its size is already the new one
     /// by the time `Resized` is dispatched — [`Self::view_size`] reads it
     /// back from the backend. What this propagates is the scene registry's
-    /// copy, which is what bumps every realm's `layout_generation`.
+    /// copy, which is what moves every realm's view epoch.
     fn set_view_size(&mut self, size: (u32, u32)) {
         self.scenes.set_view_size(size);
     }

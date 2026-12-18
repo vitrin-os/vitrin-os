@@ -744,8 +744,8 @@ pub(crate) trait Presenter {
     }
     /// **Record a new output size.** The backend that owns the output has
     /// already changed it — this is the propagation, not the resize itself:
-    /// it hands the new size to the scene registry, which bumps every realm's
-    /// `layout_generation` (D-018(5)).
+    /// it hands the new size to the scene registry, which moves every realm's
+    /// view epoch (D-018(5), [`crate::semantic::EpochCause::Geometry`]).
     ///
     /// Reached only through [`apply_output_resize`], which is also what
     /// re-configures every fullscreen realm's shim. That pairing is the whole
@@ -4716,7 +4716,7 @@ fn reconfigure_realm(realm: &RealmId, entry: &mut RealmRuntime, geom: crate::vie
 /// the headless virtual output never resizes.
 pub(crate) fn apply_output_resize<H: RuntimeHost>(host: &mut H, size: (u32, u32)) {
     let (runtime, view) = host.split();
-    // The scene registry first: it bumps every realm's `layout_generation`
+    // The scene registry first: it moves every realm's view epoch
     // (D-018(5), decision 4) — deliberately not `Scene::generation`, which
     // the damage path keys on and which a resize is not a repaint of.
     view.set_view_size(size);
@@ -12114,7 +12114,7 @@ mod tests {
     ///    change every dirty round cost one composite per live realm forever.
     /// 4. **The output resizes** — both compose again, with no scene touched.
     ///    `apply_output_resize` deliberately does not bump `Scene::generation`
-    ///    (it bumps `layout_generation`), so a key of generation alone would
+    ///    (it moves the view epoch), so a key of generation alone would
     ///    serve every later capture at the old geometry. This rig composes at a
     ///    fixed `VIEW` regardless of its output size, so what this round
     ///    asserts is the *invalidation*, not the geometry.
@@ -15034,15 +15034,30 @@ mod tests {
                 .is_some_and(|scene| scene.tree().version > 0)
                 && host.runtime.view_cache.contains_key(&realm)
         });
+        let scene = rig.host.view.scene(&realm).expect("the realm committed");
         assert_eq!(
-            rig.host
-                .view
-                .scene(&realm)
-                .map(|scene| scene.tree().version),
-            Some(1),
-            "fixture check: the mock shim's one commit latched one tree"
+            scene.tree().version,
+            scene.epoch(),
+            "fixture check: the mock shim's commit latched a tree, served at the view's epoch"
+        );
+        assert!(
+            scene.tree().version > 1,
+            "the epoch counts the frame and the bind as well as the tree (D-018(5))"
         );
         rig
+    }
+
+    /// The version the well-known realm's stored tree is served at: the
+    /// view's epoch (P2.2.3), which counts the fixture's frame and bind as
+    /// well as its tree, so the tests read it rather than pin a number.
+    fn stored_version(rig: &Rig) -> u32 {
+        let realm = RealmId::new(crate::realm::WELL_KNOWN_REALM_ID);
+        rig.host
+            .view
+            .scene(&realm)
+            .expect("the realm committed")
+            .tree()
+            .version
     }
 
     /// A petition for `observe` alone at `max_event_rate` (0 = no ceiling),
@@ -15157,7 +15172,7 @@ mod tests {
             next_tree_terminal(&mut client),
             TreeTerminal::Tree {
                 bytes: vitrin_mock_shim::synthetic_tree(0),
-                version: 1,
+                version: stored_version(&rig),
             },
             "the served tree must be exactly the bytes the shim pushed, at the view's \
              version and not the shim's serial"
@@ -15170,7 +15185,7 @@ mod tests {
             next_tree_terminal(&mut client),
             TreeTerminal::Tree {
                 bytes: vitrin_mock_shim::synthetic_tree(0),
-                version: 1,
+                version: stored_version(&rig),
             }
         );
     }
@@ -15192,9 +15207,10 @@ mod tests {
         // refusal below is the revocation's doing and nothing else's.
         observe_tree(&mut client);
         rig.pump(Duration::from_millis(200));
+        let stored = stored_version(&rig);
         assert!(matches!(
             next_tree_terminal(&mut client),
-            TreeTerminal::Tree { version: 1, .. }
+            TreeTerminal::Tree { version, .. } if version == stored
         ));
 
         let who = PrincipalIdentity::parse(DEMO_IDENTITY).unwrap();
@@ -15221,13 +15237,12 @@ mod tests {
         // The store still holds the tree: what stopped it reaching this
         // principal was the chokepoint, not an emptied store.
         let realm = RealmId::new(crate::realm::WELL_KNOWN_REALM_ID);
-        assert_eq!(
-            rig.host
-                .view
-                .scene(&realm)
-                .map(|scene| scene.tree().version),
-            Some(1)
-        );
+        let version = rig
+            .host
+            .view
+            .scene(&realm)
+            .map(|scene| scene.tree().version);
+        assert!(version.is_some_and(|v| v > 0), "{version:?}");
     }
 
     /// **Acceptance, rate-limited grant:** past the grant's ceiling,
@@ -15252,7 +15267,7 @@ mod tests {
             next_tree_terminal(&mut client),
             TreeTerminal::Tree {
                 bytes: vitrin_mock_shim::synthetic_tree(0),
-                version: 1,
+                version: stored_version(&rig),
             }
         );
         for _ in 0..2 {
@@ -15339,7 +15354,7 @@ mod tests {
             .expect("an admitted tree has a tree member");
         assert_eq!(tree.str("format"), "canonical_v1");
         assert_eq!(tree.u64("bytes"), bytes.len() as u64);
-        assert_eq!(tree.u64("version"), 1);
+        assert_eq!(tree.u64("version"), u64::from(stored_version(&rig)));
         assert_eq!(tree.str("digest_alg"), "blake3");
         assert_eq!(
             tree.str("digest"),

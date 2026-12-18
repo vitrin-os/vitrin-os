@@ -258,11 +258,14 @@ pub(crate) struct Scene {
     /// bookkeeping [`Self::take_damage_view`] drains and
     /// [`Self::commit`]/[`Self::clear_surface`] feed.
     pending_damage: PendingDamage,
-    /// The surface's committed semantic tree and this view's version clock
-    /// (P2.1.6, [`crate::semantic`]). Here, beside the pixels, because one
+    /// The surface's committed semantic tree and this view's epoch (P2.1.6,
+    /// P2.2.3, [`crate::semantic`]). Here, beside the pixels, because one
     /// surface has one tree and the two latch at the same `commit` and are
-    /// dropped by the same [`Self::clear_surface`]. Not part of
-    /// [`Self::generation`]: a tree changes no composed pixel.
+    /// dropped by the same [`Self::clear_surface`]. The epoch moves on every
+    /// change to what the view shows (D-018(5)): new pixels, a latched tree,
+    /// and, through [`Self::bump_epoch`], the geometry and stacking changes
+    /// [`realms::RealmScenes`] makes. Not part of [`Self::generation`]: a
+    /// tree changes no composed pixel, and a bind is not a repaint.
     tree: crate::semantic::TreeSlot,
 }
 
@@ -288,6 +291,18 @@ impl Scene {
     /// the empty tree at version 0 when none is stored.
     pub fn tree(&self) -> crate::semantic::TreeSnapshot<'_> {
         self.tree.snapshot()
+    }
+
+    /// This view's epoch ([`crate::semantic::TreeSlot::epoch`]).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn epoch(&self) -> u32 {
+        self.tree.epoch()
+    }
+
+    /// Move this view's epoch for a change made outside the scene: its
+    /// geometry or its stacking, which [`realms::RealmScenes`] owns.
+    pub fn bump_epoch(&mut self, cause: crate::semantic::EpochCause) {
+        self.tree.bump(cause);
     }
 
     /// Commit new surface content with no damage hint — every change is
@@ -323,6 +338,7 @@ impl Scene {
             .is_some_and(|prev| prev.width == content.width && prev.height == content.height);
         self.surface = Some(content);
         self.generation = self.generation.wrapping_add(1);
+        self.tree.bump(crate::semantic::EpochCause::Frame);
         self.pending_damage = if same_geometry {
             self.pending_damage.fold(damage)
         } else {
@@ -337,8 +353,10 @@ impl Scene {
     pub fn clear_surface(&mut self) {
         self.surface = None;
         // The tree describes the surface that just went away; serving it
-        // would be serving a stale view. The version clock is kept.
+        // would be serving a stale view. The epoch is kept, and moves: the
+        // view now shows the background.
         self.tree.clear();
+        self.tree.bump(crate::semantic::EpochCause::Frame);
         self.generation = self.generation.wrapping_add(1);
         // The whole view changes (background replaces whatever was there),
         // which no surface-local rectangle from before this call could name.

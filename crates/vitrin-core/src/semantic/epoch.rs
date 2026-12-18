@@ -71,6 +71,7 @@
 //! one session.
 
 use super::delta::TreeHistory;
+use super::identity::{Identity, Tier};
 use super::{ReadTree, EMPTY_TREE};
 
 /// What moved a view's epoch. Carried to the trace log only: every cause
@@ -114,11 +115,16 @@ impl ViewEpoch {
 /// which change in the same calls: a latch retires the tree it replaces, and
 /// whatever empties the slot empties the history. So the history can never
 /// hold a tree the slot did not show, nor outlive the surface it described.
+///
+/// And the view's node identity ([`Identity`], P2.2.1): every tree is
+/// rebound to core ids before it is swapped in, so the current tree, every
+/// retained one and every reply built from them name nodes by core id.
 #[derive(Debug, Default)]
 pub(crate) struct TreeSlot {
     current: Option<Current>,
     history: TreeHistory,
     epoch: ViewEpoch,
+    identity: Identity,
 }
 
 /// The stored tree, and the first version it was current at: it stays
@@ -130,27 +136,58 @@ struct Current {
 }
 
 impl TreeSlot {
-    /// Latch a committed tree: move the epoch and swap the tree in, as one
-    /// step. Returns the version it is served at, or `None` when the epoch is
-    /// spent, in which case the slot empties rather than serving a tree
-    /// under a reused number.
-    pub fn latch(&mut self, tree: ReadTree) -> Option<u32> {
-        match self.epoch.bump(EpochCause::Tree) {
-            Some(version) => {
-                if let Some(old) = self.current.replace(Current {
-                    tree,
-                    since: version,
-                }) {
-                    // Current from its latch until the step before this one.
-                    self.history.retire(old.since, version - 1, old.tree.bytes);
-                }
-                Some(version)
-            }
-            None => {
+    /// Latch a committed tree: move the epoch, rebind the tree to core ids
+    /// against the one it replaces, and swap it in, as one step. Returns
+    /// the version it is served at, or `None` when the epoch is spent or the
+    /// view has handed out every node id, in which case the slot empties
+    /// rather than serving a tree under a reused number.
+    ///
+    /// `pushed` is in the shim's ids; what is stored, and served, is the
+    /// same tree in core ids, re-encoded. A shim's ids are preorder
+    /// positions that mean nothing in its next push, so they never leave
+    /// the core.
+    pub fn latch(&mut self, pushed: ReadTree) -> Option<u32> {
+        let Some(version) = self.epoch.bump(EpochCause::Tree) else {
+            self.empty();
+            return None;
+        };
+        let prev = self.current.as_ref().map(|c| &c.tree.tree);
+        let rebound = match self.identity.rebind(prev, pushed.tree) {
+            Ok(rebound) => rebound,
+            Err(exhausted) => {
+                tracing::warn!(version, "{exhausted}: the view's tree is dropped");
                 self.empty();
-                None
+                return None;
             }
+        };
+        tracing::trace!(
+            version,
+            by_key = rebound
+                .tiers
+                .iter()
+                .filter(|t| **t == Tier::SourceKey)
+                .count(),
+            by_fingerprint = rebound
+                .tiers
+                .iter()
+                .filter(|t| **t == Tier::Fingerprint)
+                .count(),
+            fresh = rebound.tiers.iter().filter(|t| **t == Tier::Fresh).count(),
+            invalidated = rebound.invalidated.len(),
+            "node identity"
+        );
+        let tree = ReadTree {
+            bytes: rebound.tree.encode().into_boxed_slice(),
+            tree: rebound.tree,
+        };
+        if let Some(old) = self.current.replace(Current {
+            tree,
+            since: version,
+        }) {
+            // Current from its latch until the step before this one.
+            self.history.retire(old.since, version - 1, old.tree.bytes);
         }
+        Some(version)
     }
 
     /// Move the epoch for a change that is not a tree: a frame, the view's
@@ -174,7 +211,10 @@ impl TreeSlot {
     /// first tree is served at a later version, never a reused one.
     ///
     /// The history goes too: a tree of a surface that is gone is never a
-    /// delta base for the next surface's (`observe_tree`'s trigger 3).
+    /// delta base for the next surface's (`observe_tree`'s trigger 3). And
+    /// with the tree, every node id it held: the next shim's first tree is
+    /// rebound against nothing, so none of its nodes carries an id of this
+    /// one's, and the id count continues, so none is reused.
     pub fn clear(&mut self) {
         self.empty();
     }
@@ -299,9 +339,8 @@ mod tests {
     #[test]
     fn a_spent_epoch_empties_the_slot_rather_than_wrapping() {
         let mut slot = TreeSlot {
-            current: None,
-            history: TreeHistory::default(),
             epoch: ViewEpoch(u32::MAX - 3),
+            ..TreeSlot::default()
         };
         assert_eq!(slot.latch(named("before")), Some(u32::MAX - 2));
         assert_eq!(slot.latch(named("last")), Some(u32::MAX - 1));
@@ -362,6 +401,13 @@ mod tests {
                 node.properties
                     .insert(1, format!("push {tag}").into_bytes());
             }
+            // A source key per position: a node whose role the next push
+            // repeats keeps its core id (P2.2.1), so consecutive trees share
+            // ids and some deltas carry ops.
+            node.properties.insert(
+                vitrin_protocol::generated::vitrin_view::NodeProperty::SourceKey.to_wire(),
+                format!("k{id}").into_bytes(),
+            );
             tree.nodes.insert(id, node);
             if id > 1 {
                 let parent = 1 + rng.below(id as usize - 1) as u32;
@@ -369,6 +415,32 @@ mod tests {
             }
         }
         tree.encode().into_boxed_slice()
+    }
+
+    /// A tree as its ids do not matter: (depth, node without its child
+    /// list) in preorder, which fixes the ordered tree it describes. The
+    /// core serves a pushed tree in its own ids (P2.2.1), so what the test
+    /// can hold it to is this: the same tree, renamed.
+    fn shape(bytes: &[u8]) -> Vec<(usize, Node)> {
+        let tree = Tree::decode(bytes).unwrap();
+        let mut out = Vec::new();
+        let mut stack = if tree.nodes.is_empty() {
+            vec![]
+        } else {
+            vec![(0, tree.root)]
+        };
+        while let Some((depth, id)) = stack.pop() {
+            let node = &tree.nodes[&id];
+            stack.extend(node.children.iter().rev().map(|&c| (depth + 1, c)));
+            out.push((
+                depth,
+                Node {
+                    children: vec![],
+                    ..node.clone()
+                },
+            ));
+        }
+        out
     }
 
     fn sealed(bytes: &[u8]) -> std::os::fd::OwnedFd {
@@ -418,9 +490,10 @@ mod tests {
     ///   shows, whether the answer was a delta or a full tree, across pushes,
     ///   layout moves and shim deaths; and deltas, full trees and resyncs all
     ///   occur, so the property is not met vacuously. (Few deltas carry ops:
-    ///   these trees are 1 to 12 nodes with unrelated ids, so a changed tree
-    ///   is mostly cheaper whole, trigger 4. `delta.rs`'s tests take the
-    ///   large-tree side.)
+    ///   these trees are 1 to 12 nodes that keep an id only where a node at
+    ///   the same position repeats its role, so a changed tree is mostly
+    ///   cheaper whole, trigger 4. `delta.rs`'s tests take the large-tree
+    ///   side.)
     #[test]
     fn ten_thousand_interleavings_of_push_and_observe() {
         use crate::semantic::{Answer, ServedVersions};
@@ -542,8 +615,8 @@ mod tests {
                         } else {
                             assert_eq!(snap.version, m.epoch, "seed {seed} step {step}");
                             assert_eq!(
-                                Some(snap.bytes),
-                                m.tree.as_deref(),
+                                Some(shape(snap.bytes)),
+                                m.tree.as_deref().map(shape),
                                 "seed {seed} step {step}: not the tree last latched"
                             );
                             let last = &mut seen[observer][r];

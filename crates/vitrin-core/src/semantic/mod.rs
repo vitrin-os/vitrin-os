@@ -39,10 +39,17 @@
 //! the page and held to it by its own property tests; the core keeps no
 //! second parser.
 //!
-//! What a read tree is not, yet: a tree whose ids are identities. They are
-//! the shim's preorder positions until P2.2.1's core-owned identity is on
-//! the serving path; a delta over them is exact, only larger than it will be
-//! (see [`delta`]).
+//! # The core serves its own ids (P2.2.1)
+//!
+//! A read tree is in the shim's ids, which are preorder positions and mean
+//! nothing in the shim's next push. They never leave the core: the commit
+//! that latches a tree rebinds it to the view's **core ids** first
+//! ([`identity`], [`TreeSlot::latch`]), and the slot stores, retains and
+//! serves the tree in those. One id names one element of the view for as
+//! long as the core can tell it is the same element, and is invalidated,
+//! never reissued, once it cannot. So a delta is as small as the change it
+//! describes, and an agent's held node either still names its element or
+//! is gone from the tree.
 //!
 //! # No authority code here, and none is wanted
 //!
@@ -90,8 +97,7 @@
 //! says which tree an observer holds, and nothing claims a tree and a frame
 //! are of the same instant.
 
-pub(crate) mod identity;
-pub(crate) mod payload;
+mod identity;
 
 use std::fmt;
 use std::fs::File;
@@ -200,10 +206,11 @@ pub(crate) struct PendingTree {
     staged: Option<ReadTree>,
 }
 
-/// A payload that passed the strict reader: the bytes as the shim pushed
-/// them, and the tree they encode. `canonical_v1` has one encoding per tree,
-/// so the bytes are the tree's canonical encoding and are what a full-tree
-/// reply serves, untouched.
+/// A payload that passed the strict reader: its bytes, and the tree they
+/// encode. `canonical_v1` has one encoding per tree, so the bytes are the
+/// tree's canonical encoding. Staged, it is the shim's push in the shim's
+/// ids; latched, the slot replaces it with the same tree in core ids and
+/// that tree's encoding, which is what a full-tree reply serves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReadTree {
     pub bytes: Box<[u8]>,
@@ -369,13 +376,19 @@ mod tests {
         memfd(bytes, REQUIRED_SEALS)
     }
 
-    /// The canonical encoding of a one-node tree named `tag`.
+    /// The canonical encoding of a one-node tree named `tag`. Its source
+    /// key is the same whatever the name, as a toolkit's object is across
+    /// a rename, so the node keeps its core id from one tree to the next.
     fn tree_bytes(tag: &str) -> Vec<u8> {
         let mut node = Node {
             role: NodeRole::Button.to_wire(),
             ..Node::default()
         };
         node.properties.insert(1, tag.as_bytes().to_vec());
+        node.properties.insert(
+            vitrin_protocol::generated::vitrin_view::NodeProperty::SourceKey.to_wire(),
+            b"button".to_vec(),
+        );
         Tree {
             root: 1,
             nodes: BTreeMap::from([(1, node)]),

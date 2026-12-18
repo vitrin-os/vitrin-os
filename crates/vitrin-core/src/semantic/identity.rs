@@ -89,20 +89,26 @@
 //! element that disappeared and an identical one that appeared beside the
 //! survivor must not be bound to each other.
 //!
-//! # What this module does not decide
+//! # Where it runs
 //!
-//! What an observer receives. The core still serves the payload as the
-//! shim committed it (P2.1.6); serving core ids, and the `NodeInvalidated`
-//! an agent's held reference raises, are P2.2.3–P2.2.5's. This module is
-//! the decision they serve, measured offline against a recorded Firefox
-//! corpus (`tests/fixtures/identity/`, and the `corpus` tests below).
+//! On the serving path: [`TreeSlot::latch`](super::TreeSlot::latch) rebinds
+//! every pushed tree before it swaps it in, so the tree a view stores, the
+//! trees it retains as delta bases and every reply an observer receives
+//! carry core ids, never the shim's preorder positions. An id this module
+//! invalidates is absent from the next tree, so a delta removes it and a
+//! full tree lacks it: that absence is what an agent's held reference
+//! raises `NodeInvalidated` on (P2.2.5).
+//!
+//! The previous tree is the slot's own, already in core ids, so nothing
+//! here keeps a second copy: [`Identity`] is the view's id counter alone.
+//! The decision is measured offline against a recorded Firefox corpus
+//! (`tests/fixtures/identity/`, and the `corpus` tests below).
 
-#![cfg_attr(not(test), allow(dead_code))]
-
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
-use super::payload::Tree;
+use vitrin_protocol::generated::vitrin_view::NodeProperty;
+use vitrin_protocol::tree::{Node, Tree};
 
 /// Which tier carried a node's id, or that none did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -112,19 +118,25 @@ pub(crate) enum Tier {
     Fresh,
 }
 
-/// One tree's identity: the core id of every node, in the tree's record
-/// order, and the ids the previous tree held that this one does not.
+/// One tree's identity: the tree in core ids, and what decided them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Rebind {
+    /// The pushed tree with every id replaced by its core id: the same
+    /// nodes, the same shape, the same order of children.
+    pub tree: Tree,
+    /// The core id of each node, in the pushed tree's record order
+    /// (ascending payload id).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub ids: Vec<u32>,
+    /// The tier that decided each of [`Self::ids`].
     pub tiers: Vec<Tier>,
-    /// Ascending.
+    /// The previous tree's ids this one does not carry. Ascending.
     pub invalidated: Vec<u32>,
 }
 
 /// The view has handed out every `u32` id. Ids are never reused within a
-/// view, so the view's identity cannot continue; what the core does then
-/// (refuse the tree, end the view) is the serving side's decision.
+/// view, so the view's identity cannot continue; the slot then empties, as
+/// it does for a spent epoch ([`TreeSlot::latch`](super::TreeSlot::latch)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Exhausted;
 
@@ -134,50 +146,96 @@ impl fmt::Display for Exhausted {
     }
 }
 
-/// One view's node identity: the previous tree and the ids it holds.
+/// One view's node identity: the next id it hands out. The previous tree
+/// is the caller's (the slot's current tree), passed to every rebind.
 #[derive(Debug)]
 pub(crate) struct Identity {
     /// The next fresh id. Never 0 (the payload's "no node"), never reused;
     /// a `u64` so that handing out `u32::MAX` itself cannot overflow it.
     next: u64,
-    prev: Option<(Tree, Vec<u32>)>,
 }
 
 impl Default for Identity {
     fn default() -> Self {
-        Identity {
-            next: 1,
-            prev: None,
-        }
+        Identity { next: 1 }
     }
 }
 
-impl Identity {
-    pub fn new() -> Self {
-        Self::default()
+/// A tree indexed for the tiers: its nodes in record order (ascending id),
+/// with parent and children as indices into that order.
+struct Indexed<'a> {
+    ids: Vec<u32>,
+    nodes: Vec<&'a Node>,
+    children: Vec<Vec<usize>>,
+    parent: Vec<Option<usize>>,
+    root: Option<usize>,
+}
+
+impl<'a> Indexed<'a> {
+    fn new(tree: &'a Tree) -> Self {
+        let ids: Vec<u32> = tree.nodes.keys().copied().collect();
+        let at: HashMap<u32, usize> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        let nodes: Vec<&Node> = tree.nodes.values().collect();
+        let children: Vec<Vec<usize>> = nodes
+            .iter()
+            .map(|n| n.children.iter().map(|c| at[c]).collect())
+            .collect();
+        let mut parent = vec![None; nodes.len()];
+        for (p, kids) in children.iter().enumerate() {
+            for &c in kids {
+                parent[c] = Some(p);
+            }
+        }
+        let root = at.get(&tree.root).copied();
+        Indexed {
+            ids,
+            nodes,
+            children,
+            parent,
+            root,
+        }
     }
 
-    /// The source is gone (the shim connection closed). Its keys name
-    /// nothing any more and its app's elements are not the next app's, so
-    /// every id is invalidated; the count continues, so none is reused.
-    pub fn reset(&mut self) -> Vec<u32> {
-        let mut out = self.prev.take().map(|(_, ids)| ids).unwrap_or_default();
-        out.sort_unstable();
+    fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Indices in depth-first preorder from the root: parents before their
+    /// children, siblings in document order.
+    fn preorder(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.len());
+        let mut stack: Vec<usize> = self.root.into_iter().collect();
+        while let Some(i) = stack.pop() {
+            out.push(i);
+            stack.extend(self.children[i].iter().rev());
+        }
         out
     }
+}
 
-    /// Assign core ids to `tree`, the view's next committed tree.
-    pub fn rebind(&mut self, tree: Tree) -> Result<Rebind, Exhausted> {
-        let n = tree.nodes.len();
+fn property(node: &Node, id: NodeProperty) -> Option<&[u8]> {
+    node.properties.get(&id.to_wire()).map(Vec::as_slice)
+}
+
+impl Identity {
+    /// Assign core ids to `tree`, the view's next committed tree, given
+    /// `prev`, the view's tree before it **in core ids** (`None` for the
+    /// first tree, or once the source went away: then nothing carries).
+    /// `tree` is read and well-formed (it passed the reader at push).
+    pub fn rebind(&mut self, prev: Option<&Tree>, tree: Tree) -> Result<Rebind, Exhausted> {
+        let new = Indexed::new(&tree);
+        let n = new.len();
         let mut carried: Vec<Option<(u32, Tier)>> = vec![None; n];
         let mut invalidated = Vec::new();
-        if let Some((old, old_ids)) = &self.prev {
-            let mut taken = vec![false; old.nodes.len()];
+        if let Some(prev) = prev {
+            let old = Indexed::new(prev);
+            let old_ids = &old.ids;
+            let mut taken = vec![false; old.len()];
             // Tier 1: the source key, with an equal role.
-            let old_keys = unique_keys(old);
-            for (k, i) in unique_keys(&tree) {
+            let old_keys = unique_keys(&old);
+            for (k, i) in unique_keys(&new) {
                 if let Some(&o) = old_keys.get(k) {
-                    if old.nodes[o].role == tree.nodes[i].role {
+                    if old.nodes[o].role == new.nodes[i].role {
                         carried[i] = Some((old_ids[o], Tier::SourceKey));
                         taken[o] = true;
                     }
@@ -185,7 +243,7 @@ impl Identity {
             }
             // Tier 2: the fingerprint, unique in both trees, anchored at
             // what tier 1 carried (the same core id on both sides).
-            let mut old_anchor = vec![None; old.nodes.len()];
+            let mut old_anchor = vec![None; old.len()];
             let mut new_anchor = vec![None; n];
             for (i, c) in carried.iter().enumerate() {
                 if let Some((core, _)) = c {
@@ -198,8 +256,8 @@ impl Identity {
                 }
             }
             let mut interner = Interner::default();
-            let old_fp = fingerprints(old, &old_anchor, &mut interner);
-            let new_fp = fingerprints(&tree, &new_anchor, &mut interner);
+            let old_fp = fingerprints(&old, &old_anchor, &mut interner);
+            let new_fp = fingerprints(&new, &new_anchor, &mut interner);
             // And without anchors: a node is bindable only if it is told
             // apart from every other node of its own tree by content and
             // place alone. Anchors may match across trees, but they must
@@ -207,12 +265,8 @@ impl Identity {
             // sets its subtree apart, and would leave the subtree of an
             // uncarried twin "unique" by elimination.
             let no_anchor = |len| vec![None; len];
-            let old_plain = once(&fingerprints(
-                old,
-                &no_anchor(old.nodes.len()),
-                &mut interner,
-            ));
-            let new_plain = once(&fingerprints(&tree, &no_anchor(n), &mut interner));
+            let old_plain = once(&fingerprints(&old, &no_anchor(old.len()), &mut interner));
+            let new_plain = once(&fingerprints(&new, &no_anchor(n), &mut interner));
             let mut once_in_old: HashMap<u32, Option<usize>> = HashMap::new();
             for (o, &f) in old_fp.iter().enumerate() {
                 once_in_old
@@ -263,13 +317,47 @@ impl Identity {
                 }
             }
         }
-        self.prev = Some((tree, ids.clone()));
+        drop(new);
+        let tree = relabel(tree, &ids);
         Ok(Rebind {
+            tree,
             ids,
             tiers,
             invalidated,
         })
     }
+}
+
+/// `tree` with the node at record position `i` renamed `ids[i]`, in its
+/// key, in its parent's child list and as the root. `ids` is a bijection
+/// onto ids that are nonzero and distinct (carried ones are each taken
+/// once, fresh ones are above every id ever handed out), so the result is
+/// a well-formed tree of the same shape.
+fn relabel(tree: Tree, ids: &[u32]) -> Tree {
+    let to: HashMap<u32, u32> = tree
+        .nodes
+        .keys()
+        .copied()
+        .zip(ids.iter().copied())
+        .collect();
+    let root = to.get(&tree.root).copied().unwrap_or(0);
+    let nodes: BTreeMap<u32, Node> = tree
+        .nodes
+        .into_iter()
+        .map(|(id, mut node)| {
+            for c in &mut node.children {
+                *c = to[c];
+            }
+            (to[&id], node)
+        })
+        .collect();
+    let out = Tree { root, nodes };
+    debug_assert_eq!(
+        out.validate(),
+        Ok(()),
+        "a relabel keeps the tree well-formed"
+    );
+    out
 }
 
 /// For each node, whether its fingerprint occurs exactly once in `fps`.
@@ -284,10 +372,10 @@ fn once(fps: &[u32]) -> Vec<bool> {
 /// Source key -> node index, for the keys that occur exactly once. A key
 /// on two records names neither: the prose page has the core treat both as
 /// keyless.
-fn unique_keys(tree: &Tree) -> HashMap<&[u8], usize> {
+fn unique_keys<'a>(tree: &Indexed<'a>) -> HashMap<&'a [u8], usize> {
     let mut seen: HashMap<&[u8], Option<usize>> = HashMap::new();
     for (i, node) in tree.nodes.iter().enumerate() {
-        if let Some(k) = node.source_key() {
+        if let Some(k) = property(node, NodeProperty::SourceKey) {
             seen.entry(k).and_modify(|e| *e = None).or_insert(Some(i));
         }
     }
@@ -321,96 +409,154 @@ fn intern<K: std::hash::Hash + Eq>(map: &mut HashMap<K, u32>, key: K) -> u32 {
 
 /// `fp(n)` for every node, by index. `anchor[i]` is the core id tier 1
 /// carried for node i, if it did.
-fn fingerprints(tree: &Tree, anchor: &[Option<u32>], interner: &mut Interner) -> Vec<u32> {
-    let n = tree.nodes.len();
+fn fingerprints(tree: &Indexed<'_>, anchor: &[Option<u32>], interner: &mut Interner) -> Vec<u32> {
+    let n = tree.len();
     let local: Vec<u32> = tree
         .nodes
         .iter()
         .map(|node| {
-            let name = node.name().unwrap_or_default().to_vec();
+            let name = property(node, NodeProperty::Name)
+                .unwrap_or_default()
+                .to_vec();
             intern(&mut interner.locals, (node.role, name))
         })
         .collect();
-    let content: Vec<u32> = tree
-        .nodes
-        .iter()
-        .enumerate()
-        .map(|(i, node)| {
-            let value = node.value().unwrap_or_default().to_vec();
-            let kids = node.children.iter().map(|&c| local[c]).collect();
+    let content: Vec<u32> = (0..n)
+        .map(|i| {
+            let value = property(tree.nodes[i], NodeProperty::Value)
+                .unwrap_or_default()
+                .to_vec();
+            let kids = tree.children[i].iter().map(|&c| local[c]).collect();
             intern(&mut interner.contents, (local[i], value, kids))
         })
         .collect();
     let mut fp = vec![0u32; n];
     // Preorder: a parent's fingerprint is known before its children's.
     for i in tree.preorder() {
-        let up = tree.nodes[i]
-            .parent
-            .map(|p| anchor[p].map_or(Up::Fp(fp[p]), Up::Anchor));
+        let up = tree.parent[i].map(|p| anchor[p].map_or(Up::Fp(fp[p]), Up::Anchor));
         fp[i] = intern(&mut interner.fps, (content[i], up));
     }
     fp
 }
 
 #[cfg(test)]
-impl Identity {
-    /// Start the fresh-id count at `next`, to reach the end of the range.
-    fn starting_at(next: u32) -> Self {
-        Identity {
-            next: u64::from(next),
-            prev: None,
+pub(crate) mod testing {
+    use super::*;
+
+    /// A view's identity as the slot drives it: the counter, and the
+    /// previous tree in core ids.
+    pub(crate) struct View {
+        id: Identity,
+        prev: Option<Tree>,
+    }
+
+    impl View {
+        pub fn new() -> Self {
+            View {
+                id: Identity::default(),
+                prev: None,
+            }
+        }
+
+        /// Start the fresh-id count at `next`, to reach the end of the range.
+        pub fn starting_at(next: u32) -> Self {
+            View {
+                id: Identity {
+                    next: u64::from(next),
+                },
+                prev: None,
+            }
+        }
+
+        pub fn rebind(&mut self, tree: Tree) -> Result<Rebind, Exhausted> {
+            let r = self.id.rebind(self.prev.as_ref(), tree)?;
+            self.prev = Some(r.tree.clone());
+            Ok(r)
+        }
+
+        /// The source is gone: every id it held, ascending, and nothing
+        /// carries into the next tree.
+        pub fn reset(&mut self) -> Vec<u32> {
+            self.prev
+                .take()
+                .map(|t| t.nodes.keys().copied().collect())
+                .unwrap_or_default()
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::testing::View;
     use super::*;
-    use crate::semantic::payload::Node;
     use vitrin_protocol::generated::vitrin_view::{NodeProperty, NodeRole};
 
-    /// A test tree, written as (depth, role, name, key) lines in preorder.
+    /// A test tree, written as (depth, role, name, key) lines in preorder,
+    /// numbered by preorder position from 1 as a shim numbers a payload.
     fn tree(spec: &[(usize, NodeRole, &str, &str)]) -> Tree {
-        let mut nodes: Vec<Node> = Vec::new();
-        let mut stack: Vec<usize> = Vec::new();
+        let mut nodes: BTreeMap<u32, Node> = BTreeMap::new();
+        let mut stack: Vec<u32> = Vec::new();
         for (i, &(depth, role, name, key)) in spec.iter().enumerate() {
+            let id = i as u32 + 1;
             stack.truncate(depth);
-            let parent = stack.last().copied();
-            let mut properties = Vec::new();
+            let mut node = Node {
+                role: role.to_wire(),
+                ..Node::default()
+            };
             if !name.is_empty() {
-                properties.push((NodeProperty::Name.to_wire(), name.as_bytes().to_vec()));
+                node.properties
+                    .insert(NodeProperty::Name.to_wire(), name.as_bytes().to_vec());
             }
             if !key.is_empty() {
-                properties.push((NodeProperty::SourceKey.to_wire(), key.as_bytes().to_vec()));
+                node.properties
+                    .insert(NodeProperty::SourceKey.to_wire(), key.as_bytes().to_vec());
             }
-            nodes.push(Node {
-                id: i as u32 + 1,
-                role: role.to_wire(),
-                bounds: None,
-                states: vec![],
-                children: vec![],
-                parent,
-                properties,
-            });
-            if let Some(p) = parent {
-                nodes[p].children.push(i);
+            if let Some(p) = stack.last() {
+                nodes.get_mut(p).unwrap().children.push(id);
             }
-            stack.push(i);
+            nodes.insert(id, node);
+            stack.push(id);
         }
         // Through the bytes and back, so every test tree is a well-formed
         // payload and not just a struct the reader would refuse.
         let t = Tree {
-            root: (!nodes.is_empty()).then_some(0),
+            root: if nodes.is_empty() { 0 } else { 1 },
             nodes,
         };
-        crate::semantic::payload::decode(&crate::semantic::payload::encode(&t)).unwrap()
+        Tree::decode(&t.encode()).unwrap()
+    }
+
+    /// A rebind's tree is the pushed one, renamed: same shape, same
+    /// content, and its keys are exactly the ids reported.
+    #[test]
+    fn the_rebound_tree_is_the_pushed_tree_in_core_ids() {
+        let mut id = View::new();
+        let spec = [
+            (0, Window, "w", "k0"),
+            (1, Button, "One", "k1"),
+            (1, Button, "Two", "k2"),
+        ];
+        id.rebind(tree(&spec)).unwrap();
+        let pushed = tree(&[
+            (0, Window, "w", "k0"),
+            (1, Button, "New", "k9"),
+            (1, Button, "Two", "k2"),
+        ]);
+        let r = id.rebind(pushed.clone()).unwrap();
+        assert_eq!(r.ids, vec![1, 4, 3]);
+        assert_eq!(r.tree.root, 1);
+        assert_eq!(r.tree.nodes[&1].children, vec![4, 3], "child order kept");
+        assert_eq!(r.tree.nodes[&4], pushed.nodes[&2]);
+        assert_eq!(r.tree.nodes[&3], pushed.nodes[&3]);
+        assert_eq!(r.tree.validate(), Ok(()));
+        assert_eq!(r.invalidated, vec![2]);
     }
 
     use NodeRole::{Button, CheckBox, Heading, List, ListItem, Window};
 
     #[test]
     fn the_first_tree_is_all_fresh_and_ids_count_from_one() {
-        let mut id = Identity::new();
+        let mut id = View::new();
         let r = id
             .rebind(tree(&[(0, Window, "w", "k0"), (1, Button, "Go", "k1")]))
             .unwrap();
@@ -421,7 +567,7 @@ mod tests {
 
     #[test]
     fn an_equal_key_carries_the_id_through_a_rename_and_a_move() {
-        let mut id = Identity::new();
+        let mut id = View::new();
         id.rebind(tree(&[
             (0, Window, "w", "k0"),
             (1, Button, "One", "k1"),
@@ -444,7 +590,7 @@ mod tests {
 
     #[test]
     fn an_equal_key_with_another_role_is_not_the_same_node() {
-        let mut id = Identity::new();
+        let mut id = View::new();
         id.rebind(tree(&[(0, Window, "w", "k0"), (1, Button, "Ok", "k1")]))
             .unwrap();
         // The toolkit reused k1 for a check box that also says "Ok". The
@@ -458,7 +604,7 @@ mod tests {
 
     #[test]
     fn a_duplicated_key_names_neither_record() {
-        let mut id = Identity::new();
+        let mut id = View::new();
         id.rebind(tree(&[
             (0, Window, "w", "k0"),
             (1, Button, "A", "k1"),
@@ -493,7 +639,7 @@ mod tests {
             (2, ListItem, "bread", "a7"),
             (3, Button, "Delete", "a8"),
         ];
-        let mut id = Identity::new();
+        let mut id = View::new();
         let first = id.rebind(tree(&old)).unwrap();
         let new: Vec<_> = old
             .iter()
@@ -514,7 +660,7 @@ mod tests {
     /// the same below the heading. "Buy" must not move to the new card.
     #[test]
     fn a_replaced_card_does_not_inherit_the_old_cards_button() {
-        let mut id = Identity::new();
+        let mut id = View::new();
         let first = id
             .rebind(tree(&[
                 (0, Window, "app", "r"),
@@ -557,7 +703,7 @@ mod tests {
                 (3, Button, "Delete", keys[4]),
             ]
         };
-        let mut id = Identity::new();
+        let mut id = View::new();
         id.rebind(tree(&spec("Todo (1 left)", ["r", "a", "b", "c", "d"])))
             .unwrap();
         let r = id
@@ -567,7 +713,7 @@ mod tests {
         assert_eq!(r.tiers[1], Tier::Fresh, "the renamed heading");
         assert_eq!(r.tiers[2..], [Tier::Fingerprint; 3]);
 
-        let mut id = Identity::new();
+        let mut id = View::new();
         id.rebind(tree(&spec("Todo (1 left)", ["r", "a", "b", "c", "d"])))
             .unwrap();
         let r = id
@@ -606,7 +752,7 @@ mod tests {
             }
             v
         };
-        let mut id = Identity::new();
+        let mut id = View::new();
         let first = id.rebind(tree(&rows(["Dee", "Bob", "Cid"]))).unwrap();
         let r = id.rebind(tree(&rows(["Dee", "Bob", "Eve"]))).unwrap();
         assert_eq!(r.tiers[8..], [Tier::Fresh; 3], "Eve's row, cell and button");
@@ -619,7 +765,7 @@ mod tests {
     /// makes its fingerprint ambiguous for the unbound one.
     #[test]
     fn a_twin_bound_by_key_keeps_the_other_twin_ambiguous() {
-        let mut id = Identity::new();
+        let mut id = View::new();
         id.rebind(tree(&[
             (0, Window, "app", "r"),
             (1, Button, "Ok", "x"),
@@ -641,7 +787,7 @@ mod tests {
 
     #[test]
     fn ids_are_never_reused_and_a_reset_invalidates_everything() {
-        let mut id = Identity::new();
+        let mut id = View::new();
         let a = id
             .rebind(tree(&[(0, Window, "w", "k0"), (1, Button, "A", "k1")]))
             .unwrap();
@@ -668,7 +814,7 @@ mod tests {
 
     #[test]
     fn running_out_of_ids_is_an_error_not_a_wrap() {
-        let mut id = Identity::starting_at(u32::MAX - 1);
+        let mut id = View::starting_at(u32::MAX - 1);
         let spec = [(0, Window, "w", "k0"), (1, Button, "A", "k1")];
         assert_eq!(
             id.rebind(tree(&spec)).unwrap().ids,
@@ -687,7 +833,7 @@ mod tests {
 
     #[test]
     fn the_empty_tree_invalidates_everything() {
-        let mut id = Identity::new();
+        let mut id = View::new();
         id.rebind(tree(&[(0, Window, "w", "k0")])).unwrap();
         let r = id.rebind(Tree::default()).unwrap();
         assert!(r.ids.is_empty());
@@ -716,9 +862,8 @@ mod tests {
 ///   the fingerprint that moves it has to move the published table too.
 #[cfg(test)]
 mod corpus {
+    use super::testing::View;
     use super::*;
-    use crate::semantic::payload::decode;
-    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use vitrin_protocol::generated::vitrin_view::NodeProperty;
 
@@ -738,20 +883,20 @@ mod corpus {
     /// The tree with every description removed, and each node's label.
     fn load(path: &Path) -> (Tree, Vec<Option<String>>) {
         let bytes = std::fs::read(path).unwrap();
-        let mut tree = decode(&bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let mut tree = Tree::decode(&bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let labels = tree
             .nodes
-            .iter()
+            .values()
             .map(|n| {
-                n.description()
+                property(n, NodeProperty::Description)
                     .and_then(|d| std::str::from_utf8(d).ok())
                     .and_then(|d| d.strip_prefix("t:"))
                     .map(str::to_owned)
             })
             .collect();
         let description = NodeProperty::Description.to_wire();
-        for n in &mut tree.nodes {
-            n.properties.retain(|(p, _)| *p != description);
+        for n in tree.nodes.values_mut() {
+            n.properties.remove(&description);
         }
         (tree, labels)
     }
@@ -774,7 +919,7 @@ mod corpus {
             let tally: &mut Tally = out.entry(name.clone()).or_default();
             for trace in sorted(&class) {
                 tally.traces += 1;
-                let mut id = Identity::new();
+                let mut id = View::new();
                 let mut prev: Option<(Vec<u32>, Vec<Option<String>>)> = None;
                 for file in sorted(&trace) {
                     let (tree, labels) = load(&file);

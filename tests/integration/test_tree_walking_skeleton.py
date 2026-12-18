@@ -99,6 +99,57 @@ class TreeOnTheWire(IntegrationTest):
         self.assertEqual((frame.width, frame.height), (320, 200))
         conn.close()
 
+    def test_a_held_node_follows_its_element_not_the_shims_numbering(self):
+        """P2.2.1 on the serving path, read through the SDK's `NodeRef`.
+
+        `vitrin-mock-shim --tree-list` pushes, with frame n, a list whose
+        shim ids move every frame: `keep` is record 2 + n % 3, because n % 3
+        padding items precede it, and `item n` exists in frame n only (see
+        `list_tree`). Before the core served its own ids, a reference held
+        to `keep` would have resolved, frames later, to whatever list item
+        the shim had numbered the same, and one held to `item n` to the next
+        frame's item: the same role, so not even the SDK's role check
+        would have noticed. The core's ids follow the element (here by
+        `source_key`): `keep` resolves to `keep`, and `item n` raises.
+        """
+        core = self.core(
+            command=MOCK_SHIM,
+            args=["--serve", "--animate", str(ANIMATE_FRAMES), "--tree-list"],
+        )
+        conn = core.connect()
+        grant = whole_realm_grant(conn, verbs=("observe",))
+
+        def frame(obs):
+            return int(obs.tree.root.name.split()[1])
+
+        first = tree_when_ready(grant)
+        n0 = frame(first)
+        keep = first.tree.find("list_item", "keep")
+        gone = first.tree.find("list_item", f"item {n0}")
+        self.assertIsNotNone(keep)
+        self.assertIsNotNone(gone)
+        held_keep = first.ref(keep)
+        held_gone = first.ref(gone)
+
+        # A later tree in which the shim numbers `keep` differently.
+        deadline = time.monotonic() + 5.0
+        later = grant.observe_tree()
+        while frame(later) % 3 == n0 % 3 and time.monotonic() < deadline:
+            time.sleep(0.02)
+            later = grant.observe_tree()
+        n1 = frame(later)
+        self.assertNotEqual(n1 % 3, n0 % 3, "the mock never moved on")
+
+        now = held_keep.resolve()
+        self.assertEqual(now.id, keep.id, "the core id stayed while the shim's moved")
+        self.assertEqual(now.name, "keep")
+        self.assertIs(later.tree.find("list_item", "keep"), now)
+        self.assertIsNotNone(later.tree.find("list_item", f"item {n1}"))
+        with self.assertRaises(errors.NodeInvalidated):
+            held_gone.resolve()
+        self.assertNotIn(gone.id, later.tree.nodes, "an id the core dropped is never reissued")
+        conn.close()
+
     def test_a_realm_that_pushed_no_tree_serves_the_empty_tree_at_version_0(self):
         core = self.core()  # the mock shim without --tree
         conn = core.connect()

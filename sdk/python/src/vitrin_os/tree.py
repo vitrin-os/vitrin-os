@@ -95,9 +95,9 @@ class Node:
 
     ``id`` is unique within one payload. Across payloads it is the core's
     identity (E2.2): the same id in two trees is the same element, and an id
-    is never reissued. That holds once P2.2.1's core-owned identity is on
-    the serving path; until then an id is the shim's position, which is why
-    :class:`NodeRef` also refuses a held id whose role changed. ``name``,
+    is never reissued (P2.2.1). :class:`NodeRef` also refuses a held id
+    whose role changed, a check the SDK can make on its own and that a core
+    keeping that promise never trips. ``name``,
     ``description`` and ``value`` are ``None`` when the record has no such
     property, which is not the same as an empty string. ``confidence`` is
     the reserved E2.4 byte, present only on a synthetic node's record.
@@ -892,9 +892,7 @@ class NodeRef:
     session (docs/protocol/12-semantic-nodes.md, "Ids are the core's"). An id
     never changes role under that rule either, so a held id that now names a
     node of another role is treated as invalidated too, the one re-binding a
-    reader can see for itself. The node's id is the core's once P2.2.1's
-    identity is on the core's serving path; until then a reference names a
-    position in the tree, and this check is the guard it has.
+    reader can see for itself.
     """
 
     __slots__ = ("_cache", "id", "role")

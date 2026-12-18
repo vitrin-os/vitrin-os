@@ -62,10 +62,11 @@
 //! A delta names nodes by the ids the stored trees carry, and
 //! `apply(diff(old, new), old) == new` holds whatever those ids are, so what
 //! an observer reconstructs is byte for byte the tree it would have been
-//! served whole. What the ids *mean* across trees is P2.2.1's core-owned
-//! identity; until that is on the serving path they are the shim's, and a
-//! delta between two trees whose ids are positions is larger than one
-//! between two trees whose ids are identities, never wrong.
+//! served whole. The stored trees carry core ids (P2.2.1, [`super::identity`]):
+//! a node the core still recognizes keeps its id, so a change to it is a
+//! patch, and a node it does not is removed and its replacement inserted
+//! under a fresh id. Which is why a delta never re-binds an agent's held
+//! node: an invalidated id is a `remove`, and no later tree reissues it.
 
 use std::collections::VecDeque;
 
@@ -311,17 +312,19 @@ mod tests {
     use crate::semantic::{EpochCause, ReadTree};
 
     /// A tree of `n` buttons under a group, each named `label-i`, so two
-    /// labels give two trees that differ in every name.
+    /// labels give two trees that differ in every name. Every node carries
+    /// a source key that names its position and not its label, as a
+    /// toolkit's object does across a rename: the core then keeps every id
+    /// (P2.2.1), and the core ids equal the payload ids.
     fn buttons(n: u32, label: &str) -> Tree {
         let mut nodes = BTreeMap::new();
-        nodes.insert(
-            1,
-            Node {
-                role: NodeRole::Group.to_wire(),
-                children: (2..2 + n).collect(),
-                ..Node::default()
-            },
-        );
+        let mut group = Node {
+            role: NodeRole::Group.to_wire(),
+            children: (2..2 + n).collect(),
+            ..Node::default()
+        };
+        group.properties.insert(KEY, b"group".to_vec());
+        nodes.insert(1, group);
         for id in 2..2 + n {
             let mut node = Node {
                 role: NodeRole::Button.to_wire(),
@@ -329,9 +332,17 @@ mod tests {
             };
             node.properties
                 .insert(1, format!("{label}-{id}").into_bytes());
+            node.properties.insert(KEY, format!("k{id}").into_bytes());
             nodes.insert(id, node);
         }
         Tree { root: 1, nodes }
+    }
+
+    const KEY: u32 = vitrin_protocol::generated::vitrin_view::NodeProperty::SourceKey as u32;
+
+    /// The tree the view stores now, in core ids.
+    fn current(slot: &TreeSlot) -> Tree {
+        Tree::decode(slot.snapshot().bytes).unwrap()
     }
 
     fn read(tree: &Tree) -> ReadTree {
@@ -475,7 +486,9 @@ mod tests {
         let mut served = ServedVersions::default();
         let old = buttons(30, "same");
         slot.latch(read(&old)).unwrap();
-        let held = observe(&slot, 0, &mut served).version();
+        let first = observe(&slot, 0, &mut served);
+        let held = first.version();
+        let old = reconstruct(None, &first);
         // One button renamed, one added: a small change to a large tree.
         let mut new = old.clone();
         new.nodes
@@ -492,6 +505,9 @@ mod tests {
         );
         new.nodes.get_mut(&1).unwrap().children.push(40);
         slot.latch(read(&new)).unwrap();
+        // The keyless new button is a fresh core id, the next one free.
+        let new = current(&slot);
+        assert_eq!(new.nodes[&1].children.last(), Some(&32));
         slot.bump(EpochCause::Geometry).unwrap();
         let answer = observe(&slot, held, &mut served);
         let Answer::Delta {
@@ -617,7 +633,13 @@ mod tests {
         match slot.answer(held, &served).unwrap() {
             Answer::Full { bytes, why, .. } => {
                 assert_eq!(why, Resync::NotSmaller);
-                assert_eq!(Tree::decode(bytes).unwrap(), replaced);
+                let shown = Tree::decode(bytes).unwrap();
+                assert_eq!(shown, current(&slot));
+                assert_eq!(
+                    shown.nodes.values().collect::<Vec<_>>(),
+                    replaced.nodes.values().collect::<Vec<_>>(),
+                    "the pushed tree, in a fresh core id"
+                );
             }
             other => panic!("expected a full tree, got {other:?}"),
         }

@@ -74,6 +74,7 @@ use vitrin_protocol::tree::{self, Delta, Tree};
 
 use super::epoch::TreeSlot;
 use super::EMPTY_TREE;
+use crate::grants::NodeSelector;
 
 /// At most this many past trees per view are kept as delta bases.
 pub(crate) const RETAINED_TREES: usize = 8;
@@ -301,6 +302,124 @@ impl TreeSlot {
     }
 }
 
+/// A `node:` grant's view of a tree (P2.2.6): the subtree rooted at `node`,
+/// its records unchanged, or the empty tree when `node` is not in `tree`.
+/// Well-formed by construction: the subtree of a well-formed tree has one
+/// root, every other node a child exactly once, all of it reachable.
+pub(crate) fn scoped(tree: &Tree, node: NodeSelector) -> Tree {
+    let ids = node.subtree(tree);
+    if ids.is_empty() {
+        return Tree::empty();
+    }
+    Tree {
+        root: node.id(),
+        nodes: ids
+            .into_iter()
+            .map(|id| (id, tree.nodes[&id].clone()))
+            .collect(),
+    }
+}
+
+/// The answer to one `observe_tree` under a `node:` grant: always owned,
+/// because the bytes are a subtree's encoding and never the stored ones.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ScopedAnswer {
+    /// A `VTRE` full tree when `base` is `None`, a `VTRD` delta otherwise.
+    pub bytes: Vec<u8>,
+    pub base: Option<u32>,
+    pub version: u32,
+    /// The resync trigger, for a full tree.
+    pub why: Option<Resync>,
+}
+
+impl TreeSlot {
+    /// [`Self::answer`], for an observer whose grant names `node`: the same
+    /// triggers in the same order, over the subtree of every tree instead of
+    /// the tree. A delta is the difference between the subtree the observer
+    /// holds and the subtree now, so what it reconstructs is exactly what a
+    /// full answer would have served, and nothing outside the subtree is in
+    /// either. When `node` is no longer in the view's tree, the subtree is
+    /// the empty tree at the view's version: an agent holding references
+    /// into it is told they are gone, and is shown nothing in their place.
+    pub fn answer_scoped(
+        &self,
+        since_version: u32,
+        served: &ServedVersions,
+        node: NodeSelector,
+    ) -> Result<ScopedAnswer, AheadOfView> {
+        let epoch = self.epoch();
+        if since_version > epoch {
+            return Err(AheadOfView {
+                since_version,
+                epoch,
+            });
+        }
+        // The same full answer `answer` serves, over the subtree: the
+        // scoped current tree at the view's version, or the empty tree at 0
+        // when the view holds none.
+        let full = |why| match self.current() {
+            Some((current, _)) => ScopedAnswer {
+                bytes: scoped(&current.tree, node).encode(),
+                base: None,
+                version: epoch,
+                why: Some(why),
+            },
+            None => ScopedAnswer {
+                bytes: EMPTY_TREE.to_vec(),
+                base: None,
+                version: 0,
+                why: Some(why),
+            },
+        };
+        if since_version == 0 {
+            return Ok(full(Resync::NoBase));
+        }
+        if !served.contains(since_version) {
+            return Ok(full(Resync::NotServed));
+        }
+        let Some((current, current_since)) = self.current() else {
+            return Ok(full(Resync::NotRetained));
+        };
+        let now = scoped(&current.tree, node);
+        if since_version >= current_since {
+            let delta = Delta {
+                base_version: since_version,
+                version: epoch,
+                root: now.root,
+                ops: Vec::new(),
+            };
+            return Ok(ScopedAnswer {
+                bytes: delta.encode(),
+                base: Some(since_version),
+                version: epoch,
+                why: None,
+            });
+        }
+        let Some(base) = self.history().at(since_version) else {
+            return Ok(full(Resync::NotRetained));
+        };
+        let base = match Tree::decode(base) {
+            Ok(tree) => scoped(&tree, node),
+            Err(err) => {
+                tracing::error!(%err, since_version, "a retained tree no longer reads; resyncing");
+                return Ok(full(Resync::NotRetained));
+            }
+        };
+        let delta = tree::diff(&base, &now, since_version, epoch);
+        let bytes = delta.encode();
+        let full_len = now.encode().len();
+        if !tree::delta_is_worth_sending(bytes.len(), full_len, delta.ops.len()) {
+            return Ok(full(Resync::NotSmaller));
+        }
+        Ok(ScopedAnswer {
+            bytes,
+            base: Some(since_version),
+            version: epoch,
+            why: None,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -365,6 +484,132 @@ mod tests {
                 Delta::decode(bytes).unwrap().apply(tree, version).unwrap()
             }
         }
+    }
+
+    // --- `node:` grants (P2.2.6) ---------------------------------------------
+
+    fn node(id: u32) -> NodeSelector {
+        NodeSelector::parse(&format!("node:{id}")).unwrap()
+    }
+
+    /// Serve a scoped answer the way the chokepoint does, and read it on top
+    /// of what the observer holds.
+    fn observe_scoped(
+        slot: &TreeSlot,
+        held: Option<(&Tree, u32)>,
+        served: &mut ServedVersions,
+        granted: NodeSelector,
+    ) -> (Tree, ScopedAnswer) {
+        let since = held.map_or(0, |(_, v)| v);
+        let answer = slot.answer_scoped(since, served, granted).unwrap();
+        served.record(answer.version);
+        let tree = match answer.base {
+            None => Tree::decode(&answer.bytes).unwrap(),
+            Some(_) => {
+                let (tree, version) = held.unwrap();
+                Delta::decode(&answer.bytes)
+                    .unwrap()
+                    .apply(tree, version)
+                    .unwrap()
+            }
+        };
+        (tree, answer)
+    }
+
+    /// A root (1) holding a panel (2) of six buttons (3-8) and one button
+    /// beside the panel (9). Buttons 3 and 9 are labelled `changed`; the
+    /// rest keep their labels.
+    fn panel(changed: &str) -> Tree {
+        let keyed = |role: NodeRole, key: &str, name: Option<String>, children: Vec<u32>| {
+            let mut node = Node {
+                role: role.to_wire(),
+                children,
+                ..Node::default()
+            };
+            node.properties.insert(KEY, key.as_bytes().to_vec());
+            if let Some(name) = name {
+                node.properties.insert(1, name.into_bytes());
+            }
+            node
+        };
+        let label = |id: u32| match id {
+            3 | 9 => format!("{changed}-{id}"),
+            _ => format!("fixed-{id}"),
+        };
+        let mut nodes = BTreeMap::new();
+        nodes.insert(1, keyed(NodeRole::Group, "root", None, vec![2, 9]));
+        nodes.insert(2, keyed(NodeRole::Group, "panel", None, (3..=8).collect()));
+        for id in (3..=8).chain([9]) {
+            nodes.insert(
+                id,
+                keyed(NodeRole::Button, &format!("k{id}"), Some(label(id)), vec![]),
+            );
+        }
+        Tree { root: 1, nodes }
+    }
+
+    /// **A `node:` observer is served its subtree and nothing else, whole or
+    /// as a delta**: every answer reconstructs to exactly `scoped(current)`,
+    /// and a change outside the subtree is in none of them.
+    #[test]
+    fn a_node_observer_holds_exactly_its_subtree_through_full_trees_and_deltas() {
+        let mut slot = TreeSlot::default();
+        let mut served = ServedVersions::default();
+        slot.latch(read(&panel("v0"))).unwrap();
+        let granted = node(2);
+        let (held, first) = observe_scoped(&slot, None, &mut served, granted);
+        assert_eq!(first.base, None);
+        assert_eq!(held, scoped(&current(&slot), granted));
+        assert_eq!(held.root, 2);
+        assert_eq!(
+            held.nodes.keys().copied().collect::<Vec<_>>(),
+            (2..=8).collect::<Vec<_>>()
+        );
+
+        // Buttons 3 (inside) and 9 (outside) are renamed: the delta carries
+        // the one inside and nothing of the one outside.
+        slot.latch(read(&panel("v1"))).unwrap();
+        let (next, answer) =
+            observe_scoped(&slot, Some((&held, first.version)), &mut served, granted);
+        assert_eq!(answer.base, Some(first.version), "a delta, not a resync");
+        assert_eq!(next, scoped(&current(&slot), granted));
+        assert!(!next.nodes.contains_key(&9) && !next.nodes.contains_key(&1));
+        let ops = Delta::decode(&answer.bytes).unwrap().ops;
+        assert_eq!(ops.len(), 1, "one node of the subtree changed: {ops:?}");
+
+        // Nothing changed: the empty delta, moving the observer on.
+        slot.bump(EpochCause::Geometry);
+        let (same, answer) =
+            observe_scoped(&slot, Some((&next, answer.version)), &mut served, granted);
+        assert_eq!(same, next);
+        assert!(Delta::decode(&answer.bytes).unwrap().ops.is_empty());
+    }
+
+    /// **A node that is gone covers nothing**: the next answer is the empty
+    /// tree, so references into it die, and none of what replaced it is
+    /// served in its place.
+    #[test]
+    fn a_node_observer_whose_node_is_gone_is_served_the_empty_tree() {
+        let mut slot = TreeSlot::default();
+        let mut served = ServedVersions::default();
+        slot.latch(read(&buttons(4, "v0"))).unwrap();
+        let granted = node(5);
+        let (held, first) = observe_scoped(&slot, None, &mut served, granted);
+        assert_eq!(held.nodes.len(), 1);
+
+        // Two buttons: node 5 is not in the view's tree any more.
+        slot.latch(read(&buttons(2, "v0"))).unwrap();
+        assert!(!current(&slot).nodes.contains_key(&5));
+        let (now, _) = observe_scoped(&slot, Some((&held, first.version)), &mut served, granted);
+        assert_eq!(now, Tree::empty());
+        let (fresh, answer) = observe_scoped(&slot, None, &mut served, granted);
+        assert_eq!(fresh, Tree::empty());
+        assert_eq!(answer.version, slot.epoch(), "at the view's version, not 0");
+
+        // No tree at all: the empty tree at 0, as unscoped.
+        let empty = TreeSlot::default();
+        let (none, answer) = observe_scoped(&empty, None, &mut ServedVersions::default(), granted);
+        assert_eq!((none, answer.version), (Tree::empty(), 0));
     }
 
     // --- the plan's three unit tests (P2.2.4) --------------------------------

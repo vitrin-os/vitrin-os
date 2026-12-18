@@ -649,6 +649,141 @@ class RealSemanticFirefox(IntegrationTest):
             f"document {rects['document']} unchanged"
         )
 
+    # -- P2.2.6: a grant that names Charlie's node --------------------------
+
+    def _observe(self, grant):
+        """One capture, waiting out the startup and rate-limit answers."""
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            try:
+                return grant.observe()
+            except errors.NoSurface:
+                time.sleep(0.2)
+            except errors.RateLimited as rl:
+                time.sleep(max(rl.retry_after_ms / 1000.0, 0.1))
+        self.fail("no capture within 30s")
+
+    def test_a_node_grant_sees_and_reaches_only_its_element(self):
+        """P2.2.6 (#161) on the real chain: a second grant, naming Charlie's
+        node, beside the whole-realm grant that watches what it does.
+
+        1. **Its tree is Charlie's subtree**, rooted at the node it names; no
+           other page element is in it.
+        2. **Its capture, per pixel:** the whole 1024x768 view, every pixel
+           inside the subtree's rectangles (its nodes' bounds translated by
+           the placement, as step 1 of the gate above translates them) the
+           whole-realm capture's, and every other pixel black. A frame the
+           core finds the tree does not yet describe is black throughout;
+           the gate waits for one that is not.
+        3. **A click on Alpha is refused `not_granted`**, at the SDK's
+           barrier, and nothing reaches the page: Alpha does not turn #ff00ff.
+        4. **A click on Charlie is delivered**, by the same receipt: Charlie
+           turns #ff00ff. The page handles clicks in order, so Alpha's
+           colour in that same frame says the refused click never arrived
+           before the admitted one, not only that it had not arrived yet.
+
+        **Watched failing is owed**, not done: no breakage of this test has
+        been made and watched red yet, so this docstring cites none.
+        """
+        import vitrin_os
+
+        core = self.real_core()
+        self._spine(core)
+        conn = core.connect()
+        whole = whole_realm_grant(conn)
+        obs, bounds = self._settled_tree(whole)
+        node = obs.tree.find(*TARGET)
+        self.assertIsNotNone(node)
+        rects, (ox, oy) = self._view_rects(bounds, self._observe(whole))
+        before = self._frame_showing_page(whole, rects)
+        surface = (ox, oy, bounds["window"][2], bounds["window"][3])
+
+        scoped = conn.request_grant(
+            realm="realm-0",
+            resource=f"node:{node.id}",
+            verbs=vitrin_os.Verb.OBSERVE | vitrin_os.Verb.ACTUATE_POINTER,
+            persistence=vitrin_os.Persistence.WHILE_RUNNING,
+        ).await_consent()
+
+        # 1. The tree.
+        sub = scoped.observe_tree().tree
+        self.assertIsNotNone(sub.root, "Charlie's node is gone from the view's tree")
+        self.assertEqual(sub.root.id, node.id)
+        seen = {(n.role.name.lower(), n.name) for n in sub}
+        for other in ELEMENTS:
+            if other != TARGET:
+                self.assertNotIn(other, seen, f"{other} is outside Charlie's subtree")
+
+        # 2. The capture, per pixel, against the subtree's own rectangles.
+        def clip(x, y, w, h):
+            sx, sy, sw, sh = surface
+            x0, y0 = max(x + ox, sx, 0), max(y + oy, sy, 0)
+            x1 = min(x + ox + w, sx + sw, before.width)
+            y1 = min(y + oy + h, sy + sh, before.height)
+            return (x0, y0, x1, y1) if x1 > x0 and y1 > y0 else None
+
+        kept = [r for n in sub if n.bounds is not None
+                for r in [clip(n.bounds.x, n.bounds.y, n.bounds.width, n.bounds.height)] if r]
+        self.assertTrue(kept, "Charlie's subtree has no bounds inside the surface")
+
+        def inside(x, y):
+            return any(x0 <= x < x1 and y0 <= y < y1 for x0, y0, x1, y1 in kept)
+
+        deadline = time.monotonic() + 30.0
+        while True:
+            frame = self._observe(scoped)
+            tx, ty, tw, th = rects[TARGET]
+            if pixel(frame, tx + tw // 2, ty + th // 2) != (0, 0, 0):
+                break
+            self.assertLess(time.monotonic(), deadline, "every node-scoped capture was black")
+            time.sleep(0.2)
+        reference = self._observe(whole)
+        self.assertEqual((frame.width, frame.height), (reference.width, reference.height))
+        wrong = []
+        for y in range(frame.height):
+            for x in range(frame.width):
+                got = pixel(frame, x, y)
+                want = pixel(reference, x, y) if inside(x, y) else (0, 0, 0)
+                if got != want:
+                    wrong.append((x, y, hexc(got), hexc(want)))
+                    if len(wrong) >= 5:
+                        break
+            if len(wrong) >= 5:
+                break
+        self.assertEqual(wrong, [], f"pixels of the node-scoped capture that are wrong; kept {kept}")
+
+        # 3. Alpha, outside the node: refused, and the page never sees it.
+        alpha = ("button", "Alpha")
+        ax, ay, aw, ah = rects[alpha]
+        with self.assertRaises(errors.NotGranted):
+            scoped.pointer.click(ax + aw // 2, ay + ah // 2)
+
+        # 4. Charlie, inside it: delivered, and the receipt is in order.
+        tx, ty, tw, th = rects[TARGET]
+        scoped.pointer.click(tx + tw // 2, ty + th // 2)
+        after = self._await_answer(whole, rects)
+        for key, colour in ELEMENTS.items():
+            if key != TARGET:
+                self.assertEqual(
+                    self._mismatch_inside(after, rects[key], colour),
+                    [],
+                    f"{key} changed: a click the node grant was refused reached the page",
+                )
+
+        conn.close()
+        core.terminate()
+        refused = [
+            e for e in core.entries()
+            if e["kind"] == "use_decision" and e.get("decision") != "allowed"
+            and e.get("verb") == "actuate_pointer"
+        ]
+        self.assertTrue(refused, "the chokepoint journaled no refused pointer use")
+        print(
+            f"\n[semantic-firefox] node:{node.id} ({TARGET}): subtree of {len(sub)} node(s), "
+            f"kept {kept}; Alpha's click refused not_granted and never painted; Charlie's "
+            f"click delivered and painted {hexc(HIT)}"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

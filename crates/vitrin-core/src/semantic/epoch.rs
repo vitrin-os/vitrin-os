@@ -72,7 +72,7 @@
 
 use super::delta::TreeHistory;
 use super::identity::{Identity, Tier};
-use super::{ReadTree, EMPTY_TREE};
+use super::{ReadTree, Tree, EMPTY_TREE};
 
 /// What moved a view's epoch. Carried to the trace log only: every cause
 /// moves the same counter by the same step.
@@ -228,6 +228,12 @@ impl TreeSlot {
     /// no tree is stored.
     pub(super) fn current(&self) -> Option<(&ReadTree, u32)> {
         self.current.as_ref().map(|c| (&c.tree, c.since))
+    }
+
+    /// The tree the view shows now, in core ids, `None` when none is stored:
+    /// what a `node:` grant is judged against at a use (P2.2.6).
+    pub fn tree(&self) -> Option<&Tree> {
+        self.current.as_ref().map(|c| &c.tree.tree)
     }
 
     /// The trees the view showed before this one.

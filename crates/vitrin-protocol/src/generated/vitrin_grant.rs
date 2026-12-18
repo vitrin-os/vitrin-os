@@ -924,7 +924,7 @@ impl Outcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum Refusal {
-    /// the grant is not (or not yet) active, or the verb is outside its effective set: use while pending, through an ungranted facet, or after any non-granted resolution (denied, timed_out, unavailable, unsupported, busy)
+    /// the grant is not (or not yet) active, or the verb is outside its effective set, or the use is outside its resource: use while pending, through an ungranted facet, after any non-granted resolution (denied, timed_out, unavailable, unsupported, busy), or an actuation outside a node: grant's subtree
     NotGranted = 0,
     /// the grant's expiry passed; checked on use and by a proactive timer
     Expired = 1,

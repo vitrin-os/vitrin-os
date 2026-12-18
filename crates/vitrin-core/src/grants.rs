@@ -183,6 +183,7 @@ use std::num::{NonZeroU16, NonZeroU32};
 use std::time::{Duration, Instant};
 
 use vitrin_protocol::generated::vitrin_grant::{Persistence as WirePersistence, Refusal, Verb};
+use vitrin_protocol::tree::Tree;
 
 use crate::identity::PrincipalIdentity;
 
@@ -262,6 +263,13 @@ impl fmt::Display for RealmId {
 /// rule -- so P2.7.3/P2.7.4 wire an already-tested grammar into the
 /// admission path instead of writing one under time pressure at the
 /// enforcement chokepoint.
+///
+/// [`ResourceRef::Node`] is the second (P2.2.6, issue #161), and the first
+/// the wire **serves**: a petition naming `node:ID` is admitted for the
+/// three verbs a node can scope ([`NODE_SCOPABLE_VERBS`]) and its row
+/// carries the selector to the chokepoint, which redacts, clips and scopes
+/// every use of the grant to that node's subtree
+/// ([`crate::enforcement`], "Node-scoped grants").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ResourceRef {
     /// Everything in the realm (wire selector: null or empty string).
@@ -271,7 +279,27 @@ pub(crate) enum ResourceRef {
     /// port: the grammar admits no wildcard, so this variant cannot hold
     /// a set.
     Net(NetSelector),
+    /// One node of the realm view's semantic tree **and its subtree**
+    /// (wire selector: `node:ID`), named by the core id the view serves
+    /// (P2.2.1). What a node "is" at a use is read from the view's tree at
+    /// that use: its subtree's ids, their rectangles, which of them holds
+    /// focus. An id the core has invalidated is in no later tree, and ids
+    /// are never reissued, so a grant whose node is gone covers nothing,
+    /// ever again.
+    Node(NodeSelector),
 }
+
+/// The verbs a `node:` grant may carry: the three whose every use has a
+/// place in the tree to be judged against (a capture's pixels, a pointer's
+/// point, the focused node a text lands in). Every other verb acts on the
+/// realm as a whole -- arranging it, launching it, designating a file to
+/// it -- or names a resource of its own (`egress`), so a `node:` petition
+/// naming one resolves `unsupported` whole: a narrower selector must never
+/// carry authority it cannot narrow.
+/// `observe` (1), `actuate_pointer` (2) and `actuate_text` (4), spelled as
+/// [`SERVED_VERB_BITS`] is; `node_scopable_verbs_are_the_three` pins the
+/// numbers to the generated names.
+pub(crate) const NODE_SCOPABLE_VERBS: u32 = 1 | 2 | 4;
 
 impl ResourceRef {
     /// Whether authority over `self` covers a use targeting `target`.
@@ -289,13 +317,149 @@ impl ResourceRef {
     /// is typed into it; reading it as also authorising outbound packets
     /// would make every observe grant an egress grant, which is the exact
     /// ambient-authority default this system exists to remove.
+    ///
+    /// `WholeRealm` **does** cover a `Node`: a node is part of what the
+    /// realm shows, and authority over all of it is authority over any part.
+    /// The converse is false. Two `Node`s compare **exactly** here, because
+    /// containment is a fact about a tree and this function has none: a
+    /// question that needs the tree goes to [`Self::covers_node`], which is
+    /// where subtree containment lives. Erring exact without the tree errs
+    /// narrow, the only direction this function may err.
     pub fn covers(&self, target: &ResourceRef) -> bool {
         match (self, target) {
-            (ResourceRef::WholeRealm, ResourceRef::WholeRealm) => true,
+            (ResourceRef::WholeRealm, ResourceRef::WholeRealm | ResourceRef::Node(_)) => true,
             (ResourceRef::Net(held), ResourceRef::Net(want)) => held == want,
+            (ResourceRef::Node(held), ResourceRef::Node(want)) => held == want,
             (ResourceRef::WholeRealm, ResourceRef::Net(_))
-            | (ResourceRef::Net(_), ResourceRef::WholeRealm) => false,
+            | (ResourceRef::Net(_), ResourceRef::WholeRealm | ResourceRef::Node(_))
+            | (ResourceRef::Node(_), ResourceRef::WholeRealm | ResourceRef::Net(_)) => false,
         }
+    }
+
+    /// The `node:` selector, when this is one.
+    pub fn node_selector(&self) -> Option<NodeSelector> {
+        match self {
+            ResourceRef::Node(node) => Some(*node),
+            ResourceRef::WholeRealm | ResourceRef::Net(_) => None,
+        }
+    }
+
+    /// Whether authority over `self` covers node `node` of `tree`, the
+    /// realm view's tree now: **subtree containment**. The whole realm
+    /// covers every node of it; a `node:` grant covers its node and every
+    /// descendant, and nothing when its node is not in `tree`; a `net:`
+    /// grant covers no node.
+    pub fn covers_node(&self, node: u32, tree: &Tree) -> bool {
+        match self {
+            ResourceRef::WholeRealm => tree.nodes.contains_key(&node),
+            ResourceRef::Node(held) => held.contains(node, tree),
+            ResourceRef::Net(_) => false,
+        }
+    }
+}
+
+/// One `node:ID` selector, parsed: a nonzero core node id, spelled in
+/// decimal with no sign, no leading zero and nothing else, so that every
+/// accepted selector re-serializes to the string the human was shown.
+///
+/// **What it names is decided by the tree, never by the selector.** The id
+/// is the core's (P2.2.1): it stays on one element for as long as the core
+/// can tell the element is the same one, and once it cannot, the id is
+/// invalidated and never handed out again within the view. So a grant
+/// cannot be redirected to another element by a re-render: the worst a
+/// wrong identity could do is the authority redirection P2.2.1's corpus
+/// asserts at exactly zero, and an identity the core is unsure of is
+/// invalidated rather than guessed, which here means the grant covers
+/// nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NodeSelector(NonZeroU32);
+
+/// Why a `node:` selector did not parse. Recoverable, like
+/// [`NetSelectorError`]: the petition resolves `unsupported`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NodeSelectorError {
+    /// The string does not begin with `node:`.
+    NotANodeSelector,
+    /// The id is not a bare decimal integer in `1..=u32::MAX`: empty, `0`,
+    /// a leading zero, a sign, whitespace, or out of range.
+    BadId,
+}
+
+impl NodeSelector {
+    /// The wire prefix this selector is spelled with.
+    pub const PREFIX: &'static str = "node:";
+
+    /// Parse one `node:ID` selector.
+    pub fn parse(selector: &str) -> Result<Self, NodeSelectorError> {
+        let digits = selector
+            .strip_prefix(Self::PREFIX)
+            .ok_or(NodeSelectorError::NotANodeSelector)?;
+        if digits.is_empty()
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+            || digits.starts_with('0')
+        {
+            return Err(NodeSelectorError::BadId);
+        }
+        let id: u32 = digits.parse().map_err(|_| NodeSelectorError::BadId)?;
+        NonZeroU32::new(id)
+            .map(Self)
+            .ok_or(NodeSelectorError::BadId)
+    }
+
+    /// The selector as the wire spells it.
+    pub fn to_wire(self) -> String {
+        format!("{}{}", Self::PREFIX, self.0)
+    }
+
+    /// The core node id it names.
+    pub fn id(self) -> u32 {
+        self.0.get()
+    }
+
+    /// The ids of this node's subtree in `tree`, the node first and then
+    /// its descendants in preorder; empty when the node is not in `tree`.
+    pub fn subtree(self, tree: &Tree) -> Vec<u32> {
+        let mut out = Vec::new();
+        if !tree.nodes.contains_key(&self.id()) {
+            return out;
+        }
+        let mut stack = vec![self.id()];
+        while let Some(id) = stack.pop() {
+            out.push(id);
+            if let Some(node) = tree.nodes.get(&id) {
+                stack.extend(node.children.iter().rev());
+            }
+        }
+        out
+    }
+
+    /// Whether `node` is this node or one of its descendants in `tree`.
+    /// Walks up from `node` rather than down from the selector, so the
+    /// cost is the depth, not the subtree. A `tree` that passed the reader
+    /// has one parent per node and no cycle, and the walk is bounded by the
+    /// node count all the same.
+    pub fn contains(self, node: u32, tree: &Tree) -> bool {
+        if !tree.nodes.contains_key(&node) || !tree.nodes.contains_key(&self.id()) {
+            return false;
+        }
+        let mut parent: std::collections::HashMap<u32, u32> =
+            std::collections::HashMap::with_capacity(tree.nodes.len());
+        for (&id, n) in &tree.nodes {
+            for &c in &n.children {
+                parent.insert(c, id);
+            }
+        }
+        let mut at = node;
+        for _ in 0..=tree.nodes.len() {
+            if at == self.id() {
+                return true;
+            }
+            match parent.get(&at) {
+                Some(&p) => at = p,
+                None => return false,
+            }
+        }
+        false
     }
 }
 
@@ -1019,6 +1183,11 @@ pub(crate) struct Allowed {
     /// The row's `constraints.max_event_rate`, for the chokepoint's
     /// bucket. The table itself never rate-limits (one enforcement site).
     pub max_event_rate: NonZeroU32,
+    /// The row's `node:` selector, when its resource is one (P2.2.6): what
+    /// the chokepoint scopes the admitted use to. `None` for every other
+    /// resource. The table states it; the chokepoint, which holds the view's
+    /// tree, judges it.
+    pub node: Option<NodeSelector>,
 }
 
 /// Why the table refused a use: exactly the refusal codes a grant *row*
@@ -1376,6 +1545,7 @@ impl GrantTable {
                 Ok(Allowed {
                     grant_id: id,
                     max_event_rate: entry.row.constraints.max_event_rate,
+                    node: entry.row.resource_ref.node_selector(),
                 })
             }
             None => Err(refusal.unwrap_or(RefusalReason::NotGranted)),
@@ -1527,6 +1697,7 @@ impl GrantTable {
         Ok(Allowed {
             grant_id: grant,
             max_event_rate: entry.row.constraints.max_event_rate,
+            node: entry.row.resource_ref.node_selector(),
         })
     }
 
@@ -1653,6 +1824,115 @@ impl GrantTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -- the `node:` selector (P2.2.6) ---------------------------------------
+
+    #[test]
+    fn node_scopable_verbs_are_the_three() {
+        assert_eq!(
+            NODE_SCOPABLE_VERBS,
+            (Verb::OBSERVE | Verb::ACTUATE_POINTER | Verb::ACTUATE_TEXT).bits()
+        );
+    }
+
+    #[test]
+    fn a_node_selector_is_one_canonical_nonzero_id() {
+        for (wire, id) in [
+            ("node:1", 1),
+            ("node:42", 42),
+            ("node:4294967295", u32::MAX),
+        ] {
+            let sel = NodeSelector::parse(wire).unwrap();
+            assert_eq!(sel.id(), id);
+            assert_eq!(sel.to_wire(), wire, "round-trips byte for byte");
+        }
+        for bad in [
+            "node:",
+            "node:0",
+            "node:00",
+            "node:042",
+            "node:+1",
+            "node:-1",
+            "node: 1",
+            "node:1 ",
+            "node:4294967296",
+            "node:1,2",
+            "node:1-3",
+            "node:*",
+            "node:0x1",
+            "Node:1",
+            "net:a:1",
+            "",
+        ] {
+            assert!(NodeSelector::parse(bad).is_err(), "`{bad}` must not parse");
+        }
+    }
+
+    /// A window (1) holding a toolbar (2, with button 3) and a field (4).
+    fn window() -> Tree {
+        let node = |children: &[u32]| vitrin_protocol::tree::Node {
+            children: children.to_vec(),
+            ..Default::default()
+        };
+        Tree {
+            root: 1,
+            nodes: BTreeMap::from([
+                (1, node(&[2, 4])),
+                (2, node(&[3])),
+                (3, node(&[])),
+                (4, node(&[])),
+            ]),
+        }
+    }
+
+    #[test]
+    fn a_node_covers_its_subtree_and_nothing_wider() {
+        let tree = window();
+        let toolbar = ResourceRef::Node(NodeSelector::parse("node:2").unwrap());
+        assert!(toolbar.covers_node(2, &tree));
+        assert!(toolbar.covers_node(3, &tree), "a descendant is covered");
+        assert!(!toolbar.covers_node(1, &tree), "an ancestor is not");
+        assert!(!toolbar.covers_node(4, &tree), "a sibling is not");
+        assert!(
+            !toolbar.covers_node(9, &tree),
+            "a node not in the tree is not"
+        );
+        assert_eq!(
+            NodeSelector::parse("node:2").unwrap().subtree(&tree),
+            [2, 3]
+        );
+        assert_eq!(
+            NodeSelector::parse("node:1").unwrap().subtree(&tree),
+            [1, 2, 3, 4]
+        );
+
+        // Gone from the tree: covers nothing, not even itself.
+        let mut gone = tree.clone();
+        gone.nodes.remove(&3);
+        gone.nodes.get_mut(&2).unwrap().children.clear();
+        gone.nodes.remove(&2);
+        gone.nodes.get_mut(&1).unwrap().children = vec![4];
+        assert!(!toolbar.covers_node(2, &gone));
+        assert!(NodeSelector::parse("node:2")
+            .unwrap()
+            .subtree(&gone)
+            .is_empty());
+
+        // The whole realm covers every node, and a node never covers the
+        // whole realm, a net endpoint, or another node: attenuation cannot
+        // widen.
+        assert!(ResourceRef::WholeRealm.covers_node(3, &tree));
+        assert!(ResourceRef::WholeRealm.covers(&toolbar));
+        assert!(!toolbar.covers(&ResourceRef::WholeRealm));
+        assert!(!toolbar.covers(&ResourceRef::Node(NodeSelector::parse("node:3").unwrap())));
+        assert!(!toolbar.covers(&ResourceRef::Net(
+            NetSelector::parse("net:a.test:1").unwrap()
+        )));
+        assert!(!ResourceRef::Net(NetSelector::parse("net:a.test:1").unwrap()).covers(&toolbar));
+        assert!(
+            !ResourceRef::Net(NetSelector::parse("net:a.test:1").unwrap()).covers_node(1, &tree)
+        );
+    }
 
     /// One deterministic clock origin per test; all times are `T0 + offset`
     /// (module docs: time is injected as values, so tests never sleep and
@@ -2852,6 +3132,7 @@ mod tests {
             Ok(Allowed {
                 grant_id: once_id,
                 max_event_rate: rate(20),
+                node: None,
             })
         );
         // Spent: the rung-bounded lifetime has passed -> `expired`
@@ -2935,6 +3216,7 @@ mod tests {
             Ok(Allowed {
                 grant_id: new_id,
                 max_event_rate: rate(100),
+                node: None,
             })
         );
         // With the newest revoked, the older durable row serves again.

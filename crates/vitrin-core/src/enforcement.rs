@@ -115,6 +115,15 @@
 //!       hold never masks the realm's death. A launch is exempt because a
 //!       vacant realm is the state `realm_launch` exists to leave (IDL
 //!       `refusal`: "a launch is never refused no_surface").
+//!    a'. **node scope** (P2.2.6, issue #161; "Node-scoped grants" below):
+//!       a row whose resource is `node:` reaches that node's subtree in the
+//!       view's tree now. A pointer move outside its rectangles, a button or
+//!       scroll unless the grant's last admitted move is still inside them,
+//!       and a text unless the tree's one focused node is in the subtree are
+//!       refused `not_granted`. After 5a, so a vacant realm still answers
+//!       `no_surface`; before 5b-5d, because whether the grant reaches the
+//!       target is the grant's own judgement, and an out-of-scope use spends
+//!       no token. A capture and a tree read are never refused for scope.
 //!    b. `consent_held` (attention-contending -- actuation *and* layout, see
 //!       [`UseKind::contends_for_attention`]): the principal's own prompt is
 //!       up ([`PetitionRegistry::prompt_up_for`] -- the mapping is
@@ -177,6 +186,34 @@
 //!    exemption really did suppress a refusal: a refused use never burns
 //!    it, exactly as a refused use never burns a `once` rung, and a use that
 //!    needed no exemption leaves it open for the one that does.
+//!
+//! # Node-scoped grants (P2.2.6, issue #161)
+//!
+//! A `node:` row ([`crate::grants::ResourceRef::Node`]) is judged against
+//! [`crate::semantic::NodeScope`], computed once at step 5a' from the same
+//! [`UseEnv`] the operation then runs against, so a use is judged and
+//! performed against one tree:
+//!
+//! - **capture**: [`capture::render_frame`] is given the scope's
+//!   rectangles and redacts every other pixel before the digest and the
+//!   copy, so the frame keeps its size and coordinates and what is outside
+//!   never reaches the memfd. A frame the tree does not yet describe
+//!   ([`RealmViewFrame::current`] false: the view not recomposed since the
+//!   commit the tree latched at) is redacted whole.
+//! - **observe_tree**: [`semantic::render_tree`] answers over the subtree
+//!   ([`crate::semantic::TreeSlot::answer_scoped`]), whole or as a delta.
+//! - **pointer**: a move is admitted at the point it is delivered to (after
+//!   the clamp, one formula, [`clamp_point`]); a button or scroll is
+//!   delivered at the grant's last admitted move, re-asserted first through
+//!   the same single mint, because the principal's pointer is moved by its
+//!   other grants on the realm too.
+//! - **text**: admitted while the tree's one focused node is in the subtree.
+//!
+//! Every one of these reads the tree **at the use**. A node the tree no
+//! longer holds gives the empty scope, and node ids are never reissued
+//! within a view (P2.2.1), so such a grant reaches nothing again: the
+//! fail-closed reading of plan C8, where a guessed re-identification would
+//! be authority redirection.
 //!
 //! # The gate this chain no longer has (WS-E.1.6, issue #212)
 //!
@@ -274,13 +311,13 @@ use vitrin_protocol::generated::vitrin_launcher as launcher;
 
 use crate::capture::{self, RealmViewFrame};
 use crate::designation::{AskedFor, DesignationId};
-use crate::grants::{GrantId, GrantTable, RealmId};
+use crate::grants::{GrantId, GrantTable, NodeSelector, RealmId};
 use crate::identity::PrincipalIdentity;
 use crate::input::{PhysicalPresenceMap, SeatInput, SeatInputKind};
 use crate::petitions::PetitionRegistry;
 use crate::realm::MintedRealmId;
 use crate::recorder::{ObservedFrame, ObservedTree};
-use crate::semantic;
+use crate::semantic::{self, NodeScope};
 
 /// Nanoseconds per second, for exact integer bucket arithmetic.
 const NANOS_PER_SEC: u64 = 1_000_000_000;
@@ -1145,6 +1182,9 @@ struct GrantUseState {
     /// Suppress further `rate_limited` refusals until this instant (at
     /// most one per bucket-refill window).
     rate_muted_until: Option<Instant>,
+    /// A `node:` grant's last admitted pointer move, in view coordinates:
+    /// where its button and scroll land (P2.2.6). `None` until it moves.
+    node_point: Option<(f64, f64)>,
 }
 
 impl GrantUseState {
@@ -1202,6 +1242,10 @@ impl Chokepoint {
         // (the bucket is the only one) drops it unclaimed, exactly as a refused
         // use never burns a `once` rung.
         let mut exemption: Option<crate::attention::Exemption> = None;
+        // A `node:` grant's reach at this use (P2.2.6), computed once at
+        // step 5a' and read again by the operation it admits, so the use is
+        // judged and performed against the same tree.
+        let mut scope: Option<NodeScope> = None;
 
         // The decision chain (module docs). Every early exit is a typed
         // refusal -- fail closed: no path falls through to the operation
@@ -1229,6 +1273,41 @@ impl Chokepoint {
             // without anyone reading the sentence that forbids it.
             if req.kind.refused_by_a_vacant_realm() && live_view(env.realm_view).is_none() {
                 break 'decide Err(Refuse::code(Refusal::NoSurface));
+            }
+            // 5a', node scope (P2.2.6, module docs "Node-scoped grants"): a
+            // `node:` grant reaches its node's subtree in the view's tree
+            // now. An actuation outside it is refused `not_granted`, the
+            // answer the row gives for authority it does not hold, and
+            // nothing is delivered. A capture and a tree read are never
+            // refused for scope: they are narrowed to it below. After 5a,
+            // so a vacant realm still answers `no_surface`; before 5b-5d,
+            // because whether the grant reaches the target is the grant's
+            // own judgement and use-context comes after it.
+            if let Some(node) = allowed.node {
+                let reach = node_scope(node, &env);
+                let inside = match &req.kind {
+                    UseKind::Capture | UseKind::ObserveTree { .. } => true,
+                    UseKind::Pointer(SeatInputKind::Motion { x, y }) => {
+                        let (x, y) = clamp_point(*x, *y, live_view(env.realm_view));
+                        reach.covers_point(x, y)
+                    }
+                    UseKind::Pointer(
+                        SeatInputKind::Button { .. } | SeatInputKind::Scroll { .. },
+                    ) => self
+                        .states
+                        .get(&req.grant_wire_id)
+                        .and_then(|state| state.node_point)
+                        .is_some_and(|(x, y)| reach.covers_point(x, y)),
+                    UseKind::Text(SeatInputKind::Text { .. }) => reach.holds_focus(),
+                    // Admission serves `node:` only for the three verbs
+                    // above, so nothing else reaches here; if it did, a
+                    // selector that cannot narrow a use must not carry it.
+                    _ => false,
+                };
+                if !inside {
+                    break 'decide Err(Refuse::code(Refusal::NotGranted));
+                }
+                scope = Some(reach);
             }
             if req.kind.contends_for_attention() {
                 // **Whose realm the human's hand has to be in** for this use
@@ -1377,7 +1456,20 @@ impl Chokepoint {
         match req.kind {
             UseKind::Capture => {
                 let rendered = match live_view(env.realm_view) {
-                    Some(view) => capture::render_frame(view),
+                    // A `node:` grant keeps its subtree's rectangles and
+                    // nothing else; of a frame the tree does not describe
+                    // (the view not yet recomposed since the commit the tree
+                    // latched at) it keeps nothing.
+                    Some(view) => {
+                        let keep = scope.as_ref().map(|scope| {
+                            if view.current {
+                                scope.rects().to_vec()
+                            } else {
+                                Vec::new()
+                            }
+                        });
+                        capture::render_frame(view, keep.as_deref())
+                    }
                     // Unreachable: the chain refused `no_surface` above at
                     // the same `now`. Surface typed and fail-closed --
                     // never a panic, never a fabricated frame.
@@ -1440,7 +1532,7 @@ impl Chokepoint {
                 // `internal`, never a fabricated tree.
                 let served = match (env.realm_tree, env.tree_observer) {
                     (Some(slot), Some(observer)) => {
-                        semantic::render_tree(slot, since_version, observer)
+                        semantic::render_tree(slot, since_version, observer, allowed.node)
                     }
                     _ => Err(semantic::ServeTreeError::Io(std::io::Error::other(
                         "observe_tree admitted with no live view or no observer record",
@@ -1531,11 +1623,33 @@ impl Chokepoint {
                 // into is the one belonging to the realm this event is about,
                 // not whatever the output happens to be showing.
                 let kind = clamp_to_view(kind, live_view(env.realm_view));
+                // A `node:` grant's button and scroll land where this grant
+                // last moved the pointer, which 5a' found inside the subtree
+                // now: the principal's pointer is moved by its other grants
+                // on this realm too, so the point is put back first rather
+                // than assumed to be still there. Its move, once admitted,
+                // is that point.
+                let mut deliver = Vec::with_capacity(2);
+                if scope.is_some() {
+                    let state = self.states.entry(req.grant_wire_id).or_default();
+                    match kind {
+                        SeatInputKind::Motion { x, y } => state.node_point = Some((x, y)),
+                        SeatInputKind::Button { .. } | SeatInputKind::Scroll { .. } => {
+                            if let Some((x, y)) = state.node_point {
+                                deliver.push(SeatInputKind::Motion { x, y });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                deliver.push(kind);
                 // B2: the origin tag is bound here, at the single
                 // admitted-actuation intake -- the delivery sink (and
                 // through it the router, shim seat, and app) sees exactly
                 // who caused this event, and which realm it is for.
-                (env.actuations)(realm, SeatInput::emulated(kind));
+                for kind in deliver {
+                    (env.actuations)(realm, SeatInput::emulated(kind));
+                }
                 Ok(UseOutcome::Admitted {
                     grant: allowed.grant_id,
                     tree: None,
@@ -1916,6 +2030,31 @@ fn live_view<'v, 'p>(view: Option<&'v RealmViewFrame<'p>>) -> Option<&'v RealmVi
     view.filter(|v| v.width > 0 && v.height > 0)
 }
 
+/// A `node:` grant's reach in the grant's realm's view now (P2.2.6): the
+/// view's tree, the surface's placement and the view's size, from the same
+/// `env` the use is performed against.
+fn node_scope(node: NodeSelector, env: &UseEnv<'_>) -> NodeScope {
+    let view = live_view(env.realm_view);
+    NodeScope::of(
+        env.realm_tree.and_then(semantic::TreeSlot::tree),
+        node,
+        view.and_then(|v| v.surface),
+        view.map_or((0, 0), |v| (v.width, v.height)),
+    )
+}
+
+/// The point [`clamp_to_view`] delivers a move to: the one formula both use,
+/// so step 5a' judges the point that is delivered.
+fn clamp_point(x: f64, y: f64, view: Option<&RealmViewFrame<'_>>) -> (f64, f64) {
+    match view {
+        Some(view) => (
+            x.clamp(0.0, f64::from(view.width - 1)),
+            y.clamp(0.0, f64::from(view.height - 1)),
+        ),
+        None => (x, y),
+    }
+}
+
 /// Clamp an actuation's realm-view coordinates into the live view (IDL:
 /// "coordinates outside the view are clamped"). Only motion carries
 /// coordinates in version 1. The no-view arm passes through untouched:
@@ -1933,12 +2072,12 @@ fn live_view<'v, 'p>(view: Option<&'v RealmViewFrame<'p>>) -> Option<&'v RealmVi
 /// right. Per-realm view **sizes** would be window-management geometry, which
 /// PRD §5.1 keeps out of the core permanently.
 fn clamp_to_view(kind: SeatInputKind, view: Option<&RealmViewFrame<'_>>) -> SeatInputKind {
-    match (kind, view) {
-        (SeatInputKind::Motion { x, y }, Some(view)) => SeatInputKind::Motion {
-            x: x.clamp(0.0, f64::from(view.width - 1)),
-            y: y.clamp(0.0, f64::from(view.height - 1)),
-        },
-        (kind, _) => kind,
+    match kind {
+        SeatInputKind::Motion { x, y } => {
+            let (x, y) = clamp_point(x, y, view);
+            SeatInputKind::Motion { x, y }
+        }
+        kind => kind,
     }
 }
 
@@ -2205,6 +2344,8 @@ mod tests {
             rgba: &rgba,
             width: 64,
             height: 48,
+            surface: None,
+            current: true,
         };
         let clamped = clamp_to_view(
             SeatInputKind::Motion { x: 1e6, y: -3.0 },
@@ -2260,11 +2401,15 @@ mod tests {
             rgba: &small,
             width: 8,
             height: 6,
+            surface: None,
+            current: true,
         };
         let realm_a = RealmViewFrame {
             rgba: &large,
             width: 64,
             height: 48,
+            surface: None,
+            current: true,
         };
         let far = || SeatInputKind::Motion { x: 1e6, y: 1e6 };
         assert_eq!(
@@ -2631,6 +2776,541 @@ mod tests {
             filter_callers, 1,
             "the attention delivery filter has exactly one non-test caller \
              outside the grant table"
+        );
+    }
+
+    // -- node-scoped grants (P2.2.6, issue #161): the adversarial suite ------
+
+    use vitrin_protocol::generated::vitrin_actuator_pointer::ButtonState;
+    use vitrin_protocol::generated::vitrin_view::{NodeProperty, NodeState};
+    use vitrin_protocol::tree::{Bounds, Node as TreeNode, Tree};
+
+    use crate::capture::REDACTED_XRGB8888;
+    use crate::grants::{NodeSelector, ResourceRef};
+    use crate::semantic::{PlacedSurface, ReadTree, TreeSlot};
+
+    /// The fixture view is 64x48 and the realm's 48x32 surface sits at
+    /// (8, 12) in it.
+    const VIEW: (u32, u32) = (64, 48);
+    const SURFACE: PlacedSurface = PlacedSurface {
+        x: 8,
+        y: 12,
+        width: 48,
+        height: 32,
+    };
+
+    /// A window holding a toolbar (with a button in it) and a field, in the
+    /// surface's buffer coordinates, each with a source key so the core
+    /// keeps its id across trees. `focus` names the one focused node by key;
+    /// `toolbar: false` leaves the toolbar and its button out.
+    fn app_tree(focus: Option<&str>, toolbar: bool) -> Tree {
+        let node = |key: &str, (x, y, width, height), children: Vec<u32>| {
+            let mut n = TreeNode {
+                bounds: Some(Bounds {
+                    x,
+                    y,
+                    width,
+                    height,
+                }),
+                states: if focus == Some(key) {
+                    vec![NodeState::Focused as u32]
+                } else {
+                    vec![]
+                },
+                children,
+                ..TreeNode::default()
+            };
+            n.properties
+                .insert(NodeProperty::SourceKey as u32, key.as_bytes().to_vec());
+            n
+        };
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            1,
+            node(
+                "window",
+                (0, 0, 48, 32),
+                if toolbar { vec![2, 4] } else { vec![4] },
+            ),
+        );
+        if toolbar {
+            nodes.insert(2, node("toolbar", (0, 0, 48, 8), vec![3]));
+            nodes.insert(3, node("button", (2, 1, 10, 6), vec![]));
+        }
+        nodes.insert(4, node("field", (0, 16, 48, 10), vec![]));
+        Tree { root: 1, nodes }
+    }
+
+    /// The core id the view's tree gives the node keyed `key`.
+    fn core_id(slot: &TreeSlot, key: &str) -> u32 {
+        let tree = slot.tree().expect("a tree is latched");
+        *tree
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                n.properties
+                    .get(&(NodeProperty::SourceKey as u32))
+                    .map(Vec::as_slice)
+                    == Some(key.as_bytes())
+            })
+            .expect("the key is in the tree")
+            .0
+    }
+
+    /// One realm, one view, one principal holding one grant row whose
+    /// resource the test chooses, and the chokepoint that judges its uses.
+    struct NodeFixture {
+        who: PrincipalIdentity,
+        grants: crate::grants::GrantTable,
+        row: GrantId,
+        registry: PetitionRegistry,
+        presence: crate::input::PhysicalPresenceMap,
+        chokepoint: Chokepoint,
+        slot: TreeSlot,
+        rgba: Vec<u8>,
+        /// Whether the view's pixels are a composition of the commit the
+        /// tree latched at.
+        current: bool,
+    }
+
+    /// What one use did: its outcome, every seat input handed to the
+    /// delivery sink, and the bytes of the memfd it sent, if it sent one.
+    struct Used {
+        outcome: UseOutcome,
+        delivered: Vec<SeatInputKind>,
+        payload: Option<Vec<u8>>,
+    }
+
+    impl NodeFixture {
+        /// The app's tree latched once, and a grant row over `resource`,
+        /// which [`Self::toolbar`] names when the test wants the toolbar.
+        fn new(focus: Option<&str>, resource: impl FnOnce(&TreeSlot) -> ResourceRef) -> Self {
+            let now = Instant::now();
+            let who = PrincipalIdentity::parse("vitrin://local/principal/agent").unwrap();
+            let mut slot = TreeSlot::default();
+            slot.latch(ReadTree::read(app_tree(focus, true).encode().into_boxed_slice()).unwrap())
+                .unwrap();
+            let mut grants = crate::grants::GrantTable::new();
+            let row = grants
+                .insert(
+                    crate::grants::GrantSpec {
+                        principal_id: who.clone(),
+                        realm_id: RealmId::new("realm-0"),
+                        resource_ref: resource(&slot),
+                        verbs: Verb::OBSERVE | Verb::ACTUATE_POINTER | Verb::ACTUATE_TEXT,
+                        expiry: None,
+                        max_event_rate: rate(1000),
+                        persistence: crate::grants::PersistenceRung::WhileRunning,
+                        issuer: crate::grants::Issuer::HumanConsent,
+                    },
+                    now,
+                )
+                .unwrap();
+            // No source pixel is black, so a pixel not redacted cannot pass
+            // for one that was.
+            let rgba = (0..VIEW.1)
+                .flat_map(|y| {
+                    (0..VIEW.0).flat_map(move |x| [x as u8 | 0x80, y as u8 | 0x80, 0x55, 0xff])
+                })
+                .collect();
+            Self {
+                who,
+                grants,
+                row,
+                registry: PetitionRegistry::new(
+                    crate::petitions::ConsentPolicy::Interactive,
+                    crate::petitions::PetitionConfig::default(),
+                ),
+                presence: crate::input::PhysicalPresenceMap::new(),
+                chokepoint: Chokepoint::new(),
+                slot,
+                rgba,
+                current: true,
+            }
+        }
+
+        fn toolbar(slot: &TreeSlot) -> ResourceRef {
+            ResourceRef::Node(
+                NodeSelector::parse(&format!("node:{}", core_id(slot, "toolbar"))).unwrap(),
+            )
+        }
+
+        /// The app pushes a new tree, and the view latches it.
+        fn push(&mut self, focus: Option<&str>, toolbar: bool) {
+            self.push_tree(app_tree(focus, toolbar));
+        }
+
+        fn push_tree(&mut self, tree: Tree) {
+            self.slot
+                .latch(ReadTree::read(tree.encode().into_boxed_slice()).unwrap())
+                .unwrap();
+        }
+
+        fn use_(&mut self, kind: UseKind) -> Used {
+            let realm = RealmId::new("realm-0");
+            let view = RealmViewFrame {
+                rgba: &self.rgba,
+                width: VIEW.0,
+                height: VIEW.1,
+                surface: Some(SURFACE),
+                current: self.current,
+            };
+            let mut delivered = Vec::new();
+            let mut payload = None;
+            let mut observer = semantic::ServedVersions::default();
+            let outcome = self
+                .chokepoint
+                .enforce_use(
+                    UseRequest {
+                        facet_id: 20,
+                        grant_wire_id: 10,
+                        grant_row: Some(self.row),
+                        principal: &self.who,
+                        kind,
+                    },
+                    &mut self.grants,
+                    &self.registry,
+                    UseEnv {
+                        realm_view: Some(&view),
+                        realm_tree: Some(&self.slot),
+                        tree_observer: Some(&mut observer),
+                        presence: &self.presence,
+                        attention: &std::cell::RefCell::new(
+                            crate::attention::AttentionSignal::detached(),
+                        ),
+                        physical_realm: None,
+                        actuations: &mut |to: &RealmId, input: SeatInput| {
+                            assert_eq!(to, &realm);
+                            delivered.push(input.kind().clone());
+                        },
+                        grant_realm: Some(&realm),
+                        layout: &mut |act| panic!("no layout act expected: {act:?}"),
+                        launch: &mut |ask| panic!("no launch expected: {ask:?}"),
+                        designate: &mut |_| panic!("no designation expected"),
+                    },
+                    Instant::now(),
+                    &mut |_bytes, fd| {
+                        if let Some(fd) = fd {
+                            let file = std::fs::File::from(fd.try_clone_to_owned().unwrap());
+                            let mut bytes = Vec::new();
+                            let mut offset = 0;
+                            let mut chunk = [0u8; 4096];
+                            loop {
+                                let n =
+                                    std::os::unix::fs::FileExt::read_at(&file, &mut chunk, offset)
+                                        .unwrap();
+                                if n == 0 {
+                                    break;
+                                }
+                                bytes.extend_from_slice(&chunk[..n]);
+                                offset += n as u64;
+                            }
+                            payload = Some(bytes);
+                        }
+                        Ok(())
+                    },
+                )
+                .expect("transport is healthy");
+            Used {
+                outcome,
+                delivered,
+                payload,
+            }
+        }
+    }
+
+    fn refused_not_granted(used: &Used) {
+        assert!(
+            matches!(
+                used.outcome,
+                UseOutcome::Refused {
+                    code: Refusal::NotGranted,
+                    ..
+                }
+            ),
+            "expected not_granted, got {:?}",
+            used.outcome
+        );
+        assert!(
+            used.delivered.is_empty(),
+            "a refused use delivers nothing: {:?}",
+            used.delivered
+        );
+        assert!(used.payload.is_none(), "a refused use sends no memfd");
+    }
+
+    fn admitted(used: &Used) {
+        assert!(
+            matches!(used.outcome, UseOutcome::Admitted { .. }),
+            "expected admission, got {:?}",
+            used.outcome
+        );
+    }
+
+    fn motion(x: f64, y: f64) -> UseKind {
+        UseKind::Pointer(SeatInputKind::Motion { x, y })
+    }
+
+    fn press() -> UseKind {
+        UseKind::Pointer(SeatInputKind::Button {
+            button: 0x110,
+            state: ButtonState::Pressed,
+        })
+    }
+
+    fn type_(text: &str) -> UseKind {
+        UseKind::Text(SeatInputKind::Text { text: text.into() })
+    }
+
+    /// Assert, pixel by pixel, that `frame` is the fixture's view with every
+    /// pixel outside `kept` (view rectangles `(x, y, w, h)`) redacted.
+    fn assert_redacted(fx: &NodeFixture, frame: &[u8], kept: &[(u32, u32, u32, u32)]) {
+        let whole = crate::capture::tests::xrgb_of(&fx.rgba);
+        assert_eq!(frame.len(), whole.len(), "the frame keeps its full size");
+        for y in 0..VIEW.1 {
+            for x in 0..VIEW.0 {
+                let i = (y * VIEW.0 + x) as usize * 4;
+                let inside = kept
+                    .iter()
+                    .any(|&(rx, ry, w, h)| x >= rx && x < rx + w && y >= ry && y < ry + h);
+                let want = if inside {
+                    &whole[i..i + 4]
+                } else {
+                    &REDACTED_XRGB8888[..]
+                };
+                assert_eq!(&frame[i..i + 4], want, "pixel ({x},{y}), inside: {inside}");
+            }
+        }
+    }
+
+    /// **Capture under a `node:` grant, per pixel**: the toolbar's rectangle
+    /// placed in the view (8, 12, 48, 8; its button is inside it) is the
+    /// source's, every other pixel is redacted; a frame the tree does not
+    /// describe is redacted whole; and once the toolbar is gone, so is
+    /// everything.
+    #[test]
+    fn a_node_grants_capture_is_redacted_outside_its_subtree_pixel_by_pixel() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut fx = NodeFixture::new(None, NodeFixture::toolbar);
+        let used = fx.use_(UseKind::Capture);
+        admitted(&used);
+        assert_redacted(&fx, used.payload.as_deref().unwrap(), &[(8, 12, 48, 8)]);
+
+        fx.current = false;
+        let used = fx.use_(UseKind::Capture);
+        admitted(&used);
+        assert_redacted(&fx, used.payload.as_deref().unwrap(), &[]);
+
+        fx.current = true;
+        fx.push(None, false);
+        let used = fx.use_(UseKind::Capture);
+        admitted(&used);
+        assert_redacted(&fx, used.payload.as_deref().unwrap(), &[]);
+    }
+
+    /// The same view under a whole-realm grant is not redacted at all: the
+    /// scope is the `node:` row's, and nothing else changed.
+    #[test]
+    fn a_whole_realm_grants_capture_is_the_whole_view() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut fx = NodeFixture::new(None, |_| ResourceRef::WholeRealm);
+        let used = fx.use_(UseKind::Capture);
+        admitted(&used);
+        assert_redacted(
+            &fx,
+            used.payload.as_deref().unwrap(),
+            &[(0, 0, VIEW.0, VIEW.1)],
+        );
+        admitted(&fx.use_(motion(20.0, 30.0)));
+    }
+
+    /// **The pointer, adversarially**: a press before any move, a move onto
+    /// the field beside the toolbar, a move far outside the view, and every
+    /// use once the toolbar is gone are refused `not_granted` and deliver
+    /// nothing; a move onto the toolbar is delivered, and a press lands at
+    /// that move, re-asserted, even after a refused move elsewhere.
+    #[test]
+    fn an_actuation_outside_the_subtree_is_refused_and_delivers_nothing() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut fx = NodeFixture::new(None, NodeFixture::toolbar);
+
+        refused_not_granted(&fx.use_(press()));
+        refused_not_granted(&fx.use_(motion(20.0, 30.0)));
+        refused_not_granted(&fx.use_(motion(-1000.0, -1000.0)));
+        refused_not_granted(&fx.use_(motion(7.9, 15.0)));
+
+        let used = fx.use_(motion(20.0, 15.0));
+        admitted(&used);
+        assert_eq!(used.delivered, [SeatInputKind::Motion { x: 20.0, y: 15.0 }]);
+
+        refused_not_granted(&fx.use_(motion(20.0, 30.0)));
+        let used = fx.use_(press());
+        admitted(&used);
+        assert_eq!(
+            used.delivered,
+            [
+                SeatInputKind::Motion { x: 20.0, y: 15.0 },
+                SeatInputKind::Button {
+                    button: 0x110,
+                    state: ButtonState::Pressed
+                },
+            ],
+            "the press lands where this grant last moved, put back first"
+        );
+
+        // The toolbar is gone from the app's tree: its id is never reissued,
+        // so nothing is in scope any more, at the old point or anywhere.
+        fx.push(None, false);
+        refused_not_granted(&fx.use_(press()));
+        refused_not_granted(&fx.use_(motion(20.0, 15.0)));
+        refused_not_granted(&fx.use_(motion(20.0, 30.0)));
+    }
+
+    /// **Re-identification drift at the authority boundary** (plan R2.5): a
+    /// granted node the core can still tell is the same element takes the
+    /// grant with it when it moves; one it can no longer tell apart from a
+    /// twin is invalidated, and the grant reaches neither twin, nor anything
+    /// else, from then on. A wrong guess here would be authority redirection.
+    #[test]
+    fn a_grant_follows_its_element_and_ends_when_the_core_cannot_tell_it_apart() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut fx = NodeFixture::new(None, NodeFixture::toolbar);
+        let toolbar = core_id(&fx.slot, "toolbar");
+
+        // The app moves the toolbar 24 rows down, under the field (and
+        // renumbers everything): same key, same role, so the same core id,
+        // and the grant moves with it.
+        let mut moved = app_tree(None, true);
+        moved.nodes.get_mut(&2).unwrap().bounds = Some(Bounds {
+            x: 0,
+            y: 24,
+            width: 48,
+            height: 8,
+        });
+        moved.nodes.get_mut(&4).unwrap().bounds = Some(Bounds {
+            x: 0,
+            y: 0,
+            width: 48,
+            height: 10,
+        });
+        let renumbered = Tree {
+            root: 7,
+            nodes: moved
+                .nodes
+                .into_iter()
+                .map(|(id, mut n)| {
+                    n.children = n.children.iter().map(|c| c + 6).collect();
+                    (id + 6, n)
+                })
+                .collect(),
+        };
+        fx.push_tree(renumbered);
+        assert_eq!(
+            core_id(&fx.slot, "toolbar"),
+            toolbar,
+            "the core kept the element's id"
+        );
+        refused_not_granted(&fx.use_(motion(40.0, 15.0)));
+        admitted(&fx.use_(motion(40.0, 39.0)));
+        let used = fx.use_(UseKind::Capture);
+        // The toolbar at buffer (0, 24, 48, 8); its button keeps its old
+        // bounds (2, 1, 10, 6), and it is the toolbar's child, so kept too.
+        assert_redacted(
+            &fx,
+            used.payload.as_deref().unwrap(),
+            &[(8, 36, 48, 8), (10, 13, 10, 6)],
+        );
+
+        // Now the app drops its keys and draws two identical toolbars where
+        // there was one: the core cannot tell which is the granted element,
+        // so it names neither with the granted id.
+        let keyless = |n: &TreeNode| {
+            let mut n = n.clone();
+            n.properties.clear();
+            n
+        };
+        let original = app_tree(None, true);
+        let twin_tree = Tree {
+            root: 1,
+            nodes: BTreeMap::from([
+                (
+                    1,
+                    TreeNode {
+                        children: vec![2, 5, 4],
+                        ..keyless(&original.nodes[&1])
+                    },
+                ),
+                (2, keyless(&original.nodes[&2])),
+                (3, keyless(&original.nodes[&3])),
+                (
+                    5,
+                    TreeNode {
+                        children: vec![6],
+                        ..keyless(&original.nodes[&2])
+                    },
+                ),
+                (6, keyless(&original.nodes[&3])),
+                (4, keyless(&original.nodes[&4])),
+            ]),
+        };
+        fx.push_tree(twin_tree);
+        let tree = fx.slot.tree().unwrap();
+        assert!(
+            !tree.nodes.contains_key(&toolbar),
+            "the ambiguous element lost the granted id"
+        );
+        refused_not_granted(&fx.use_(motion(20.0, 15.0)));
+        refused_not_granted(&fx.use_(press()));
+        let used = fx.use_(UseKind::Capture);
+        assert_redacted(&fx, used.payload.as_deref().unwrap(), &[]);
+        let used = fx.use_(UseKind::ObserveTree { since_version: 0 });
+        assert_eq!(
+            Tree::decode(used.payload.as_deref().unwrap()).unwrap(),
+            Tree::empty()
+        );
+    }
+
+    /// **Text, adversarially**: typed only while the tree's one focused node
+    /// is in the subtree. Focus on the field beside it, on the window above
+    /// it, or nowhere refuses `not_granted` and delivers nothing.
+    #[test]
+    fn text_is_delivered_only_while_focus_is_inside_the_subtree() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut fx = NodeFixture::new(Some("field"), NodeFixture::toolbar);
+        refused_not_granted(&fx.use_(type_("secret")));
+        fx.push(Some("window"), true);
+        refused_not_granted(&fx.use_(type_("secret")));
+        fx.push(None, true);
+        refused_not_granted(&fx.use_(type_("secret")));
+
+        fx.push(Some("button"), true);
+        let used = fx.use_(type_("ok"));
+        admitted(&used);
+        assert_eq!(used.delivered, [SeatInputKind::Text { text: "ok".into() }]);
+    }
+
+    /// **The tree, under a `node:` grant**: the subtree rooted at the
+    /// toolbar, and nothing else, and the empty tree once it is gone.
+    #[test]
+    fn a_node_grants_tree_is_its_subtree() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut fx = NodeFixture::new(Some("field"), NodeFixture::toolbar);
+        let (toolbar, button) = (core_id(&fx.slot, "toolbar"), core_id(&fx.slot, "button"));
+        let used = fx.use_(UseKind::ObserveTree { since_version: 0 });
+        admitted(&used);
+        let tree = Tree::decode(used.payload.as_deref().unwrap()).unwrap();
+        assert_eq!(tree.root, toolbar);
+        assert_eq!(
+            tree.nodes.keys().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from([toolbar, button])
+        );
+
+        fx.push(Some("field"), false);
+        let used = fx.use_(UseKind::ObserveTree { since_version: 0 });
+        admitted(&used);
+        assert_eq!(
+            Tree::decode(used.payload.as_deref().unwrap()).unwrap(),
+            Tree::empty()
         );
     }
 

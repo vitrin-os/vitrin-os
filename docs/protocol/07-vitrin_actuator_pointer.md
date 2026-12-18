@@ -90,7 +90,7 @@ High-resolution scroll on one axis. The `value120` unit follows the Wayland high
 
 **Recoverable** (the facet lives; a well-formed request whose authority or target changed underneath it) — every failure of a *well-formed* pointer request surfaces as [`vitrin_grant.refused(verb = actuate_pointer, code, retry_after_ms)`](04-vitrin_grant.md). The applicable `refusal` codes are:
 
-- `not_granted` — the grant is not (or not yet) active, was denied, or `actuate_pointer` is outside its effective verb set (the inert-facet case).
+- `not_granted` — the grant is not (or not yet) active, was denied, or `actuate_pointer` is outside its effective verb set (the inert-facet case); or, under a [`node:` grant](04-vitrin_grant.md#the-node-resource-prefix), the use is outside the node's subtree: a `move` to a point outside it, a `button` or `scroll` before this grant's first admitted `move` or while that move's point is no longer inside it. Nothing is delivered. An admitted `button` or `scroll` under a `node:` grant lands at that last admitted `move`, which the core re-asserts first.
 - `expired` — the grant's expiry passed.
 - `revoked` — the grant was revoked (hold-Esc, panel, or policy); effective on the very next request.
 - `rate_limited` — the grant's `max_event_rate` token bucket is empty; `retry_after_ms` hints the refill.

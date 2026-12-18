@@ -5713,6 +5713,8 @@ pub(crate) mod tests {
             rgba: &rgba,
             width: VIEW_W,
             height: VIEW_H,
+            surface: None,
+            current: true,
         };
         let presence = PhysicalPresenceMap::new();
         // The realm the grant row names, and so the realm an admitted

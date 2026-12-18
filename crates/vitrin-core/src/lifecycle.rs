@@ -1979,6 +1979,8 @@ mod tests {
             rgba: &view,
             width: VIEW_W,
             height: VIEW_H,
+            surface: None,
+            current: true,
         }));
         assert!(
             matches!(
@@ -2005,6 +2007,8 @@ mod tests {
                 rgba: &composed,
                 width: VIEW_W,
                 height: VIEW_H,
+                surface: None,
+                current: true,
             },
         ));
         assert_eq!(

@@ -164,13 +164,15 @@ two's complement. There is no padding anywhere.
 | `property_count` | `u32` | then that many properties in **strictly ascending id**: `id` (`u32`), `len` (`u32`), `len` bytes |
 
 Bounds are in the surface's buffer coordinates, the space of `attach` and
-`damage`, and they are served that way. P2.1.6 states how they reach the
-realm view's coordinates, the space of `frame_ready` and of actuation: in
-E2.1 they do not. The core stores and serves the payload without parsing it,
-so it cannot translate a record it never reads, and `tree_ready` carries the
-bounds exactly as the shim pushed them. The translation belongs to the first
-core work that reads records, E2.2. Until then this page promises nothing
-about view coordinates.
+`damage`, and they are served that way: `tree_ready` carries the bounds
+exactly as the shim pushed them, under the core's ids. The core reads every
+record since P2.2.4, and since P2.2.6 it translates bounds to the realm
+view's coordinates, the space of `frame_ready` and of actuation, for one
+purpose only: deciding what a [`node:` grant](04-vitrin_grant.md#the-node-resource-prefix)
+covers. The translation is the surface's placement in the view, the one the
+compositor draws with and the input router maps a pointer with, and each
+node's bounds are clipped to the surface first. The served tree is not
+translated, and this page promises a client nothing about view coordinates.
 
 **Properties**, `node_property`:
 

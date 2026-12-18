@@ -3125,6 +3125,8 @@ pub(crate) mod tests {
                         rgba: rgba.as_slice(),
                         width: *width,
                         height: *height,
+                        surface: None,
+                        current: true,
                     })
             };
             // No picker in the harness -- the shipped core has one since

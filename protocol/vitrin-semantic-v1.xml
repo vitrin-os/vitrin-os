@@ -1,0 +1,203 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="vitrin_semantic_v1">
+
+  <copyright>
+    Copyright 2026 the Vitrin OS contributors
+
+    SPDX-License-Identifier: Apache-2.0
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+  </copyright>
+
+  <description summary="an app's own semantic tree, set beside its buffer">
+    This protocol lets a Wayland client describe its window as a semantic
+    tree (roles, states, names, bounds) that it builds itself, instead of
+    leaving the description to an accessibility stack. It is the native tree
+    path of Vitrin OS (plan E2.5): a toolkit backend sets a tree on its
+    window's wl_surface beside each buffer, and the tree becomes current at
+    the same wl_surface.commit as the pixels it describes.
+
+    WHO SERVES IT. A Vitrin shim advertises this global to the one app it
+    hosts. The Vitrin core never speaks it: an app holding a core socket
+    would break the spawn model and the no-app-rewrites invariant, so the
+    app talks to its shim only, and the shim relays the tree to the core
+    as vitrin_shim_surface.push_tree (protocol/vitrin-v0.xml). An app never
+    learns a view epoch and never pushes one; the core stamps it.
+
+    TWO CARRIERS, ONE ENCODING. The tree travels in the payload format
+    docs/protocol/12-semantic-nodes.md specifies (canonical_v1), the same
+    bytes the shim's own accessibility bridge produces. Because the format
+    is canonical, one tree has one encoding, and the shim relays a native
+    payload unchanged. That byte-equality is what makes "one node model
+    from two producers" a test result rather than a claim.
+
+    THIS FILE IS IN THE WAYLAND-SCANNER DIALECT. It is a Wayland protocol
+    and is never validated against protocol/vitrin-v0.rng, which describes
+    the Vitrin wire, a different protocol with its own framing.
+    docs/protocol/15-vitrin-semantic-v1.md is its prose page; where the two
+    disagree, this file's description text wins.
+
+    Warning: this is version 1 of an experimental protocol. A backward-
+    incompatible change is a new protocol name (vitrin_semantic_v2), never
+    a change to this one.
+  </description>
+
+  <interface name="vitrin_semantic_manager_v1" version="1">
+    <description summary="the shim's native tree global">
+      The global a Vitrin shim advertises. A client binds it once and asks
+      for one vitrin_semantic_surface_v1 per wl_surface it describes.
+    </description>
+
+    <enum name="error">
+      <entry name="surface_exists" value="0"
+        summary="the wl_surface already has a vitrin_semantic_surface_v1"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="unbind the global">
+        Destroys the manager. Objects it created are unaffected.
+      </description>
+    </request>
+
+    <request name="get_semantic_surface">
+      <description summary="describe a wl_surface with a semantic tree">
+        Creates the object through which the client sets the semantic tree
+        of one wl_surface. A wl_surface has at most one; asking for a second
+        while the first exists is the protocol error surface_exists.
+
+        Any wl_surface may have one, with or without a role. In version 1 a
+        shim relays only the tree of an xdg_toplevel's surface: a window is
+        described by its toplevel, and a window's popups and subsurfaces
+        are nodes of its toplevel's tree, in the toplevel's coordinates (see
+        set_tree). A tree on any other surface is held and never relayed.
+      </description>
+      <arg name="id" type="new_id" interface="vitrin_semantic_surface_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"
+        summary="the surface the tree describes"/>
+    </request>
+  </interface>
+
+  <interface name="vitrin_semantic_surface_v1" version="1">
+    <description summary="the semantic tree of one wl_surface">
+      Carries the semantic tree of one wl_surface. Tree state is double-
+      buffered, like a buffer: set_tree stages a pending tree, and the
+      wl_surface's next commit makes it current together with the buffer
+      and damage committed with it, so a current tree never describes pixels
+      that are not on screen. A commit with no set_tree since the previous
+      one keeps the current tree. A second set_tree before a commit replaces
+      the pending one.
+
+      WHICH TREE THE SHIM RELAYS. The shim relays the current tree of the
+      front toplevel, the one its focus rule puts in front: the most
+      recently mapped xdg_toplevel that is still mapped. While that
+      toplevel's surface has this object, its trees are the only trees the
+      shim relays: it never merges them with, substitutes for them, or adds
+      to them a tree from another source, its accessibility bridge
+      included. The shim relays a tree at most once per commit of the
+      surface, and need not relay a tree byte-identical to the one it
+      relayed last, so a client may set its tree on every commit at no cost
+      upstream. When another toplevel comes to the front, the shim relays
+      that toplevel's current tree, if it has one.
+
+      A client never sees an epoch. The core stamps the view's epoch on
+      what it serves, and re-stamps a stored tree on a geometry change, so
+      a client does not set a tree again because its window moved.
+    </description>
+
+    <enum name="error">
+      <entry name="no_surface" value="0"
+        summary="the wl_surface was destroyed"/>
+      <entry name="invalid_format" value="1"
+        summary="format is not a format entry"/>
+      <entry name="invalid_fd" value="2"
+        summary="fd is not a sealed memfd holding at least size bytes"/>
+      <entry name="invalid_tree" value="3"
+        summary="the payload breaks a rule of docs/protocol/12-semantic-nodes.md or of set_tree"/>
+    </enum>
+
+    <enum name="format">
+      <description summary="the serialization a tree payload is in">
+        The values are vitrin_view.tree_format's (protocol/vitrin-v0.xml),
+        so the shim relays format unchanged. A new serialization is a new
+        entry with its own value, with since naming the interface version
+        that accepts it, never a change to canonical_v1. Value 0 is
+        invalid.
+      </description>
+      <entry name="canonical_v1" value="1"
+        summary="the canonical length-prefixed serialization of docs/protocol/12-semantic-nodes.md"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="stop describing the surface">
+        Destroys the object. A tree set and not yet committed is discarded.
+        At the wl_surface's next commit the surface has no tree: if it is
+        the front toplevel's, the shim relays the empty tree for it at that
+        commit. After that, what the shim relays for the surface is what it
+        relays for a surface that never had this object.
+      </description>
+    </request>
+
+    <request name="set_tree">
+      <description summary="stage the surface's semantic tree as pending">
+        Stages a tree for the wl_surface's next commit.
+
+        fd is a memfd holding size bytes of a payload in format. The client
+        seals it with F_SEAL_SHRINK, F_SEAL_GROW and F_SEAL_WRITE before
+        sending it, so its bytes cannot change after the shim has read them;
+        a shim may then relay the fd itself. A file that is not a memfd, an
+        fd missing one of those seals, or a file shorter than size is the
+        protocol error invalid_fd. The shim reads the payload when it
+        receives this request, and keeps nothing of the fd beyond what it
+        relays. The client may close its copy as soon as the request is
+        sent.
+
+        The payload's bounds are in the window's coordinates: the origin is
+        the top-left corner of the toplevel's window geometry (the surface's
+        own origin if the client set none), and the unit is the surface-
+        local unit. A shim whose layout does not make that space the space
+        of push_tree's bounds translates every record's bounds and encodes
+        the tree again before relaying it. The reference shim's layout (one
+        maximized toplevel at the view's origin, no server-side decorations,
+        output scale 1) makes the two spaces equal, so it relays the bytes
+        unchanged.
+
+        The shim checks the payload when it receives it, against every rule
+        the payload page states for a full tree: the magic and format, the
+        exact length, the 16 MiB, 65536-node, 64-state and 64-property
+        bounds, ascending ids, one acyclic tree reachable from root, the
+        enums' values, and strings of valid UTF-8 within their bounds. Three
+        rules are this protocol's own, because they are the rules a shim
+        relaying the bytes unchanged must itself keep: a node carries only
+        the properties name, description, value and source_key; no two
+        records carry the same source_key; and no node carries the state
+        synthetic, which says the node was inferred from pixels rather than
+        reported by its app. A payload that breaks any rule is the protocol
+        error invalid_tree, and no part of it is relayed. A format that is
+        not an entry of the format enum is the protocol error
+        invalid_format, checked first.
+
+        source_key is the client's own name for the object a node was made
+        from (an AccessKit NodeId's bytes, for example), compared only for
+        equality. A client SHOULD give each node a key that stays the same
+        for as long as the object lives, because the core uses equal keys,
+        with equal roles, as evidence that two trees hold the same node.
+        The state in_transition is the client's to set: a toolkit that knows
+        a node is animating says so until it settles.
+      </description>
+      <arg name="fd" type="fd" summary="sealed memfd holding the tree payload"/>
+      <arg name="size" type="uint" summary="payload length in bytes"/>
+      <arg name="format" type="uint" enum="format" summary="the payload's serialization"/>
+    </request>
+  </interface>
+
+</protocol>

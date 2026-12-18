@@ -403,6 +403,46 @@ else
     ' so a machine missing it also probes one interface fewer.')
 endif
 
+# --- P2.5.1: vitrin-semantic-v1, the app-facing native tree extension ----
+# `protocol/vitrin-semantic-v1.xml` is a WAYLAND protocol in the
+# wayland-scanner dialect (docs/protocol/15-vitrin-semantic-v1.md): the global
+# this shim advertises so an app can hand it a semantic tree of its own, which
+# the shim relays to the core as `vitrin_shim_surface.push_tree`. It lives at
+# the repository's `protocol/`, beside the Vitrin IDL, rather than under
+# `shim/`, because it is protocol-derived (Apache-2.0, NOTICE) and a toolkit
+# backend that speaks it reads it from there.
+#
+# All three outputs, built by default and run with `--strict` (a DTD failure is
+# an error, not a warning). That is P2.5.1's acceptance criterion held where
+# the scanner is the one this build pins -- the vendored wayland subproject's
+# when the distribution's is below wlroots' floor, as on CI's Ubuntu 24.04 --
+# rather than by whatever scanner a developer has on PATH. The server half is
+# the shim's own (src/semantic.c, P2.5.2); the client half is for the test
+# clients under tests/ that speak it. `private-code` is the marshalling table
+# both halves share, compiled once into each executable that lists it.
+semantic_xml = files('../protocol/vitrin-semantic-v1.xml')
+semantic_server_header = custom_target(
+  'vitrin-semantic-v1-server-header',
+  input: semantic_xml,
+  output: 'vitrin-semantic-v1-protocol.h',
+  command: [wayland_scanner, '--strict', 'server-header', '@INPUT@', '@OUTPUT@'],
+  build_by_default: true,
+)
+semantic_client_header = custom_target(
+  'vitrin-semantic-v1-client-header',
+  input: semantic_xml,
+  output: 'vitrin-semantic-v1-client-protocol.h',
+  command: [wayland_scanner, '--strict', 'client-header', '@INPUT@', '@OUTPUT@'],
+  build_by_default: true,
+)
+semantic_code = custom_target(
+  'vitrin-semantic-v1-private-code',
+  input: semantic_xml,
+  output: 'vitrin-semantic-v1-protocol.c',
+  command: [wayland_scanner, '--strict', 'private-code', '@INPUT@', '@OUTPUT@'],
+  build_by_default: true,
+)
+
 # --- P2.1.3: the private accessibility bus ------------------------------
 # The shim is a D-Bus client of its own bus (src/a11y_bus.c): it owns the
 # accessibility registry there, and P2.1.4's collector reads the app's tree

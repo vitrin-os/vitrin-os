@@ -29,8 +29,10 @@ is a transport claim. In Phase 2 a tree reaches the core from the app's own
 AT-SPI2 stack, over the shim's private bus, and the shim normalizes it to this
 schema (P2.1.3–P2.1.5). An app built on AccessKit, a GPUI app for example, also
 reaches Vitrin through AT-SPI2 in Phase 2, through AccessKit's own AT-SPI
-adapter. A native path that carries a tree without AT-SPI is E2.5's
-(`vitrin-semantic-v1`). "The AccessKit bridge" therefore names the schema the
+adapter. A native path that carries a tree without AT-SPI is E2.5's:
+[`vitrin-semantic-v1`](./15-vitrin-semantic-v1.md), a Wayland extension
+through which an app hands its shim a payload in the format below, which the
+shim relays unchanged. "The AccessKit bridge" therefore names the schema the
 bridge normalizes to, not a protocol it speaks.
 
 **Where the pin is recorded, and what holds it.** Three places, and they must

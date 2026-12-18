@@ -18,7 +18,12 @@ stated in one place rather than inferred.
 APACHE-2.0 (LICENSE) — explicit patent grant
 
   - the protocol itself: protocol/vitrin-v0.xml, protocol/vitrin-v0.rng,
-    and the semantic node schema's mapping table protocol/accesskit-map.txt;
+    the semantic node schema's mapping table protocol/accesskit-map.txt,
+    and protocol/vitrin-semantic-v1.xml, the Wayland extension through
+    which an app hands its shim a semantic tree of its own (P2.5.1). That
+    one is a Wayland protocol rather than a part of the Vitrin wire, and it
+    is on this side for the same reason: a toolkit backend that speaks it
+    must not have to touch a copyleft file to do so;
   - everything transliterated from it: crates/vitrin-protocol (its
     checked-in generated bindings *and* the hand-written wire/fixed-point/
     error code around them) and shim/include/vitrin-protocol.h, the C

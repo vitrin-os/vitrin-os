@@ -64,9 +64,17 @@ Interface pages:
 - [18 — vitrin_layout_arrange](18-vitrin_layout_arrange.md) *(since version 2)*
 - [19 — vitrin_egress](19-vitrin_egress.md) *(since version 2; served by no deployment)*
 
-The gaps are deliberate: pages 12, 14 and 15 are allocated to interfaces that
-have not landed yet (`docs/plan/02-phase-2-semantic-epochs.md` §5), and taking
-an allocated number would be the collision that registry exists to prevent.
+One page here is not a page of this wire at all:
+[15 — vitrin-semantic-v1](15-vitrin-semantic-v1.md) describes a **Wayland**
+extension, `protocol/vitrin-semantic-v1.xml`, which an app speaks to its shim
+to hand it a semantic tree of its own. The shim relays that tree to the core
+as `vitrin_shim_surface.push_tree`, in the same bytes, so the extension adds
+nothing to this wire and none of this page's rules apply to it.
+
+The gap is deliberate: page 14 is allocated to an interface that has not
+landed yet (`docs/plan/02-phase-2-semantic-epochs.md` §5), and taking an
+allocated number would be the collision that registry exists to prevent. Pages
+12 and 15 were allocated the same way and took their numbers when they landed.
 Page **13** was allocated to the powerbox by that registry before this page
 existed, and P2.6.5 took **that** number rather than the next free one, which
 is the rule working the way `16`, `17` and `18` already showed it working.

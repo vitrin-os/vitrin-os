@@ -19,7 +19,7 @@ lives.
 
 ```
 vitrin-os/
-├── protocol/          # wire-protocol IDL (source of truth) + RELAX NG schema
+├── protocol/          # wire-protocol IDL (source of truth) + RELAX NG schema; vitrin-semantic-v1.xml is the app-facing Wayland extension the shim serves (P2.5.1)
 ├── docs/
 │   ├── PRD.md         # PRD (Doc 1) + Technical Architecture (Doc 2) — canonical vision/design
 │   ├── ARCHITECTURE.md  # this file

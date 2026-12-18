@@ -56,7 +56,7 @@
  * compositor never comes up, which is what stops "the probe never ran" from
  * being indistinguishable from "the probe ran and found nothing".
  *
- *   PROBE-VERSION 4
+ *   PROBE-VERSION 5
  *   PROBE-GROUPS n=<count> gids=<g,g,...>
  *   PROBE-USERNS created=<yes|no|error> errno=<n>
  *   PROBE-NET-IFACES names=<a,b,...|error>
@@ -66,7 +66,23 @@
  *   PROBE-NET-ABSTRACT name=<nonce> rc=<0|-1> errno=<n>         (--net-abstract)
  *   PROBE path=<abs> open=<ok|fail> errno=<n> dev=<u> ino=<u>   (one per --probe)
  *   PROBE-SYSCALL name=<key> rc=<n> errno=<n>          (one per row, --syscall-probe)
+ *   PROBE-SOCKOP-AWAIT path=<abs> found=<yes|no> waited_ms=<n>  (--sockop-await)
+ *   PROBE-SOCKOP op=<unlink|rename|bind|connect> path=<abs> rc=<0|-1> errno=<n>
+ *                                                      (one per --sockop, in argv order)
  *   PROBE-END
+ *
+ * The PROBE-SOCKOP block arrived with version 5 (P2.6.11, issue #335), and is
+ * about the app's SECOND Landlock domain, the one the shim enters around the
+ * app so it cannot replace the sockets in its runtime directory. Each
+ * `--sockop OP:PATH` is attempted once, in argv order, because the order IS
+ * the experiment: in the run with that domain off, `unlink` really removes the
+ * node and the `bind` after it really rebinds it, and a gate has to know which
+ * came first. `rename` moves the node to `PATH.vitrin-moved` and, when that
+ * succeeds, straight back, so the run that is allowed to rename leaves the name
+ * where the next row expects it; the row reports the first rename only.
+ * `--sockop-await PATH` waits (bounded) for a node the HARNESS binds from
+ * outside the realm, so a socket the shim does not bind yet can still be
+ * attempted from inside.
  *
  * PROBE-USERNS arrived with version 2 (P2.6.3): a realm refuses to create user
  * namespaces inside itself (`vitrin-realm-init`'s K9b), and that is a property
@@ -161,6 +177,14 @@
  * more is refused rather than silently truncated, because a probe list that
  * quietly lost an entry would read as an absence that was never tested. */
 #define MAX_PROBES 8
+
+/* The same rule for socket operations: refused, never truncated. */
+#define MAX_SOCKOPS 16
+
+/* How long `--sockop-await` waits for the harness to bind its node. Long
+ * enough for a loaded CI runner, short enough that a harness which never bound
+ * it fails inside the gate's own report timeout rather than outside it. */
+#define SOCKOP_AWAIT_MS 10000
 
 /* Default colour: pure blue. Each channel is a multiple of 0x11 (00, 00, ff),
  * so the capture's top-nibble dominant-colour histogram reads it back exactly
@@ -1103,11 +1127,110 @@ static void probe_syscalls(FILE *out) {
 	}
 }
 
+/* A pathname AF_UNIX address for `path`, or false when it does not fit. */
+static bool sockop_addr(const char *path, struct sockaddr_un *addr) {
+	memset(addr, 0, sizeof(*addr));
+	addr->sun_family = AF_UNIX;
+	if (strlen(path) >= sizeof(addr->sun_path)) {
+		return false;
+	}
+	memcpy(addr->sun_path, path, strlen(path) + 1);
+	return true;
+}
+
+/* Attempt one `OP:PATH` and write its row. `rc` and `errno` are the syscall's
+ * own; a malformed spec never reaches here (main refuses it). */
+static void probe_sockop(FILE *out, const char *spec) {
+	const char *colon = strchr(spec, ':');
+	size_t oplen = (size_t)(colon - spec);
+	const char *path = colon + 1;
+	long rc = -1;
+	int err = 0;
+	if (oplen == 6 && strncmp(spec, "unlink", 6) == 0) {
+		rc = unlink(path);
+		err = rc ? errno : 0;
+	} else if (oplen == 6 && strncmp(spec, "rename", 6) == 0) {
+		char moved[4096];
+		if ((size_t)snprintf(moved, sizeof(moved), "%s.vitrin-moved", path) >= sizeof(moved)) {
+			err = ENAMETOOLONG;
+		} else {
+			rc = rename(path, moved);
+			err = rc ? errno : 0;
+			if (rc == 0 && rename(moved, path) != 0) {
+				/* Moved and not restored: reported as its own outcome, because
+				 * every later row about this name would otherwise be reading
+				 * a state this row created and did not admit to. */
+				fprintf(out, "PROBE-SOCKOP op=rename path=%s rc=0 errno=0 restored=no restore_errno=%d\n",
+						path, errno);
+				return;
+			}
+		}
+	} else if ((oplen == 4 && strncmp(spec, "bind", 4) == 0) ||
+			(oplen == 7 && strncmp(spec, "connect", 7) == 0)) {
+		struct sockaddr_un addr;
+		if (!sockop_addr(path, &addr)) {
+			err = ENAMETOOLONG;
+		} else {
+			int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+			if (fd < 0) {
+				err = errno;
+			} else {
+				rc = spec[0] == 'b' ? bind(fd, (struct sockaddr *)&addr, sizeof(addr))
+									: connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+				err = rc ? errno : 0;
+				/* A bound node outlives its descriptor; closing is all the
+				 * cleanup a probe owes. The rebind row is the evidence, and
+				 * the realm's runtime directory is purged at its next spawn. */
+				close(fd);
+			}
+		}
+	}
+	fprintf(out, "PROBE-SOCKOP op=%.*s path=%s rc=%ld errno=%d\n", (int)oplen, spec, path, rc, err);
+}
+
+/* Wait, bounded, for `path` to exist. Reports what it found either way: a node
+ * the harness failed to bind must read as "not found", never as a denial. */
+static void probe_sockop_await(FILE *out, const char *path) {
+	struct timespec start, now;
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	long waited = 0;
+	struct stat st;
+	bool found = false;
+	for (;;) {
+		if (lstat(path, &st) == 0) {
+			found = true;
+			break;
+		}
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		waited = (long)(now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000;
+		if (waited >= SOCKOP_AWAIT_MS) {
+			break;
+		}
+		struct timespec step = {.tv_sec = 0, .tv_nsec = 20 * 1000 * 1000};
+		nanosleep(&step, NULL);
+	}
+	fprintf(out, "PROBE-SOCKOP-AWAIT path=%s found=%s waited_ms=%ld\n", path, found ? "yes" : "no",
+			waited);
+}
+
+/* Is `spec` an `OP:PATH` this probe knows, with an absolute path? */
+static bool sockop_spec_ok(const char *spec) {
+	const char *colon = strchr(spec, ':');
+	if (colon == NULL || colon[1] != '/') {
+		return false;
+	}
+	size_t n = (size_t)(colon - spec);
+	return (n == 6 && (strncmp(spec, "unlink", 6) == 0 || strncmp(spec, "rename", 6) == 0)) ||
+			(n == 4 && strncmp(spec, "bind", 4) == 0) ||
+			(n == 7 && strncmp(spec, "connect", 7) == 0);
+}
+
 /* Write the whole report, and return false if anything about writing it
  * failed. A probe whose report never landed must not be mistaken for a probe
  * that ran, so the caller exits non-zero. */
 static bool write_probe_report(const char *out_name, char *const *paths, int count, bool syscalls,
-		const char *net_connect, const char *net_abstract) {
+		const char *net_connect, const char *net_abstract, const char *sockop_await,
+		char *const *sockops, int sockop_count) {
 	char resolved[4096];
 	if (out_name[0] == '/') {
 		if ((size_t)snprintf(resolved, sizeof(resolved), "%s", out_name) >= sizeof(resolved)) {
@@ -1142,7 +1265,7 @@ static bool write_probe_report(const char *out_name, char *const *paths, int cou
 		close(fd);
 		return false;
 	}
-	fprintf(out, "PROBE-VERSION 4\n");
+	fprintf(out, "PROBE-VERSION 5\n");
 	/* The supplementary groups this process still holds. D-037(5): they cannot
 	 * be dropped -- `setgroups=deny` blocks the CALL and drops nothing -- so
 	 * the realm keeps `video`, `render`, `input` and the rest as kgids, and
@@ -1182,6 +1305,14 @@ static bool write_probe_report(const char *out_name, char *const *paths, int cou
 	if (syscalls) {
 		probe_syscalls(out);
 	}
+	/* Last of the probes, because in the run that is allowed to perform them
+	 * they change the runtime directory every row above was read from. */
+	if (sockop_await != NULL) {
+		probe_sockop_await(out, sockop_await);
+	}
+	for (int i = 0; i < sockop_count; i++) {
+		probe_sockop(out, sockops[i]);
+	}
 	/* Last, so a truncated report is detectable rather than readable. */
 	fprintf(out, "PROBE-END\n");
 	if (fflush(out) != 0 || fsync(fileno(out)) != 0) {
@@ -1200,6 +1331,9 @@ int main(int argc, char **argv) {
 	bool syscall_probe = false;
 	const char *net_connect = NULL;
 	const char *net_abstract = NULL;
+	char *sockops[MAX_SOCKOPS];
+	int sockop_count = 0;
+	const char *sockop_await = NULL;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--run-ms") == 0 && i + 1 < argc) {
 			run_ms = atoi(argv[++i]);
@@ -1223,11 +1357,22 @@ int main(int argc, char **argv) {
 			net_connect = argv[++i];
 		} else if (strcmp(argv[i], "--net-abstract") == 0 && i + 1 < argc) {
 			net_abstract = argv[++i];
+		} else if (strcmp(argv[i], "--sockop") == 0 && i + 1 < argc) {
+			if (sockop_count == MAX_SOCKOPS || !sockop_spec_ok(argv[i + 1])) {
+				fprintf(stderr,
+						"--sockop takes unlink|rename|bind|connect:/ABS/PATH, at most %d times\n",
+						MAX_SOCKOPS);
+				return 2;
+			}
+			sockops[sockop_count++] = argv[++i];
+		} else if (strcmp(argv[i], "--sockop-await") == 0 && i + 1 < argc && argv[i + 1][0] == '/') {
+			sockop_await = argv[++i];
 		} else {
 			fprintf(stderr,
 					"usage: %s [--run-ms MS] [--colour RRGGBB] "
 					"[--probe PATH]... [--syscall-probe] "
-					"[--net-connect HOST:PORT] [--net-abstract NAME] [--probe-out FILE]\n",
+					"[--net-connect HOST:PORT] [--net-abstract NAME] "
+					"[--sockop-await PATH] [--sockop OP:PATH]... [--probe-out FILE]\n",
 					argv[0]);
 			return 2;
 		}
@@ -1247,14 +1392,23 @@ int main(int argc, char **argv) {
 		fprintf(stderr, "--net-connect and --net-abstract need --probe-out\n");
 		return 2;
 	}
-	if ((syscall_probe || net_connect != NULL || net_abstract != NULL) && probe_count == 0) {
+	if ((sockop_count > 0 || sockop_await != NULL) && probe_out == NULL) {
+		/* The same rule once more: an operation attempted with nowhere to
+		 * report it reads, to the gate, exactly like an operation refused. */
+		fprintf(stderr, "--sockop and --sockop-await need --probe-out\n");
+		return 2;
+	}
+	bool asked = syscall_probe || net_connect != NULL || net_abstract != NULL || sockop_count > 0 ||
+			sockop_await != NULL;
+	if (asked && probe_count == 0) {
 		/* `--syscall-probe` alone is legal and is how the seccomp gate runs:
 		 * it wants the PROBE-SYSCALL lines and no path probes. A bare
 		 * `--net-connect`/`--net-abstract` is legal for the same reason. The
 		 * pairing rule below is relaxed for exactly those cases and no other
 		 * -- in particular a lone `--probe-out` is still refused, as it was
 		 * before this task: something must have been ASKED for. */
-		if (!write_probe_report(probe_out, NULL, 0, syscall_probe, net_connect, net_abstract)) {
+		if (!write_probe_report(probe_out, NULL, 0, syscall_probe, net_connect, net_abstract,
+					sockop_await, sockops, sockop_count)) {
 			return 3;
 		}
 	} else if ((probe_count > 0) != (probe_out != NULL)) {
@@ -1265,8 +1419,8 @@ int main(int argc, char **argv) {
 		fprintf(stderr, "--probe and --probe-out are used together or not at all\n");
 		return 2;
 	} else if (probe_count > 0 &&
-			!write_probe_report(
-					probe_out, probes, probe_count, syscall_probe, net_connect, net_abstract)) {
+			!write_probe_report(probe_out, probes, probe_count, syscall_probe, net_connect,
+					net_abstract, sockop_await, sockops, sockop_count)) {
 		return 3;
 	}
 	signal(SIGINT, on_signal);

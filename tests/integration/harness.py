@@ -918,6 +918,7 @@ class Core:
         screenshot_dir: str | os.PathLike[str] | None = None,
         isolation: str | None = None,
         landlock: str | None = None,
+        app_landlock: str | None = None,
         binds: tuple[str, ...] = (),
         realm_init: str | os.PathLike[str] | None = None,
         picker_root: str | os.PathLike[str] | None = None,
@@ -1131,6 +1132,11 @@ class Core:
         landlock = landlock if landlock is not None else LANDLOCK_OVERRIDE
         if landlock is not None:
             argv += [f"--landlock={landlock}"]
+        # `--app-landlock` (P2.6.11, #335): the app's second Landlock domain,
+        # on `--landlock`'s rule and with no suite-wide override -- the one
+        # caller is the gate that spends it on `off` as its positive control.
+        if app_landlock is not None:
+            argv += [f"--app-landlock={app_landlock}"]
         # A substituted confinement helper, for the gate that proves a realm
         # the core cannot verify is REFUSED (`crates/vitrin-realm-init-fixtures`).
         if realm_init is not None:

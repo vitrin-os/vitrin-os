@@ -805,11 +805,22 @@ fn bless(filter: Option<&str>) -> Result<()> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
 
     eprintln!(
-        "xtask bless: regenerating goldens via `VITRIN_REGEN_GOLDEN=1 cargo test -p vitrin-core -- {name_filter}`"
+        "xtask bless: regenerating goldens via `VITRIN_REGEN_GOLDEN=1 cargo test -p vitrin-core \
+         -p vitrin-protocol -- {name_filter}`"
     );
+    // vitrin-protocol writes the semantic-tree delta vectors the SDK replays
+    // (P2.2.5); every other cargo golden is vitrin-core's.
     let status = Command::new(&cargo)
         .current_dir(&root)
-        .args(["test", "-p", "vitrin-core", "--", name_filter])
+        .args([
+            "test",
+            "-p",
+            "vitrin-core",
+            "-p",
+            "vitrin-protocol",
+            "--",
+            name_filter,
+        ])
         .env("VITRIN_REGEN_GOLDEN", "1")
         .status()
         .with_context(|| {

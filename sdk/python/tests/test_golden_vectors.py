@@ -384,3 +384,26 @@ def test_golden_payloads_decode_through_the_independent_deserializer() -> None:
     assert node.children == ()
     assert node.name == "OK"
     assert node.description is None and node.value is None and node.confidence is None
+
+
+def test_golden_delta_payloads_apply_through_the_independent_reader() -> None:
+    # The page's two worked deltas (P2.2.5), against the one-button tree held
+    # at version 3, read by the SDK's own delta reader.
+    from vitrin_os import TreeCache
+
+    cache = TreeCache()
+    cache.take_full(vectors.GOLDEN_TREE_PAYLOAD_BUTTON, 3, accept_synthetic=False)
+    assert len(vectors.GOLDEN_DELTA_PAYLOAD_UNCHANGED) == 24
+    tree = cache.take_delta(vectors.GOLDEN_DELTA_PAYLOAD_UNCHANGED, 5, accept_synthetic=False)
+    assert cache.version == 5 and tree.root is not None and tree.root.name == "OK"
+    assert cache.canonical() == vectors.GOLDEN_TREE_PAYLOAD_BUTTON
+
+    cache = TreeCache()
+    cache.take_full(vectors.GOLDEN_TREE_PAYLOAD_BUTTON, 3, accept_synthetic=False)
+    assert len(vectors.GOLDEN_DELTA_PAYLOAD_RENAMED) == 60
+    tree = cache.take_delta(vectors.GOLDEN_DELTA_PAYLOAD_RENAMED, 4, accept_synthetic=False)
+    renamed = vectors.GOLDEN_TREE_PAYLOAD_BUTTON[:-2 - 12] + struct.pack("<III", 1, 1, 4) + b"Done"
+    renamed = renamed[:16] + struct.pack("<I", 52) + renamed[20:]
+    assert cache.canonical() == renamed
+    assert tree.root is not None and tree.root.name == "Done"
+    assert tree.root.bounds is not None and tree.root.bounds.center == (50, 35)

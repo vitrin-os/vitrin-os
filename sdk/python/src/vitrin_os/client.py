@@ -31,6 +31,7 @@ from typing import Callable, Iterable, NoReturn
 from . import messages, png, protocol
 from .errors import (
     ConnectionClosed,
+    MalformedTree,
     ObjectIdsExhausted,
     ServerContractViolation,
     fatal_error_by_code,
@@ -68,7 +69,7 @@ from .protocol import (
     Verb,
 )
 from .transport import Transport
-from .tree import Tree, decode_tree
+from .tree import Node, NodeRef, Tree, TreeCache
 
 __all__ = ["connect", "Connection", "Realm", "Grant", "Frame", "TreeObservation"]
 
@@ -196,6 +197,10 @@ class _ViewProxy(_Proxy):
         self._grant = grant
         self._frames: deque[FrameReadyEvent] = deque()
         self._trees: deque[TreeReadyEvent] = deque()
+        # The tree this view object was last served, and its version: the
+        # core keeps the versions it served per view object (P2.2.4), so the
+        # cache that asks with one lives here too.
+        self._tree_cache = TreeCache()
 
     def _handle_event(self, event: Event) -> None:
         if isinstance(event, FrameReadyEvent):
@@ -383,16 +388,43 @@ class TreeObservation:
     the view shows (new pixels, a latched tree, the view's geometry and its
     stacking), so a later observe can carry a higher version and the same
     tree.
+
+    ``base_version`` is the version the reply's delta applied to, or
+    ``None`` when the reply was a full tree (P2.2.5). It says how the tree
+    arrived, never what it is: ``tree`` is whole either way.
     """
 
-    __slots__ = ("tree", "version")
+    __slots__ = ("_cache", "base_version", "tree", "version")
 
-    def __init__(self, tree: Tree, version: int) -> None:
+    def __init__(
+        self,
+        tree: Tree,
+        version: int,
+        cache: TreeCache | None = None,
+        *,
+        base_version: int | None = None,
+    ) -> None:
         self.tree = tree
         self.version = version
+        self.base_version = base_version
+        self._cache = cache
+
+    def ref(self, node: Node) -> NodeRef:
+        """Hold ``node`` across later observations of the same view object.
+
+        The reference resolves against the newest tree that view object was
+        served: the same node with its new geometry when it moved, and
+        :class:`~vitrin_os.errors.NodeInvalidated` once it is gone.
+        """
+        if self._cache is None:
+            raise ValueError("this observation was not made by a view object, so it has no cache")
+        if self.tree.nodes.get(node.id) is not node:
+            raise ValueError(f"{node!r} is not a node of this observation's tree")
+        return self._cache.ref(node)
 
     def __repr__(self) -> str:
-        return f"<TreeObservation version={self.version} {len(self.tree)} nodes>"
+        how = "full" if self.base_version is None else f"delta from {self.base_version}"
+        return f"<TreeObservation version={self.version} {len(self.tree)} nodes, {how}>"
 
 
 class _LauncherFacet(_Proxy):
@@ -782,19 +814,46 @@ class Grant(_Proxy):
         reply carrying a synthetic node or the ``synthetic`` tree flag is
         refused by this SDK, because the observer did not agree to see one.
 
-        Always a full tree: the request says ``since_version`` 0, because
-        this SDK holds no tree to apply an E2.2 delta to, and a reply
-        flagged ``delta`` is therefore a contract violation.
+        **Incremental (P2.2.5).** The view object keeps the tree it was last
+        served and asks with its version as ``since_version``; the core
+        answers with a delta against it or, when a resync trigger holds,
+        with a full tree. Either way ``obs.tree`` is the whole current tree,
+        the one a full tree at ``obs.version`` decodes to: a delta's result
+        is checked against every rule of a full tree before it is kept.
+        ``obs.base_version`` says which it was (the version the delta
+        applied to, ``None`` for a full tree). A delta that breaks a rule is
+        refused whole, the held tree is dropped, and the SDK asks once more
+        with ``since_version`` 0, as the format page says a reader does; that
+        costs one round trip and loses nothing.
+
+        Hold a node across observations with :meth:`TreeObservation.ref`:
+        the reference resolves to the same node in every later tree, with
+        its new geometry, and raises
+        :class:`~vitrin_os.errors.NodeInvalidated` once the node is gone.
 
         A payload that is not well-formed raises
         :class:`~vitrin_os.errors.MalformedTree` and **leaves the connection
-        open**: the core serves the shim's bytes unparsed, so a malformed
-        tree is the confined app side's fault (see that class).
+        open** (see that class).
         """
+        view = self._view
+        cache = view._tree_cache
+        since_version = cache.since_version(accept_synthetic=accept_synthetic)
+        try:
+            return self._observe_tree_once(since_version, accept_synthetic=accept_synthetic)
+        except MalformedTree:
+            if since_version == 0:
+                raise
+        # The delta was refused whole: ask for the full tree once.
+        cache.reset()
+        return self._observe_tree_once(0, accept_synthetic=accept_synthetic)
+
+    def _observe_tree_once(self, since_version: int, *, accept_synthetic: bool) -> TreeObservation:
         view = self._view
         options = protocol.ObserveOptions.ACCEPT_SYNTHETIC if accept_synthetic else 0
         self._conn._send(
-            messages.encode_observe_tree(view.id, since_version=0, options=int(options))
+            messages.encode_observe_tree(
+                view.id, since_version=since_version, options=int(options)
+            )
         )
         self._conn._run_until(
             lambda: view._trees or self._first_refusal(Verb.OBSERVE) is not None
@@ -805,7 +864,12 @@ class Grant(_Proxy):
             raise refusal_error_by_code(
                 refusal.verb, refusal.code, refusal.retry_after_ms, grant_id=self.id
             )
-        return self._conn._verify_tree(view._trees.popleft(), accept_synthetic=accept_synthetic)
+        return self._conn._verify_tree(
+            view._trees.popleft(),
+            view._tree_cache,
+            since_version=since_version,
+            accept_synthetic=accept_synthetic,
+        )
 
     def _first_refusal(self, verb: Verb) -> RefusedEvent | None:
         for refusal in self._refusals:
@@ -1329,8 +1393,16 @@ class Connection:
 
     # -- tree contract (vitrin_view.tree_ready) -----------------------------
 
-    def _verify_tree(self, event: TreeReadyEvent, *, accept_synthetic: bool) -> TreeObservation:
-        """Verify what the core owes about a tree, then decode the payload.
+    def _verify_tree(
+        self,
+        event: TreeReadyEvent,
+        cache: TreeCache,
+        *,
+        since_version: int,
+        accept_synthetic: bool,
+    ) -> TreeObservation:
+        """Verify what the core owes about a tree, then decode the payload
+        into ``cache``: whole, or as a delta against the tree it holds.
 
         Two parties, two sanctions. The memfd and the ``tree_ready``
         arguments are the **core's**: a fresh copy sealed against shrinking,
@@ -1347,10 +1419,18 @@ class Connection:
             unknown = event.flags & ~protocol.TREE_FLAGS_MASK
             if unknown:
                 raise ServerContractViolation(f"tree_ready sets undefined flags {unknown:#x}")
-            if event.flags & TreeFlags.DELTA:
+            delta = bool(event.flags & TreeFlags.DELTA)
+            if delta and since_version == 0:
+                # Resync trigger 1 is unconditional: since_version 0 is
+                # answered with a full tree.
                 raise ServerContractViolation(
                     "tree_ready is flagged delta, but this observer asked with "
                     "since_version 0 and holds no tree to apply it to"
+                )
+            if since_version and event.version < since_version:
+                raise ServerContractViolation(
+                    f"tree_ready version {event.version} is older than the version "
+                    f"{since_version} this view object was already served"
                 )
             if event.flags & TreeFlags.SYNTHETIC and not accept_synthetic:
                 raise ServerContractViolation(
@@ -1375,7 +1455,7 @@ class Connection:
                     f"SHRINK|GROW|WRITE set {required:#x}"
                 )
             payload = _read_whole(fd, event.size)
-            if event.version == 0 and payload != _EMPTY_TREE:
+            if not delta and event.version == 0 and payload != _EMPTY_TREE:
                 raise ServerContractViolation(
                     "tree_ready version 0 means no tree is stored, but the "
                     "payload is not the empty tree"
@@ -1385,9 +1465,11 @@ class Connection:
             raise
         finally:
             os.close(fd)
-        return TreeObservation(
-            decode_tree(payload, accept_synthetic=accept_synthetic), event.version
-        )
+        if delta:
+            tree = cache.take_delta(payload, event.version, accept_synthetic=accept_synthetic)
+            return TreeObservation(tree, event.version, cache, base_version=since_version)
+        tree = cache.take_full(payload, event.version, accept_synthetic=accept_synthetic)
+        return TreeObservation(tree, event.version, cache)
 
     # -- lifecycle ----------------------------------------------------------
 

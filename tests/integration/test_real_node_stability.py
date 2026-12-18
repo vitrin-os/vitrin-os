@@ -48,6 +48,26 @@ TOLERANCE_PP percentage points. A larger divergence fails the gate: it
 means the recorded corpus does not represent the live chain, which the
 plan names as a finding in itself.
 
+# The second test: a node: grant through a scroll
+
+A `node:` grant's window (#379) is cut from its node's bounds, so a stale
+place redirects authority as surely as a wrong id: Firefox sends no
+bounds-changed when a page scrolls (shim/include/a11y.h, MOVED WITHOUT A
+WORD), and until the collector's relayout sweep the tree kept every node's
+place from before the scroll. On the article page, the agent takes an
+element from the lower half of the first screen, scrolls the page down, and
+asks for a `node:` grant on it. Its capture must show the element where the
+tree now places it, pixel for pixel the whole-realm capture's, and black
+where the element stood before the scroll, where the whole-realm capture
+shows the page.
+
+Watched failing: with the collector before the sweep (the shim of
+aeb5c70), in the realm on 2026-12-19, the tree placed the followed link at
+(52, 424) after a 342-pixel scroll as before it, and the test stopped on
+"moved by less than its own height". With the sweep, the link was at
+(52, 82), and all 2166 pixels of its old place were black in the node
+grant's capture.
+
 # Skip-or-fail policy
 
 `firefox_realm.py`'s: skip with `VITRIN_SKIP_FIREFOX_GATE=1` or with no
@@ -65,9 +85,12 @@ from harness import require_binaries, whole_realm_grant
 
 require_binaries()
 
-from vitrin_os import errors  # noqa: E402  (needs PYTHONPATH, which run.sh sets)
+from vitrin_os import Axis, errors  # noqa: E402  (needs PYTHONPATH, which run.sh sets)
 
 CORPUS = PAGES / "identity-corpus.html"
+ARTICLE = PAGES / "browse-article.html"
+#: How far the scroll test turns the wheel, in notches.
+SCROLL_NOTCHES = 3
 
 #: P2.2.1's offline re-identification rates, per class, in percent
 #: (crates/vitrin-core/tests/fixtures/identity/README.md, "Results").
@@ -114,6 +137,12 @@ def has_labelled_descendant(tree, node) -> bool:
             return True
         stack.extend(kid.children)
     return False
+
+
+def pixel(frame, x: int, y: int) -> tuple[int, int, int]:
+    """The (r, g, b) of one view pixel; the wire is little-endian xrgb8888."""
+    off = y * frame.stride + x * 4
+    return (frame.raw[off + 2], frame.raw[off + 1], frame.raw[off])
 
 
 def labels(tree) -> dict[str, int]:
@@ -284,6 +313,128 @@ class RealNodeStability(FirefoxRealm):
                 f"{TOLERANCE_PP} points from P2.2.1's offline {OFFLINE[cls]}%: the recorded "
                 "corpus does not represent the live chain, which is a finding in itself",
             )
+
+    def _capture(self, grant, deadline_s: float = 30.0):
+        """One capture, waiting out the startup and rate-limit answers."""
+        deadline = time.monotonic() + deadline_s
+        while True:
+            try:
+                return grant.observe()
+            except errors.NoSurface:
+                pass
+            except errors.RateLimited as rl:
+                time.sleep(max(rl.retry_after_ms / 1000.0, 0.1))
+                continue
+            if time.monotonic() > deadline:
+                self.fail("no capture within %.0fs" % deadline_s)
+            time.sleep(0.2)
+
+    def _view_rect(self, tree, node) -> tuple[int, int, int, int]:
+        """`node`'s bounds in the view, as `view_point` places them."""
+        x, y = self.view_point(tree, node)
+        b = node.bounds
+        return (x - b.width // 2, y - b.height // 2, b.width, b.height)
+
+    def test_a_node_grant_follows_its_element_through_a_scroll(self):
+        import vitrin_os
+
+        core = self.boot(ARTICLE)
+        conn = core.connect()
+        whole = whole_realm_grant(conn)
+
+        def booted(tree):
+            more = tree.find("button", "Load more comments")
+            return text_of(tree, "browse:load:0") is not None and more is not None and (
+                more.bounds is not None
+            )
+
+        obs = self.settle(whole, booted, QUIET_S, 120.0, "the article page's first tree")
+        view_h = 768
+        names: dict = {}
+        for n in obs.tree:
+            names[(n.role.name.lower(), n.name)] = names.get((n.role.name.lower(), n.name), 0) + 1
+        surface = [n for n in obs.tree.find_all("window") if n.bounds is not None][0].bounds
+        picked = None
+        for n in obs.tree:
+            b = n.bounds
+            if (b is None or not n.name or names[(n.role.name.lower(), n.name)] != 1
+                    or not 12 <= b.height <= 60 or not 40 <= b.width <= 600
+                    or b.x < 0 or b.x + b.width > surface.width):
+                continue
+            # Firefox keeps nodes it does not show (a closed popup's) in the
+            # tree, with bounds off the surface.
+            if 0.55 * view_h <= b.y + b.height // 2 <= 0.85 * view_h:
+                picked = n
+                break
+        self.assertIsNotNone(picked, "no element of the first screen's lower half to follow")
+        key = (picked.role.name.lower(), picked.name)
+        old = self._view_rect(obs.tree, picked)
+
+        # A wheel turned before any press did not scroll the page in the
+        # realm (the delta-size session's scrolls all come after its clicks),
+        # so the page's marker paragraph, which does nothing, is pressed first.
+        marker = [n for n in obs.tree if n.value == "browse:load:0"][0]
+        self.click(whole, obs.tree, marker)
+        obs = self.settle(whole, lambda t_: True, QUIET_S, STEP_S, "the tree after a press")
+        win = [n for n in obs.tree.find_all("window") if n.bounds is not None][0]
+        whole.pointer.move(*self.view_point(obs.tree, win))
+        whole.pointer.scroll(Axis.VERTICAL, 120 * SCROLL_NOTCHES)
+
+        def scrolled(t):
+            m = text_of(t, "browse:scroll:")
+            return m is not None and int(m.rsplit(":", 1)[1]) > 0
+
+        obs = self.settle(whole, scrolled, QUIET_S, STEP_S, "the article page after a scroll")
+        node = obs.tree.find(*key)
+        self.assertIsNotNone(node, f"{key} is gone from the tree after the scroll")
+        self.assertEqual(node.id, picked.id, f"{key} changed its node id over a scroll")
+        new = self._view_rect(obs.tree, node)
+        self.assertGreaterEqual(
+            old[1] - new[1], old[3],
+            f"{key} moved from {old} to {new}: by less than its own height, so its old "
+            "place cannot be told from its new one (a stale tree reports no move at all)",
+        )
+
+        scoped = conn.request_grant(
+            realm="realm-0",
+            resource=f"node:{node.id}",
+            verbs=vitrin_os.Verb.OBSERVE,
+            persistence=vitrin_os.Persistence.WHILE_RUNNING,
+        ).await_consent()
+
+        def inside(rect):
+            x0, y0, w, h = rect
+            return [(x, y) for y in range(max(y0, 0), min(y0 + h, view_h))
+                    for x in range(max(x0, 0), min(x0 + w, 1024))]
+
+        new_px = inside(new)
+        nx0, ny0, nw, nh = new
+        old_only = [(x, y) for x, y in inside(old)
+                    if not (nx0 <= x < nx0 + nw and ny0 <= y < ny0 + nh)]
+        deadline = time.monotonic() + 30.0
+        while True:
+            frame = self._capture(scoped)
+            if any(pixel(frame, x, y) != (0, 0, 0) for x, y in new_px):
+                break
+            self.assertLess(time.monotonic(), deadline, "every node-scoped capture was black")
+            time.sleep(0.2)
+        reference = self._capture(whole)
+
+        wrong_new = [(x, y) for x, y in new_px if pixel(frame, x, y) != pixel(reference, x, y)]
+        shown_old = [(x, y) for x, y in old_only if pixel(frame, x, y) != (0, 0, 0)]
+        page_old = [(x, y) for x, y in old_only if pixel(reference, x, y) != (0, 0, 0)]
+        conn.close()
+        core.terminate()
+        print(f"\n[node-stability] node:{node.id} {key}: {old} before the scroll, {new} after; "
+              f"{len(new_px)} px at its new place, {len(wrong_new)} unlike the whole-realm "
+              f"capture; {len(old_only)} px of its old place, {len(shown_old)} not black",
+              flush=True)
+        self.assertTrue(page_old, "the whole-realm capture is black where the element was: "
+                        "the check below would prove nothing")
+        self.assertEqual(wrong_new[:5], [], "the node grant does not show its element where "
+                         "the tree now places it")
+        self.assertEqual(shown_old[:5], [], "the node grant still shows the element's place "
+                         "from before the scroll: its window did not follow the element")
 
 
 if __name__ == "__main__":

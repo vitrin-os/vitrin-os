@@ -266,6 +266,26 @@ def send(ctx, line, state):
     conv.fail("the replay never acknowledged %r" % line, ctx)
 
 
+def settle(ctx, pre, want, what, timeout=5.0):
+    """Wait until `want` more nodes were marked in transition since `pre`
+    and as many settled again; return the header that says so."""
+    deadline = time.monotonic() + timeout
+    while True:
+        header, _ = conv.read_mirror(ctx["mirror"])
+        marked = header["transitions"] - pre["transitions"]
+        settled = header["settled"] - pre["settled"]
+        if marked > want:
+            conv.fail("%s: %d node(s) marked in transition, not %d" % (what, marked, want), ctx)
+        if marked == want and settled == want:
+            print("OK: %s: %d marked in transition while the app drew, %d settled"
+                  % (what, marked, settled))
+            return header
+        if time.monotonic() > deadline:
+            conv.fail("%s: %d of %d marked in transition, %d settled after %.0f s"
+                      % (what, marked, want, settled, timeout), ctx)
+        time.sleep(0.02)
+
+
 def main():
     if len(sys.argv) == 5 and sys.argv[1] == "--app":
         return app(*sys.argv[2:])
@@ -325,6 +345,12 @@ def main():
                 conv.fail("%s: a sweep found %d node(s) moved, not 3" % (what, got), ctx)
             print("OK: %s: converged, %d moved (relayouts=%d)"
                   % (what, got, header["relayouts"]))
+            # IN TRANSITION (a11y.h): solid-client draws on every frame
+            # callback, so the sweep that found the buttons moved ran while
+            # the app drew, and marked each in transition; the sweep due
+            # VITRIN_A11Y_RELAYOUT_MS after it found each still, and cleared
+            # it. A mark that outlived the move would never settle here.
+            header = settle(ctx, pre, 3, what)
 
         # A sweep that finds nothing moved changes nothing and costs no push.
         # The dump is written at a push and only then, so an unchanged file

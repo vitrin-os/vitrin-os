@@ -89,6 +89,30 @@
  * place for up to VITRIN_A11Y_RELAYOUT_MS after the app's last frame, plus
  * one sweep's round trips.
  *
+ * IN TRANSITION (P2.3.4). A node is in transition -- `in_transition` in the
+ * pushed tree (12-semantic-nodes.md), mid-animation and with bounds that are
+ * not final -- when a relayout sweep that ran while the app was still
+ * drawing found it moved. "Still drawing" is read at the sweep's start: the
+ * app's last frame is less than VITRIN_A11Y_RELAYOUT_MS old, which is how a
+ * sweep forced by VITRIN_A11Y_RELAYOUT_MAX_MS differs from one that waited
+ * out a pause. A sweep that finds the node where it was, or that ran after a
+ * pause, clears the mark: the node has settled. AT-SPI has no animation
+ * state and Firefox sends nothing while a node moves (above), so motion
+ * between two reads while frames keep coming is the one evidence there is.
+ * So that no mark outlives the motion that set it, a sweep that ends with
+ * any node in transition owes one more VITRIN_A11Y_RELAYOUT_MS later,
+ * whether or not the app draws again and however many frames it draws
+ * meanwhile: an animation that ends just as a forced sweep reads it is
+ * cleared by the next one, and a node that jumped once, under an app that
+ * never stops drawing (a spinner, a caret), is marked for one such interval
+ * and not for VITRIN_A11Y_RELAYOUT_MAX_MS. While a node moves, the sweep
+ * runs on that clock, so the marked tree follows it every
+ * VITRIN_A11Y_RELAYOUT_MS plus one sweep's round trips. What it cannot see: a node
+ * that started moving after the last sweep, until the next one (at most
+ * VITRIN_A11Y_RELAYOUT_MAX_MS while frames come); and a motion so short that
+ * no forced sweep falls inside it, which reads as a plain move. The core,
+ * not this file, says what an actuation aimed at a node in transition gets.
+ *
  * LATE RE-READ. Every adopted node also owes one more re-read of its states,
  * extents and text VITRIN_A11Y_LATE_MS after the app first answered for it,
  * on a timer: bounded (one per new node), started by the adoption the app
@@ -273,6 +297,11 @@ struct vitrin_a11y {
 	uint64_t relayout_first; /* CLOCK_MONOTONIC ms of the first frame it waits for; 0: none */
 	bool relayout_again; /* a frame came while a sweep was on the bus */
 	unsigned sweeping;   /* the sweep's reads not yet freed: one sweep at a time */
+	uint64_t relayout_last; /* CLOCK_MONOTONIC ms of the app's last frame; 0: none */
+	bool sweep_busy;     /* the sweep on the bus started while the app drew (IN TRANSITION) */
+	uint64_t settle_at;  /* CLOCK_MONOTONIC ms a node in transition is re-read by; 0: none */
+	uint64_t transitions; /* nodes a sweep marked in transition (IN TRANSITION) */
+	uint64_t settled;    /* ... and nodes a sweep found settled again */
 	uint64_t walks;     /* root walks started: one per root per embed */
 	uint64_t pushes;    /* coalesced pushes */
 	uint64_t trees;     /* ... normalized and staged as push_tree (P2.1.5) */

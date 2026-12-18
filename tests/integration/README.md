@@ -540,7 +540,7 @@ in this table moved, because the decision builds nothing.
 | socket fds surviving the `execve` (of 5 fds) | 0 | 0 | 0 |
 | shim's socket fds re-opened via `/proc/<pid>/fd` | 0 of 4 — all `ENXIO` | 0 of 4 — all `ENXIO` | — |
 | filesystem walk | **refused at `/`, `EACCES`**; 389 entries, 1 socket | **`/` enumerable** (13 entries); 415 entries, not truncated, 1 socket | 60000 entries (budget cap), 142 sockets † |
-| the one socket the walk found (2026-08-23; two since P2.6.7, see below) | the shim's own `/run/vitrin/wayland-0` | the shim's own `/run/vitrin/wayland-0` | — |
+| the one socket the walk found (2026-08-23; two since P2.6.7, three since P2.1.3, see below) | the shim's own `/run/vitrin/wayland-0` | the shim's own `/run/vitrin/wayland-0` | — |
 | `connect` outcomes the kernel never answered | **0** | **0** | **0** |
 
 † The `off` arm shares the host's pid, network and mount namespaces, so the four
@@ -576,9 +576,8 @@ instrument now allow-lists by derivation from `$WAYLAND_DISPLAY` and
 `SOCK_SEQPACKET` socket (`EPROTOTYPE` to the walker's `SOCK_STREAM` probe, the
 kernel's answer only after it has located a live socket by inode) and
 `a11y-bus` accepting the STREAM connection, so an allowlist entry for a socket
-that is not there cannot pass. **This walk has not been re-run since P2.1.3**:
-it needs a host that can start a realm, and the count of three is what the
-instrument now asserts, not yet a reading. Its three `P311-WALK-DENIED` rows are `ENOENT`,
+that is not there cannot pass. **Re-run with P2.1.3 on 2026-12-18** (below):
+both confined arms found exactly those three, live. Its three `P311-WALK-DENIED` rows are `ENOENT`,
 `ENOENT` and `ENOTDIR` (`/run/user`, `/var`, `/vitrin/shim`) — seeds that do not
 exist in that realm, **not** places the walk was refused, which is the
 distinction that decides whether "found nothing" means anything. The Landlock
@@ -589,12 +588,40 @@ refusals** — `/`, `/home`, `/run` and `/vitrin`, all `EACCES`, none of which t
 mount-only arm reported.
 And the network namespace is what empties `/proc/net/unix`, which is the only
 thing that scopes the abstract namespace — 0 names inside against 43 in the
-control.
+control on that date, and since P2.1.3 one inside, the shim's own (below).
+
+**Re-run 2026-12-18**, on P2.1.3 with P2.6.11 merged in (Arch, kernel
+`7.3.9-arch1-1`, Landlock ABI 11, debug `vitrind`, real `vitrin-shim`; one run,
+test green). Both confined arms walked to exactly three sockets: `wayland-0`
+and `a11y-bus` connected, `designation.sock` answered `EPROTOTYPE`. Four of the
+table's confined-arm cells no longer read as they did, each for a reason
+measured by running the same instrument on each branch alone:
+
+- **Abstract names: 1, not 0** — P2.1.3. It is the shim's: sd-bus binds the
+  client end of its connection to the realm's bus to an abstract name,
+  `@<random>/bus/vitrin-shim/vitrin-shim-a11y`. It lives in the realm's network
+  namespace and refuses a connection (`ECONNREFUSED`); the control arm still
+  sees the host's (27). On P2.6.11's branch alone it is 0.
+- **Visible pids: 3, not 2** — P2.1.3: the shim, its `dbus-daemon`, the app.
+- **Routes: 13 `ENOENT` and one `EACCES`** at the shipped default (all 14
+  `ENOENT` at `--landlock=off`) — P2.6.11. `proc-1-root`, the route through the
+  shim's `/proc/1/root`, is refused before its path is looked up, because the
+  app now sits in a Landlock domain the shim is not in, and Landlock denies
+  ptrace-mode access, which `/proc/<pid>/root` needs, to a process outside the
+  caller's domain. On P2.1.3's branch alone it is `ENOENT`.
+- **`/home` is `ENOENT`, not `EACCES`** — neither branch: the realm has no
+  `/home` on this run, on P2.6.11's branch alone as well. So the default arm's
+  seven `WALK-DENIED` rows are three real refusals (`/`, `/run`, `/vitrin`) and
+  four seeds that do not exist (`/home`, `/run/user`, `/var`,
+  `/vitrin/vitrin-shim`), and the mount-only arm has those four seeds alone.
+
+The network namespace still empties `/proc/net/unix` of everything outside the
+realm; the one name left inside is the shim's.
 
 What the run does **not** establish: that no route exists, only that none of the
 enumerated ones did on this kernel, and that a full walk of the realm's tree
 found no AF_UNIX inode other than the shim's own (one on that date; two since
-P2.6.7; three since P2.1.3, asserted by the instrument but not yet re-measured).
+P2.6.7; three since P2.1.3, measured 2026-12-18).
 The `off` arm's walk hit its 60000-inode budget
 cap (`truncated=1`), so its 142 sockets are a floor and not a census — that arm
 is a positive control and needs no exhaustiveness. The 0 in the last row is the

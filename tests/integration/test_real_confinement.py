@@ -342,6 +342,13 @@ class _Probe:
         #: target -> (rc, errno), one entry per `--net-connect`/`--net-abstract`.
         self.net_connect: dict[str, tuple[int, int]] = {}
         self.net_abstract: dict[str, tuple[int, int]] = {}
+        #: `PROBE-SOCKOP` (report version 5, P2.6.11), in the order the app
+        #: attempted them -- the order is the experiment, because in the run
+        #: allowed to perform them each one changes what the next one meets.
+        #: Each entry is the row's own key=value map.
+        self.sockops: list[dict[str, str]] = []
+        #: `PROBE-SOCKOP-AWAIT`: path -> `"yes"`/`"no"`.
+        self.sockop_await: dict[str, str] = {}
         self.complete = False
         for line in text.splitlines():
             fields = line.split()
@@ -385,6 +392,31 @@ class _Probe:
             elif fields[0] == "PROBE":
                 kv = dict(f.split("=", 1) for f in fields[1:] if "=" in f)
                 self.rows[kv["path"]] = kv
+            elif fields[0] == "PROBE-SOCKOP":
+                self.sockops.append(dict(f.split("=", 1) for f in fields[1:] if "=" in f))
+            elif fields[0] == "PROBE-SOCKOP-AWAIT":
+                kv = dict(f.split("=", 1) for f in fields[1:] if "=" in f)
+                self.sockop_await[kv["path"]] = kv.get("found", "")
+
+    def sockop(self, op: str, path: str) -> tuple[int, int]:
+        """`(rc, errno)` of the one `op` on `path` the app attempted.
+
+        Exactly one, asserted: a missing row is a stale `solid-client` or a
+        report cut short, and a duplicate is an argv the gate did not mean.
+        """
+        rows = [r for r in self.sockops if r.get("op") == op and r.get("path") == path]
+        if len(rows) != 1:
+            raise AssertionError(
+                f"expected exactly one PROBE-SOCKOP op={op} path={path}, found {len(rows)}. "
+                f"Report:\n{self.raw}"
+            )
+        if rows[0].get("restored") == "no":
+            raise AssertionError(
+                f"the rename of {path} succeeded and could not be put back "
+                f"(errno {rows[0].get('restore_errno')}), so every later row about that name "
+                f"read a state this one created. Report:\n{self.raw}"
+            )
+        return (int(rows[0]["rc"]), int(rows[0]["errno"]))
 
     def outcome(self, path: str) -> str:
         return self.rows[path]["open"]
@@ -829,6 +861,231 @@ class RealConfinementLandlockDenial(_RealChain):
             f"namespaces+landlock-abi{confined_landlock['obtained_rung']}",
             "the profile must name the rung the realm OBTAINED, so a ladder fallback is "
             "visible in the field named for what was applied",
+        )
+
+
+#: The realm's runtime directory and what the shim owns in it (P2.6.11). The
+#: three sockets are the ones the app's second Landlock domain exists to keep
+#: the app from replacing; `FRESH_SOCKET` is a name nothing binds, so a refusal
+#: there is the domain refusing `MAKE_SOCK` and not an address already in use.
+RUNTIME_DIR = IN_REALM_RUNTIME_DIR
+WAYLAND_SOCKET = f"{RUNTIME_DIR}/wayland-0"
+DESIGNATION_SOCKET = f"{RUNTIME_DIR}/designation.sock"
+A11Y_BUS = f"{RUNTIME_DIR}/a11y-bus"
+FRESH_SOCKET = f"{RUNTIME_DIR}/vitrin-probe-fresh.sock"
+#: A socket the app binds in its own `/tmp`: the domain must leave that alone.
+OWN_TMP_SOCKET = "/tmp/vitrin-probe-own.sock"
+OWNED_SOCKETS = (WAYLAND_SOCKET, DESIGNATION_SOCKET, A11Y_BUS)
+#: A plain file the harness creates from the host side once it has seen the
+#: shim's `wayland-0` and `a11y-bus` as sockets; the app waits for it before
+#: touching anything. Without it the control run's app can rename or unlink
+#: `wayland-0` before the harness's poll ever sees it, and the run reads as a
+#: shim that never bound its socket (measured: 3 of 13 runs on 2026-12-18).
+HARNESS_GO = f"{RUNTIME_DIR}/vitrin-harness-go"
+
+
+class RealConfinementRuntimeDirSockets(_RealChain):
+    """**The app cannot replace the sockets in `/run/vitrin`** (P2.6.11, #335).
+
+    The realm's own Landlock domain is entered before the shim exists, so it
+    cannot tell the shim from the app, and it grants `/run/vitrin` the whole
+    writable set because the shim binds its sockets there. Inside one realm the
+    two are one uid, so mode bits cannot separate them either. The shim builds a
+    second domain around the app it forks (`shim/src/app_landlock.c`) that
+    withholds `REMOVE_FILE`, `MAKE_SOCK` and `REFER` beneath `/run/vitrin`.
+
+    Two runs, the same core binary and a byte-identical `realm.toml`:
+
+    * the shipped default: from inside the realm, the app's `rename`, `unlink`
+      and rebinding `bind` on `wayland-0`, `designation.sock` and `a11y-bus`
+      all fail, and a `bind` at a fresh name there fails `EACCES`;
+    * `--app-landlock=off`, **the realm's own domain still on**: every one of
+      those operations succeeds. So the denials are the second domain's, not
+      the first's and not the mount table's.
+
+    **Narrow, not just present**, in the same confined run: the app still
+    connects to `wayland-0` and still binds its own socket under `/tmp`.
+
+    **The bus is the shim's own** (P2.1.3, #325): the shim binds `a11y-bus`
+    before `wayland-0`, so it is already there when `wayland-0` appears. Until
+    P2.1.3 this gate bound a stand-in at that path from the host side; it no
+    longer does, and a run that does not find the shim's socket there fails,
+    because a stand-in would let a shim that never brought its bus up pass for
+    one that did. The app still waits before trying anything, now for a plain
+    file (`HARNESS_GO`) the harness creates once it has seen both sockets: the
+    stand-in used to be what held the app back, and without a hold the control
+    run's app can unlink `wayland-0` before the harness has looked.
+    """
+
+    def sockop_argv(self) -> list[str]:
+        argv = [
+            "--run-ms",
+            RUN_MS,
+            "--colour",
+            COLOUR,
+            "--sockop-await",
+            HARNESS_GO,
+            # Narrowness first, before anything in the directory is touched.
+            "--sockop",
+            f"connect:{WAYLAND_SOCKET}",
+            "--sockop",
+            f"bind:{OWN_TMP_SOCKET}",
+        ]
+        for path in OWNED_SOCKETS:
+            argv += [
+                "--sockop",
+                f"rename:{path}",
+                "--sockop",
+                f"unlink:{path}",
+                "--sockop",
+                f"bind:{path}",
+            ]
+        argv += ["--sockop", f"bind:{FRESH_SOCKET}", "--probe-out", PROBE_OUT]
+        return argv
+
+    def sockop_core(self, app_landlock: str | None):
+        return self.core(
+            size=REALM_SIZE,
+            shim=str(self.shim_bin),
+            command=self.app_bin,
+            args=self.sockop_argv(),
+            env_allow=tuple(WLR_ENV),
+            extra_env=WLR_ENV,
+            isolation="default",
+            app_landlock=app_landlock,
+        )
+
+    def await_shims_bus(self, core) -> None:
+        """Require the shim's own socket at the realm's `a11y-bus`, then let the app go.
+
+        Waits for `wayland-0` to appear in the realm's runtime directory -- the
+        shim binds it just before it forks the app, and after its bus -- fails
+        unless `a11y-bus` is already a socket there, and only then creates
+        `HARNESS_GO`, which the app waits for before its first operation.
+        """
+        realm_dir = core.runtime / "vitrin-0" / "realm-0"
+        deadline = time.monotonic() + 15.0
+        while not (realm_dir / "wayland-0").exists():
+            if core.proc.poll() is not None or time.monotonic() > deadline:
+                self.fail(
+                    f"the shim never bound {realm_dir / 'wayland-0'}; core output:\n"
+                    f"{core.output()}"
+                )
+            time.sleep(0.01)
+        bus = realm_dir / "a11y-bus"
+        self.assertTrue(
+            bus.is_socket(),
+            f"{bus} is not the shim's bus socket when wayland-0 exists; the shim binds "
+            f"the bus first (P2.1.3), so the app would be probing nothing. Core "
+            f"output:\n{core.output()}",
+        )
+        (realm_dir / pathlib.PurePosixPath(HARNESS_GO).name).touch(exist_ok=False)
+
+    def realm_log(self, core) -> str:
+        return (core.runtime / "vitrin-0" / "realm-0" / "realm.log").read_text()
+
+    def test_the_app_cannot_replace_the_shims_sockets_and_the_control_proves_it_could(self):
+        confined_core = self.sockop_core(None)
+        self.await_shims_bus(confined_core)
+        confined = self.await_report(confined_core)
+        confined_toml = confined_core.realm.read_text()
+        confined_entry = self.spawn_entry(confined_core)
+        confined_log = self.realm_log(confined_core)
+        confined_core.terminate()
+
+        control_core = self.sockop_core("off")
+        self.await_shims_bus(control_core)
+        control = self.await_report(control_core)
+        control_toml = control_core.realm.read_text()
+        control_entry = self.spawn_entry(control_core)
+        control_log = self.realm_log(control_core)
+        control_core.terminate()
+
+        self.assertEqual(
+            confined_toml,
+            control_toml,
+            "the two runs must differ ONLY in --app-landlock; their realm configurations "
+            "differ, so the comparison below is between two different experiments",
+        )
+
+        # Which run was which, from three independent places: the core's
+        # journal (what it passed), the shim's ledger line (what it built), and
+        # the realm's own domain staying on in BOTH runs -- without which the
+        # control would be measuring the absence of the first domain instead.
+        for entry, want in ((confined_entry, True), (control_entry, False)):
+            landlock = entry["isolation"]["landlock"]
+            self.assertEqual(landlock["app_domain"], want, f"journal: {landlock}")
+            self.assertEqual(landlock["requested"], "highest", f"journal: {landlock}")
+            self.assertGreaterEqual(
+                landlock["obtained_rung"],
+                LANDLOCK_MIN_ABI,
+                "the realm's own domain must be on in both runs, or the control proves "
+                f"nothing about the second one: {landlock}",
+            )
+        self.assertIn("app-domain: rung=", confined_log)
+        self.assertIn(f"withheld_from={RUNTIME_DIR}", confined_log)
+        self.assertIn("app-domain: none", control_log)
+
+        for label, probe in (("confined", confined), ("control", control)):
+            self.assertEqual(
+                probe.sockop_await.get(HARNESS_GO),
+                "yes",
+                f"the {label} app never saw {HARNESS_GO}, so it acted before the harness "
+                f"had seen the shim's sockets and a row could be reading a node the app "
+                f"itself removed. Report:\n{probe.raw}",
+            )
+            # Narrow, in both runs: the app still reaches its display server
+            # and still binds where it owns the directory.
+            self.assertEqual(
+                probe.sockop("connect", WAYLAND_SOCKET),
+                (0, 0),
+                f"the {label} app could not connect to {WAYLAND_SOCKET}: a domain that "
+                f"passes by breaking the app has closed the realm. Report:\n{probe.raw}",
+            )
+            self.assertEqual(
+                probe.sockop("bind", OWN_TMP_SOCKET),
+                (0, 0),
+                f"the {label} app could not bind its own socket under /tmp. "
+                f"Report:\n{probe.raw}",
+            )
+
+        # The positive control: with only the second domain off, every
+        # operation on the shim's sockets succeeds -- including the rebind
+        # after the unlink, which is the attack itself.
+        for path in OWNED_SOCKETS:
+            for op in ("rename", "unlink", "bind"):
+                self.assertEqual(
+                    control.sockop(op, path),
+                    (0, 0),
+                    f"at --app-landlock=off the app's {op} of {path} must SUCCEED -- the realm's "
+                    f"own domain grants it there, and that is the residual. If it fails, the "
+                    f"denial in the other run is not this domain's. Report:\n{control.raw}",
+                )
+        self.assertEqual(control.sockop("bind", FRESH_SOCKET), (0, 0), control.raw)
+
+        # The measurement.
+        for path in OWNED_SOCKETS:
+            for op in ("rename", "unlink"):
+                self.assertEqual(
+                    confined.sockop(op, path),
+                    (-1, errno.EACCES),
+                    f"the confined app's {op} of {path} must fail EACCES, the app domain "
+                    f"withholding REMOVE_FILE. Report:\n{confined.raw}",
+                )
+            # The node is still there because the unlink failed, so the rebind
+            # meets an address in use. That is the attack failing; the bind at
+            # a fresh name below is what shows MAKE_SOCK itself is withheld.
+            self.assertEqual(
+                confined.sockop("bind", path),
+                (-1, errno.EADDRINUSE),
+                f"the confined app rebound {path}. Report:\n{confined.raw}",
+            )
+        self.assertEqual(
+            confined.sockop("bind", FRESH_SOCKET),
+            (-1, errno.EACCES),
+            f"the confined app bound a new socket in {RUNTIME_DIR}; the domain must withhold "
+            f"MAKE_SOCK there, or an app could squat a name before the shim binds it. "
+            f"Report:\n{confined.raw}",
         )
 
 
@@ -1515,6 +1772,8 @@ class RealConfinementJournal(_RealChain):
             "kernel_abi",
             "clamped_by_build",
             "rung_evidence",
+            # P2.6.11: no realm, so no app domain was asked of any shim.
+            "app_domain",
         ):
             self.assertIsNone(iso["landlock"][field], f"landlock.{field}: {unmeasured}")
         self.assertIsNone(observed["root_dev_differs"], f"root_dev_differs: {unmeasured}")

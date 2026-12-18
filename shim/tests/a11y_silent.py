@@ -16,11 +16,26 @@ on 2026-12-18, in three runs on two pages, and found three traces:
          information"), and the label's sibling, an image, loses its
          description ("Connection is not secure") with no signal either.
 
+And a fourth, measured the same way on 2026-12-19 (a11y.h, MOVED WITHOUT A
+WORD): Firefox moves nodes -- a scroll, a sibling inserted above, a
+neighbour's text that grew -- and sends no bounds-changed for any of them:
+
+  move   every toolbar button answers GetExtents with a new place, and
+         nothing is sent; only the app's frames go on.
+
+The replayed chrome also has a paragraph whose first GetText is answered
+with "" and every later one with its text, and nothing is sent between:
+what Firefox did, in a realm, to the article page's marker paragraph and
+three toolbar buttons (a11y.h, LATE RE-READ). The initial walk converges
+only once the collector reads it again.
+
 This script's app (`--app`, run by the shim as its app) is a minimal AT-SPI
 app written here, on GDBus. It exports a small tree shaped like that chrome,
 embeds it in the shim's registry, maps a Wayland surface (solid-client) so
-the collector walks it, and replays the three traces on command, sending
-nothing else. The driver checks after each one that the shim's mirror
+the collector walks it, and replays the four traces on command, sending
+nothing else. solid-client re-commits its frame on every frame callback, so
+the app's frames go on after each trace, and the relayout sweep they start
+is the only thing that lets `move` converge at all. The driver checks after each one that the shim's mirror
 converges to a fresh walk (a11y_walk.py), and that the collector counted the
 drop as silent.
 
@@ -74,8 +89,13 @@ INTROSPECTION = Gio.DBusNodeInfo.new_for_xml("""<node>
     <arg direction="out" type="s"/>
   </method>
 </interface>
+<interface name="org.a11y.atspi.Component">
+  <method name="GetExtents">
+    <arg direction="in" type="u"/><arg direction="out" type="(iiii)"/>
+  </method>
+</interface>
 </node>""")
-ACCESSIBLE, TEXT = INTROSPECTION.interfaces
+ACCESSIBLE, TEXT, COMPONENT = INTROSPECTION.interfaces
 
 
 class App:
@@ -90,27 +110,31 @@ class App:
         root = self.add(None, "root", 75, "replay")
         frame = self.add(root, None, 23, "Replay")
         self.bar = self.add(frame, None, 63, "Navigation")
-        for name in ("Back", "Reload", "Extensions"):
-            self.add(self.bar, None, 43, name)
+        for i, name in enumerate(("Back", "Reload", "Extensions")):
+            self.add(self.bar, None, 43, name, ext=[8 + 90 * i, 8, 80, 32])
         self.box = self.add(frame, None, 39, "", text=OBJ * 3)
         self.add(self.box, None, 43, "")
         self.site = self.add(self.box, None, 43, "View site information")
         self.icon = self.add(self.site, None, 27, "", desc="Connection is not secure")
         self.add(self.site, None, 29, "Not Secure")
         self.add(self.box, None, 43, "Bookmark this page")
+        self.late = self.add(frame, None, 73, "", text="browse:load:0")
+        self.late_told = False
 
-    def add(self, parent, name, role, label, text=None, desc=""):
+    def add(self, parent, name, role, label, text=None, desc="", ext=None):
         if name is None:
             self.serial += 1
             name = str(self.serial)
         path = PREFIX + name
         self.nodes[path] = {"role": role, "name": label, "desc": desc, "text": text,
-                            "kids": [], "parent": parent}
+                            "kids": [], "parent": parent, "ext": ext}
         if parent is not None:
             self.nodes[parent]["kids"].append(path)
         ids = [self.conn.register_object(path, ACCESSIBLE, self.call, self.prop, None)]
         if text is not None:
             ids.append(self.conn.register_object(path, TEXT, self.call, None, None))
+        if ext is not None:
+            ids.append(self.conn.register_object(path, COMPONENT, self.call, None, None))
         self.regs[path] = ids
         return path
 
@@ -137,11 +161,19 @@ class App:
             ifaces = ["org.a11y.atspi.Accessible"]
             if n["text"] is not None:
                 ifaces.append("org.a11y.atspi.Text")
+            if n["ext"] is not None:
+                ifaces.append("org.a11y.atspi.Component")
             inv.return_value(GLib.Variant("(as)", (ifaces,)))
         elif method == "GetChildren":
             inv.return_value(GLib.Variant("(a(so))", ([(self.me, k) for k in n["kids"]],)))
         elif method == "GetText":
-            inv.return_value(GLib.Variant("(s)", (n["text"],)))
+            text = n["text"]
+            if path == self.late and not self.late_told:
+                self.late_told = True
+                text = ""  # answered too early, and never signalled
+            inv.return_value(GLib.Variant("(s)", (text,)))
+        elif method == "GetExtents":
+            inv.return_value(GLib.Variant("((iiii))", (tuple(n["ext"]),)))
         else:
             inv.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)
 
@@ -162,8 +194,9 @@ class App:
         """The toolbar's second button is replaced at its index (trace 1)."""
         old = self.nodes[self.bar]["kids"][1]
         label = "Stop" if self.nodes[old]["name"] == "Reload" else "Reload"
+        ext = self.nodes[old]["ext"]
         self.forget(old)
-        new = self.add(self.bar, None, 43, label)
+        new = self.add(self.bar, None, 43, label, ext=ext)
         kids = self.nodes[self.bar]["kids"]
         kids.insert(1, kids.pop())
         self.emit(self.bar, "ChildrenChanged", "add/system", 1, 0,
@@ -179,6 +212,12 @@ class App:
         self.nodes[self.box]["text"] = self.nodes[self.box]["text"][1:]
         self.emit(self.box, "TextChanged", "delete/system", 0, 1, GLib.Variant("s", OBJ))
 
+    def move(self):
+        """Every toolbar button moves 40 px right, and nothing says so
+        (trace 4: a scroll or a reflow in Firefox)."""
+        for k in self.nodes[self.bar]["kids"]:
+            self.nodes[k]["ext"][0] += 40
+
 
 def app(solid, cmd_path, acks_path):
     conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -191,7 +230,7 @@ def app(solid, cmd_path, acks_path):
 
     def run(line, n):
         verb = line.strip()
-        ok = verb in ("swap", "embed")
+        ok = verb in ("swap", "embed", "move")
         if ok:
             getattr(replay, verb)()
             conn.flush_sync(None)
@@ -272,6 +311,31 @@ def main():
                 conv.fail("%s: %d silent drop(s) counted, not %d" % (what, got, drops), ctx)
             print("OK: %s: converged, %d silent drop(s) (rechecks=%d)"
                   % (what, got, header["rechecks"]))
+
+        # MOVED WITHOUT A WORD: the three buttons answer a new place and
+        # nothing is sent; only a relayout sweep can see it.
+        for what in ("three buttons moved, unannounced", "the same, again"):
+            before, pre = walk, header
+            send(ctx, "move", state)
+            if a11y_walk.walk(conn) == before:
+                conv.fail("%s changed nothing a fresh walk can see" % what, ctx)
+            header, walk = conv.converge(ctx, conn, what)
+            got = header["moved"] - pre["moved"]
+            if got != 3:
+                conv.fail("%s: a sweep found %d node(s) moved, not 3" % (what, got), ctx)
+            print("OK: %s: converged, %d moved (relayouts=%d)"
+                  % (what, got, header["relayouts"]))
+
+        # A sweep that finds nothing moved changes nothing and costs no push.
+        # The dump is written at a push and only then, so an unchanged file
+        # over 2 s of the app's frames is that.
+        with open(ctx["mirror"], "rb") as f:
+            still = f.read()
+        time.sleep(2.0)
+        with open(ctx["mirror"], "rb") as f:
+            if f.read() != still:
+                conv.fail("the tree was pushed again with nothing changed", ctx)
+        print("OK: 2 s with nothing moved: no push")
     finally:
         if core.poll() is None:
             core.send_signal(signal.SIGTERM)

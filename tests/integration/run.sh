@@ -54,6 +54,8 @@ MILESTONE_GATES=(
   test_real_consent.py          # M1.4, consent half (#138)
   test_demo.py                  # M1.5 exit gate (#110)
   test_real_ransomware.py       # M2.5, ransomware half (#193, ★P2.6.9; with ★P2.7.6 #200)
+  test_real_a11y_isolation.py   # M2.2, isolation half (#332, ★P2.1.10): no route from a
+                                # realm reaches the host session's accessibility bus
 )
 # Named PROPERTY gates: mock-free, real-app, and equally invisible if they
 # vanish -- but deliberately NOT milestone gates. Kept in a second list rather

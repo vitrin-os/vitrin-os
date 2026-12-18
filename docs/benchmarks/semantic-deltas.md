@@ -75,10 +75,14 @@ a full tree instead of a delta (none did).
 | article: page | 3 | 3389 | 3421 | 3421 | 73621 | 73621 | 73621 | 21.7x | 21.7x | 0 |
 | article: scroll | 3 | 73 | 73 | 73 | 73625 | 73625 | 73625 | 1008.6x | 1008.6x | 0 |
 
-**The threshold is met.** The session's median delta is 354 bytes, and the
-article page's alone is 3.4 KB, both under 8 KB. At the median an agent
-receives 25 times fewer bytes than a full tree would cost, and about 15
-times fewer over the whole session.
+**The threshold is met by the chain as it serves trees today, and that is a
+lower bound.** The session's median delta is 354 bytes, and the article
+page's alone is 3.4 KB, both under 8 KB. At the median an agent receives 25
+times fewer bytes than a full tree would cost, and about 15 times fewer over
+the whole session. But the chain does not yet report every change of
+geometry (the last item below), and a delta that carried every moved node's
+bounds would be larger. These numbers have to be measured again once the
+collector reports moved bounds.
 
 What the distribution says:
 
@@ -93,15 +97,20 @@ What the distribution says:
   is 18% of the full tree's size. This is the delta size the plan's risk
   R2.2 describes for a structural change, and the hybrid format (P2.2.2)
   keeps it to that table rather than the whole tree.
-- **Scrolling measured almost nothing, and that is a gap, not a result.**
-  A scroll's delta was 73 bytes, which is the page's own marker text and
-  nothing else: no node's bounds moved in the tree after the page scrolled.
-  Either the collector does not re-read bounds when a page scrolls, or
-  Firefox does not report the change. Either way, after a scroll the tree's
-  coordinates are stale, and a delta that carried the moved bounds of every
-  node on the page would cost in proportion. The scroll rows are kept in the
-  session because the test measures what the chain serves, but they say
-  nothing about what a correct scroll would cost.
+- **Moved geometry is missing from the trees, so these deltas undercount
+  it.** A scroll's delta was 73 bytes: the page's own marker text and
+  nothing else, and no node's bounds moved in the tree after the page
+  scrolled. The same gap appears without scrolling. ★P2.2.8
+  (`test_real_node_stability.py`, same corpus, same chain) pressed held
+  nodes at their bounds after each step, and 21 of 96 presses landed on
+  another element. Each one followed a layout shift: a sibling inserted or
+  removed above the node, or a neighbour's text grown. The tree still held
+  the node's old bounds. The likeliest cause, not yet confirmed from the
+  collector's own mirror dump, is that bounds are re-read only for a node
+  that signals a change, and a node that a layout shift moves sends no
+  signal. The scroll rows are kept because the test measures
+  what the chain serves, but they say nothing about what a correct scroll
+  would cost, and neither do the other steps' missing bounds patches.
 
 ## What this does not cover
 

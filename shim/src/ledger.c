@@ -38,6 +38,7 @@
 
 #include <wlr/util/log.h>
 
+#include "app_landlock.h"
 #include "ledger.h"
 #include "server.h"
 
@@ -799,6 +800,19 @@ const char *vitrin_ledger_errno_name(int err) {
 	static char fallback[16];
 	snprintf(fallback, sizeof(fallback), "E%d", err);
 	return fallback;
+}
+
+void vitrin_ledger_app_domain(struct vitrin_shim *s, const char *withheld, const char *keeps) {
+	if (withheld == NULL) {
+		record(s, WLR_INFO,
+			"app-domain: none (no --app-landlock; the app inherits only the domain "
+			"the shim itself runs in)");
+		return;
+	}
+	record(s, WLR_INFO,
+		"app-domain: rung=%u kernel_abi=%u handled_access_fs=0x%llx withheld_from=%s keeps=%s",
+		s->app_domain.rung, s->app_domain.kernel_abi,
+		(unsigned long long)vitrin_app_landlock_handled(s->app_domain.rung), withheld, keeps);
 }
 
 void vitrin_ledger_designation_sock(struct vitrin_shim *s, const char *path, bool in_realm) {

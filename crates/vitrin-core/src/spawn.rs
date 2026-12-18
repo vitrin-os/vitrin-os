@@ -397,20 +397,34 @@
 //! it drives one probe the mount table leaves reachable and the ruleset
 //! denies, with `--landlock=off` in the same run as the positive control.
 //!
-//! Three residuals travel with it, published rather than papered over:
+//! Two residuals travel with it, published rather than papered over:
 //!
 //! - **Supplementary groups survive.** `setgroups=deny` blocks the *call* and
 //!   drops nothing, and an unprivileged realm has no window in which to drop
 //!   them itself -- see [`IsolationFacts::supplementary_groups_retained`] for
 //!   the two kernel predicates that make the windows disjoint. Every
 //!   `realm_spawned` entry carries the count.
-//! - **Within one realm, the app can unlink and rebind any socket in
-//!   `/run/vitrin`**, including `wayland-0` and the reserved a11y bus path.
-//!   The shim and the app are one uid inside a single-id map, so mode bits
-//!   cannot separate them. Blast radius is that one realm; the closure is
-//!   P2.6.3's shim-side Landlock stack.
 //! - **Realm private storage has no quota**, and the GPU render node is bound
 //!   read-write with its whole ioctl surface.
+//!
+//! **The third residual this list used to carry is closed, and is named here
+//! so it is not re-listed.**
+//! Until P2.6.11 (#335) the app could unlink and rebind any socket in
+//! `/run/vitrin` -- `wayland-0`, `designation.sock` and the reserved a11y bus
+//! path -- because the ruleset above is entered before the shim exists, cannot
+//! tell the shim from the app, and must grant the runtime directory
+//! `WRITE_TREE` for the shim to bind there; and the two are one uid inside a
+//! single-id map, so mode bits cannot separate them. The closure is a
+//! **second** Landlock domain, built by the shim and entered only by the app it
+//! forks (`shim/src/app_landlock.c`): it withholds `REMOVE_FILE`, `MAKE_SOCK`
+//! and `REFER` beneath `/run/vitrin` and keeps them on the realm's other
+//! writable hierarchies ([`vitrin_realm_init::APP_DOMAIN_KEEPS`]). Its rung
+//! follows `--landlock`, it is absent under `--landlock=off`, and
+//! `--app-landlock=off` switches it off alone as its gate's positive control
+//! (`tests/integration/test_real_confinement.py`,
+//! `RealConfinementRuntimeDirSockets`). What it costs the app is published on
+//! the limits page: beneath its own `$XDG_RUNTIME_DIR` it can no longer
+//! delete, rename or bind anything.
 //!
 //! ## The session D-Bus hole: open at `off`, closed at `default`
 //!
@@ -597,6 +611,15 @@ pub(crate) struct Confinement {
     /// information, so it does not live in `realm.toml` where a copied
     /// `[[realm]]` block could weaken one realm silently.
     pub landlock: LandlockRequest,
+    /// Whether the shim puts the app's **second** Landlock domain around the
+    /// app it forks (P2.6.11, #335), from the session's `--app-landlock`.
+    ///
+    /// Session-wide for [`Self::landlock`]'s reason. Inert when `landlock` is
+    /// [`LandlockRequest::Off`]: a session that asked for no ruleset gets none
+    /// at either layer, so `namespaces-only` stays a true description of it.
+    /// `false` exists for one caller, the positive control that proves the
+    /// app's denials in `/run/vitrin` are this domain's and not the realm's.
+    pub app_landlock: bool,
 }
 
 impl SpawnPaths {
@@ -951,6 +974,12 @@ pub(crate) struct IsolationFacts {
     /// What `landlock_create_ruleset(NULL, 0,
     /// LANDLOCK_CREATE_RULESET_VERSION)` answered *inside the realm*.
     pub landlock_kernel_abi: Option<u32>,
+    /// Whether this core told the shim to put the app's second Landlock
+    /// domain around the app (P2.6.11, #335). A **parent** fact -- what was
+    /// passed on the shim's argv, not what the shim built: the shim records
+    /// that in its own `app-domain:` ledger line, in the realm's log. `None`
+    /// at `--isolation=off`, where no realm exists to have one.
+    pub landlock_app_domain: Option<bool>,
     /// How many deny-list rows the realm's PID 1 said it compiled, and how
     /// many classic-BPF instructions that came to (P2.6.4, #188).
     ///
@@ -998,6 +1027,7 @@ impl IsolationFacts {
             mount_fingerprint: None,
             landlock_rung: None,
             landlock_kernel_abi: None,
+            landlock_app_domain: None,
             seccomp_rows: None,
             seccomp_instructions: None,
         }
@@ -1982,6 +2012,7 @@ where
     let egid = rustix::process::getegid().as_raw();
     let mut argv: Vec<OsString> = vec![OsString::from(IN_REALM_SHIM)];
     argv.extend(paths.shim_leading_args().iter().cloned());
+    argv.extend(app_domain_args(conf.landlock, conf.app_landlock));
     argv.push(OsString::from("--"));
     // The **canonical** app path, not the operator's spelling. The operator's
     // spelling may route through a symlink the realm's tree does not
@@ -2200,6 +2231,7 @@ where
         landlock_rung: Some(handshake.landlock_rung),
         landlock_kernel_abi: (handshake.landlock_kernel_abi > 0)
             .then_some(handshake.landlock_kernel_abi),
+        landlock_app_domain: Some(!app_domain_args(conf.landlock, conf.app_landlock).is_empty()),
         seccomp_rows: Some(handshake.seccomp_rows),
         seccomp_instructions: Some(handshake.seccomp_instructions),
     };
@@ -2338,6 +2370,31 @@ fn sanitise_for_terminal(text: &str) -> String {
         }
     }
     out
+}
+
+/// The shim's `--app-landlock` arguments for one confined realm (P2.6.11,
+/// #335), or none.
+///
+/// The app's second Landlock domain follows the session's own request: the
+/// same `highest`, or the same `abi:N` cap, so `--landlock=abi:N` reproduces
+/// what this build asks for on an ABI-N kernel at **both** layers. It is
+/// omitted -- and the shim then builds nothing -- when the session asked for
+/// no ruleset (`--landlock=off`, which must keep meaning "no ruleset at all")
+/// or switched this domain off by name (`--app-landlock=off`, the positive
+/// control). The kept hierarchies come from
+/// [`vitrin_realm_init::APP_DOMAIN_KEEPS`], whose own test holds them against
+/// the realm's grant table.
+pub(crate) fn app_domain_args(landlock: LandlockRequest, app_landlock: bool) -> Vec<OsString> {
+    if landlock == LandlockRequest::Off || !app_landlock {
+        return Vec::new();
+    }
+    let mut args = vec![OsString::from(format!("--app-landlock={landlock}"))];
+    args.extend(
+        vitrin_realm_init::APP_DOMAIN_KEEPS
+            .iter()
+            .map(|keep| OsString::from(format!("--app-landlock-keep={keep}"))),
+    );
+    args
 }
 
 /// **The ladder fallback, said out loud** (P2.6.3, #187).
@@ -4008,6 +4065,37 @@ pub(crate) mod tests {
     /// operations on a loaded CI runner, not a latency assertion.
     pub(crate) const DEADLINE: Duration = Duration::from_secs(10);
 
+    /// The app's second domain follows the session's request (P2.6.11): the
+    /// same mode string the realm's helper gets, the keeps from
+    /// `APP_DOMAIN_KEEPS` in order, and nothing at all when the session asked
+    /// for no ruleset or switched this domain off by name.
+    #[test]
+    fn the_app_domain_follows_the_sessions_landlock_request() {
+        let strings = |args: Vec<OsString>| -> Vec<String> {
+            args.into_iter()
+                .map(|a| a.into_string().expect("UTF-8"))
+                .collect()
+        };
+        let keeps: Vec<String> = vitrin_realm_init::APP_DOMAIN_KEEPS
+            .iter()
+            .map(|k| format!("--app-landlock-keep={k}"))
+            .collect();
+        let mut highest = vec!["--app-landlock=highest".to_string()];
+        highest.extend(keeps.iter().cloned());
+        assert_eq!(
+            strings(app_domain_args(LandlockRequest::Highest, true)),
+            highest
+        );
+        let mut capped = vec!["--app-landlock=abi:2".to_string()];
+        capped.extend(keeps.iter().cloned());
+        assert_eq!(
+            strings(app_domain_args(LandlockRequest::CappedAt(2), true)),
+            capped
+        );
+        assert!(app_domain_args(LandlockRequest::Off, true).is_empty());
+        assert!(app_domain_args(LandlockRequest::Highest, false).is_empty());
+    }
+
     /// Capture the log lines a block emits, on this thread only.
     ///
     /// `session.rs`'s own capture is private to its test module and this one
@@ -4655,6 +4743,8 @@ pub(crate) mod tests {
                 // `vitrin-realm-init`'s own suite, where a forked child can
                 // enforce a capped domain without confining this binary.
                 landlock: LandlockRequest::Highest,
+                // The shipped default, for the same reason.
+                app_landlock: true,
             }
         }
 

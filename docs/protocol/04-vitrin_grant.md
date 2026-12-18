@@ -451,9 +451,10 @@ node's last transition, or else of the last transition in the view to settle —
 and never less than the view's next epoch, which is all the first transition a
 view sees gets. Epochs are not time, but a moving node is drawn, and every
 frame moves the counter, so a span in epochs follows a span in frames. An agent
-observes again once the view's epoch has reached it, and acts if the node is no
-longer in transition there; how often that first retry succeeds is measured
-against real Firefox, not assumed
+observes again, and acts once the view's epoch has reached it **or** an
+observation shows the node settled, whichever comes first: a view that stops
+drawing when the node settles may never reach the named epoch. How often that
+first retry succeeds is measured against real Firefox, not assumed
 ([`docs/benchmarks/epoch-transition.md`](../benchmarks/epoch-transition.md)).
 A core that does not track transition always sends `0`, and `0` always means
 *"observe again, then decide"*.

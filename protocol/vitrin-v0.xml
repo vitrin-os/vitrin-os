@@ -1079,9 +1079,11 @@
         names the epoch one measured span after the node's transition
         began - the span of that node's last transition, or else of the
         last one in the view to settle - and never less than the view's
-        next epoch. An agent observes again once the view's epoch has
-        reached it, and acts if the node is no longer in transition there.
-        A core that does not track transition always sends 0, and 0 always
+        next epoch. An agent observes again, and acts once the view's epoch
+        has reached it or an observation shows the node settled, whichever
+        comes first: a view that stops drawing when the node settles may
+        never reach it. A core that does not track transition always sends
+        0, and 0 always
         means "observe again, then decide".
       </description>
       <arg name="verb" type="uint" enum="verb" summary="the verb of the node-addressed actuation not performed"/>

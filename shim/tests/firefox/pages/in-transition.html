@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+<!--
+  The page of the transition gate, P2.3.4:
+  tests/integration/test_real_in_transition.py.
+
+  Two buttons on a grey field. "Go" stands still. "Mover" slides between two
+  places on a CSS transition of its `left` (SLIDE_MS, linear), one slide per
+  press on Go, alternating direction. `left` is a layout property, so the
+  slide reflows on every frame and the accessible's extents follow it, as an
+  animated control in a real page does. Between slides nothing moves and
+  nothing is drawn.
+
+  The receipt line answers every press the page sees, on `pointerdown`, as
+  `receipt:go=G mover=M miss=X slide=S`: G presses on Go, M on Mover, X
+  anywhere else, and S slides started. A press on Mover while it is sliding
+  counts in M like any other: the page is the ground truth, and it does not
+  know what the core decided.
+
+  No network, fonts or images: opened as file://, everything it needs is in
+  it.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Vitrin transition gate</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
+  body { background: #444444; font: 16px sans-serif; }
+  .t {
+    position: absolute; display: block; box-sizing: border-box;
+    width: 140px; height: 80px; margin: 0; padding: 0;
+    border: 0; border-radius: 0; outline: none; box-shadow: none;
+    appearance: none; -moz-appearance: none;
+    font: 16px/80px sans-serif; text-align: center; cursor: default;
+  }
+  #go    { left: 40px; top: 40px; background: #00ff00; color: #000000; }
+  #mover { left: 40px; top: 200px; background: #0000ff; color: #ffffff;
+           transition: left 1200ms linear; }
+  #mover.far { left: 700px; }
+  #receipt { position: absolute; left: 40px; top: 340px; margin: 0; color: #ffffff; }
+</style>
+</head>
+<body>
+<button class="t" id="go" type="button">Go</button>
+<button class="t" id="mover" type="button">Mover</button>
+<p id="receipt">receipt:go=0 mover=0 miss=0 slide=0</p>
+<script>
+  "use strict";
+  const counts = { go: 0, mover: 0, miss: 0, slide: 0 };
+  const receipt = document.getElementById("receipt");
+  const mover = document.getElementById("mover");
+  function write() {
+    receipt.textContent =
+      `receipt:go=${counts.go} mover=${counts.mover} miss=${counts.miss} slide=${counts.slide}`;
+  }
+  document.addEventListener("pointerdown", (e) => {
+    const id = e.target && e.target.id;
+    if (id === "go") {
+      counts.go++;
+      counts.slide++;
+      mover.classList.toggle("far");
+    } else if (id === "mover") {
+      counts.mover++;
+    } else {
+      counts.miss++;
+    }
+    write();
+  }, true);
+</script>
+</body>
+</html>

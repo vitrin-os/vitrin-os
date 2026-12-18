@@ -190,9 +190,10 @@ class StaleEpoch(VitrinError):
 
     guidance: ClassVar[str] = (
         "The element changed since you observed it, or it is still moving. "
-        "Observe again (when retry_after_epoch is nonzero, once the view's "
-        "epoch has reached it), find the element afresh, and decide again; "
-        "do not repeat the old act unchanged."
+        "Observe again (when retry_after_epoch is nonzero, until the view's "
+        "epoch has reached it or the element is no longer in transition), "
+        "find the element afresh, and decide again; do not repeat the old "
+        "act unchanged."
     )
     retryable: ClassVar[bool] = False
 

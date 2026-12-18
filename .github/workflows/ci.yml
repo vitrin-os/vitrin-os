@@ -433,6 +433,9 @@ jobs:
         #   * `integration`'s node-stability gate (★P2.2.8), which filters
         #     `unittest discover` to `test_real_node_stability.py` and
         #     asserts `Ran N` with N >= 1 the same way, for the same reason.
+        #   * `integration`'s in-transition gate (P2.3.4), which filters
+        #     `unittest discover` to `test_real_in_transition.py` and
+        #     asserts `Ran N` with N >= 1 the same way, for the same reason.
         #
         # The `vitrin-ipc` and `session-keymap` slices below name no filter
         # and are unbounded for the same reason this step is.
@@ -2290,6 +2293,44 @@ jobs:
             exit 1
           fi
           echo "Node-stability gate: ${ran} test(s) actually ran"
+
+      - name: "In transition, P2.3.4 (real vitrind -> real vitrin-shim -> Firefox -> SDK actuate)"
+        # tests/integration/test_real_in_transition.py: on a CSS-transition
+        # page, an act on a node the tree marks in_transition is refused
+        # stale with a retry_after_epoch above the epoch it was judged at,
+        # nothing of it reaches the page (its receipt line counts every
+        # press), and the retry lands; >= 100 marked trials, with the
+        # success-on-first-retry rate and the settle latency printed for
+        # docs/benchmarks/epoch-transition.md. A property gate, not a
+        # milestone gate (M2.4's is ★P2.3.7). Same browser, same
+        # FAIL-not-skip rule and same `Ran N >= 1` bound as the steps above,
+        # and the ninth filtered step (the `rust` job's list names them).
+        if: hashFiles('tests/integration/run.sh') != ''
+        env:
+          VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
+          VITRIN_IN_TRANSITION_OUT: ${{ runner.temp }}/epoch-transition.json
+        run: |
+          log="${RUNNER_TEMP}/in-transition.log"
+          PYTHONPATH="$PWD/sdk/python/src" VITRIN_REPO="$PWD" \
+            python3 -m unittest discover -s tests/integration -p 'test_real_in_transition.py' -v \
+            2>&1 | tee "$log"
+          status="${PIPESTATUS[0]}"
+          { echo "## In transition, P2.3.4"; echo ""; sed -n '/^| Measure /,/^\[in-transition\] performed/p' "$log"; } >> "$GITHUB_STEP_SUMMARY"
+          [ "$status" -eq 0 ] || exit "$status"
+          ran="$(sed -n 's/^Ran \([0-9][0-9]*\) test.*/\1/p' "$log" | tail -1)"
+          if [ -z "$ran" ] || [ "$ran" -lt 1 ]; then
+            echo "::error::the in-transition gate collected ${ran:-no} test(s). \`unittest discover -p 'test_real_in_transition.py'\` is a NAME FILTER, and a filter that matches nothing prints 'OK' and exits 0 -- this step would be green having held nothing. Restore tests/integration/test_real_in_transition.py under that name, or retire this step in the same commit."
+            exit 1
+          fi
+          echo "In-transition gate: ${ran} test(s) actually ran"
+
+      - name: Keep the transition measurement
+        if: always() && hashFiles('tests/integration/run.sh') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: epoch-transition
+          path: ${{ runner.temp }}/epoch-transition.json
+          if-no-files-found: ignore
 
       - name: Keep the delta-size measurement
         if: always() && hashFiles('tests/integration/run.sh') != ''

@@ -94,6 +94,7 @@ type FrameReady = gen::vitrin_view::events::FrameReady;
 type ObserveTree = gen::vitrin_view::requests::ObserveTree;
 type TreeReady = gen::vitrin_view::events::TreeReady;
 type PushTree = gen::vitrin_shim_surface::requests::PushTree;
+type SetTreeSource = gen::vitrin_shim_surface::requests::SetTreeSource;
 
 type PointerMove = gen::vitrin_actuator_pointer::requests::Move;
 type PointerButton = gen::vitrin_actuator_pointer::requests::Button;
@@ -299,6 +300,7 @@ impl_message!(
     ObserveTree,
     TreeReady,
     PushTree,
+    SetTreeSource,
     ClickNode,
     TypeInto,
     Stale,
@@ -798,6 +800,11 @@ fn commit() -> impl Strategy<Value = Commit> {
     Just(Commit {})
 }
 
+fn set_tree_source() -> impl Strategy<Value = SetTreeSource> {
+    plain_enum(gen::vitrin_shim_surface::TreeSource::ALL)
+        .prop_map(|source| SetTreeSource { source })
+}
+
 fn frame_done() -> impl Strategy<Value = FrameDone> {
     any_u32().prop_map(|time_ms| FrameDone { time_ms })
 }
@@ -1134,6 +1141,10 @@ roundtrip_test!(roundtrip_vitrin_powerbox_refused, powerbox_refused());
 // vitrin_shim_surface.attach: fd-bearing, see dedicated block below.
 roundtrip_test!(roundtrip_vitrin_shim_surface_damage, damage());
 roundtrip_test!(roundtrip_vitrin_shim_surface_commit, commit());
+roundtrip_test!(
+    roundtrip_vitrin_shim_surface_set_tree_source,
+    set_tree_source()
+);
 roundtrip_test!(roundtrip_vitrin_shim_surface_frame_done, frame_done());
 roundtrip_test!(roundtrip_vitrin_shim_surface_buffer_done, buffer_done());
 

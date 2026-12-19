@@ -265,9 +265,13 @@ def test_a_later_observe_asks_with_the_version_held_and_applies_the_delta(server
     grant = conn.request_grant().await_consent()
     first = grant.observe_tree()
     assert first.base_version is None and first.tree.root.name == "OK"
+    # `size` is the payload as served: the full tree's bytes here, the
+    # delta's below (P2.2.7 reads it).
+    assert first.size == len(BUTTON)
     held = first.ref(first.tree.root)
     second = grant.observe_tree()
     assert second.version == 4 and second.base_version == 3
+    assert second.size == len(RENAMED)
     assert second.tree.find("button", "Done") is not None
     assert second.tree.find("button", "OK") is None
     # The held node is the same node, renamed, in the same place.
@@ -276,6 +280,7 @@ def test_a_later_observe_asks_with_the_version_held_and_applies_the_delta(server
     third = grant.observe_tree()
     assert third.version == 5 and third.base_version == 4
     assert third.tree.root.name == "Done"
+    assert third.size == 24  # the empty delta: its 24-byte header and no ops
     conn.close()
 
 

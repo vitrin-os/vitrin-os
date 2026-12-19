@@ -52,29 +52,64 @@
  *
  * BOUNDS (P2.1.9's prerequisite). A node that implements Component has its
  * extents read with GetExtents in window coordinates (a11y_norm.h says why
- * those are the surface's buffer coordinates here). Two triggers re-read
- * them, both the app's: bounds-changed, whose own rectangle is never applied
+ * those are the surface's buffer coordinates here). Three triggers re-read
+ * them, all the app's: bounds-changed, whose own rectangle is never applied
  * because the bridge chooses its coordinates (at-spi2-atk reports the
- * screen's), and the post-frame re-read below, since a node's place, like
- * its SHOWING state, is layout's. An app that moves a node and says neither
- * keeps its old bounds in the mirror until another re-read of that node.
+ * screen's); the post-frame re-read below, since a node's place, like
+ * its SHOWING state, is layout's; and the relayout sweep (MOVED WITHOUT A
+ * WORD, below), for a node that was already in place and moved.
  *
- * LATE RE-READ. Every adopted node also owes one more re-read of its states
- * and extents VITRIN_A11Y_LATE_MS after the app first answered for it, on a
- * timer: bounded (one per new node), started by the adoption the app caused,
- * never by an observer. The post-frame re-read is not enough for Firefox,
- * which answers it too early or never: measured 2026-12-18 on ESR 140.12
- * with the semantic gate's page (shim/tests/firefox/pages/semantic-gate.html),
- * Firefox answered GetExtents for every node of the page with -1,-1,-1,-1
- * and left SHOWING clear the first time it was asked, held the real values
- * a moment later (a fresh walk read the button "Charlie" at 520,125
- * 160x96), and sent no signal and committed no frame in between: the
- * mirror kept -1 with settles=0. That fits Firefox computing its
- * accessibility cache's bounds only once a client has asked for them (its
- * pref accessibility.enable_all_cache_domains computes them all from the
- * start), so the late re-read asks again after the first answer, not after
- * adoption. A value that changes later without a signal stays stale, as
- * below.
+ * MOVED WITHOUT A WORD. Firefox ESR 140.12 moves nodes and never says so:
+ * measured 2026-12-19 with dbus-monitor on the private bus, on the identity
+ * corpus (shim/tests/firefox/pages/identity-corpus.html) and on a page that
+ * scrolls itself, it sent no bounds-changed at all -- not when the page
+ * scrolled, not when a sibling inserted above a node pushed it down, not
+ * when a neighbour's text grew and pushed it right -- while a fresh walk
+ * read every moved node's new place. The mirror kept the old one: after
+ * three scrolls, all 60 of the page's buttons sat where they had been before
+ * the first. A node's place is the one field every agent acts on (a click
+ * aims at it, and a node: grant's redaction and click clipping are cut from
+ * it), so a stale one is not a stale label: it sends a click, or a grant's
+ * window, to whatever now sits there. So every frame the shim composes with
+ * new pixels from the app, from any of its surfaces
+ * (vitrin_a11y_frame_drawn), (re)starts a timer, and VITRIN_A11Y_RELAYOUT_MS
+ * after the app's last frame -- but never more than
+ * VITRIN_A11Y_RELAYOUT_MAX_MS after the first frame it waits for, so an app
+ * that animates without pause is still swept -- every node whose extents the
+ * mirror holds re-reads them once: the RELAYOUT SWEEP. Its reads are quiet
+ * (SILENT REMOVALS, below), so a push never waits for one; a read that finds
+ * the node where it was changes nothing and costs no push. One sweep is on
+ * the bus at a time; a frame committed while one is there owes exactly one
+ * more, once it ends, because some of its answers may predate that frame.
+ * Triggered by the app's own frames, never by an observer, and bounded: one
+ * GetExtents per node with Component per settled burst of frames, at most
+ * one sweep per VITRIN_A11Y_RELAYOUT_MAX_MS. What stays: the tree pushed
+ * between the change and the sweep -- a DOM change's own signals are applied
+ * and can be pushed before the frame that lays it out -- carries the old
+ * place for up to VITRIN_A11Y_RELAYOUT_MS after the app's last frame, plus
+ * one sweep's round trips.
+ *
+ * LATE RE-READ. Every adopted node also owes one more re-read of its states,
+ * extents and text VITRIN_A11Y_LATE_MS after the app first answered for it,
+ * on a timer: bounded (one per new node), started by the adoption the app
+ * caused, never by an observer. The post-frame re-read is not enough for
+ * Firefox, which answers it too early or never: measured 2026-12-18 on ESR
+ * 140.12 with the semantic gate's page
+ * (shim/tests/firefox/pages/semantic-gate.html), Firefox answered GetExtents
+ * for every node of the page with -1,-1,-1,-1 and left SHOWING clear the
+ * first time it was asked, held the real values a moment later (a fresh walk
+ * read the button "Charlie" at 520,125 160x96), and sent no signal and
+ * committed no frame in between: the mirror kept -1 with settles=0. That
+ * fits Firefox computing its accessibility cache's bounds only once a client
+ * has asked for them (its pref accessibility.enable_all_cache_domains
+ * computes them all from the start), so the late re-read asks again after
+ * the first answer, not after adoption. The text joined it on 2026-12-19: in
+ * one realm boot in three of the delta-size session's article page
+ * (browse-article.html), Firefox answered GetText with "" for four nodes --
+ * three toolbar buttons and the page's marker paragraph, whose names it
+ * answered right -- and never sent text-changed for them, so the mirror kept
+ * "" for as long as the session ran. A value that changes later without a
+ * signal stays stale, as below.
  *
  * UNANNOUNCED CHILDREN. A child no children-changed announced does not stay
  * unseen: once shown it sends signals of its own (state-changed,
@@ -200,6 +235,11 @@ struct a11y_read;        /* a11y.c */
 /* The late re-read's delay (LATE RE-READ, above), counted from the app's
  * first answer for a node. */
 #define VITRIN_A11Y_LATE_MS 500
+/* The relayout sweep (MOVED WITHOUT A WORD, above): this long after the
+ * app's last frame, and never more than VITRIN_A11Y_RELAYOUT_MAX_MS after the
+ * first frame it waits for. */
+#define VITRIN_A11Y_RELAYOUT_MS 100
+#define VITRIN_A11Y_RELAYOUT_MAX_MS 500
 
 struct vitrin_a11y {
 	bool active;   /* the five signal matches are installed */
@@ -227,6 +267,12 @@ struct vitrin_a11y {
 	uint64_t lates;     /* late re-reads of newly adopted nodes (LATE RE-READ) */
 	struct wl_event_source *late_timer;
 	bool late_armed;
+	uint64_t relayouts; /* relayout sweeps started (MOVED WITHOUT A WORD) */
+	uint64_t moved;     /* ... nodes whose extents a sweep found changed */
+	struct wl_event_source *relayout_timer;
+	uint64_t relayout_first; /* CLOCK_MONOTONIC ms of the first frame it waits for; 0: none */
+	bool relayout_again; /* a frame came while a sweep was on the bus */
+	unsigned sweeping;   /* the sweep's reads not yet freed: one sweep at a time */
 	uint64_t walks;     /* root walks started: one per root per embed */
 	uint64_t pushes;    /* coalesced pushes */
 	uint64_t trees;     /* ... normalized and staged as push_tree (P2.1.5) */
@@ -258,6 +304,12 @@ void vitrin_a11y_surface_mapped(struct vitrin_shim *s);
 /* The app committed a frame on a toplevel (xdg.c): issue the one state
  * re-read every node adopted since the last frame owes. */
 void vitrin_a11y_frame_committed(struct vitrin_shim *s);
+
+/* The shim composed a frame with new pixels from the app (output.c), from
+ * any of its surfaces: (re)start the relayout sweep's clock (MOVED WITHOUT A
+ * WORD). Not the toplevel's commit: Firefox draws its content in a
+ * subsurface, and its toplevel committed twice in a whole corpus session. */
+void vitrin_a11y_frame_drawn(struct vitrin_shim *s);
 
 /* The end of one dispatch round of the bus (vitrin_a11y_bus_pump): the
  * coalescing point. */

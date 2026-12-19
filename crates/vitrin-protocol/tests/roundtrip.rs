@@ -72,6 +72,7 @@ type RequestGrant = gen::vitrin_realm::requests::RequestGrant;
 type GetLauncher = gen::vitrin_grant::requests::GetLauncher;
 type Resolved = gen::vitrin_grant::events::Resolved;
 type Refused = gen::vitrin_grant::events::Refused;
+type Stale = gen::vitrin_grant::events::Stale;
 
 type Launch = gen::vitrin_launcher::requests::Launch;
 type Launched = gen::vitrin_launcher::events::Launched;
@@ -99,6 +100,8 @@ type PointerButton = gen::vitrin_actuator_pointer::requests::Button;
 type PointerScroll = gen::vitrin_actuator_pointer::requests::Scroll;
 
 type TypeText = gen::vitrin_actuator_text::requests::Type;
+type ClickNode = gen::vitrin_actuator_pointer::requests::ClickNode;
+type TypeInto = gen::vitrin_actuator_text::requests::TypeInto;
 
 type CreateSurface = gen::vitrin_shim_session::requests::CreateSurface;
 type GetSeat = gen::vitrin_shim_session::requests::GetSeat;
@@ -296,6 +299,9 @@ impl_message!(
     ObserveTree,
     TreeReady,
     PushTree,
+    ClickNode,
+    TypeInto,
+    Stale,
 );
 
 /// Exhaustiveness gate: the `impl_message!` table must cover every message
@@ -553,6 +559,41 @@ fn refused() -> impl Strategy<Value = Refused> {
             code,
             retry_after_ms,
         })
+}
+
+fn stale() -> impl Strategy<Value = Stale> {
+    (
+        bitfield_mask(
+            gen::vitrin_grant::Verb::VALID_MASK,
+            gen::vitrin_grant::Verb::from_bits,
+        ),
+        any_u32(),
+        any_u32(),
+        any_u32(),
+    )
+        .prop_map(|(verb, node_id, current_epoch, retry_after_epoch)| Stale {
+            verb,
+            node_id,
+            current_epoch,
+            retry_after_epoch,
+        })
+}
+
+fn click_node() -> impl Strategy<Value = ClickNode> {
+    (any_u32(), any_u32()).prop_map(|(node_id, expected_epoch)| ClickNode {
+        node_id,
+        expected_epoch,
+    })
+}
+
+fn type_into() -> impl Strategy<Value = TypeInto> {
+    (any_u32(), bounded_string(4096), any_u32()).prop_map(|(node_id, text, expected_epoch)| {
+        TypeInto {
+            node_id,
+            text,
+            expected_epoch,
+        }
+    })
 }
 
 fn consent_state_event() -> impl Strategy<Value = ConsentStateEvent> {
@@ -1031,6 +1072,7 @@ roundtrip_test!(roundtrip_vitrin_realm_request_grant, request_grant());
 roundtrip_test!(roundtrip_vitrin_grant_get_launcher, get_launcher());
 roundtrip_test!(roundtrip_vitrin_grant_resolved, resolved());
 roundtrip_test!(roundtrip_vitrin_grant_refused, refused());
+roundtrip_test!(roundtrip_vitrin_grant_stale, stale());
 
 roundtrip_test!(roundtrip_vitrin_consent_state, consent_state_event());
 
@@ -1043,8 +1085,10 @@ roundtrip_test!(roundtrip_vitrin_view_observe_tree, observe_tree());
 roundtrip_test!(roundtrip_vitrin_actuator_pointer_move, pointer_move());
 roundtrip_test!(roundtrip_vitrin_actuator_pointer_button, pointer_button());
 roundtrip_test!(roundtrip_vitrin_actuator_pointer_scroll, pointer_scroll());
+roundtrip_test!(roundtrip_vitrin_actuator_pointer_click_node, click_node());
 
 roundtrip_test!(roundtrip_vitrin_actuator_text_type, type_text());
+roundtrip_test!(roundtrip_vitrin_actuator_text_type_into, type_into());
 
 roundtrip_test!(
     roundtrip_vitrin_shim_session_create_surface,

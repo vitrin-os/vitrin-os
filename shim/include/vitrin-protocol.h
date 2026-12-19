@@ -315,7 +315,7 @@ static inline vitrin_decode_status_t vitrin_frame_header_decode(
 /* test_header_compiles.c) checks its own list length against this with */
 /* _Static_assert, so a message added to the IDL cannot ship without a */
 /* compile-time proof that its marshal functions type-check. */
-#define VITRIN_MESSAGE_COUNT 61
+#define VITRIN_MESSAGE_COUNT 64
 
 /* Total number of enums (plain and bitfield) across every interface. */
 /* The same gate VITRIN_MESSAGE_COUNT gives the message list, for the */
@@ -1406,11 +1406,11 @@ static inline bool vitrin_view_node_state_is_valid(uint32_t v) {
     }
 }
 
-/* ==== vitrin_actuator_pointer (version 1) ==== */
+/* ==== vitrin_actuator_pointer (version 2) ==== */
 /* pointer actuation facet */
 
 #define VITRIN_ACTUATOR_POINTER_INTERFACE_NAME "vitrin_actuator_pointer"
-#define VITRIN_ACTUATOR_POINTER_INTERFACE_VERSION 1u
+#define VITRIN_ACTUATOR_POINTER_INTERFACE_VERSION 2u
 /* Every request on this interface exercises the grant verb `actuate_pointer`. */
 #define VITRIN_ACTUATOR_POINTER_VERB "actuate_pointer"
 
@@ -1462,11 +1462,11 @@ static inline bool vitrin_actuator_pointer_axis_is_valid(uint32_t v) {
     }
 }
 
-/* ==== vitrin_actuator_text (version 1) ==== */
+/* ==== vitrin_actuator_text (version 2) ==== */
 /* text actuation facet */
 
 #define VITRIN_ACTUATOR_TEXT_INTERFACE_NAME "vitrin_actuator_text"
-#define VITRIN_ACTUATOR_TEXT_INTERFACE_VERSION 1u
+#define VITRIN_ACTUATOR_TEXT_INTERFACE_VERSION 2u
 /* Every request on this interface exercises the grant verb `actuate_text`. */
 #define VITRIN_ACTUATOR_TEXT_VERB "actuate_text"
 
@@ -3510,6 +3510,119 @@ static inline vitrin_decode_status_t vitrin_grant_evt_refused_decode(
     return VITRIN_DECODE_OK;
 }
 
+/* Event `stale` (opcode 2) on `vitrin_grant`.
+ *
+ * a node-addressed actuation was not performed: its target is not as observed
+ */
+typedef struct {
+    /* the verb of the node-addressed actuation not performed */
+    vitrin_grant_verb_t verb;
+    /* the request's node_id */
+    uint32_t node_id;
+    /* the view's epoch when the use was judged; at least the request's expected_epoch */
+    uint32_t current_epoch;
+    /* 0; reserved for a node in transition, where it names the epoch the core expects it to settle at */
+    uint32_t retry_after_epoch;
+} vitrin_grant_evt_stale_t;
+
+#define VITRIN_GRANT_EVT_STALE_OPCODE ((uint8_t)2)
+#define VITRIN_GRANT_EVT_STALE_HAS_FD 0
+/* First protocol version at which this message is defined (`message/@since`); */
+/* this opcode is not defined on a connection whose negotiated version is    */
+/* lower, where using it is fatal `invalid_opcode`.                          */
+#define VITRIN_GRANT_EVT_STALE_SINCE 2u
+
+/* Encodes into a complete frame (header + argument payload). Returns the
+   number of bytes written (fits in an int32_t: the wire format's own u16
+   size field caps a frame at 65535 bytes), VITRIN_ENCODE_ERR_OVERFLOW if
+   out_capacity is too small or the frame would exceed 65535 bytes, or
+   VITRIN_ENCODE_ERR_STRING_TOO_LONG if a string argument exceeds its own
+   documented `(max N bytes)` bound. Nothing is written to `out` on either
+   error. Any fd argument is never written here -- send it out-of-band via
+   SCM_RIGHTS alongside these bytes. */
+static inline int32_t vitrin_grant_evt_stale_encode(const vitrin_grant_evt_stale_t *msg, uint32_t object_id, uint8_t *out, size_t out_capacity) {
+    uint64_t size = (uint64_t)VITRIN_HEADER_LEN + 4 + 4 + 4 + 4;
+    if (size > 0xffffu || size > (uint64_t)out_capacity) {
+        return VITRIN_ENCODE_ERR_OVERFLOW;
+    }
+    vitrin_frame_header_t hdr;
+    hdr.object_id = object_id;
+    hdr.size = (uint16_t)size;
+    hdr.opcode = VITRIN_GRANT_EVT_STALE_OPCODE;
+    hdr.fd_count = (uint8_t)VITRIN_GRANT_EVT_STALE_HAS_FD;
+    vitrin_frame_header_encode(&hdr, out);
+    size_t pos = VITRIN_HEADER_LEN;
+    vitrin_raw_write_u32(out + pos, msg->verb);
+    pos += 4u;
+    vitrin_raw_write_u32(out + pos, msg->node_id);
+    pos += 4u;
+    vitrin_raw_write_u32(out + pos, msg->current_epoch);
+    pos += 4u;
+    vitrin_raw_write_u32(out + pos, msg->retry_after_epoch);
+    pos += 4u;
+    return (int32_t)size;
+}
+
+/* Decodes one complete frame's bytes (in/in_len -- exactly one frame, e.g.
+   already delimited by a transport layer using the header's own size field,
+   out of scope here) plus, iff HAS_FD below, the fd received alongside it
+   out-of-band (fd = -1 if none). On success writes the frame's object_id to
+   *out_object_id and the decoded message to *out and returns
+   VITRIN_DECODE_OK; otherwise returns a negative vitrin_decode_status_t and
+   leaves *out_object_id and *out unspecified.
+
+   docs/protocol/00-conventions.md 2.4/5.2 define fd_violation as two
+   independent disjuncts, both checked here: the header's own fd_count byte
+   disagreeing with this message's signature, and the out-of-band fd
+   parameter disagreeing with it. A hostile or buggy peer can make either
+   one lie without the other, so neither check substitutes for the other.
+
+   The header's opcode and size fields are validated in the same
+   defense-in-depth spirit: the dispatcher already selected this message by
+   opcode and delimited the frame by size, but a dispatcher bug (or a
+   header whose size field lies about the delivered byte count, fatal
+   `oversized` per conventions 2.1) must surface as an error here, not as a
+   silently mis-decoded message. */
+static inline vitrin_decode_status_t vitrin_grant_evt_stale_decode(
+    const uint8_t *in, size_t in_len, int fd,
+    uint32_t *out_object_id, vitrin_grant_evt_stale_t *out) {
+    int fd_present = (fd >= 0) ? 1 : 0;
+    if (fd_present != VITRIN_GRANT_EVT_STALE_HAS_FD) {
+        return VITRIN_DECODE_ERR_FD_MISMATCH;
+    }
+    vitrin_frame_header_t hdr;
+    vitrin_decode_status_t hdr_st = vitrin_frame_header_decode(in, in_len, &hdr);
+    if (hdr_st != VITRIN_DECODE_OK) {
+        return hdr_st;
+    }
+    if (hdr.opcode != VITRIN_GRANT_EVT_STALE_OPCODE) {
+        return VITRIN_DECODE_ERR_OPCODE_MISMATCH;
+    }
+    if ((size_t)hdr.size != in_len) {
+        return VITRIN_DECODE_ERR_SIZE_MISMATCH;
+    }
+    if (hdr.fd_count != (uint8_t)VITRIN_GRANT_EVT_STALE_HAS_FD) {
+        return VITRIN_DECODE_ERR_FD_MISMATCH;
+    }
+    size_t pos = VITRIN_HEADER_LEN;
+    uint32_t verb_raw;
+    vitrin_decode_status_t st_verb = vitrin_raw_read_u32(in, in_len, &pos, &verb_raw);
+    if (st_verb != VITRIN_DECODE_OK) { return st_verb; }
+    if (!vitrin_grant_verb_is_valid(verb_raw)) { return VITRIN_DECODE_ERR_INVALID_BITFIELD; }
+    out->verb = (vitrin_grant_verb_t)verb_raw;
+    vitrin_decode_status_t st_node_id = vitrin_raw_read_u32(in, in_len, &pos, &out->node_id);
+    if (st_node_id != VITRIN_DECODE_OK) { return st_node_id; }
+    vitrin_decode_status_t st_current_epoch = vitrin_raw_read_u32(in, in_len, &pos, &out->current_epoch);
+    if (st_current_epoch != VITRIN_DECODE_OK) { return st_current_epoch; }
+    vitrin_decode_status_t st_retry_after_epoch = vitrin_raw_read_u32(in, in_len, &pos, &out->retry_after_epoch);
+    if (st_retry_after_epoch != VITRIN_DECODE_OK) { return st_retry_after_epoch; }
+    if (pos != in_len) {
+        return VITRIN_DECODE_ERR_TRAILING_BYTES;
+    }
+    *out_object_id = hdr.object_id;
+    return VITRIN_DECODE_OK;
+}
+
 /* ==== vitrin_consent messages ==== */
 
 /* Event `state` (opcode 0) on `vitrin_consent`.
@@ -4344,6 +4457,104 @@ static inline vitrin_decode_status_t vitrin_actuator_pointer_req_scroll_decode(
     return VITRIN_DECODE_OK;
 }
 
+/* Request `click_node` (opcode 3) on `vitrin_actuator_pointer`.
+ *
+ * click a node, if it is as the agent observed it
+ */
+typedef struct {
+    /* core-owned id of the node to click, as observe_tree serves it; nonzero */
+    uint32_t node_id;
+    /* the tree version at which the agent observed the node */
+    uint32_t expected_epoch;
+} vitrin_actuator_pointer_req_click_node_t;
+
+#define VITRIN_ACTUATOR_POINTER_REQ_CLICK_NODE_OPCODE ((uint8_t)3)
+#define VITRIN_ACTUATOR_POINTER_REQ_CLICK_NODE_HAS_FD 0
+/* First protocol version at which this message is defined (`message/@since`); */
+/* this opcode is not defined on a connection whose negotiated version is    */
+/* lower, where using it is fatal `invalid_opcode`.                          */
+#define VITRIN_ACTUATOR_POINTER_REQ_CLICK_NODE_SINCE 2u
+
+/* Encodes into a complete frame (header + argument payload). Returns the
+   number of bytes written (fits in an int32_t: the wire format's own u16
+   size field caps a frame at 65535 bytes), VITRIN_ENCODE_ERR_OVERFLOW if
+   out_capacity is too small or the frame would exceed 65535 bytes, or
+   VITRIN_ENCODE_ERR_STRING_TOO_LONG if a string argument exceeds its own
+   documented `(max N bytes)` bound. Nothing is written to `out` on either
+   error. Any fd argument is never written here -- send it out-of-band via
+   SCM_RIGHTS alongside these bytes. */
+static inline int32_t vitrin_actuator_pointer_req_click_node_encode(const vitrin_actuator_pointer_req_click_node_t *msg, uint32_t object_id, uint8_t *out, size_t out_capacity) {
+    uint64_t size = (uint64_t)VITRIN_HEADER_LEN + 4 + 4;
+    if (size > 0xffffu || size > (uint64_t)out_capacity) {
+        return VITRIN_ENCODE_ERR_OVERFLOW;
+    }
+    vitrin_frame_header_t hdr;
+    hdr.object_id = object_id;
+    hdr.size = (uint16_t)size;
+    hdr.opcode = VITRIN_ACTUATOR_POINTER_REQ_CLICK_NODE_OPCODE;
+    hdr.fd_count = (uint8_t)VITRIN_ACTUATOR_POINTER_REQ_CLICK_NODE_HAS_FD;
+    vitrin_frame_header_encode(&hdr, out);
+    size_t pos = VITRIN_HEADER_LEN;
+    vitrin_raw_write_u32(out + pos, msg->node_id);
+    pos += 4u;
+    vitrin_raw_write_u32(out + pos, msg->expected_epoch);
+    pos += 4u;
+    return (int32_t)size;
+}
+
+/* Decodes one complete frame's bytes (in/in_len -- exactly one frame, e.g.
+   already delimited by a transport layer using the header's own size field,
+   out of scope here) plus, iff HAS_FD below, the fd received alongside it
+   out-of-band (fd = -1 if none). On success writes the frame's object_id to
+   *out_object_id and the decoded message to *out and returns
+   VITRIN_DECODE_OK; otherwise returns a negative vitrin_decode_status_t and
+   leaves *out_object_id and *out unspecified.
+
+   docs/protocol/00-conventions.md 2.4/5.2 define fd_violation as two
+   independent disjuncts, both checked here: the header's own fd_count byte
+   disagreeing with this message's signature, and the out-of-band fd
+   parameter disagreeing with it. A hostile or buggy peer can make either
+   one lie without the other, so neither check substitutes for the other.
+
+   The header's opcode and size fields are validated in the same
+   defense-in-depth spirit: the dispatcher already selected this message by
+   opcode and delimited the frame by size, but a dispatcher bug (or a
+   header whose size field lies about the delivered byte count, fatal
+   `oversized` per conventions 2.1) must surface as an error here, not as a
+   silently mis-decoded message. */
+static inline vitrin_decode_status_t vitrin_actuator_pointer_req_click_node_decode(
+    const uint8_t *in, size_t in_len, int fd,
+    uint32_t *out_object_id, vitrin_actuator_pointer_req_click_node_t *out) {
+    int fd_present = (fd >= 0) ? 1 : 0;
+    if (fd_present != VITRIN_ACTUATOR_POINTER_REQ_CLICK_NODE_HAS_FD) {
+        return VITRIN_DECODE_ERR_FD_MISMATCH;
+    }
+    vitrin_frame_header_t hdr;
+    vitrin_decode_status_t hdr_st = vitrin_frame_header_decode(in, in_len, &hdr);
+    if (hdr_st != VITRIN_DECODE_OK) {
+        return hdr_st;
+    }
+    if (hdr.opcode != VITRIN_ACTUATOR_POINTER_REQ_CLICK_NODE_OPCODE) {
+        return VITRIN_DECODE_ERR_OPCODE_MISMATCH;
+    }
+    if ((size_t)hdr.size != in_len) {
+        return VITRIN_DECODE_ERR_SIZE_MISMATCH;
+    }
+    if (hdr.fd_count != (uint8_t)VITRIN_ACTUATOR_POINTER_REQ_CLICK_NODE_HAS_FD) {
+        return VITRIN_DECODE_ERR_FD_MISMATCH;
+    }
+    size_t pos = VITRIN_HEADER_LEN;
+    vitrin_decode_status_t st_node_id = vitrin_raw_read_u32(in, in_len, &pos, &out->node_id);
+    if (st_node_id != VITRIN_DECODE_OK) { return st_node_id; }
+    vitrin_decode_status_t st_expected_epoch = vitrin_raw_read_u32(in, in_len, &pos, &out->expected_epoch);
+    if (st_expected_epoch != VITRIN_DECODE_OK) { return st_expected_epoch; }
+    if (pos != in_len) {
+        return VITRIN_DECODE_ERR_TRAILING_BYTES;
+    }
+    *out_object_id = hdr.object_id;
+    return VITRIN_DECODE_OK;
+}
+
 /* ==== vitrin_actuator_text messages ==== */
 
 /* Request `type` (opcode 0) on `vitrin_actuator_text`.
@@ -4433,6 +4644,112 @@ static inline vitrin_decode_status_t vitrin_actuator_text_req_type_decode(
     size_t pos = VITRIN_HEADER_LEN;
     vitrin_decode_status_t st_text = vitrin_raw_read_string(in, in_len, &pos, 4096u, &out->text);
     if (st_text != VITRIN_DECODE_OK) { return st_text; }
+    if (pos != in_len) {
+        return VITRIN_DECODE_ERR_TRAILING_BYTES;
+    }
+    *out_object_id = hdr.object_id;
+    return VITRIN_DECODE_OK;
+}
+
+/* Request `type_into` (opcode 1) on `vitrin_actuator_text`.
+ *
+ * deliver a Unicode string to a node, if it is as the agent observed it
+ */
+typedef struct {
+    /* core-owned id of the node to type into, as observe_tree serves it; nonzero */
+    uint32_t node_id;
+    /* UTF-8 text to deliver (max 4096 bytes) */
+    vitrin_string_t text;
+    /* the tree version at which the agent observed the node */
+    uint32_t expected_epoch;
+} vitrin_actuator_text_req_type_into_t;
+
+#define VITRIN_ACTUATOR_TEXT_REQ_TYPE_INTO_OPCODE ((uint8_t)1)
+#define VITRIN_ACTUATOR_TEXT_REQ_TYPE_INTO_HAS_FD 0
+/* First protocol version at which this message is defined (`message/@since`); */
+/* this opcode is not defined on a connection whose negotiated version is    */
+/* lower, where using it is fatal `invalid_opcode`.                          */
+#define VITRIN_ACTUATOR_TEXT_REQ_TYPE_INTO_SINCE 2u
+
+/* Encodes into a complete frame (header + argument payload). Returns the
+   number of bytes written (fits in an int32_t: the wire format's own u16
+   size field caps a frame at 65535 bytes), VITRIN_ENCODE_ERR_OVERFLOW if
+   out_capacity is too small or the frame would exceed 65535 bytes, or
+   VITRIN_ENCODE_ERR_STRING_TOO_LONG if a string argument exceeds its own
+   documented `(max N bytes)` bound. Nothing is written to `out` on either
+   error. Any fd argument is never written here -- send it out-of-band via
+   SCM_RIGHTS alongside these bytes. */
+static inline int32_t vitrin_actuator_text_req_type_into_encode(const vitrin_actuator_text_req_type_into_t *msg, uint32_t object_id, uint8_t *out, size_t out_capacity) {
+    if (msg->text.len > 4096u) {
+        return VITRIN_ENCODE_ERR_STRING_TOO_LONG;
+    }
+    uint64_t size = (uint64_t)VITRIN_HEADER_LEN + 4 + vitrin_raw_string_wire_len(msg->text.len) + 4;
+    if (size > 0xffffu || size > (uint64_t)out_capacity) {
+        return VITRIN_ENCODE_ERR_OVERFLOW;
+    }
+    vitrin_frame_header_t hdr;
+    hdr.object_id = object_id;
+    hdr.size = (uint16_t)size;
+    hdr.opcode = VITRIN_ACTUATOR_TEXT_REQ_TYPE_INTO_OPCODE;
+    hdr.fd_count = (uint8_t)VITRIN_ACTUATOR_TEXT_REQ_TYPE_INTO_HAS_FD;
+    vitrin_frame_header_encode(&hdr, out);
+    size_t pos = VITRIN_HEADER_LEN;
+    vitrin_raw_write_u32(out + pos, msg->node_id);
+    pos += 4u;
+    pos += vitrin_raw_write_string(out + pos, msg->text);
+    vitrin_raw_write_u32(out + pos, msg->expected_epoch);
+    pos += 4u;
+    return (int32_t)size;
+}
+
+/* Decodes one complete frame's bytes (in/in_len -- exactly one frame, e.g.
+   already delimited by a transport layer using the header's own size field,
+   out of scope here) plus, iff HAS_FD below, the fd received alongside it
+   out-of-band (fd = -1 if none). On success writes the frame's object_id to
+   *out_object_id and the decoded message to *out and returns
+   VITRIN_DECODE_OK; otherwise returns a negative vitrin_decode_status_t and
+   leaves *out_object_id and *out unspecified.
+
+   docs/protocol/00-conventions.md 2.4/5.2 define fd_violation as two
+   independent disjuncts, both checked here: the header's own fd_count byte
+   disagreeing with this message's signature, and the out-of-band fd
+   parameter disagreeing with it. A hostile or buggy peer can make either
+   one lie without the other, so neither check substitutes for the other.
+
+   The header's opcode and size fields are validated in the same
+   defense-in-depth spirit: the dispatcher already selected this message by
+   opcode and delimited the frame by size, but a dispatcher bug (or a
+   header whose size field lies about the delivered byte count, fatal
+   `oversized` per conventions 2.1) must surface as an error here, not as a
+   silently mis-decoded message. */
+static inline vitrin_decode_status_t vitrin_actuator_text_req_type_into_decode(
+    const uint8_t *in, size_t in_len, int fd,
+    uint32_t *out_object_id, vitrin_actuator_text_req_type_into_t *out) {
+    int fd_present = (fd >= 0) ? 1 : 0;
+    if (fd_present != VITRIN_ACTUATOR_TEXT_REQ_TYPE_INTO_HAS_FD) {
+        return VITRIN_DECODE_ERR_FD_MISMATCH;
+    }
+    vitrin_frame_header_t hdr;
+    vitrin_decode_status_t hdr_st = vitrin_frame_header_decode(in, in_len, &hdr);
+    if (hdr_st != VITRIN_DECODE_OK) {
+        return hdr_st;
+    }
+    if (hdr.opcode != VITRIN_ACTUATOR_TEXT_REQ_TYPE_INTO_OPCODE) {
+        return VITRIN_DECODE_ERR_OPCODE_MISMATCH;
+    }
+    if ((size_t)hdr.size != in_len) {
+        return VITRIN_DECODE_ERR_SIZE_MISMATCH;
+    }
+    if (hdr.fd_count != (uint8_t)VITRIN_ACTUATOR_TEXT_REQ_TYPE_INTO_HAS_FD) {
+        return VITRIN_DECODE_ERR_FD_MISMATCH;
+    }
+    size_t pos = VITRIN_HEADER_LEN;
+    vitrin_decode_status_t st_node_id = vitrin_raw_read_u32(in, in_len, &pos, &out->node_id);
+    if (st_node_id != VITRIN_DECODE_OK) { return st_node_id; }
+    vitrin_decode_status_t st_text = vitrin_raw_read_string(in, in_len, &pos, 4096u, &out->text);
+    if (st_text != VITRIN_DECODE_OK) { return st_text; }
+    vitrin_decode_status_t st_expected_epoch = vitrin_raw_read_u32(in, in_len, &pos, &out->expected_epoch);
+    if (st_expected_epoch != VITRIN_DECODE_OK) { return st_expected_epoch; }
     if (pos != in_len) {
         return VITRIN_DECODE_ERR_TRAILING_BYTES;
     }

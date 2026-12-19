@@ -719,6 +719,122 @@ pub mod events {
             ))
         }
     }
+
+    /// Event `stale` (opcode 2) on `vitrin_grant`.
+    ///
+    /// a node-addressed actuation was not performed: its target is not as observed
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Stale {
+        /// the verb of the node-addressed actuation not performed
+        pub verb: crate::generated::vitrin_grant::Verb,
+        /// the request's node_id
+        pub node_id: u32,
+        /// the view's epoch when the use was judged; at least the request's expected_epoch
+        pub current_epoch: u32,
+        /// 0; reserved for a node in transition, where it names the epoch the core expects it to settle at
+        pub retry_after_epoch: u32,
+    }
+
+    impl Stale {
+        pub const OPCODE: u8 = 2;
+        pub const HAS_FD: bool = false;
+        /// First protocol version at which this message is defined (`message/@since`);
+        /// this opcode is not defined on a connection whose negotiated version is
+        /// lower, where using it is fatal `invalid_opcode`.
+        pub const SINCE: u32 = 2;
+
+        /// Encode into a complete frame (header + argument payload). The fd
+        /// argument, if this message has one, is not written here -- send it
+        /// out-of-band via `SCM_RIGHTS` alongside these bytes.
+        pub fn encode(&self, object_id: u32) -> Vec<u8> {
+            let mut out = Vec::new();
+            crate::wire::FrameHeader {
+                object_id,
+                size: 0,
+                opcode: Self::OPCODE,
+                fd_count: Self::HAS_FD as u8,
+            }
+            .encode_with_placeholder_size(&mut out);
+            crate::wire::write_uint(&mut out, self.verb.bits());
+            crate::wire::write_uint(&mut out, self.node_id);
+            crate::wire::write_uint(&mut out, self.current_epoch);
+            crate::wire::write_uint(&mut out, self.retry_after_epoch);
+            crate::wire::patch_size(&mut out);
+            out
+        }
+
+        /// Decode a complete frame (header + argument payload) plus, iff
+        /// `Self::HAS_FD`, the fd received alongside it out-of-band. Returns the
+        /// frame's `object_id` (routing data the caller's dispatcher needs)
+        /// alongside the decoded message.
+        ///
+        /// `docs/protocol/00-conventions.md` 2.4/5.2 define `fd_violation` as two
+        /// independent disjuncts, both checked here: the header's own `fd_count`
+        /// byte disagreeing with this message's signature, and the out-of-band
+        /// `fd` parameter disagreeing with it. A hostile or buggy peer can make
+        /// either one lie without the other, so neither check substitutes for
+        /// the other.
+        ///
+        /// The header's `opcode` and `size` fields are validated in the same
+        /// defense-in-depth spirit: the dispatcher already selected this message
+        /// type by opcode and delimited the frame by size, but a dispatcher bug
+        /// (or a header whose size field lies about the delivered byte count,
+        /// fatal `oversized` per conventions 2.1) must surface as an error here,
+        /// not as a silently mis-decoded message.
+        pub fn decode(
+            bytes: &[u8],
+            fd: Option<std::os::fd::OwnedFd>,
+        ) -> Result<(u32, Self), crate::error::DecodeError> {
+            if fd.is_some() != Self::HAS_FD {
+                return Err(crate::error::DecodeError::FdCountMismatch {
+                    expected: Self::HAS_FD as u8,
+                    actual: fd.is_some() as u8,
+                });
+            }
+            let header = crate::wire::FrameHeader::decode(bytes)?;
+            if header.opcode != Self::OPCODE {
+                return Err(crate::error::DecodeError::OpcodeMismatch {
+                    expected: Self::OPCODE,
+                    actual: header.opcode,
+                });
+            }
+            if header.size as usize != bytes.len() {
+                return Err(crate::error::DecodeError::SizeMismatch {
+                    declared: header.size,
+                    actual: bytes.len(),
+                });
+            }
+            if header.fd_count != Self::HAS_FD as u8 {
+                return Err(crate::error::DecodeError::FdCountMismatch {
+                    expected: Self::HAS_FD as u8,
+                    actual: header.fd_count,
+                });
+            }
+            #[allow(unused_mut)]
+            let mut pos = crate::wire::HEADER_LEN;
+            let verb = crate::generated::vitrin_grant::Verb::from_bits(crate::wire::read_uint(
+                bytes, &mut pos,
+            )?)?;
+            let node_id = crate::wire::read_uint(bytes, &mut pos)?;
+            let current_epoch = crate::wire::read_uint(bytes, &mut pos)?;
+            let retry_after_epoch = crate::wire::read_uint(bytes, &mut pos)?;
+            if pos != bytes.len() {
+                return Err(crate::error::DecodeError::TrailingBytes {
+                    consumed: pos,
+                    total: bytes.len(),
+                });
+            }
+            Ok((
+                header.object_id,
+                Stale {
+                    verb,
+                    node_id,
+                    current_epoch,
+                    retry_after_epoch,
+                },
+            ))
+        }
+    }
 }
 
 /// Enum `verb` on `vitrin_grant` (bitfield).

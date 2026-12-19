@@ -120,7 +120,7 @@ pub(crate) use delta::{AheadOfView, Answer, ServedVersions};
 #[cfg(test)]
 pub(crate) use epoch::TreeSnapshot;
 pub(crate) use epoch::{EpochCause, TreeSlot};
-pub(crate) use scope::{NodeScope, PlacedSurface};
+pub(crate) use scope::{node_rect, NodeScope, PlacedSurface};
 
 /// The payload bound (`docs/protocol/12-semantic-nodes.md`, "Bounds that
 /// hold the core's memory"): 16 MiB. Checked first and on its own, before

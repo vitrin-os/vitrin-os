@@ -405,7 +405,8 @@ Notes:
 - **string**: the length prefix counts UTF-8 bytes, not code points. Bad UTF-8,
   an embedded NUL, exceeding the documented byte bound, or malformed padding is
   fatal `invalid_argument`. Additional per-message control-character rules
-  (e.g. `vitrin_actuator_text.type`) are enforced on top of this.
+  (e.g. `vitrin_actuator_text.type`, and `type_into`, which shares them) are
+  enforced on top of this.
 - **fixed** is used only on `vitrin_shim_seat` motion so that later server-side
   sub-pixel motion synthesis needs no signature change. Agent-facing pointer
   `move` stays `int` because agents address captured pixels.
@@ -440,6 +441,7 @@ that was ever wrong.
 | `vitrin_principal.get_realm` | `name` | 64 |
 | `vitrin_realm.request_grant` | `resource` | 256 (allow-null) |
 | `vitrin_actuator_text.type` | `text` | 4096 |
+| `vitrin_actuator_text.type_into` | `text` | 4096 (`type`'s bound, with `type`'s text rules unchanged) |
 | `vitrin_shim_session.configure` | `realm` | 64 |
 | `vitrin_shim_session.selection` | `mime` | 32 (the one served value, `text/plain;charset=utf-8`, is 24) |
 | `vitrin_shim_session.selection` | `data` | 61440 (the cross-realm clipboard cap: measured, and 4039 bytes clear of the frame ceiling — [D-024](../plan/20-decision-log.md)(5)) |
@@ -610,14 +612,15 @@ as a wire code):
 ### 5.3 Recoverable errors
 
 Recoverable failures are delivered as ordinary events and never close the
-connection. There are **five** classes, and what separates them is *who
-decided*: two are this server's own answers about a grant (at petition time and
-at use time), the third is the **human's** answer to a designation ask this
-server had already admitted, the fourth is the **far end's** non-answer to a
-use this server had already admitted, and the fifth is the shim's
-buffer-import fallback. The third and fourth are the newest and are the ones a
-reader is most likely to fold into the second; the paragraphs on them say why
-that folding is the expensive mistake.
+connection. There are **six** classes, and what separates them is *who
+decided*, and about what: two are this server's own answers about a grant (at
+petition time and at use time), the third is the **human's** answer to a
+designation ask this server had already admitted, the fourth is the **far
+end's** non-answer to a use this server had already admitted, the fifth is the
+shim's buffer-import fallback, and the sixth is this server's answer about the
+**target** of a use the grant authorized, rather than about its authority. The
+third, fourth and sixth are the ones a reader is most likely to fold into the
+second; the paragraphs on them say why that folding is the expensive mistake.
 
 **Petition outcomes** — `vitrin_grant.resolved(outcome, verbs, persistence,
 expiry_ms)`, sent **exactly once per grant, ever**. On `granted` the trailing
@@ -698,12 +701,26 @@ P2.7.3 still owns the proxy that would serve it. See
 non-`released` status is the recoverable dmabuf-import-fallback path
 (shim-side).
 
+**Stale targets** — `vitrin_grant.stale(verb, node_id, current_epoch,
+retry_after_epoch)` *(since 2)* answers a node-addressed actuation
+([`click_node`](07-vitrin_actuator_pointer.md#click_node-since-2),
+[`type_into`](08-vitrin_actuator_text.md#type_into-since-2)) that the grant
+**authorized** and the core did not perform, because the target is not as an
+act at the request's `expected_epoch` requires. It is deliberately **not** a
+code in [`refusal`](04-vitrin_grant.md#refusal): `refused` answers whether the
+grant authorizes a use, and its `retry_after_ms` cannot express an epoch;
+`stale` answers a use the grant did authorize, and says what to observe again.
+Folded together, an agent could not tell *"you may not"* from *"look again"*.
+A use is answered by at most one of the two, and authority is judged first, so
+this class is unreachable for a grant that is not granted, expired or revoked.
+See [`vitrin_grant.stale`](04-vitrin_grant.md#stale).
+
 #### SDK typed-exception mapping
 
 Each recoverable code maps to exactly one distinct typed SDK exception (or
 success), so a blocking SDK can translate the wire directly.
 
-**Two of the five classes are mapped here, and the other three are not — say so
+**Two of the six classes are mapped here, and the other four are not — say so
 rather than let the tables imply a completeness they do not have.** `outcome`
 and `refusal` are below. The **shim fallback**'s `buffer_done` status is on a
 shim connection, which no agent SDK speaks. **The human's answer**
@@ -715,6 +732,10 @@ implements no part of either facet
 as absent), so there is nothing to map them onto. When they are mapped, the one
 thing this section already fixes is that neither may land in the `refusal`
 table — the whole point of both classes is that neither is an authority answer.
+**The stale target** ([`vitrin_grant.stale`](04-vitrin_grant.md#stale)) is the
+same gap for the same reason: the Python SDK sends neither node-addressed
+request, its typed exception is P2.3.6's to add, and it may not land in the
+`refusal` table either.
 
 *This paragraph said "two of the **four**" and named only `connect_failed`
 until the P2.6.5 and P2.7.2 branches were merged. It was written on the second
@@ -919,12 +940,13 @@ still holds.
 
 ### 6.2 Fire-and-forget requests
 
-`move`, `button`, `scroll` (`vitrin_actuator_pointer`); `type`
-(`vitrin_actuator_text`); `attach`, `damage`, `commit`, `push_tree`
+`move`, `button`, `scroll`, `click_node` (`vitrin_actuator_pointer`); `type`,
+`type_into` (`vitrin_actuator_text`); `attach`, `damage`, `commit`, `push_tree`
 (`vitrin_shim_surface`); `focus` ([`vitrin_layout_focus`](17-vitrin_layout_focus.md))
 and `set_fullscreen` ([`vitrin_layout_arrange`](18-vitrin_layout_arrange.md));
 `selection`, `pointer_constraint` and `idle_inhibit`
-(`vitrin_shim_session`). Every message named after `commit` is *since 2*.
+(`vitrin_shim_session`). Every message named after `commit` is *since 2*, and
+so are `click_node` and `type_into`.
 `push_tree` is double-buffered surface state like `attach`, so it has no reply
 of its own: it takes effect at the next `commit`. These
 carry no reply. Their **refusals
@@ -950,15 +972,27 @@ transition and never coalesces two different states.
 serial and has no verdict event ([`vitrin_shim_session`](09-vitrin_shim_session.md)),
 so there is no answer to coalesce and none to hold stricter.
 
+The node-addressed pair, `click_node` and `type_into`, are fire-and-forget like
+the primitives beside them, and their **refusals** coalesce under the rules
+above. Their other answer does not:
+[`vitrin_grant.stale`](04-vitrin_grant.md#stale), sent when a use the grant
+authorized was not performed because its target is not as observed, is not a
+refusal and is **never coalesced** — every such use is answered, in request
+order, so a `sync` after the batch bounds the discovery of every one. It is not
+a terminal event either: an admitted node-addressed use still produces no wire
+acknowledgement, so [§6.1](#61-reply-bearing-requests)'s exactly-one-terminal
+rule does not apply to it. That is the coalescing licence overridden in the
+strict direction, as for `pointer_constraint_state` above.
+
 This list is a **closed enumeration**, and it has now gone stale twice.
 `selection` above records the first. The second is a later edit: `focus`,
 `set_fullscreen` and `idle_inhibit` all landed at version 2 without arriving
 here, and were added after the fact rather than in the change that shipped
 them. What would catch the next omission without inventing a tool: §6's three
 classes partition every `<request>` in `protocol/vitrin-v0.xml`, of which there
-are **thirty** — nine
+are **thirty-two** — nine
 reply-bearing ([§6.1](#61-reply-bearing-requests)), eight structural mints
-([§6](#6-delivery-classification)), and the **thirteen** named above. Those counts
+([§6](#6-delivery-classification)), and the **fifteen** named above. Those counts
 are stated as numbers *and* as lists for the same reason the version table's
 enum count is ([§7.3](#73-version-semantics)): counting `<request name=` in
 `protocol/vitrin-v0.xml` and comparing it against the number is the cheapest way
@@ -983,6 +1017,10 @@ fire-and-forget twelve were the one count that had not moved through any of
 this: `request_file`, `request_dir` and `request_connect` are reply-bearing and
 `get_powerbox` and `get_egress` are mints, so nothing was appended to the list
 above.
+P2.3.2 moved two counts again, in the change that shipped its messages (30 → 32
+requests, 13 → 15 fire-and-forget): `click_node` and `type_into` are
+fire-and-forget, and the `stale` event that answers them terminates nothing,
+so neither [§6.1](#61-reply-bearing-requests)'s table nor its count moved.
 
 The same shape a third time, so the sentence above about nothing in CI doing
 this for the reader is a live cost rather than a caveat.
@@ -1017,8 +1055,10 @@ def actuate_and_flush(actions, cookie):
         ev = read_event()       # single ordered stream (Section 4)
         if ev is refused:       # any refusal caused by an action above
             raise typed_exception(ev.code)   # Section 5.3 mapping
+        if ev is stale:         # since 2: a node-addressed action not performed
+            raise stale_target(ev.node_id, ev.current_epoch)  # observe again
         if ev is done and ev.cookie == cookie:
-            return              # all prior actions processed, no refusal seen
+            return              # all prior actions processed, none refused or stale
         # else: dispatch other events (frame_ready, resolved, ...) and continue
 ```
 
@@ -1133,7 +1173,9 @@ messages, and nothing else:
 | interface | message |
 |---|---|
 | `vitrin_principal` | event `attention` |
-| `vitrin_grant` | requests `get_launcher`, `get_layout_focus`, `get_layout_arrange`, `get_powerbox`, `get_egress` |
+| `vitrin_grant` | requests `get_launcher`, `get_layout_focus`, `get_layout_arrange`, `get_powerbox`, `get_egress`; event `stale` (P2.3.2) |
+| `vitrin_actuator_pointer` | request `click_node` (P2.3.2) |
+| `vitrin_actuator_text` | request `type_into` (P2.3.2) |
 | `vitrin_launcher` | request `launch`, event `launched` |
 | `vitrin_layout_focus` | request `focus` |
 | `vitrin_layout_arrange` | request `set_fullscreen` |
@@ -1498,7 +1540,7 @@ record of *how* it arrived, which is what a later seam copies.
 | `revoked` push + `resolved`-exactly-once pinning | new `since="2"` event on `vitrin_grant` | `resolved` still fires exactly once ever; `revoked` is a *different* event and `refused` remains the enforcement-bearing signal, so no existing event double-fires |
 | `attenuate` (narrower child grants) | new `since="2"` request minting a child grant | new opcode + new co-minted ids follow the existing multi-`new_id` rule; parent grant unchanged |
 | `restore_token` | new `since="2"` request/argument path | version 0 has no grant persistence at all; adding durable rungs' restore path touches no version-0 message |
-| epoch-staleness refusal sibling | new `since="2"` event on `vitrin_grant` carrying the current epoch | `retry_after_ms` cannot express an epoch, so this is a new event, not a changed `refused`; compare-and-swap actuation layers on top |
+| **epoch-staleness refusal sibling** *(landed, version 2: P2.3.2)* | one `since="2"` event on [`vitrin_grant`](04-vitrin_grant.md#stale) — `stale(verb, node_id, current_epoch, retry_after_epoch)` at event opcode 2 — plus the two node-addressed sibling requests it answers: [`vitrin_actuator_pointer.click_node(node_id, expected_epoch)`](07-vitrin_actuator_pointer.md#click_node-since-2) at request opcode 3 and [`vitrin_actuator_text.type_into(node_id, text, expected_epoch)`](08-vitrin_actuator_text.md#type_into-since-2) at request opcode 1, both interfaces' own `version` moving 1 → 2; **no verb bit** and **no new enum** | `retry_after_ms` cannot express an epoch, so this is a new event, not a changed `refused` — and not a new `refusal` code either, which is the one way the landing departs from this row's name: `refused` answers whether the grant authorizes a use, `stale` answers a use it did authorize, and a use gets at most one of the two, authority judged first. Compare-and-swap layers on as **siblings**, never changed signatures: `move`, `button`, `scroll` and `type` are immutable, keep clamping and detect no stale observation, and a version-1 connection never sees the new opcodes. No verb bit, because each request exercises the verb its interface's `@verb` already names, so the chokepoint's opcode → verb table grows with no dialect change; no enum, because `stale`'s `verb` reuses `vitrin_grant.verb`. `retry_after_epoch` is reserved in the landed signature (always `0` until P2.3.4's nodes in transition), so that half needs no further message. The cost the idle-inhibition and powerbox rows name applies unchanged: appended at a version that already shipped, so a client that sends either request to a version-2 `vitrind` built before it is killed `invalid_opcode`, with nothing on the wire naming a version mismatch ([D-042](../plan/20-decision-log.md)(4)) |
 | `set_constraint` builder | new `since="2"` request preceding `request_grant` | value-bearing constraints (e.g. focus conditions) arrive as a builder request; boolean constraints use reserved `flags` bits — `request_grant`'s signature is frozen |
 | focus event | new `since="2"` tagged event on `vitrin_shim_seat` | version 0 synthesizes focus shim-side (single-surface); the new event still ends with `origin`, satisfying B2 structurally |
 | keymap relay + keycode event | new `since="2"` `keymap(fd, size, origin)` + keycode event on `vitrin_shim_seat` | keysym `key` events stay valid; raw-scancode fidelity is added alongside, one fd per message (one-fd rule holds) |
@@ -1541,8 +1583,11 @@ named here so their absence is understood as a decision, not an omission:
   frame. A push/subscription model is a later version's sibling messages on
   `vitrin_view` (see Appendix A), never a change to the poll pair.
 - **Epochs** — no compare-and-swap staleness detection; out-of-view coordinates
-  are clamped, and stale-observation detection is a later phase's epoch
-  mechanism.
+  are clamped, and `move`, `button`, `scroll` and `type` never detect a stale
+  observation, at any version. Version 2 carries compare-and-swap for
+  node-addressed actuation: `click_node` and `type_into`, answered by
+  `vitrin_grant.stale` when the target is not as observed
+  ([04-vitrin_grant.md](04-vitrin_grant.md#stale)).
 - **Network** — the protocol is local (Unix domain sockets); no remoting. The
   `egress` verb bit (128) and the [`vitrin_egress`](19-vitrin_egress.md) facet
   are **not** a counter-example and are named here so they are not read as

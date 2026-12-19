@@ -774,9 +774,13 @@
       tombstone rule that clients discard events to released ids), an
       asynchronous revoked push event (resolved still fires exactly once,
       ever; refused remains the enforcement-bearing signal), attenuation
-      (minting narrower child grants), restore tokens, and an
-      epoch-staleness refusal sibling carrying the current epoch for
-      compare-and-swap actuation.
+      (minting narrower child grants), and restore tokens.
+
+      Version 2 also defines one event beside resolved and refused:
+      stale, the epoch-staleness answer to a node-addressed actuation
+      (vitrin_actuator_pointer.click_node, vitrin_actuator_text.type_into).
+      It was this list's last seam and has landed; it is a new event, not
+      a refused code, because retry_after_ms cannot express an epoch.
     </description>
 
     <request name="get_launcher" since="2">
@@ -1009,6 +1013,57 @@
       <arg name="verb" type="uint" enum="verb" summary="the verb whose use was refused"/>
       <arg name="code" type="uint" enum="refusal" summary="why the use was refused"/>
       <arg name="retry_after_ms" type="uint" summary="refill hint in milliseconds; nonzero only for rate_limited"/>
+    </event>
+
+    <event name="stale" since="2">
+      <description summary="a node-addressed actuation was not performed: its target is not as observed">
+        The compare-and-swap answer. Sent for one node-addressed actuation
+        under this grant - vitrin_actuator_pointer.click_node or
+        vitrin_actuator_text.type_into - that the grant authorized but the
+        core did not perform, because the target is not as an act at the
+        request's expected_epoch requires: the tree no longer holds the
+        node, or the node's epoch is later than expected_epoch, or the node
+        offers the act nothing (click_node: no point of it in the view;
+        type_into: it is not the tree's one focused node). Nothing of the
+        actuation was delivered: never part of a click, never part of the
+        text.
+
+        Recoverable, and the connection stays alive. It is NOT a refused
+        code, and that is deliberate rather than a second refusal voice:
+        refused answers whether the grant authorizes a use, and its
+        retry_after_ms cannot express an epoch. stale answers a use the
+        grant did authorize, and says what to observe again. A use is
+        answered by at most one of the two. Authority is judged first, so
+        a grant that is not granted, expired or revoked is refused that
+        and never answered stale.
+
+        verb names the facet's verb (actuate_pointer or actuate_text), and
+        node_id echoes the request's, so an agent can tell which of its
+        fire-and-forget actuations was not performed. stale is never
+        coalesced: every node-addressed actuation not performed is
+        answered, in request order, so an agent that issues a sync after
+        its actuations knows of every one.
+
+        current_epoch is the view's epoch when the use was judged: the
+        version an observe_tree at that moment would serve, so observing
+        again shows why the act was not performed. It is at least
+        expected_epoch. It equals expected_epoch only when nothing in the
+        view moved since the agent's observation and the node offered the
+        act nothing then too. A holder of observe on the realm reads the
+        same number from tree_ready.version; a grant without observe learns
+        the counter's value from it and nothing of what moved it, which is
+        this event's one disclosure and is inherent to telling an agent
+        what to observe.
+
+        retry_after_epoch is 0. It is reserved for a node in transition
+        (P2.3.4), where it will name the epoch at which the core expects
+        the node to settle; a core that does not track transition always
+        sends 0, and 0 always means "observe again, then decide".
+      </description>
+      <arg name="verb" type="uint" enum="verb" summary="the verb of the node-addressed actuation not performed"/>
+      <arg name="node_id" type="uint" summary="the request's node_id"/>
+      <arg name="current_epoch" type="uint" summary="the view's epoch when the use was judged; at least the request's expected_epoch"/>
+      <arg name="retry_after_epoch" type="uint" summary="0; reserved for a node in transition, where it names the epoch the core expects it to settle at"/>
     </event>
 
     <enum name="verb" bitfield="true">
@@ -2083,20 +2138,26 @@
     </enum>
   </interface>
 
-  <interface name="vitrin_actuator_pointer" version="1" verb="actuate_pointer">
+  <interface name="vitrin_actuator_pointer" version="2" verb="actuate_pointer">
     <description summary="pointer actuation facet">
       The pointer-injection capability: move, button, and scroll, folded
       into one pointer class for version 1. All coordinates are realm-view
       pixels - what the agent observed in a captured frame is what it
-      addresses; coordinates outside the view are clamped (detecting that
-      the target moved underneath a stale observation is the epoch
-      mechanism of a later phase). Minted inert by request_grant. All
-      requests are fire-and-forget: failures arrive as
+      addresses; coordinates outside the view are clamped, and these three
+      requests never detect that the target moved underneath a stale
+      observation. Minted inert by request_grant. All requests are
+      fire-and-forget: failures arrive as
       vitrin_grant.refused(actuate_pointer, ...), coalescible, bounded by
       the sync barrier. A client-level click is move, button press, button
       release, sync. Later versions add intent-level motion (drag with
       duration and easing, interpolated server-side) as sibling requests;
       these primitives stay valid forever.
+
+      Version 2 adds the first such sibling, click_node: a click addressed
+      to a node of the view's semantic tree rather than to a pixel, under
+      compare-and-swap on the epoch the agent observed. It is the one
+      request on this interface that can detect a stale observation, and
+      it answers one with vitrin_grant.stale rather than clicking.
 
       CURSOR MODEL. Each principal has exactly one virtual pointer per
       realm it holds pointer authority over, and this facet is that
@@ -2160,6 +2221,70 @@
       <arg name="value120" type="int" summary="scroll amount; one notch = +-120"/>
     </request>
 
+    <request name="click_node" since="2">
+      <description summary="click a node, if it is as the agent observed it">
+        Clicks the primary button (BTN_LEFT, press then release) on node
+        node_id of the semantic tree of this grant's realm view, under
+        compare-and-swap on expected_epoch. Fire-and-forget like every
+        request on this interface: an admitted click produces no wire
+        acknowledgement.
+
+        node_id is a core-owned node id, as observe_tree serves it
+        (docs/protocol/12-semantic-nodes.md): nonzero, never reissued
+        within the view. A node_id of 0 names no node a core ever serves,
+        so a correct client never sends it: fatal invalid_argument.
+
+        expected_epoch is the tree version at which the agent observed
+        the node: a tree_ready.version this view served. THE COMPARISON:
+        the click is performed if and only if the view's tree holds the
+        node now and the node's epoch is at most expected_epoch. A node's
+        epoch is the view epoch at which it last changed in a way that
+        makes an act aimed at it stale - its bounds, its role, its
+        disabled or hidden state, the value of a text target, its removal
+        or reparenting - and never earlier than the view's last geometry
+        or stacking change, which moves every node at once (PRD Doc 2 §7;
+        D-018(5)). A change outside that list, or to another node, leaves
+        it where it was. Otherwise nothing is delivered and the click is
+        answered by vitrin_grant.stale. An expected_epoch above the view's
+        current epoch names an epoch the view never had, which a correct
+        client could not hold: fatal invalid_argument, decided after the
+        chokepoint has judged the grant, exactly as observe_tree decides a
+        since_version ahead of the view.
+
+        WHERE THE CLICK LANDS: this principal's pointer is moved to the
+        centre of the node's rectangle in the view - its bounds placed by
+        the surface's position in the view and clipped to the surface and
+        then to the view, the rectangle a node: grant covers for it - and
+        the button is pressed and released there. All three events are
+        delivered as one admitted use, so no other use of this grant falls
+        between them. A node whose rectangle is empty there (no bounds, or
+        bounds wholly outside the surface or the view) has no point to
+        click and is answered stale too, though its epoch did not move:
+        the core never clicks somewhere the node is not.
+
+        The pointer stays where the click put it, so a later move,
+        button or scroll on this facet starts from there.
+
+        ORDER: authority first, then staleness. The grant is judged
+        before the node is compared, so a click through a grant that is
+        not granted, expired or revoked is refused that, and never stale:
+        a holder whose authority is gone learns nothing of whether the
+        node changed. Under a node: grant the target must be in the
+        granted subtree now, and a target outside it or no longer in the
+        tree is refused not_granted, never stale: an id the grant does
+        not reach is not compared. no_surface is judged before the
+        comparison. The comparison comes before consent_held, preempted
+        and the rate bucket, so a stale click spends no token and is not
+        held back for a prompt or a hand it would still be stale after.
+
+        Every other refusal is the actuation set on
+        vitrin_grant.refused(actuate_pointer, ...), coalescible as for the
+        primitives above. stale is not coalesced.
+      </description>
+      <arg name="node_id" type="uint" summary="core-owned id of the node to click, as observe_tree serves it; nonzero"/>
+      <arg name="expected_epoch" type="uint" summary="the tree version at which the agent observed the node"/>
+    </request>
+
     <enum name="button_state">
       <description summary="button states"/>
       <entry name="released" value="0" summary="button released"/>
@@ -2173,7 +2298,7 @@
     </enum>
   </interface>
 
-  <interface name="vitrin_actuator_text" version="1" verb="actuate_text">
+  <interface name="vitrin_actuator_text" version="2" verb="actuate_text">
     <description summary="text actuation facet">
       The text-injection capability. Semantics are "deliver this Unicode
       string", never "press these keys": the payload bypasses keymaps and
@@ -2183,6 +2308,10 @@
       vitrin_grant.refused(actuate_text, ...). Key chords are deliberately
       not expressible by agents in version 1 - that is a distinct key
       actuation verb reserved for a later phase.
+
+      Version 2 adds type_into, a sibling of type addressed to a node of
+      the view's semantic tree under compare-and-swap on the epoch the
+      agent observed. type is unchanged and stays valid forever.
     </description>
 
     <request name="type">
@@ -2197,6 +2326,47 @@
         correct client never emits them.
       </description>
       <arg name="text" type="string" summary="UTF-8 text to deliver (max 4096 bytes)"/>
+    </request>
+
+    <request name="type_into" since="2">
+      <description summary="deliver a Unicode string to a node, if it is as the agent observed it">
+        Delivers text, exactly as type does, to node node_id of the
+        semantic tree of this grant's realm view, under compare-and-swap
+        on expected_epoch. The text rules are type's, unchanged: at most
+        4096 bytes of UTF-8, newline rendered as Return and tab as Tab,
+        and every other Unicode Cc control character fatal
+        invalid_argument. Fire-and-forget: an admitted type_into produces
+        no wire acknowledgement.
+
+        node_id and expected_epoch mean what they mean on
+        vitrin_actuator_pointer.click_node, and so does the comparison:
+        the text is delivered if and only if the view's tree holds the
+        node now and the node's epoch is at most expected_epoch, and
+        otherwise nothing is delivered and the use is answered by
+        vitrin_grant.stale. A node_id of 0, and an expected_epoch above
+        the view's current epoch, are fatal invalid_argument on the same
+        terms.
+
+        THE TARGET MUST HOLD FOCUS. This request does not move focus: a
+        text grant that could focus a node would be a pointer grant by
+        another name, and actuate_text is separately attenuable from
+        actuate_pointer for exactly that reason. So the text is delivered
+        only while the node is the tree's one focused node (node_state
+        focused on it and on no other node). A node that is not, though
+        its epoch did not move, is answered stale too: focus is not in
+        the invalidating list, so an agent that observed the node focused
+        and finds it no longer is told so here rather than having its
+        text land wherever focus went. An agent focuses a node first with
+        click_node, which needs actuate_pointer.
+
+        ORDER, and every refusal other than stale, are click_node's:
+        authority first, then staleness; under a node: grant a target
+        outside the granted subtree, or no longer in the tree, is refused
+        not_granted and never compared; stale is not coalesced.
+      </description>
+      <arg name="node_id" type="uint" summary="core-owned id of the node to type into, as observe_tree serves it; nonzero"/>
+      <arg name="text" type="string" summary="UTF-8 text to deliver (max 4096 bytes)"/>
+      <arg name="expected_epoch" type="uint" summary="the tree version at which the agent observed the node"/>
     </request>
   </interface>
 

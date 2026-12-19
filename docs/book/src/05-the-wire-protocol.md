@@ -220,14 +220,22 @@ Version 0 is frozen for Phase 1 — **not forever**. The wire integer is now
   constraints and the idle inhibit (`request_selection`, `offer_selection`,
   `pointer_constraint_state`, `selection`, `pointer_constraint`,
   `idle_inhibit`), and on `vitrin_shim_seat`, `relative_motion` and the four
-  gesture events — plus the enums their arguments carry.
+  gesture events — plus the enums their arguments carry;
+- the semantic tree: `vitrin_view.observe_tree`/`tree_ready` and
+  `vitrin_shim_surface.push_tree`, with the enums the messages and the tree
+  payload carry;
+- node-addressed compare-and-swap actuation:
+  `vitrin_actuator_pointer.click_node` and `vitrin_actuator_text.type_into`,
+  each carrying the tree version the agent observed, and the
+  `vitrin_grant.stale` event that answers either when its target is no longer
+  as observed — a separate event, not a refusal code.
 
 It changes nothing else: every version-1 signature is byte-identical at
 version 2. The complete, normative enumeration — every message, and every
 enum with a count to check the list against — is
 [`00-conventions.md` §7.3](https://github.com/vitrin-os/vitrin-os/blob/main/docs/protocol/00-conventions.md#73-version-semantics),
-and this list restates it. Phase 2 brings semantic trees and epoch/CAS action
-semantics. Expect to move.
+and this list restates it. The rest of Phase 2's semantic and epoch work is
+still to come. Expect to move.
 
 ## Validating your understanding
 

@@ -615,15 +615,16 @@ mod tests {
         assert!(parse_header("**Interface version:** · **Messages:** 1 request\n").is_err());
     }
 
-    /// Non-vacuity for the bounds half: the derived set is the full nineteen
+    /// Non-vacuity for the bounds half: the derived set is the full twenty
     /// and contains both of the arguments §2.3 had missed.
     ///
     /// Seventeen when this test was written; the powerbox's two `name`
-    /// arguments merged in from a parallel branch and made it nineteen.
+    /// arguments merged in from a parallel branch and made it nineteen, and
+    /// P2.3.2's `vitrin_actuator_text.type_into` `text` made it twenty.
     #[test]
     fn the_bounds_derivation_finds_every_string_argument() {
         let bounds = derive_bounds(&protocol());
-        assert_eq!(bounds.len(), 19);
+        assert_eq!(bounds.len(), 20);
         assert!(bounds.contains(&Bound {
             message: "vitrin_egress.request_connect".into(),
             arg: "host".into(),

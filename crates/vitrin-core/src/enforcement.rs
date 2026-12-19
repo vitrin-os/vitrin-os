@@ -124,6 +124,15 @@
 //!       `no_surface`; before 5b-5d, because whether the grant reaches the
 //!       target is the grant's own judgement, and an out-of-scope use spends
 //!       no token. A capture and a tree read are never refused for scope.
+//!    a''. **the compare-and-swap** (P2.3.2, C3; "Compare-and-swap" below):
+//!       a node-addressed actuation (`click_node`, `type_into`) is performed
+//!       only if its target is as the agent observed it at
+//!       `expected_epoch`. Otherwise it is answered `vitrin_grant.stale`, a
+//!       different event from `refused`, and nothing is delivered. After
+//!       the grant and its scope, so a stale act from a revoked grant is
+//!       refused `revoked` and learns nothing of the node; before 5b-5d,
+//!       so a stale act is not held for a prompt or a hand and spends no
+//!       token.
 //!    b. `consent_held` (attention-contending -- actuation *and* layout, see
 //!       [`UseKind::contends_for_attention`]): the principal's own prompt is
 //!       up ([`PetitionRegistry::prompt_up_for`] -- the mapping is
@@ -186,6 +195,20 @@
 //!    exemption really did suppress a refusal: a refused use never burns
 //!    it, exactly as a refused use never burns a `once` rung, and a use that
 //!    needed no exemption leaves it open for the one that does.
+//!
+//! # Compare-and-swap (P2.3.2)
+//!
+//! [`compare_and_swap`] is the one place in the core where an
+//! `expected_epoch` is compared with anything, called from exactly one site,
+//! step 5a''. It reads the view's [`semantic::TreeSlot`]: the node's epoch
+//! (P2.3.1's per-node reading of the view's one counter, never a second
+//! clock), the view's epoch, and the tree. The act is performed iff the
+//! tree holds the node, its epoch is at most `expected_epoch`, and it offers
+//! the act what it needs: a point in the view for a click, the one focus for
+//! text. Everything else is `stale`, carrying the view's epoch now; an
+//! `expected_epoch` above that is fatal `invalid_argument`
+//! ([`UseViolation::EpochAhead`]). `stale` is voiced at one site,
+//! [`Chokepoint::voice_stale`], and is never coalesced.
 //!
 //! # Node-scoped grants (P2.2.6, issue #161)
 //!
@@ -306,8 +329,10 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::time::{Duration, Instant};
 
 use vitrin_ipc::TransportError;
+use vitrin_protocol::generated::vitrin_actuator_pointer::ButtonState;
 use vitrin_protocol::generated::vitrin_grant::{self as grant, Refusal, Verb};
 use vitrin_protocol::generated::vitrin_launcher as launcher;
+use vitrin_protocol::generated::vitrin_view::NodeState;
 
 use crate::capture::{self, RealmViewFrame};
 use crate::designation::{AskedFor, DesignationId};
@@ -385,6 +410,17 @@ pub(crate) enum UseKind {
     Pointer(SeatInputKind),
     /// `vitrin_actuator_text.type` (fire-and-forget).
     Text(SeatInputKind),
+    /// `vitrin_actuator_pointer.click_node` (fire-and-forget, since version
+    /// 2; P2.3.2): a primary-button click on a node of the grant's realm
+    /// view's tree, performed only if the node is as the agent observed it
+    /// at `expected_epoch` ([`compare_and_swap`]). The same verb and the
+    /// same classification as [`Self::Pointer`] on every predicate below:
+    /// it is a pointer actuation, addressed to a node rather than a pixel.
+    ClickNode(NodeAct),
+    /// `vitrin_actuator_text.type_into` (fire-and-forget, since version 2;
+    /// P2.3.2): `type`'s text, delivered only if the node is as observed and
+    /// is the tree's one focused node. Classified as [`Self::Text`] is.
+    TypeInto(NodeAct, String),
     /// `vitrin_launcher.launch` (reply-bearing, since version 2): fork a
     /// new realm instance from the template **the grant names**. Carries
     /// no payload, and that emptiness is the security property -- the
@@ -491,6 +527,15 @@ pub(crate) enum LayoutAct {
     },
 }
 
+/// The target of a node-addressed actuation (P2.3.2): a core-owned node id
+/// (nonzero; the dispatcher refuses 0 as grammar) and the tree version at
+/// which the agent observed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NodeAct {
+    pub node: u32,
+    pub expected_epoch: u32,
+}
+
 impl UseKind {
     /// The verb this use exercises (also the `verb` argument of any
     /// refusal, which identifies the facet to the client, and the `verb`
@@ -498,8 +543,8 @@ impl UseKind {
     pub fn verb(&self) -> Verb {
         match self {
             UseKind::Capture | UseKind::ObserveTree { .. } => Verb::OBSERVE,
-            UseKind::Pointer(_) => Verb::ACTUATE_POINTER,
-            UseKind::Text(_) => Verb::ACTUATE_TEXT,
+            UseKind::Pointer(_) | UseKind::ClickNode(_) => Verb::ACTUATE_POINTER,
+            UseKind::Text(_) | UseKind::TypeInto(..) => Verb::ACTUATE_TEXT,
             UseKind::Launch => Verb::REALM_LAUNCH,
             UseKind::LayoutFocus => Verb::LAYOUT_FOCUS,
             UseKind::LayoutArrange(_) => Verb::LAYOUT_ARRANGE,
@@ -595,6 +640,8 @@ impl UseKind {
             self,
             UseKind::Pointer(_)
                 | UseKind::Text(_)
+                | UseKind::ClickNode(_)
+                | UseKind::TypeInto(..)
                 | UseKind::LayoutFocus
                 | UseKind::LayoutArrange(_)
         )
@@ -655,7 +702,20 @@ impl UseKind {
     /// WS-E.1.6 deleted along with the one-target placeholder it defended;
     /// what survives is the narrower question above.
     fn delivered_through_the_seat(&self) -> bool {
-        matches!(self, UseKind::Pointer(_) | UseKind::Text(_))
+        matches!(
+            self,
+            UseKind::Pointer(_) | UseKind::Text(_) | UseKind::ClickNode(_) | UseKind::TypeInto(..)
+        )
+    }
+
+    /// The node a node-addressed actuation targets and what the act needs
+    /// of it, `None` for every other use: what [`compare_and_swap`] judges.
+    fn node_act(&self) -> Option<(NodeAct, NodeNeed)> {
+        match self {
+            UseKind::ClickNode(act) => Some((*act, NodeNeed::Point)),
+            UseKind::TypeInto(act, _) => Some((*act, NodeNeed::Focus)),
+            _ => None,
+        }
     }
 }
 
@@ -994,6 +1054,16 @@ pub(crate) enum UseOutcome {
     /// was actually emitted (`false` = coalesced away under the delivery
     /// classification's MAY-bounds -- possible only for actuations).
     Refused { code: Refusal, voiced: bool },
+    /// A node-addressed actuation the grant authorized but the core did
+    /// not perform, answered `vitrin_grant.stale` (P2.3.2): the target is
+    /// not as an act at `expected_epoch` requires. Nothing was delivered,
+    /// no token was spent and no `once` rung burnt, so it admitted nothing.
+    Stale {
+        grant: GrantId,
+        node: u32,
+        expected_epoch: u32,
+        current_epoch: u32,
+    },
     /// **Admitted, and then fatal** (P2.2.4): the chain said yes and step 6
     /// committed, and only the admitted operation could tell that the
     /// request named something a correct client never sends. No terminal is
@@ -1019,6 +1089,12 @@ pub(crate) enum UseViolation {
     /// `observe_tree` named a `since_version` above the view's epoch: a
     /// version the view never had (IDL, fatal `invalid_argument`).
     TreeVersionAhead { since_version: u32 },
+    /// A node-addressed actuation named an `expected_epoch` above the view's
+    /// epoch (IDL `click_node`, fatal `invalid_argument`). Decided by
+    /// [`compare_and_swap`], after the grant is judged and before anything
+    /// is spent, so its outcome carries `spent_once` and
+    /// `attention_claimed` both false.
+    EpochAhead { expected_epoch: u32 },
 }
 
 /// What an admission reports, whether its terminal was produced or is owed.
@@ -1065,7 +1141,7 @@ impl UseOutcome {
                 spent_once,
                 attention_claimed,
             }),
-            UseOutcome::Refused { .. } => None,
+            UseOutcome::Refused { .. } | UseOutcome::Stale { .. } => None,
         }
     }
 }
@@ -1094,6 +1170,46 @@ impl Refuse {
             retry_after_ms,
         }
     }
+}
+
+/// Why the decision chain did not admit a use: a refusal on the grant's
+/// authority or use-context (`vitrin_grant.refused`), or, for a
+/// node-addressed actuation the grant authorized, the compare-and-swap's
+/// answer (P2.3.2): the target is stale (`vitrin_grant.stale`), or the
+/// request named an epoch the view never had (fatal).
+enum Denial {
+    Refuse(Refuse),
+    Stale {
+        grant: GrantId,
+        act: NodeAct,
+        current_epoch: u32,
+    },
+    EpochAhead {
+        grant: GrantId,
+        expected_epoch: u32,
+    },
+}
+
+/// What a node-addressed actuation needs of its target beyond being as
+/// observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NodeNeed {
+    /// `click_node`: a point of the node in the view to click.
+    Point,
+    /// `type_into`: the node is the tree's one focused node.
+    Focus,
+}
+
+/// [`compare_and_swap`]'s verdict.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Cas {
+    /// The node is as observed and offers the act what it needs; for a
+    /// click, the view point to click.
+    Current { point: Option<(f64, f64)> },
+    /// Not performed; `current_epoch` is the view's epoch now.
+    Stale { current_epoch: u32 },
+    /// `expected_epoch` is above the view's epoch.
+    Ahead,
 }
 
 /// The per-grant token bucket enforcing `constraints.max_event_rate`
@@ -1250,18 +1366,23 @@ impl Chokepoint {
         // The decision chain (module docs). Every early exit is a typed
         // refusal -- fail closed: no path falls through to the operation
         // without an explicit admission.
-        let decision: Result<crate::grants::Allowed, Refuse> = 'decide: {
+        // A node-addressed click's view point, found by the
+        // compare-and-swap at step 5a'' and clicked by the operation it
+        // admits, so the click lands where the node was judged to be.
+        let mut click_point: Option<(f64, f64)> = None;
+
+        let decision: Result<crate::grants::Allowed, Denial> = 'decide: {
             // Step 3, grant: a handle that never resolved `granted`
             // confers nothing (use while pending, or after any
             // non-granted resolution).
             let Some(row) = req.grant_row else {
-                break 'decide Err(Refuse::code(Refusal::NotGranted));
+                break 'decide Err(Denial::Refuse(Refuse::code(Refusal::NotGranted)));
             };
             // Steps 3-4, grant liveness + verbs (+ the expiry constraint,
             // checked on use): the grant table's single judgement.
             let allowed = match grants.check_use_grant(row, req.principal, verb, now) {
                 Ok(allowed) => allowed,
-                Err(reason) => break 'decide Err(Refuse::code(reason.into())),
+                Err(reason) => break 'decide Err(Denial::Refuse(Refuse::code(reason.into()))),
             };
             // Step 5, use-context on live authority.
             // 5a, no_surface -- capture, actuation and layout alike: never
@@ -1272,7 +1393,7 @@ impl Chokepoint {
             // would have swept a later exempt class into the refusing arm
             // without anyone reading the sentence that forbids it.
             if req.kind.refused_by_a_vacant_realm() && live_view(env.realm_view).is_none() {
-                break 'decide Err(Refuse::code(Refusal::NoSurface));
+                break 'decide Err(Denial::Refuse(Refuse::code(Refusal::NoSurface)));
             }
             // 5a', node scope (P2.2.6, module docs "Node-scoped grants"): a
             // `node:` grant reaches its node's subtree in the view's tree
@@ -1299,15 +1420,58 @@ impl Chokepoint {
                         .and_then(|state| state.node_point)
                         .is_some_and(|(x, y)| reach.covers_point(x, y)),
                     UseKind::Text(SeatInputKind::Text { .. }) => reach.holds_focus(),
+                    // A node-addressed actuation (P2.3.2) is in scope iff
+                    // its target is in the granted subtree now. A target
+                    // the tree no longer holds is in no subtree, so it is
+                    // refused here and never compared: an id the grant does
+                    // not reach is not judged for staleness, and a holder
+                    // cannot learn by probing which ids outside its subtree
+                    // exist. Its cost is named in the IDL: under a `node:`
+                    // grant a removed target is answered `not_granted`
+                    // where a whole-realm grant hears `stale`.
+                    UseKind::ClickNode(act) | UseKind::TypeInto(act, _) => env
+                        .realm_tree
+                        .and_then(semantic::TreeSlot::tree)
+                        .is_some_and(|tree| node.subtree(tree).contains(&act.node)),
                     // Admission serves `node:` only for the three verbs
                     // above, so nothing else reaches here; if it did, a
                     // selector that cannot narrow a use must not carry it.
                     _ => false,
                 };
                 if !inside {
-                    break 'decide Err(Refuse::code(Refusal::NotGranted));
+                    break 'decide Err(Denial::Refuse(Refuse::code(Refusal::NotGranted)));
                 }
                 scope = Some(reach);
+            }
+            // 5a'', the compare-and-swap (P2.3.2, IDL `click_node`): a
+            // node-addressed actuation is performed only if its target is as
+            // the agent observed it. **Authority first, then staleness**:
+            // after steps 3-4 and 5a', so a grant that is not granted,
+            // expired or revoked, or does not reach the target, is refused
+            // that and never answered `stale` -- a holder whose authority is
+            // gone learns nothing of whether the node changed. After 5a,
+            // because a vacant realm has no tree to compare against and
+            // `no_surface` says more. Before 5b-5d: a stale act would still
+            // be stale once a prompt closed or a hand lifted, so it is not
+            // held back for either, and the bucket is the last gate so a
+            // stale act spends no token.
+            if let Some((act, need)) = req.kind.node_act() {
+                match compare_and_swap(act, need, &env) {
+                    Cas::Current { point } => click_point = point,
+                    Cas::Stale { current_epoch } => {
+                        break 'decide Err(Denial::Stale {
+                            grant: allowed.grant_id,
+                            act,
+                            current_epoch,
+                        })
+                    }
+                    Cas::Ahead => {
+                        break 'decide Err(Denial::EpochAhead {
+                            grant: allowed.grant_id,
+                            expected_epoch: act.expected_epoch,
+                        })
+                    }
+                }
             }
             if req.kind.contends_for_attention() {
                 // **Whose realm the human's hand has to be in** for this use
@@ -1345,7 +1509,7 @@ impl Chokepoint {
                 // whatever this gate does; this gate is the layer above,
                 // and both exist.)
                 if petitions.prompt_up_for(req.principal) {
-                    break 'decide Err(Refuse::code(Refusal::ConsentHeld));
+                    break 'decide Err(Denial::Refuse(Refuse::code(Refusal::ConsentHeld)));
                 }
                 // 5c, preempted (attention-contending uses only): physical
                 // human input owns the target right now. A focus request
@@ -1398,7 +1562,7 @@ impl Chokepoint {
                     // whole suite tolerated.
                     exemption = env.attention.borrow().exempt(req.principal, &req.kind, now);
                     if exemption.is_none() {
-                        break 'decide Err(Refuse::code(Refusal::Preempted));
+                        break 'decide Err(Denial::Refuse(Refuse::code(Refusal::Preempted)));
                     }
                 }
             }
@@ -1410,7 +1574,9 @@ impl Chokepoint {
                 .get_or_insert_with(|| TokenBucket::full(allowed.max_event_rate, now));
             match bucket.take(allowed.max_event_rate, now) {
                 Ok(()) => Ok(allowed),
-                Err(retry_after_ms) => break 'decide Err(Refuse::rate_limited(retry_after_ms)),
+                Err(retry_after_ms) => {
+                    break 'decide Err(Denial::Refuse(Refuse::rate_limited(retry_after_ms)))
+                }
             }
         };
 
@@ -1418,12 +1584,38 @@ impl Chokepoint {
         // refusal (one emission site) or performs the admitted operation.
         // The flight recorder (P1.4.5) hooks exactly here.
         let allowed = match decision {
-            Err(refuse) => {
+            Err(Denial::Refuse(refuse)) => {
                 let voiced =
                     self.voice_refusal(req.grant_wire_id, verb, refuse, coalescible, now, send)?;
                 return Ok(UseOutcome::Refused {
                     code: refuse.code,
                     voiced,
+                });
+            }
+            Err(Denial::Stale {
+                grant,
+                act,
+                current_epoch,
+            }) => {
+                self.voice_stale(req.grant_wire_id, verb, act.node, current_epoch, send)?;
+                return Ok(UseOutcome::Stale {
+                    grant,
+                    node: act.node,
+                    expected_epoch: act.expected_epoch,
+                    current_epoch,
+                });
+            }
+            // No terminal: the connection closes on this outcome, as on
+            // observe_tree's version ahead. Nothing was spent.
+            Err(Denial::EpochAhead {
+                grant,
+                expected_epoch,
+            }) => {
+                return Ok(UseOutcome::Fatal {
+                    grant,
+                    violation: UseViolation::EpochAhead { expected_epoch },
+                    spent_once: false,
+                    attention_claimed: false,
                 });
             }
             Ok(allowed) => allowed,
@@ -1591,7 +1783,10 @@ impl Chokepoint {
                     }
                 }
             }
-            UseKind::Pointer(kind) | UseKind::Text(kind) => {
+            UseKind::Pointer(_)
+            | UseKind::Text(_)
+            | UseKind::ClickNode(_)
+            | UseKind::TypeInto(..) => {
                 // **The realm comes from the grant row**, exactly as it does
                 // for the layout arms below and never from the wire (no
                 // actuator request carries a realm argument). `None` is
@@ -1622,27 +1817,62 @@ impl Chokepoint {
                 // id (WS-E.1.3), so the bound the coordinates are clamped
                 // into is the one belonging to the realm this event is about,
                 // not whatever the output happens to be showing.
-                let kind = clamp_to_view(kind, live_view(env.realm_view));
-                // A `node:` grant's button and scroll land where this grant
-                // last moved the pointer, which 5a' found inside the subtree
-                // now: the principal's pointer is moved by its other grants
-                // on this realm too, so the point is put back first rather
-                // than assumed to be still there. Its move, once admitted,
-                // is that point.
-                let mut deliver = Vec::with_capacity(2);
-                if scope.is_some() {
-                    let state = self.states.entry(req.grant_wire_id).or_default();
-                    match kind {
-                        SeatInputKind::Motion { x, y } => state.node_point = Some((x, y)),
-                        SeatInputKind::Button { .. } | SeatInputKind::Scroll { .. } => {
-                            if let Some((x, y)) = state.node_point {
-                                deliver.push(SeatInputKind::Motion { x, y });
+                let mut deliver = Vec::with_capacity(3);
+                match req.kind {
+                    UseKind::Pointer(kind) | UseKind::Text(kind) => {
+                        let kind = clamp_to_view(kind, live_view(env.realm_view));
+                        // A `node:` grant's button and scroll land where this
+                        // grant last moved the pointer, which 5a' found inside
+                        // the subtree now: the principal's pointer is moved by
+                        // its other grants on this realm too, so the point is
+                        // put back first rather than assumed to be still
+                        // there. Its move, once admitted, is that point.
+                        if scope.is_some() {
+                            let state = self.states.entry(req.grant_wire_id).or_default();
+                            match kind {
+                                SeatInputKind::Motion { x, y } => {
+                                    state.node_point = Some((x, y));
+                                }
+                                SeatInputKind::Button { .. } | SeatInputKind::Scroll { .. } => {
+                                    if let Some((x, y)) = state.node_point {
+                                        deliver.push(SeatInputKind::Motion { x, y });
+                                    }
+                                }
+                                _ => {}
                             }
                         }
-                        _ => {}
+                        deliver.push(kind);
                     }
+                    // P2.3.2: the click lands at the point 5a'' judged, the
+                    // centre of the node's view rectangle, as one admitted
+                    // use: move, press, release. The pointer stays there, and
+                    // under a `node:` grant that is the point a later button
+                    // or scroll on this grant lands on.
+                    UseKind::ClickNode(_) => {
+                        if let Some((x, y)) = click_point {
+                            if scope.is_some() {
+                                self.states.entry(req.grant_wire_id).or_default().node_point =
+                                    Some((x, y));
+                            }
+                            deliver.extend([
+                                SeatInputKind::Motion { x, y },
+                                SeatInputKind::Button {
+                                    button: BTN_LEFT,
+                                    state: ButtonState::Pressed,
+                                },
+                                SeatInputKind::Button {
+                                    button: BTN_LEFT,
+                                    state: ButtonState::Released,
+                                },
+                            ]);
+                        }
+                    }
+                    // P2.3.2: 5a'' found the node focused; the text goes where
+                    // focus is, which is the node.
+                    UseKind::TypeInto(_, text) => deliver.push(SeatInputKind::Text { text }),
+                    // The arm admits only the four actuation kinds above.
+                    _ => {}
                 }
-                deliver.push(kind);
                 // B2: the origin tag is bound here, at the single
                 // admitted-actuation intake -- the delivery sink (and
                 // through it the router, shim seat, and app) sees exactly
@@ -2021,6 +2251,34 @@ impl Chokepoint {
         send(&event.encode(grant_wire_id), None)?;
         Ok(true)
     }
+
+    /// The single site where `vitrin_grant.stale` is built and sent (P2.3.2):
+    /// the compare-and-swap's answer to a node-addressed actuation the grant
+    /// authorized and the core did not perform. **Never coalesced**, unlike
+    /// [`Self::voice_refusal`]'s actuation refusals: each one names the
+    /// node of one fire-and-forget request the agent cannot otherwise tell
+    /// was dropped, and an agent that syncs after its actuations must hear
+    /// of every one. `retry_after_epoch` is 0: nothing here tracks a node in
+    /// transition yet (P2.3.4).
+    fn voice_stale<F>(
+        &mut self,
+        grant_wire_id: u32,
+        verb: Verb,
+        node: u32,
+        current_epoch: u32,
+        send: &mut F,
+    ) -> Result<(), TransportError>
+    where
+        F: FnMut(&[u8], Option<BorrowedFd<'_>>) -> Result<(), TransportError>,
+    {
+        let event = grant::events::Stale {
+            verb,
+            node_id: node,
+            current_epoch,
+            retry_after_epoch: 0,
+        };
+        send(&event.encode(grant_wire_id), None)
+    }
 }
 
 /// The realm view, iff it is live (present with nonzero dimensions) --
@@ -2041,6 +2299,88 @@ fn node_scope(node: NodeSelector, env: &UseEnv<'_>) -> NodeScope {
         view.and_then(|v| v.surface),
         view.map_or((0, 0), |v| (v.width, v.height)),
     )
+}
+
+/// Linux evdev `BTN_LEFT`, the primary button `click_node` clicks (IDL).
+const BTN_LEFT: u32 = 0x110;
+
+/// **The compare-and-swap** (P2.3.2; C3): the one place in the core where a
+/// node-addressed actuation's `expected_epoch` is compared with anything.
+/// Called from exactly one site, step 5a'' of [`Chokepoint::enforce_use`].
+///
+/// The act is performed iff the view's tree holds the node now **and** the
+/// node's epoch is at most `expected_epoch` **and** the node offers the act
+/// what it needs: a point in the view to click, or the tree's one focus to
+/// type into. A node's epoch ([`semantic::TreeSlot::node_epoch`], P2.3.1) is
+/// the view epoch at which it last changed in a way PRD Doc 2 §7 lists, and
+/// never below the view's last geometry or stacking change; it is `None` for
+/// a node the tree does not hold, which no expected epoch matches.
+///
+/// `expected_epoch` above the view's epoch names an epoch the view never
+/// had: [`Cas::Ahead`], fatal. It is judged first, because the comparison
+/// below would otherwise *accept* it -- every node's epoch is at most the
+/// view's -- and a client that sent `u32::MAX` would have turned the
+/// compare-and-swap off.
+///
+/// A stale answer carries the view's epoch now, which is at least
+/// `expected_epoch` by the check above, and which `observe_tree` would
+/// serve at this moment.
+fn compare_and_swap(act: NodeAct, need: NodeNeed, env: &UseEnv<'_>) -> Cas {
+    // Every realm with a scene has a slot, and step 5a refused one without a
+    // live view, so `None` is unreachable here. Fail closed: not performed,
+    // and never fatal for an epoch the client may well have been served.
+    // With no view epoch to report, the client's own is the one value that
+    // keeps the event's "at least expected_epoch" promise.
+    let Some(slot) = env.realm_tree else {
+        return Cas::Stale {
+            current_epoch: act.expected_epoch,
+        };
+    };
+    let view_epoch = slot.epoch();
+    if act.expected_epoch > view_epoch {
+        return Cas::Ahead;
+    }
+    let stale = Cas::Stale {
+        current_epoch: view_epoch,
+    };
+    match slot.node_epoch(act.node) {
+        Some(node_epoch) if node_epoch <= act.expected_epoch => {}
+        _ => return stale,
+    }
+    let Some(tree) = slot.tree() else {
+        return stale;
+    };
+    match need {
+        NodeNeed::Point => {
+            let view = live_view(env.realm_view);
+            let rect = semantic::node_rect(
+                tree,
+                act.node,
+                view.and_then(|v| v.surface),
+                view.map_or((0, 0), |v| (v.width, v.height)),
+            );
+            match rect {
+                // The centre, in whole pixels: inside the rectangle for
+                // every nonempty size, so the click is on the node.
+                Some(r) => Cas::Current {
+                    point: Some((f64::from(r.x + r.width / 2), f64::from(r.y + r.height / 2))),
+                },
+                None => stale,
+            }
+        }
+        NodeNeed::Focus => {
+            let focused = NodeState::Focused as u32;
+            let mut holders = tree
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.states.contains(&focused))
+                .map(|(&id, _)| id);
+            match (holders.next(), holders.next()) {
+                (Some(only), None) if only == act.node => Cas::Current { point: None },
+                _ => stale,
+            }
+        }
+    }
 }
 
 /// The point [`clamp_to_view`] delivers a move to: the one formula both use,
@@ -2105,7 +2445,7 @@ mod tests {
     /// for the name. A hand-written list alone would let a new variant slip
     /// in unclassified -- which is the shape of the defect these tests
     /// exist to catch.
-    const USE_KIND_NAMES: [&str; 9] = [
+    const USE_KIND_NAMES: [&str; 11] = [
         "Capture",
         "ObserveTree",
         "Pointer",
@@ -2115,6 +2455,8 @@ mod tests {
         "LayoutArrange",
         "Designate",
         "Egress",
+        "ClickNode",
+        "TypeInto",
     ];
 
     /// Name one variant. **No wildcard arm, deliberately.**
@@ -2129,6 +2471,8 @@ mod tests {
             UseKind::LayoutArrange(_) => USE_KIND_NAMES[6],
             UseKind::Designate(_) => USE_KIND_NAMES[7],
             UseKind::Egress => USE_KIND_NAMES[8],
+            UseKind::ClickNode(_) => USE_KIND_NAMES[9],
+            UseKind::TypeInto(..) => USE_KIND_NAMES[10],
         }
     }
 
@@ -2215,6 +2559,29 @@ mod tests {
             ),
             (UseKind::Pointer(motion), actuation.to_vec()),
             (UseKind::Text(typed), actuation.to_vec()),
+            // The node-addressed actuations (P2.3.2) are actuations: the
+            // same verbs as the two rows above and the same row, because
+            // what they add -- the compare-and-swap -- is a step of the
+            // chain, not a different classification. Their `refused`
+            // coalesces like any actuation's; `stale` never does, and that
+            // is `voice_stale`'s, not a predicate's.
+            (
+                UseKind::ClickNode(NodeAct {
+                    node: 1,
+                    expected_epoch: 1,
+                }),
+                actuation.to_vec(),
+            ),
+            (
+                UseKind::TypeInto(
+                    NodeAct {
+                        node: 1,
+                        expected_epoch: 1,
+                    },
+                    "a".to_string(),
+                ),
+                actuation.to_vec(),
+            ),
             // A launch: reply-bearing, NEVER refused by a vacant realm ("a
             // launch is never refused no_surface" -- that vacancy is the
             // state it exists to leave), contends for nothing, and names
@@ -2879,6 +3246,8 @@ mod tests {
         outcome: UseOutcome,
         delivered: Vec<SeatInputKind>,
         payload: Option<Vec<u8>>,
+        /// Every frame the use sent, in order.
+        sent: Vec<Vec<u8>>,
     }
 
     impl NodeFixture {
@@ -2957,6 +3326,7 @@ mod tests {
             };
             let mut delivered = Vec::new();
             let mut payload = None;
+            let mut sent = Vec::new();
             let mut observer = semantic::ServedVersions::default();
             let outcome = self
                 .chokepoint
@@ -2989,7 +3359,8 @@ mod tests {
                         designate: &mut |_| panic!("no designation expected"),
                     },
                     Instant::now(),
-                    &mut |_bytes, fd| {
+                    &mut |bytes, fd| {
+                        sent.push(bytes.to_vec());
                         if let Some(fd) = fd {
                             let file = std::fs::File::from(fd.try_clone_to_owned().unwrap());
                             let mut bytes = Vec::new();
@@ -3015,6 +3386,7 @@ mod tests {
                 outcome,
                 delivered,
                 payload,
+                sent,
             }
         }
     }
@@ -3664,5 +4036,177 @@ mod tests {
             .is_none(),
             "a refusal admitted nothing"
         );
+    }
+
+    // -- the compare-and-swap (P2.3.2) ----------------------------------------
+
+    fn click(node: u32, expected_epoch: u32) -> UseKind {
+        UseKind::ClickNode(NodeAct {
+            node,
+            expected_epoch,
+        })
+    }
+
+    fn type_into(node: u32, expected_epoch: u32) -> UseKind {
+        UseKind::TypeInto(
+            NodeAct {
+                node,
+                expected_epoch,
+            },
+            "hi".into(),
+        )
+    }
+
+    fn whole_realm(_: &TreeSlot) -> ResourceRef {
+        ResourceRef::WholeRealm
+    }
+
+    /// The use was answered `stale` at `current_epoch`, on the wire exactly
+    /// once, and nothing of it was delivered.
+    fn stale_at(used: &Used, node: u32, current_epoch: u32) {
+        assert!(
+            matches!(
+                used.outcome,
+                UseOutcome::Stale { node: n, current_epoch: c, .. } if n == node && c == current_epoch
+            ),
+            "expected stale(node {node}) at epoch {current_epoch}, got {:?}",
+            used.outcome
+        );
+        assert!(
+            used.delivered.is_empty(),
+            "a stale act delivers nothing: {:?}",
+            used.delivered
+        );
+        assert_eq!(used.sent.len(), 1, "exactly one event: the stale");
+        let (object, event) = grant::events::Stale::decode(&used.sent[0], None).unwrap();
+        assert_eq!(object, 10, "stale addresses the grant handle");
+        assert_eq!(event.node_id, node);
+        assert_eq!(event.current_epoch, current_epoch);
+        assert_eq!(event.retry_after_epoch, 0);
+    }
+
+    /// The node `key`'s click point in the fixture view: the centre of its
+    /// bounds placed at SURFACE, in whole pixels.
+    fn centre(x: u32, y: u32, width: u32, height: u32) -> (f64, f64) {
+        (
+            f64::from(SURFACE.x as u32 + x + width / 2),
+            f64::from(SURFACE.y as u32 + y + height / 2),
+        )
+    }
+
+    /// A current node is clicked at its centre in the view, as one use:
+    /// move, press, release, and nothing on the wire.
+    #[test]
+    fn a_current_click_lands_on_the_node_centre_as_one_use() {
+        let mut fx = NodeFixture::new(None, whole_realm);
+        let button = core_id(&fx.slot, "button");
+        let used = fx.use_(click(button, fx.slot.epoch()));
+        admitted(&used);
+        let (x, y) = centre(2, 1, 10, 6);
+        assert_eq!(
+            used.delivered,
+            vec![
+                SeatInputKind::Motion { x, y },
+                SeatInputKind::Button {
+                    button: 0x110,
+                    state: ButtonState::Pressed
+                },
+                SeatInputKind::Button {
+                    button: 0x110,
+                    state: ButtonState::Released
+                },
+            ]
+        );
+        assert!(used.sent.is_empty(), "an admitted click answers nothing");
+    }
+
+    /// A target-invalidating change between observation and act -- here the
+    /// toolbar (and the button in it) is removed -- answers `stale` at the
+    /// view's epoch now, and a click at the new epoch on a node that is
+    /// still there is performed: the comparison is per node.
+    #[test]
+    fn a_changed_target_is_stale_and_an_unchanged_one_is_not() {
+        let mut fx = NodeFixture::new(None, whole_realm);
+        let observed = fx.slot.epoch();
+        let button = core_id(&fx.slot, "button");
+        let field = core_id(&fx.slot, "field");
+        fx.push(None, false);
+        let now = fx.slot.epoch();
+        assert!(now > observed);
+        stale_at(&fx.use_(click(button, observed)), button, now);
+        // The field was not touched by the toolbar's removal: its epoch is
+        // still the observed one, so the old observation is still good.
+        admitted(&fx.use_(click(field, observed)));
+    }
+
+    /// A change outside PRD Doc 2 §7's list -- focus moving onto the field --
+    /// moves no node's epoch, so a click observed before it still lands.
+    #[test]
+    fn a_non_invalidating_change_leaves_the_click_current() {
+        let mut fx = NodeFixture::new(None, whole_realm);
+        let observed = fx.slot.epoch();
+        let button = core_id(&fx.slot, "button");
+        fx.push(Some("field"), true);
+        assert!(fx.slot.epoch() > observed);
+        admitted(&fx.use_(click(button, observed)));
+    }
+
+    /// `type_into` needs the target to be the one focused node: focused, the
+    /// text is delivered; focus elsewhere, it is `stale` though the node's
+    /// epoch did not move, and nothing is delivered.
+    #[test]
+    fn type_into_needs_the_target_to_hold_focus() {
+        let mut fx = NodeFixture::new(Some("field"), whole_realm);
+        let field = core_id(&fx.slot, "field");
+        let used = fx.use_(type_into(field, fx.slot.epoch()));
+        admitted(&used);
+        assert_eq!(
+            used.delivered,
+            vec![SeatInputKind::Text { text: "hi".into() }]
+        );
+        let observed = fx.slot.epoch();
+        fx.push(Some("button"), true);
+        let now = fx.slot.epoch();
+        stale_at(&fx.use_(type_into(field, observed)), field, now);
+    }
+
+    /// An `expected_epoch` above the view's epoch is fatal, decided by the
+    /// compare-and-swap before anything is spent or delivered, and nothing
+    /// goes on the wire (the connection's goodbye is the dispatcher's).
+    #[test]
+    fn an_expected_epoch_ahead_of_the_view_is_fatal() {
+        let mut fx = NodeFixture::new(None, whole_realm);
+        let button = core_id(&fx.slot, "button");
+        let ahead = fx.slot.epoch() + 1;
+        let used = fx.use_(click(button, ahead));
+        assert!(
+            matches!(
+                used.outcome,
+                UseOutcome::Fatal {
+                    violation: UseViolation::EpochAhead { expected_epoch },
+                    spent_once: false,
+                    attention_claimed: false,
+                    ..
+                } if expected_epoch == ahead
+            ),
+            "{:?}",
+            used.outcome
+        );
+        assert!(used.delivered.is_empty() && used.sent.is_empty());
+    }
+
+    /// Under a `node:` grant the target must be in the granted subtree: a
+    /// node outside it is refused `not_granted` and never compared, and so
+    /// is a node the tree no longer holds, even one that was inside.
+    #[test]
+    fn a_node_grant_reaches_only_targets_in_its_subtree() {
+        let mut fx = NodeFixture::new(None, NodeFixture::toolbar);
+        let observed = fx.slot.epoch();
+        let button = core_id(&fx.slot, "button");
+        let field = core_id(&fx.slot, "field");
+        admitted(&fx.use_(click(button, observed)));
+        refused_not_granted(&fx.use_(click(field, observed)));
+        fx.push(None, false);
+        refused_not_granted(&fx.use_(click(button, observed)));
     }
 }

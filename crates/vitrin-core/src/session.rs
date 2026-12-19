@@ -12945,9 +12945,17 @@ mod tests {
         // `observe` verb through the same chokepoint as `capture_frame`, and
         // `push_tree` is served on the shim connection. Neither arranges,
         // stacks or routes anything, so invariant 2 stays where it was.
+        //
+        // Re-pinned 61 -> 64 by P2.3.2, decision taken: the three messages are
+        // `vitrin_actuator_pointer.click_node`, `vitrin_actuator_text.type_into`
+        // and the `vitrin_grant.stale` event. Neither request is on a layout
+        // interface; both are served, as actuations through the same
+        // chokepoint as `move` and `type`, into the realm their grant names.
+        // They read the arrangement (a click lands where the node is drawn)
+        // and change none of it, so invariant 2 is not at stake.
         assert_eq!(
             vitrin_protocol::generated::MESSAGE_COUNT,
-            61,
+            64,
             "a message was added to the IDL. If it is a request on \
              vitrin_layout_arrange or vitrin_layout_focus, D-018(2) invariant 2 is at \
              stake: this scene shows one realm, unstacked and unoverlapped, so it cannot \

@@ -407,6 +407,62 @@ check_rejected observe-tree-since-version-allow-null \
 check_rejected observe-tree-without-description \
   '/<request name="observe_tree" since="2">/,/<\/request>/{/<description summary="request the view.s semantic tree">/,/<\/description>/d}'
 
+# --- P2.3.2: the compare-and-swap messages ------------------------------------
+#
+# P2.3.2 appended three messages: vitrin_actuator_pointer.click_node,
+# vitrin_actuator_text.type_into and vitrin_grant.stale. One or more cases per
+# message, each on a different schema rule, pinned on the new surface for the
+# WS-E.2.1 block's reason.
+#
+# What the dialect CANNOT reject, so no case here pretends to: `stale`'s `verb`
+# losing `enum="verb"` (an enum reference is optional on a scalar), and the two
+# fatal argument values the IDL names -- a `node_id` of 0 and an
+# `expected_epoch` ahead of the view. Those are values on the wire, not shapes
+# of this document; they belong to the decoder and the core's tests.
+
+# `since` names a protocol version, a positive integer: click_node cannot be
+# defined "since 0".
+check_rejected click-node-since-zero \
+  's|<request name="click_node" since="2">|<request name="click_node" since="0">|'
+
+# A node id is a core-owned id in the view's tree, not an object id in the
+# connection's id space. A scalar that named an interface would read as an
+# object reference, and the dialect admits `interface` only on new_id and
+# object arguments.
+check_rejected click-node-node-id-names-an-interface \
+  's|<arg name="node_id" type="uint" summary="core-owned id of the node to click|<arg name="node_id" type="uint" interface="vitrin_view" summary="core-owned id of the node to click|'
+
+# type_into's text is bounded by the same "(max N bytes)" token as type's, and
+# the generated decoder reads the bound from it. Scoped to type_into's own
+# element: the summary is byte-identical to type's, so an unscoped sed would
+# mutate both and the case would stop being pinned on the surface its name
+# claims.
+check_rejected type-into-text-without-bound \
+  '/<request name="type_into" since="2">/,/<\/request>/{s|summary="UTF-8 text to deliver (max 4096 bytes)"|summary="UTF-8 text to deliver"|}'
+
+# expected_epoch has no null form: an agent that has observed nothing has no
+# epoch to compare, and `allow-null` is legal only on string and object
+# arguments. Scoped to type_into, since click_node's expected_epoch is
+# byte-identical.
+check_rejected type-into-expected-epoch-allow-null \
+  '/<request name="type_into" since="2">/,/<\/request>/{s|<arg name="expected_epoch" type="uint" |<arg name="expected_epoch" type="uint" allow-null="true" |}'
+
+# Every event carries a description. stale's is where the comparison, the
+# order against refused and the reservation of retry_after_epoch are stated.
+check_rejected stale-without-description \
+  '/<event name="stale" since="2">/,/<\/event>/{/<description summary="a node-addressed actuation was not performed: its target is not as observed">/,/<\/description>/d}'
+
+# The argument types are closed at seven and have no 64-bit scalar. An epoch
+# counter is what most tempts one; the view's counter is a uint, and its
+# exhaustion is a refusal to specify, not a type to widen.
+check_rejected stale-current-epoch-as-64-bit \
+  's|<arg name="current_epoch" type="uint" |<arg name="current_epoch" type="uint64" |'
+
+# Every argument carries a summary. retry_after_epoch's carries its
+# reservation for nodes in transition (P2.3.4).
+check_rejected stale-retry-after-epoch-without-summary \
+  's|<arg name="retry_after_epoch" type="uint" summary="[^"]*"/>|<arg name="retry_after_epoch" type="uint"/>|'
+
 if [ "$fail" -ne 0 ]; then
   echo "test-mutations: FAILURES"
   exit 1

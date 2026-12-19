@@ -1767,8 +1767,19 @@ jobs:
     # job cap would time out the cold build, skip the cache save, and leave
     # every retry equally cold -- the activating PR could never go green.
     # The warm-build step plus cache-on-failure below give that first run a
-    # warm-up path; steady-state (warm cache) the job lands well under 10.
-    timeout-minutes: 25
+    # warm-up path; steady-state (warm cache) the build is seconds.
+    #
+    # The cap is no longer about the build. The real-app gates after the
+    # suite step (Firefox render, semantic, delta size, node stability, in
+    # transition, epoch/CAS) run serially against one real browser, and
+    # together they take most of the job: on a warm run of this branch
+    # (Actions run 50433908730) the build was 10 s, the gates from delta
+    # size on took 16 min, and the epoch/CAS gate was cut at 450 of its 500
+    # cycles (~45 s per 50) when the old 25-minute cap fell -- a job that
+    # needed about 27 minutes. 40 leaves room for the next gate and for a
+    # slow runner without hiding a hang for long; each gate that is added
+    # here should say what it costs, and this number moves with them.
+    timeout-minutes: 40
     steps:
       - name: Checkout
         uses: actions/checkout@v4

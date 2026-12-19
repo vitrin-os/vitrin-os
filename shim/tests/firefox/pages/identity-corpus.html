@@ -29,6 +29,25 @@
   first one), while a text change is a TextChanged signal. It sits outside
   #app, and a paragraph has no name, so the change touches no other node's
   fingerprint.
+
+  TWO OPTIONS FOR THE REAL-CHAIN GATES (P2.2.7, P2.2.8). Neither is used by the
+  recorder, and with neither the page is exactly the page the corpus was
+  recorded from: no element below exists unless ?driven is in the URL.
+
+    #all      plays the three classes in order (text, sibling, rerender), one
+              session; the marker's TRACE is then "CLASS/TRACE".
+    ?driven   no timer: a "Next step" button above the marker plays one step
+              per click, so an agent drives the session through real input
+              and observes each step before the next one starts. Beside it is
+              THE RECEIPT BAND, a paragraph whose text is "receipt:N:LABEL":
+              the page's own answer to "which element did the last pointer
+              press land on", where LABEL is the t:LABEL of the nearest
+              element carrying one (or "none") and N counts presses, so two
+              presses on one element read differently. It listens to
+              pointerdown, not click: a click on a <label> is followed by a
+              second click the browser sends to its control, and the receipt
+              must name what the pointer pressed, not what the page made of
+              it. A press on the Next button is not receipted.
 -->
 <html lang="en">
 <head>
@@ -311,7 +330,10 @@ const RERENDER = [
 
 const CLASSES = {text: TEXT, sibling: SIBLING, rerender: RERENDER};
 const cls = location.hash.slice(1);
-const traces = CLASSES[cls] || [];
+const traces = cls === "all"
+  ? ["text", "sibling", "rerender"].flatMap(c => CLASSES[c].map(([n, i, s]) => [c + "/" + n, i, s]))
+  : CLASSES[cls] || [];
+const DRIVEN = new URLSearchParams(location.search).has("driven");
 let ti = 0, si = 0;
 function mark(name, step) { marker.textContent = "corpus:" + name + ":" + step; }
 function tick() {
@@ -325,9 +347,24 @@ function tick() {
   mark(name, si);
   si++;
   if (si > steps.length) { ti++; si = 0; }
-  setTimeout(tick, STEP_MS);
+  if (!DRIVEN) setTimeout(tick, STEP_MS);
 }
-setTimeout(tick, FIRST_MS);
+if (DRIVEN) {
+  const next = el("button", "", {id: "next", type: "button", text: "Next step"});
+  const receipt = el("p", "", {id: "receipt", text: "receipt:0:none"});
+  document.body.insertBefore(el("div", "", {id: "driver"}, next, receipt), marker);
+  next.addEventListener("click", tick);
+  let presses = 0;
+  document.addEventListener("pointerdown", e => {
+    if (e.target === next) return;
+    const hit = e.target.closest ? e.target.closest('[aria-description^="t:"]') : null;
+    presses++;
+    receipt.textContent = "receipt:" + presses + ":" +
+      (hit ? hit.getAttribute("aria-description").slice(2) : "none");
+  }, true);
+} else {
+  setTimeout(tick, FIRST_MS);
+}
 </script>
 </body>
 </html>

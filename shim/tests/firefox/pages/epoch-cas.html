@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+<!--
+  The page of the epoch/CAS gate, P2.3.7: tests/integration/test_real_epoch_cas.py.
+
+  An animation-heavy page with five targets an agent acts on, and a seeded
+  schedule of changes to them, one per press on "Step".
+
+  What never stops: "Ticker", a button sliding to and fro on a CSS animation
+  of its `left`, so it is always moving and the collector always holds it in
+  transition; a clock line and a progress bar, rewritten every 50 ms; a
+  spinner and a pulsing panel, hidden from the accessibility tree, that only
+  make Firefox draw. None of it is a target. PRD Doc 2 §7 calls all of it
+  non-invalidating for the targets: animations of other nodes, cosmetic
+  repaints, unrelated sibling updates.
+
+  The targets: buttons T1 to T4 and the text field "Field", in the groups
+  "Left" and "Right". Every one is placed absolutely, so no change to
+  another element can move it. "Search" is the button PRD Doc 2 §18 steps
+  4-5 look for (examples/prd-18/steps_4_5.py), and the schedule never
+  touches it. "Other" and "Extra" are bystanders the schedule changes
+  instead of a target.
+
+  The schedule (mulberry32, seed SEED, so every run is the same) draws a
+  class and a target for each cycle. Classes come from a deck of 100 that
+  holds each class as many times as its weight, shuffled, and a new deck
+  is dealt when one runs out, so every 100 cycles hold each class exactly
+  that many times and no class is left short by chance (a weighted draw
+  once gave text 18 cycles in 500). The six invalidating classes are PRD
+  Doc 2 §7's list, applied to the target: geometry (it jumps 160 px down),
+  role (role="link"), enabled_visible (disabled), text (Field's value is
+  set), removed (taken out of the page), reparent (moved into the group
+  "Spare", where it stays at the same place on the screen). The five
+  non-invalidating ones leave the target as it is: none, cosmetic (its
+  colour changes), sibling_text ("Other" is renamed), sibling_move ("Other"
+  moves), sibling_insert ("Extra" appears or goes, in the target's group).
+  Every invalidating step is followed by a "restore" step that undoes it, so
+  each cycle starts from the same page; a removed target comes back as a
+  new element.
+
+  Ground truth. Every target carries a generation, counted up by each
+  invalidating change and each restore. The line "cas:" says everything
+  the gate needs, on every change:
+
+    cas:done=D next=CLASS/EL gens=T1:0,T2:0,T3:0,T4:0,Field:0 presses=P last=EL#G search=S miss=M
+
+  D steps applied; the next step's class and element; each target's
+  generation; P presses on a target, the last on EL at generation G; S
+  presses on Search; M presses on nothing the page knows. Presses are
+  counted on `pointerdown`, before anything else sees them, and the page
+  does not know what the core decided.
+
+  No network, fonts or images: opened as file://, everything it needs is in
+  it.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Vitrin epoch/CAS gate</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
+  body { background: #444444; font: 16px sans-serif; color: #ffffff; }
+  .g { width: 10px; height: 10px; }
+  .b, input {
+    position: absolute; display: block; box-sizing: border-box;
+    width: 120px; height: 50px; margin: 0; padding: 0;
+    border: 0; border-radius: 0; outline: none; box-shadow: none;
+    appearance: none; -moz-appearance: none;
+    font: 16px/50px sans-serif; text-align: center; cursor: default;
+    background: #00aa00; color: #000000;
+  }
+  input { width: 160px; background: #ffffff; text-align: left; padding-left: 8px; }
+  .b.alt { background: #00aaaa; }
+  #step { left: 20px; top: 20px; background: #ffff00; }
+  #search { left: 160px; top: 20px; background: #ff8800; }
+  #other { left: 300px; top: 20px; background: #888888; }
+  #other.away { left: 440px; }
+  #ticker { left: 20px; top: 420px; background: #ff00ff;
+            animation: tick 3000ms linear infinite alternate; }
+  @keyframes tick { from { left: 20px; } to { left: 700px; } }
+  #spin { position: absolute; left: 820px; top: 20px; width: 60px; height: 60px;
+          background: #ffffff; animation: spin 900ms linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #pulse { position: absolute; left: 820px; top: 120px; width: 120px; height: 120px;
+           animation: pulse 700ms linear infinite alternate; }
+  @keyframes pulse { from { background: #222222; } to { background: #dddddd; } }
+  #cas { position: absolute; left: 20px; top: 480px; margin: 0; font-size: 12px; }
+  #clock { position: absolute; left: 20px; top: 510px; margin: 0; }
+  #progress { position: absolute; left: 200px; top: 510px; width: 300px; height: 16px; }
+</style>
+</head>
+<body>
+<button class="b" id="step" type="button">Step</button>
+<button class="b" id="search" type="button">Search</button>
+<button class="b" id="other" type="button">Other</button>
+<div class="g" role="group" aria-label="Left" id="left"></div>
+<div class="g" role="group" aria-label="Right" id="right"></div>
+<div class="g" role="group" aria-label="Spare" id="spare"></div>
+<button class="b" id="ticker" type="button">Ticker</button>
+<div id="spin" aria-hidden="true"></div>
+<div id="pulse" aria-hidden="true"></div>
+<p id="cas">cas:</p>
+<p id="clock">clock:0</p>
+<progress id="progress" max="100" value="0"></progress>
+<script>
+  "use strict";
+  const SEED = 0x5eed7;
+  // Where each target lives: its group, and its place.
+  const HOME = {
+    T1: ["left", 20, 100], T2: ["left", 160, 100], Field: ["left", 300, 100],
+    T3: ["right", 20, 180], T4: ["right", 160, 180],
+  };
+  const TARGETS = Object.keys(HOME);
+  const BUTTONS = ["T1", "T2", "T3", "T4"];
+  const EXTRA_AT = { left: [500, 100], right: [300, 180] };
+  // [class, weight, invalidating]
+  const CLASSES = [
+    ["geometry", 7, true], ["role", 6, true], ["enabled_visible", 7, true],
+    ["text", 6, true], ["removed", 7, true], ["reparent", 7, true],
+    ["none", 20, false], ["cosmetic", 10, false], ["sibling_text", 10, false],
+    ["sibling_move", 10, false], ["sibling_insert", 10, false],
+  ];
+
+  let seed = SEED;
+  function rand() {  // mulberry32
+    seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+  function pick(xs) { return xs[Math.floor(rand() * xs.length)]; }
+  let deck = [];
+  function draw() {
+    if (deck.length === 0) {
+      for (const [cls, w, inv] of CLASSES) {
+        for (let i = 0; i < w; i++) deck.push([cls, inv]);
+      }
+      for (let i = deck.length - 1; i > 0; i--) {  // Fisher-Yates
+        const j = Math.floor(rand() * (i + 1));
+        [deck[i], deck[j]] = [deck[j], deck[i]];
+      }
+    }
+    const [cls, inv] = deck.pop();
+    const el = cls === "text" ? "Field" : cls === "role" ? pick(BUTTONS) : pick(TARGETS);
+    return { cls, el, inv };
+  }
+
+  const gens = Object.fromEntries(TARGETS.map((t) => [t, 0]));
+  const els = {};
+  function make(name) {
+    const [group, x, y] = HOME[name];
+    let e;
+    if (name === "Field") {
+      e = document.createElement("input");
+      e.type = "text";
+      e.value = "a";
+      e.setAttribute("aria-label", "Field");
+    } else {
+      e = document.createElement("button");
+      e.type = "button";
+      e.className = "b";
+      e.textContent = name;
+    }
+    e.dataset.t = name;
+    e.style.left = x + "px";
+    e.style.top = y + "px";
+    document.getElementById(group).appendChild(e);
+    els[name] = e;
+  }
+  TARGETS.forEach(make);
+  let extra = null;
+
+  let done = 0, presses = 0, search = 0, miss = 0, last = "-";
+  let next = draw();
+  let pending = null;  // the invalidating step a restore undoes
+  const cas = document.getElementById("cas");
+  function write() {
+    const g = TARGETS.map((t) => `${t}:${gens[t]}`).join(",");
+    cas.textContent =
+      `cas:done=${done} next=${next.cls}/${next.el} gens=${g} ` +
+      `presses=${presses} last=${last} search=${search} miss=${miss}`;
+  }
+
+  function apply(s) {
+    const e = els[s.el];
+    const [group, x, y] = HOME[s.el];
+    switch (s.cls) {
+      case "geometry": e.style.top = (y + 160) + "px"; break;
+      case "role": e.setAttribute("role", "link"); break;
+      case "enabled_visible": e.disabled = true; break;
+      case "text": e.value = "v" + done; break;
+      case "removed": e.remove(); break;
+      case "reparent": document.getElementById("spare").appendChild(e); break;
+      case "cosmetic": e.classList.toggle("alt"); break;
+      case "sibling_text":
+        document.getElementById("other").textContent =
+          document.getElementById("other").textContent === "Other" ? "Other again" : "Other";
+        break;
+      case "sibling_move": document.getElementById("other").classList.toggle("away"); break;
+      case "sibling_insert":
+        if (extra) {
+          extra.remove();
+          extra = null;
+        } else {
+          extra = document.createElement("button");
+          extra.type = "button";
+          extra.className = "b";
+          extra.textContent = "Extra";
+          const [ex, ey] = EXTRA_AT[group];
+          extra.style.left = ex + "px";
+          extra.style.top = ey + "px";
+          document.getElementById(group).appendChild(extra);
+        }
+        break;
+      case "none": break;
+    }
+    if (s.inv) gens[s.el]++;
+  }
+
+  function restore(s) {
+    const e = els[s.el];
+    const [group, , y] = HOME[s.el];
+    switch (s.cls) {
+      case "geometry": e.style.top = y + "px"; break;
+      case "role": e.removeAttribute("role"); break;
+      case "enabled_visible": e.disabled = false; break;
+      case "text": e.value = "a"; break;
+      case "removed": make(s.el); break;
+      case "reparent": document.getElementById(group).appendChild(e); break;
+    }
+    gens[s.el]++;
+  }
+
+  function step() {
+    if (pending) {
+      restore(pending);
+      pending = null;
+    } else {
+      apply(next);
+      if (next.inv) pending = next;
+    }
+    done++;
+    next = pending ? { cls: "restore", el: pending.el, inv: true } : draw();
+    write();
+  }
+
+  document.addEventListener("pointerdown", (e) => {
+    const t = e.target && e.target.closest ? e.target.closest("[data-t], #step, #search") : null;
+    if (t && t.id === "step") {
+      step();
+      return;
+    }
+    if (t && t.id === "search") {
+      search++;
+    } else if (t && t.dataset.t) {
+      presses++;
+      last = `${t.dataset.t}#${gens[t.dataset.t]}`;
+    } else {
+      miss++;
+    }
+    write();
+  }, true);
+
+  let tick = 0;
+  const clock = document.getElementById("clock");
+  const progress = document.getElementById("progress");
+  setInterval(() => {
+    tick++;
+    clock.textContent = "clock:" + tick;
+    progress.value = tick % 100;
+  }, 50);
+  write();
+</script>
+</body>
+</html>

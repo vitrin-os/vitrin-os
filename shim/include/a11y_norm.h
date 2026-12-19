@@ -79,6 +79,10 @@ struct vitrin_atspi_node {
 	const char *text;     /* NULL when the node has no Text interface */
 	bool has_extents;     /* GetExtents answered (the node implements Component) */
 	int32_t extents[4];   /* x, y, width, height in window coordinates */
+	/* The collector's own reading, not the app's: the node moved between two
+	 * reads while the app drew (a11y.h, IN TRANSITION). Carried as the
+	 * `in_transition` state, and only on a node with extents. */
+	bool in_transition;
 	const uint32_t *kids; /* indices into the same array */
 	size_t n_kids;
 	/* The accessible's key in the mirror, which the node's `source_key` is

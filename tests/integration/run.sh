@@ -64,6 +64,12 @@ MILESTONE_GATES=(
   test_real_node_stability.py   # M2.3, correctness half (★P2.2.8; with ★P2.2.7):
                                 # a held node resolves to its element or raises
                                 # NodeInvalidated, with zero silent mis-bindings
+  test_real_epoch_cas.py        # M2.4, epoch/CAS half (★P2.3.7, primary; with
+                                # ★P2.4.7 and ★P2.5.5, unwritten): over >= 500
+                                # observe-then-act cycles on an animation-heavy
+                                # page, zero false accepts and at most 5% false
+                                # rejects, each refusal attributed; PRD Doc 2
+                                # §18 steps 4-5 run verbatim inside it
 )
 # Named PROPERTY gates: mock-free, real-app, and equally invisible if they
 # vanish -- but deliberately NOT milestone gates. Kept in a second list rather
@@ -218,6 +224,16 @@ PROPERTY_GATES=(
                                 # exactly one slot when the cursor does.
                                 # Deliberately NOT a milestone gate: M2.5's is
                                 # ★P2.6.9 (test_real_ransomware.py), the milestone gate above.
+  test_real_in_transition.py    # P2.3.4: in real Firefox, an act on a node the
+                                # tree marks in_transition is refused stale with
+                                # a retry_after_epoch above the epoch it was
+                                # judged at, nothing of it reaches the page, and
+                                # the retry lands; >= 100 trials, success on the
+                                # first retry and settle latency printed.
+                                # Deliberately NOT a milestone gate: M2.4's is
+                                # ★P2.3.7. Needs the pinned Firefox, so it runs
+                                # in CI's own step (skips here with
+                                # VITRIN_SKIP_FIREFOX_GATE=1).
 )
 # The rest of the suite: modules that are neither a milestone gate nor a named
 # property gate, but that `unittest discover` collects and this run is cited

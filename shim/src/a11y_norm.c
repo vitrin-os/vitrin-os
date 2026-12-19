@@ -469,6 +469,11 @@ static void normalize(const struct vitrin_atspi_node *nodes, size_t i, size_t ke
 		t->height = (uint32_t)a->extents[3];
 	}
 	t->n_states = vitrin_a11y_map_states(a->role, a->states, sc->states);
+	/* in_transition (0x8000) is above every derived state, so appending it
+	 * keeps the list ascending. Only a node with bounds can be mid-move. */
+	if (a->in_transition && t->has_bounds && t->n_states < VITRIN_TREE_MAX_STATES) {
+		sc->states[t->n_states++] = VITRIN_VIEW_NODE_STATE_IN_TRANSITION;
+	}
 	t->states = sc->states;
 	size_t nk = 0;
 	for (size_t k = 0; k < a->n_kids; k++) {

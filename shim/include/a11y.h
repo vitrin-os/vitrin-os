@@ -32,6 +32,16 @@
  * WHAT NO SIGNAL CARRIES, measured against GTK 3 + at-spi2-atk by the
  * convergence test (tests/a11y_converge.py), and what the collector does:
  *
+ *   - Disabled and hidden are each read from the ABSENCE of states
+ *     (a11y_norm.c: neither enabled nor sensitive; not visible), and a
+ *     bridge may signal only one of a pair. Measured 2026-12-19 against
+ *     Firefox ESR on the epoch/CAS gate's page: a button disabled from
+ *     script never read disabled, because the bit the collector flipped
+ *     left its partner set, so an act on it was judged against a button
+ *     the core thought enabled. A state-changed for enabled, sensitive,
+ *     showing or visible therefore re-reads the node's whole state set
+ *     (a refetch) instead of flipping the one bit it names.
+ *
  *   - A node added to a window that is already mapped is mapped at the
  *     app's next layout, and the bridge sends no state-changed:showing for
  *     it -- SHOWING is computed when read. A read issued on children-changed
@@ -88,6 +98,32 @@
  * and can be pushed before the frame that lays it out -- carries the old
  * place for up to VITRIN_A11Y_RELAYOUT_MS after the app's last frame, plus
  * one sweep's round trips.
+ *
+ * IN TRANSITION (P2.3.4). A node is in transition -- `in_transition` in the
+ * pushed tree (12-semantic-nodes.md), mid-animation and with bounds that are
+ * not final -- from the relayout sweep that finds it moved until
+ * VITRIN_A11Y_SETTLE_READS sweeps in a row find it where it was. AT-SPI has
+ * no animation state and Firefox sends nothing while a node moves (above),
+ * so motion between two reads is the one evidence there is, and stillness
+ * across reads the one evidence it ended. One still read is not enough:
+ * measured 2026-12-19 on the transition gate's page
+ * (shim/tests/firefox/pages/in-transition.html, a 1.2 s slide), a rule that
+ * cleared the mark on one quiet read cleared it mid-slide in 11 of 100
+ * slides, and in one of them the act the core then performed landed off the
+ * button. Software-rendered Firefox stalls for longer than
+ * VITRIN_A11Y_RELAYOUT_MS mid-animation, and two reads inside one stall
+ * agree. So that no mark outlives its motion either, a sweep that ends with
+ * any node in transition owes one more VITRIN_A11Y_RELAYOUT_MS later,
+ * whether or not the app draws again and however many frames it draws
+ * meanwhile (the settle clock): while a node moves the marked tree follows
+ * it every VITRIN_A11Y_RELAYOUT_MS plus one sweep's round trips, and a node
+ * that stopped is cleared about VITRIN_A11Y_SETTLE_READS such intervals
+ * later. A node that jumped once (a scroll, a reflow) is marked for that
+ * long too: a jump is a move the collector cannot tell from the first step
+ * of an animation. What it cannot see: a node that started moving after the
+ * last sweep, until the next one (at most VITRIN_A11Y_RELAYOUT_MAX_MS while
+ * frames come). The core, not this file, says what an actuation aimed at a
+ * node in transition gets.
  *
  * LATE RE-READ. Every adopted node also owes one more re-read of its states,
  * extents and text VITRIN_A11Y_LATE_MS after the app first answered for it,
@@ -240,6 +276,9 @@ struct a11y_read;        /* a11y.c */
  * first frame it waits for. */
 #define VITRIN_A11Y_RELAYOUT_MS 100
 #define VITRIN_A11Y_RELAYOUT_MAX_MS 500
+/* IN TRANSITION, above: sweeps in a row that must find a node in transition
+ * where it was before it is settled. */
+#define VITRIN_A11Y_SETTLE_READS 2
 
 struct vitrin_a11y {
 	bool active;   /* the five signal matches are installed */
@@ -273,6 +312,9 @@ struct vitrin_a11y {
 	uint64_t relayout_first; /* CLOCK_MONOTONIC ms of the first frame it waits for; 0: none */
 	bool relayout_again; /* a frame came while a sweep was on the bus */
 	unsigned sweeping;   /* the sweep's reads not yet freed: one sweep at a time */
+	uint64_t settle_at;  /* CLOCK_MONOTONIC ms a node in transition is re-read by; 0: none */
+	uint64_t transitions; /* nodes a sweep marked in transition (IN TRANSITION) */
+	uint64_t settled;    /* ... and nodes a sweep found settled again */
 	uint64_t walks;     /* root walks started: one per root per embed */
 	uint64_t pushes;    /* coalesced pushes */
 	uint64_t trees;     /* ... normalized and staged as push_tree (P2.1.5) */

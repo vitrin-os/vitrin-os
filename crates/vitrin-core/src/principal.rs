@@ -9100,7 +9100,10 @@ pub(crate) mod tests {
             assert_eq!(stale.verb, verb);
             assert_eq!(stale.node_id, 3, "stale names the request's node");
             assert_eq!(stale.current_epoch, now, "the view's epoch when judged");
-            assert_eq!(stale.retry_after_epoch, 0, "no transition tracking yet");
+            assert_eq!(
+                stale.retry_after_epoch, 0,
+                "the target is not in transition"
+            );
         }
         sync_fence(
             &mut server,

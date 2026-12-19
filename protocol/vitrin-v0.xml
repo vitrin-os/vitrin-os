@@ -1035,10 +1035,14 @@
         core did not perform, because the target is not as an act at the
         request's expected_epoch requires: the tree no longer holds the
         node, or the node's epoch is later than expected_epoch, or the node
-        offers the act nothing (click_node: no point of it in the view;
-        type_into: it is not the tree's one focused node). Nothing of the
-        actuation was delivered: never part of a click, never part of the
-        text.
+        is in transition (its states carry vitrin_view.node_state
+        in_transition: its bounds are a reading of a move, not where it
+        will be), whatever its epoch, or the node offers the act nothing
+        (click_node: no point of it in the view; type_into: it is not the
+        tree's one focused node). Nothing of the actuation was delivered:
+        never part of a click, never part of the text. The core never holds
+        an actuation until a node settles: it refuses, and says when to
+        come back.
 
         Recoverable, and the connection stays alive. It is NOT a refused
         code, and that is deliberate rather than a second refusal voice:
@@ -1063,19 +1067,29 @@
         view moved since the agent's observation and the node offered the
         act nothing then too. A holder of observe on the realm reads the
         same number from tree_ready.version; a grant without observe learns
-        the counter's value from it and nothing of what moved it, which is
-        this event's one disclosure and is inherent to telling an agent
-        what to observe.
+        the counter's value from it and nothing of what moved it, and,
+        through retry_after_epoch, whether the node it aimed at is in
+        transition. That is this event's disclosure, and it is inherent to
+        telling an agent what to observe and when.
 
-        retry_after_epoch is 0. It is reserved for a node in transition
-        (P2.3.4), where it will name the epoch at which the core expects
-        the node to settle; a core that does not track transition always
-        sends 0, and 0 always means "observe again, then decide".
+        retry_after_epoch is 0 unless the node is in transition. For a node
+        in transition it names the epoch at which the core expects the node
+        to settle, and is always above current_epoch. It is an estimate,
+        not a promise: the core cannot know how long a move lasts, and
+        names the epoch one measured span after the node's transition
+        began - the span of that node's last transition, or else of the
+        last one in the view to settle - and never less than the view's
+        next epoch. An agent observes again, and acts once the view's epoch
+        has reached it or an observation shows the node settled, whichever
+        comes first: a view that stops drawing when the node settles may
+        never reach it. A core that does not track transition always sends
+        0, and 0 always
+        means "observe again, then decide".
       </description>
       <arg name="verb" type="uint" enum="verb" summary="the verb of the node-addressed actuation not performed"/>
       <arg name="node_id" type="uint" summary="the request's node_id"/>
       <arg name="current_epoch" type="uint" summary="the view's epoch when the use was judged; at least the request's expected_epoch"/>
-      <arg name="retry_after_epoch" type="uint" summary="0; reserved for a node in transition, where it names the epoch the core expects it to settle at"/>
+      <arg name="retry_after_epoch" type="uint" summary="0, or for a node in transition the epoch the core expects it to settle at; above current_epoch"/>
     </event>
 
     <enum name="verb" bitfield="true">
@@ -2113,12 +2127,13 @@
         Values 0 to 0x7fff are derived from the pinned AccessKit version's
         boolean flags and state-valued properties, by the mapping table
         protocol/accesskit-map.txt; 0x8000 to 0xffff is the Vitrin
-        extension namespace, for states AccessKit does not carry. Two are
-        reserved there now because a slot missed here costs a later
-        schema extension after golden vectors have shipped: in_transition
-        (E2.3, a node mid-animation whose geometry is not yet final) and
-        synthetic (E2.4, a node inferred from pixels rather than reported
-        by the app). Values above 0xffff are reserved.
+        extension namespace, for states AccessKit does not carry. Two were
+        reserved there because a slot missed here costs a later schema
+        extension after golden vectors have shipped: in_transition (E2.3, a
+        node mid-move whose geometry is not yet final; a node-addressed
+        actuation aimed at one is answered vitrin_grant.stale with a
+        retry_after_epoch) and synthetic (E2.4, a node inferred from pixels
+        rather than reported by the app). Values above 0xffff are reserved.
 
         Some states imply others, and a normalizer emits both: checked and
         mixed imply checkable, expanded implies expandable, selected
@@ -2145,7 +2160,7 @@
       <entry name="invalid" value="16" summary="its input is invalid"/>
       <entry name="invalid_grammar" value="17" summary="its input or text has a grammar error"/>
       <entry name="invalid_spelling" value="18" summary="its input or text has a spelling error"/>
-      <entry name="in_transition" value="0x8000" summary="reserved for E2.3: mid-transition, geometry not final"/>
+      <entry name="in_transition" value="0x8000" summary="mid-transition, geometry not final; node-addressed actuation on it is answered stale (E2.3)"/>
       <entry name="synthetic" value="0x8001" summary="reserved for E2.4: inferred from pixels, not reported by the app"/>
     </enum>
   </interface>

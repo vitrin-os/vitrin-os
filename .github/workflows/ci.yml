@@ -406,7 +406,7 @@ jobs:
         # test here; what a second itemised census would add is a block
         # readers learn to scroll past.
         #
-        # The EIGHT steps in this workflow that DO name a filter each carry
+        # The TEN steps in this workflow that DO name a filter each carry
         # their own floor, because for them "matched nothing" and "passed"
         # print the same exit code:
         #
@@ -433,6 +433,12 @@ jobs:
         #   * `integration`'s node-stability gate (★P2.2.8), which filters
         #     `unittest discover` to `test_real_node_stability.py` and
         #     asserts `Ran N` with N >= 1 the same way, for the same reason.
+        #   * `integration`'s in-transition gate (P2.3.4), which filters
+        #     `unittest discover` to `test_real_in_transition.py` and
+        #     asserts `Ran N` with N >= 1 the same way, for the same reason.
+        #   * `integration`'s epoch/CAS gate (★P2.3.7), which filters
+        #     `unittest discover` to `test_real_epoch_cas.py` and asserts
+        #     `Ran N` with N >= 1 the same way, for the same reason.
         #
         # The `vitrin-ipc` and `session-keymap` slices below name no filter
         # and are unbounded for the same reason this step is.
@@ -1761,8 +1767,19 @@ jobs:
     # job cap would time out the cold build, skip the cache save, and leave
     # every retry equally cold -- the activating PR could never go green.
     # The warm-build step plus cache-on-failure below give that first run a
-    # warm-up path; steady-state (warm cache) the job lands well under 10.
-    timeout-minutes: 25
+    # warm-up path; steady-state (warm cache) the build is seconds.
+    #
+    # The cap is no longer about the build. The real-app gates after the
+    # suite step (Firefox render, semantic, delta size, node stability, in
+    # transition, epoch/CAS) run serially against one real browser, and
+    # together they take most of the job: on a warm run of this branch
+    # (Actions run 50433908730) the build was 10 s, the gates from delta
+    # size on took 16 min, and the epoch/CAS gate was cut at 450 of its 500
+    # cycles (~45 s per 50) when the old 25-minute cap fell -- a job that
+    # needed about 27 minutes. 40 leaves room for the next gate and for a
+    # slow runner without hiding a hang for long; each gate that is added
+    # here should say what it costs, and this number moves with them.
+    timeout-minutes: 40
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -1816,7 +1833,7 @@ jobs:
         if: hashFiles('tests/integration/run.sh') != ''
         run: |
           missing=0
-          for gate in test_real_app.py test_real_capture_fidelity.py test_real_actuation.py test_real_deadman.py test_real_consent.py test_demo.py test_real_ransomware.py test_real_semantic_firefox.py test_real_a11y_isolation.py test_real_semantic_delta_size.py test_real_node_stability.py; do
+          for gate in test_real_app.py test_real_capture_fidelity.py test_real_actuation.py test_real_deadman.py test_real_consent.py test_demo.py test_real_ransomware.py test_real_semantic_firefox.py test_real_a11y_isolation.py test_real_semantic_delta_size.py test_real_node_stability.py test_real_epoch_cas.py; do
             if [ ! -f "tests/integration/$gate" ]; then
               echo "::error::named milestone gate tests/integration/$gate is missing -- unittest discover would not collect it and this job would stay green with that milestone's evidence contributing nothing. Restore it, or retire it from run.sh's MILESTONE_GATES, this list, and tests/integration/README.md's gate table together."
               missing=1
@@ -1846,7 +1863,7 @@ jobs:
           # check on a file no one had claimed to write. The extraction below
           # is anchored to array ENTRIES (two-space indent, then the name) so
           # a comment can never nominate a gate.
-          for gate in test_real_trust_band.py test_two_realms.py test_layout.py test_input_switch.py test_attention.py test_real_clipboard.py test_screenshot.py test_real_gestures.py test_real_confinement.py test_launch.py test_shell.py test_real_seccomp.py test_real_powerbox.py; do
+          for gate in test_real_trust_band.py test_two_realms.py test_layout.py test_input_switch.py test_attention.py test_real_clipboard.py test_screenshot.py test_real_gestures.py test_real_confinement.py test_launch.py test_shell.py test_real_seccomp.py test_real_powerbox.py test_real_in_transition.py; do
             if [ ! -f "tests/integration/$gate" ]; then
               echo "::error::named property gate tests/integration/$gate is missing -- unittest discover would not collect it and this job would stay green with that property's evidence contributing nothing. Restore it, or retire it from run.sh's PROPERTY_GATES, this list, and tests/integration/README.md's gate table together."
               missing=1
@@ -1867,6 +1884,7 @@ jobs:
             test_real_clipboard.py test_screenshot.py test_real_gestures.py \
             test_real_confinement.py test_launch.py test_shell.py \
             test_real_seccomp.py test_real_powerbox.py \
+            test_real_in_transition.py \
             | sort -u)
           if [ "$runsh_gates" != "$ci_gates" ]; then
             echo "::error::this job's copy of run.sh's PROPERTY_GATES has drifted. It has drifted three times before, each time leaving named gates unguarded while this job stayed green. Diff follows; edit run.sh, this list and tests/integration/README.md's gate table together."
@@ -2290,6 +2308,82 @@ jobs:
             exit 1
           fi
           echo "Node-stability gate: ${ran} test(s) actually ran"
+
+      - name: "In transition, P2.3.4 (real vitrind -> real vitrin-shim -> Firefox -> SDK actuate)"
+        # tests/integration/test_real_in_transition.py: on a CSS-transition
+        # page, an act on a node the tree marks in_transition is refused
+        # stale with a retry_after_epoch above the epoch it was judged at,
+        # nothing of it reaches the page (its receipt line counts every
+        # press), and the retry lands; >= 100 marked trials, with the
+        # success-on-first-retry rate and the settle latency printed for
+        # docs/benchmarks/epoch-transition.md. A property gate, not a
+        # milestone gate (M2.4's is ★P2.3.7). Same browser, same
+        # FAIL-not-skip rule and same `Ran N >= 1` bound as the steps above,
+        # and the ninth filtered step (the `rust` job's list names them).
+        if: hashFiles('tests/integration/run.sh') != ''
+        env:
+          VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
+          VITRIN_IN_TRANSITION_OUT: ${{ runner.temp }}/epoch-transition.json
+        run: |
+          log="${RUNNER_TEMP}/in-transition.log"
+          PYTHONPATH="$PWD/sdk/python/src" VITRIN_REPO="$PWD" \
+            python3 -m unittest discover -s tests/integration -p 'test_real_in_transition.py' -v \
+            2>&1 | tee "$log"
+          status="${PIPESTATUS[0]}"
+          { echo "## In transition, P2.3.4"; echo ""; sed -n '/^| Measure /,/^\[in-transition\] performed/p' "$log"; } >> "$GITHUB_STEP_SUMMARY"
+          [ "$status" -eq 0 ] || exit "$status"
+          ran="$(sed -n 's/^Ran \([0-9][0-9]*\) test.*/\1/p' "$log" | tail -1)"
+          if [ -z "$ran" ] || [ "$ran" -lt 1 ]; then
+            echo "::error::the in-transition gate collected ${ran:-no} test(s). \`unittest discover -p 'test_real_in_transition.py'\` is a NAME FILTER, and a filter that matches nothing prints 'OK' and exits 0 -- this step would be green having held nothing. Restore tests/integration/test_real_in_transition.py under that name, or retire this step in the same commit."
+            exit 1
+          fi
+          echo "In-transition gate: ${ran} test(s) actually ran"
+
+      - name: Keep the transition measurement
+        if: always() && hashFiles('tests/integration/run.sh') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: epoch-transition
+          path: ${{ runner.temp }}/epoch-transition.json
+          if-no-files-found: ignore
+
+      - name: "Epoch/CAS, ★P2.3.7 (real vitrind -> real vitrin-shim -> Firefox -> SDK actuate)"
+        # tests/integration/test_real_epoch_cas.py: >= 500 observe-then-act
+        # cycles on an animation-heavy page, each change reaching the core
+        # between the agent's observation and its act. Zero false accepts
+        # (one fails the gate) and at most 5% false rejects, both judged by
+        # the page's own press log, with every refusal attributed to the
+        # flight recorder's cause; PRD Doc 2 §18 steps 4-5
+        # (examples/prd-18/steps_4_5.py) run verbatim inside it. M2.4's
+        # primary gate. Same browser, same FAIL-not-skip rule and same
+        # `Ran N >= 1` bound as the steps above, and the tenth filtered
+        # step (the `rust` job's list names them).
+        if: hashFiles('tests/integration/run.sh') != ''
+        env:
+          VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
+          VITRIN_EPOCH_CAS_OUT: ${{ runner.temp }}/epoch-cas.json
+        run: |
+          log="${RUNNER_TEMP}/epoch-cas.log"
+          PYTHONPATH="$PWD/sdk/python/src" VITRIN_REPO="$PWD" \
+            python3 -m unittest discover -s tests/integration -p 'test_real_epoch_cas.py' -v \
+            2>&1 | tee "$log"
+          status="${PIPESTATUS[0]}"
+          { echo "## Epoch/CAS, ★P2.3.7"; echo ""; sed -n '/^| Class /,/^\[epoch-cas\] false accepts/p' "$log"; } >> "$GITHUB_STEP_SUMMARY"
+          [ "$status" -eq 0 ] || exit "$status"
+          ran="$(sed -n 's/^Ran \([0-9][0-9]*\) test.*/\1/p' "$log" | tail -1)"
+          if [ -z "$ran" ] || [ "$ran" -lt 1 ]; then
+            echo "::error::the epoch/CAS gate collected ${ran:-no} test(s). \`unittest discover -p 'test_real_epoch_cas.py'\` is a NAME FILTER, and a filter that matches nothing prints 'OK' and exits 0 -- this step would be green having measured nothing. Restore tests/integration/test_real_epoch_cas.py under that name, or retire this step in the same commit."
+            exit 1
+          fi
+          echo "Epoch/CAS gate: ${ran} test(s) actually ran"
+
+      - name: Keep the epoch/CAS measurement
+        if: always() && hashFiles('tests/integration/run.sh') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: epoch-cas
+          path: ${{ runner.temp }}/epoch-cas.json
+          if-no-files-found: ignore
 
       - name: Keep the delta-size measurement
         if: always() && hashFiles('tests/integration/run.sh') != ''

@@ -164,6 +164,71 @@ class NodeInvalidated(VitrinError, LookupError):
         self.version = version
 
 
+class StaleEpoch(VitrinError):
+    """A node-addressed act was not performed: its target is not as observed.
+
+    Raised by :meth:`~vitrin_os.client.Grant.actuate` when the core answered
+    ``vitrin_grant.stale`` (PRD Doc 2 §18 step 5): the grant authorized the act,
+    and the compare-and-swap found the node changed since ``expected_epoch``
+    (moved, disabled, hidden, its text edited, reparented, gone), or **in
+    transition** (mid-animation, its bounds not final), or offering the act
+    nothing (no point of it in the view to click; not the one focused node to
+    type into). Nothing of the act was delivered. It is **not** a
+    :class:`GrantRefused`: the grant is fine, the observation is old.
+
+    ``current_epoch`` is the view's epoch when the act was judged: what an
+    observation now would carry. ``retry_after_epoch`` is 0, or for a node in
+    transition the epoch the core expects it to settle at (P2.3.4), an
+    estimate, always above ``current_epoch``; :attr:`in_transition` says which.
+    ``node_id``, ``expected_epoch`` and ``verb`` say which act it was.
+
+    **The SDK does not retry** (P2.3.6). A retry loop in here would hide the
+    very number the epoch design is measured by, and turn a false reject into
+    a latency nobody sees. Observe again, find the element afresh, and decide:
+    which is what the PRD's own pseudocode does.
+    """
+
+    guidance: ClassVar[str] = (
+        "The element changed since you observed it, or it is still moving. "
+        "Observe again (when retry_after_epoch is nonzero, until the view's "
+        "epoch has reached it or the element is no longer in transition), "
+        "find the element afresh, and decide again; do not repeat the old "
+        "act unchanged."
+    )
+    retryable: ClassVar[bool] = False
+
+    def __init__(
+        self,
+        *,
+        verb: int,
+        node_id: int,
+        expected_epoch: int,
+        current_epoch: int,
+        retry_after_epoch: int,
+        grant_id: int = 0,
+    ) -> None:
+        how = (
+            f"in transition, expected to settle at epoch {retry_after_epoch}"
+            if retry_after_epoch
+            else "not as observed"
+        )
+        super().__init__(
+            f"grant {grant_id}: node {node_id} observed at epoch {expected_epoch} is {how}; "
+            f"the view is at epoch {current_epoch} (verb {verb})"
+        )
+        self.verb = verb
+        self.node_id = node_id
+        self.expected_epoch = expected_epoch
+        self.current_epoch = current_epoch
+        self.retry_after_epoch = retry_after_epoch
+        self.grant_id = grant_id
+
+    @property
+    def in_transition(self) -> bool:
+        """Whether the core said the node is mid-move (``retry_after_epoch`` set)."""
+        return self.retry_after_epoch != 0
+
+
 # ---------------------------------------------------------------------------
 # Fatal errors — vitrin_handshake.error, conventions section 5.2.
 # ---------------------------------------------------------------------------

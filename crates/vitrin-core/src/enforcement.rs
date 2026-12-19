@@ -79,7 +79,9 @@
 //!   called once, here; and `vitrin_grant.stale` is built at exactly one
 //!   site, [`Chokepoint::voice_stale`]. One epoch-comparison site in the
 //!   crate, so a second place that decided staleness is a red build rather
-//!   than a review finding;
+//!   than a review finding. A node in transition's settle estimate
+//!   (`TreeSlot::settle_epoch`, P2.3.4) is read at that site too, and only
+//!   there;
 //!
 //! all of these are asserted by this module's `single_enforcement_path` test,
 //! which scans the crate's sources -- the reviewer's grep, run by CI.
@@ -350,7 +352,7 @@ use crate::input::{PhysicalPresenceMap, SeatInput, SeatInputKind};
 use crate::petitions::PetitionRegistry;
 use crate::realm::MintedRealmId;
 use crate::recorder::{ObservedFrame, ObservedTree};
-use crate::semantic::{self, NodeScope};
+use crate::semantic::{self, InvalidationCounts, Moved, NodeScope};
 
 /// Nanoseconds per second, for exact integer bucket arithmetic.
 const NANOS_PER_SEC: u64 = 1_000_000_000;
@@ -1066,11 +1068,18 @@ pub(crate) enum UseOutcome {
     /// not perform, answered `vitrin_grant.stale` (P2.3.2): the target is
     /// not as an act at `expected_epoch` requires. Nothing was delivered,
     /// no token was spent and no `once` rung burnt, so it admitted nothing.
+    /// `retry_after_epoch` is nonzero iff the target is in transition
+    /// (P2.3.4). `cause` says why and `counts` is the view's invalidation
+    /// work so far (P2.3.7's attribution), both for the flight recorder
+    /// alone: neither is on the wire.
     Stale {
         grant: GrantId,
         node: u32,
         expected_epoch: u32,
         current_epoch: u32,
+        retry_after_epoch: u32,
+        cause: Moved,
+        counts: InvalidationCounts,
     },
     /// **Admitted, and then fatal** (P2.2.4): the chain said yes and step 6
     /// committed, and only the admitted operation could tell that the
@@ -1191,6 +1200,9 @@ enum Denial {
         grant: GrantId,
         act: NodeAct,
         current_epoch: u32,
+        retry_after_epoch: u32,
+        cause: Moved,
+        counts: InvalidationCounts,
     },
     EpochAhead {
         grant: GrantId,
@@ -1214,8 +1226,16 @@ enum Cas {
     /// The node is as observed and offers the act what it needs; for a
     /// click, the view point to click.
     Current { point: Option<(f64, f64)> },
-    /// Not performed; `current_epoch` is the view's epoch now.
-    Stale { current_epoch: u32 },
+    /// Not performed; `current_epoch` is the view's epoch now, and
+    /// `retry_after_epoch` the epoch the target is expected to settle at
+    /// when it is in transition, else 0 (P2.3.4); `cause` and `counts`
+    /// are what [`UseOutcome::Stale`] records.
+    Stale {
+        current_epoch: u32,
+        retry_after_epoch: u32,
+        cause: Moved,
+        counts: InvalidationCounts,
+    },
     /// `expected_epoch` is above the view's epoch.
     Ahead,
 }
@@ -1466,11 +1486,19 @@ impl Chokepoint {
             if let Some((act, need)) = req.kind.node_act() {
                 match compare_and_swap(act, need, &env) {
                     Cas::Current { point } => click_point = point,
-                    Cas::Stale { current_epoch } => {
+                    Cas::Stale {
+                        current_epoch,
+                        retry_after_epoch,
+                        cause,
+                        counts,
+                    } => {
                         break 'decide Err(Denial::Stale {
                             grant: allowed.grant_id,
                             act,
                             current_epoch,
+                            retry_after_epoch,
+                            cause,
+                            counts,
                         })
                     }
                     Cas::Ahead => {
@@ -1604,13 +1632,26 @@ impl Chokepoint {
                 grant,
                 act,
                 current_epoch,
+                retry_after_epoch,
+                cause,
+                counts,
             }) => {
-                self.voice_stale(req.grant_wire_id, verb, act.node, current_epoch, send)?;
+                self.voice_stale(
+                    req.grant_wire_id,
+                    verb,
+                    act.node,
+                    current_epoch,
+                    retry_after_epoch,
+                    send,
+                )?;
                 return Ok(UseOutcome::Stale {
                     grant,
                     node: act.node,
                     expected_epoch: act.expected_epoch,
                     current_epoch,
+                    retry_after_epoch,
+                    cause,
+                    counts,
                 });
             }
             // No terminal: the connection closes on this outcome, as on
@@ -2266,14 +2307,15 @@ impl Chokepoint {
     /// [`Self::voice_refusal`]'s actuation refusals: each one names the
     /// node of one fire-and-forget request the agent cannot otherwise tell
     /// was dropped, and an agent that syncs after its actuations must hear
-    /// of every one. `retry_after_epoch` is 0: nothing here tracks a node in
-    /// transition yet (P2.3.4).
+    /// of every one. `retry_after_epoch` is the comparison's: nonzero only
+    /// for a target in transition (P2.3.4).
     fn voice_stale<F>(
         &mut self,
         grant_wire_id: u32,
         verb: Verb,
         node: u32,
         current_epoch: u32,
+        retry_after_epoch: u32,
         send: &mut F,
     ) -> Result<(), TransportError>
     where
@@ -2283,7 +2325,7 @@ impl Chokepoint {
             verb,
             node_id: node,
             current_epoch,
-            retry_after_epoch: 0,
+            retry_after_epoch,
         };
         send(&event.encode(grant_wire_id), None)
     }
@@ -2342,21 +2384,36 @@ fn compare_and_swap(act: NodeAct, need: NodeNeed, env: &UseEnv<'_>) -> Cas {
     let Some(slot) = env.realm_tree else {
         return Cas::Stale {
             current_epoch: act.expected_epoch,
+            retry_after_epoch: 0,
+            cause: Moved::gone(),
+            counts: InvalidationCounts::default(),
         };
     };
     let view_epoch = slot.epoch();
     if act.expected_epoch > view_epoch {
         return Cas::Ahead;
     }
-    let stale = Cas::Stale {
+    // A node in transition is refused whatever its epoch, and every stale
+    // answer about it names when it is expected to settle (P2.3.4).
+    let settle = slot.settle_epoch(act.node);
+    // Why, for the flight recorder alone (P2.3.7): read once the answer is
+    // stale, and never part of deciding it.
+    let stale = |cause: fn(Moved) -> Moved| Cas::Stale {
         current_epoch: view_epoch,
+        retry_after_epoch: settle.unwrap_or(0),
+        cause: cause(slot.stale_cause(act.node, act.expected_epoch)),
+        counts: slot.invalidation_counts(),
     };
+    let moved: fn(Moved) -> Moved = |m| m;
     match slot.node_epoch(act.node) {
         Some(own) if own <= act.expected_epoch => {}
-        _ => return stale,
+        _ => return stale(moved),
+    }
+    if settle.is_some() {
+        return stale(moved);
     }
     let Some(tree) = slot.tree() else {
-        return stale;
+        return stale(moved);
     };
     match need {
         NodeNeed::Point => {
@@ -2373,7 +2430,7 @@ fn compare_and_swap(act: NodeAct, need: NodeNeed, env: &UseEnv<'_>) -> Cas {
                 Some(r) => Cas::Current {
                     point: Some((f64::from(r.x + r.width / 2), f64::from(r.y + r.height / 2))),
                 },
-                None => stale,
+                None => stale(Moved::unpointable),
             }
         }
         NodeNeed::Focus => {
@@ -2385,7 +2442,7 @@ fn compare_and_swap(act: NodeAct, need: NodeNeed, env: &UseEnv<'_>) -> Cas {
                 .map(|(&id, _)| id);
             match (holders.next(), holders.next()) {
                 (Some(only), None) if only == act.node => Cas::Current { point: None },
-                _ => stale,
+                _ => stale(Moved::unfocused),
             }
         }
     }
@@ -2968,6 +3025,13 @@ mod tests {
         // node's epoch, or decided staleness, or voiced it, is the defect
         // P2.3.3 exists to prevent, and it trips here before review.
         let node_epoch_read = format!("node_{}", "epoch");
+        // ... and so is the settle estimate a node in transition is refused
+        // with (P2.3.4): a second reader would be a second place that
+        // decided a node was not to be acted on.
+        let settle_read = format!("settle_{}", "epoch");
+        // ... and so is why a stale answer was stale (P2.3.7): it reads the
+        // node's epoch to say so, and a second reader could decide on it.
+        let cause_read = format!("stale_{}", "cause");
         let comparison = format!("compare_and_{}", "swap");
         let stale_event = format!("events::{}tale", "S");
 
@@ -3014,6 +3078,20 @@ mod tests {
             Rule {
                 what: "per-node epoch read",
                 needle: &node_epoch_read,
+                excused: &[],
+                home: "semantic/epoch.rs",
+                in_enforcement: 1,
+            },
+            Rule {
+                what: "settle-epoch read",
+                needle: &settle_read,
+                excused: &[],
+                home: "semantic/epoch.rs",
+                in_enforcement: 1,
+            },
+            Rule {
+                what: "stale-cause read",
+                needle: &cause_read,
                 excused: &[],
                 home: "semantic/epoch.rs",
                 in_enforcement: 1,
@@ -4123,8 +4201,14 @@ mod tests {
     }
 
     /// The use was answered `stale` at `current_epoch`, on the wire exactly
-    /// once, and nothing of it was delivered.
+    /// once, and nothing of it was delivered; its target is not in
+    /// transition, so `retry_after_epoch` is 0.
     fn stale_at(used: &Used, node: u32, current_epoch: u32) {
+        stale_retry(used, node, current_epoch, 0);
+    }
+
+    /// [`stale_at`], naming `retry_after_epoch` (P2.3.4).
+    fn stale_retry(used: &Used, node: u32, current_epoch: u32, retry_after_epoch: u32) {
         assert!(
             matches!(
                 used.outcome,
@@ -4143,7 +4227,7 @@ mod tests {
         assert_eq!(object, 10, "stale addresses the grant handle");
         assert_eq!(event.node_id, node);
         assert_eq!(event.current_epoch, current_epoch);
-        assert_eq!(event.retry_after_epoch, 0);
+        assert_eq!(event.retry_after_epoch, retry_after_epoch);
     }
 
     /// The node `key`'s click point in the fixture view: the centre of its
@@ -4229,6 +4313,58 @@ mod tests {
         fx.push(Some("button"), true);
         let now = fx.slot.epoch();
         stale_at(&fx.use_(type_into(field, observed)), field, now);
+    }
+
+    /// P2.3.4: a node pushed `in_transition` is refused `stale` whatever its
+    /// epoch -- here the agent observed the very tree that marks it --
+    /// naming the epoch it is expected to settle at, for both acts. The
+    /// first transition the view sees has nothing measured, so that is the
+    /// view's next epoch. Once a push carries it settled, a click at that
+    /// epoch lands; and the next transition is expected one measured span
+    /// after it begins.
+    #[test]
+    fn a_node_in_transition_is_stale_with_its_settle_epoch_and_lands_once_settled() {
+        let moving = |focus: Option<&str>, key: &str| {
+            let mut t = app_tree(focus, true);
+            let id = if key == "button" { 3 } else { 4 };
+            let n = t.nodes.get_mut(&id).unwrap();
+            n.states.push(NodeState::InTransition as u32);
+            n.states.sort_unstable();
+            t
+        };
+        let mut fx = NodeFixture::new(Some("field"), whole_realm);
+        let button = core_id(&fx.slot, "button");
+        let field = core_id(&fx.slot, "field");
+        fx.push_tree(moving(Some("field"), "button"));
+        let began = fx.slot.epoch();
+        stale_retry(&fx.use_(click(button, began)), button, began, began + 1);
+        // The field is not moving: its click and its typing land.
+        admitted(&fx.use_(click(field, began)));
+        admitted(&fx.use_(type_into(field, began)));
+
+        fx.push(Some("field"), true);
+        let settled = fx.slot.epoch();
+        admitted(&fx.use_(click(button, settled)));
+        let span = settled - began;
+
+        fx.push_tree(moving(Some("field"), "field"));
+        let again = fx.slot.epoch();
+        // The view's last span, since the field has none of its own.
+        stale_retry(
+            &fx.use_(type_into(field, again)),
+            field,
+            again,
+            again + span,
+        );
+        let used = fx.use_(click(field, again));
+        stale_retry(&used, field, again, again + span);
+        // What the flight recorder is told (P2.3.7): why, and the view's
+        // counters, which saw both transitions and the one settle.
+        let UseOutcome::Stale { cause, counts, .. } = used.outcome else {
+            unreachable!("stale_retry checked it")
+        };
+        assert_eq!(cause.labels().collect::<Vec<_>>(), ["in_transition"]);
+        assert_eq!((counts.transitions, counts.settled), (2, 1));
     }
 
     /// An `expected_epoch` above the view's epoch is fatal, decided by the

@@ -91,6 +91,8 @@ struct vitrin_a11y_node {
 	uint64_t late_at; /* ... due then (CLOCK_MONOTONIC ms); 0 until first read */
 	bool refreshing; /* a climb is re-reading it whole; cleared at its child list */
 	bool rechecking; /* its child list is being re-read (a11y.h, SILENT REMOVALS) */
+	bool moving;     /* in transition: a sweep found it moved (a11y.h, IN TRANSITION) */
+	unsigned still;  /* ... and sweeps since, in a row, that found it where it was */
 };
 
 #define TOMB ((struct vitrin_a11y_node *)1)
@@ -703,6 +705,11 @@ static void relayout_arm(struct vitrin_shim *s) {
 	if (due > cap) {
 		due = cap;
 	}
+	/* A node in transition is re-read on its own clock (IN TRANSITION),
+	 * which the app's frames never push back. */
+	if (a->settle_at != 0 && due > a->settle_at) {
+		due = a->settle_at;
+	}
 	/* 0 would disarm the timer: a sweep already due runs on the next turn. */
 	wl_event_source_timer_update(a->relayout_timer, due > now ? (int)(due - now) : 1);
 }
@@ -717,6 +724,7 @@ static int on_relayout_timer(void *data) {
 		return 0;
 	}
 	a->relayout_first = 0;
+	a->settle_at = 0;
 	a->relayouts++;
 	for (size_t i = 0; i < a->cap; i++) {
 		struct vitrin_a11y_node *n = a->slots[i];
@@ -730,9 +738,28 @@ static int on_relayout_timer(void *data) {
 
 static void sweep_ended(struct vitrin_shim *s) {
 	struct vitrin_a11y *a = &s->a11y;
-	if (a->relayout_again && a->relayout_timer != NULL) {
+	if (a->relayout_timer == NULL) {
+		return;
+	}
+	if (a->relayout_again) {
 		a->relayout_again = false;
 		wl_event_source_timer_update(a->relayout_timer, 1);
+		return;
+	}
+	/* IN TRANSITION: a node still marked owes the sweep that settles it,
+	 * VITRIN_A11Y_RELAYOUT_MS from now whether or not the app draws again;
+	 * its frames cannot push it back (relayout_arm). */
+	for (size_t i = 0; i < a->cap; i++) {
+		struct vitrin_a11y_node *n = a->slots[i];
+		if (n != NULL && n != TOMB && n->moving) {
+			uint64_t now = now_ms();
+			if (a->relayout_first == 0) {
+				a->relayout_first = now;
+			}
+			a->settle_at = now + VITRIN_A11Y_RELAYOUT_MS;
+			wl_event_source_timer_update(a->relayout_timer, VITRIN_A11Y_RELAYOUT_MS);
+			return;
+		}
 	}
 }
 
@@ -893,7 +920,27 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 			}
 		}
 		n->have |= HAVE_EXTENTS;
-		if (c->sweep && r > 0 && !moved) {
+		bool marked = false;
+		if (c->sweep && r > 0) {
+			/* IN TRANSITION (a11y.h): marked by a move, settled by
+			 * VITRIN_A11Y_SETTLE_READS still reads in a row. */
+			if (moved) {
+				n->still = 0;
+				if (!n->moving) {
+					n->moving = marked = true;
+					a->transitions++;
+				}
+			} else if (n->moving && ++n->still >= VITRIN_A11Y_SETTLE_READS) {
+				n->moving = false;
+				n->still = 0;
+				marked = true;
+				a->settled++;
+			}
+			if (marked) {
+				a->gen++;
+			}
+		}
+		if (c->sweep && r > 0 && !moved && !marked) {
 			return; /* a sweep that finds nothing moved costs no push */
 		}
 		break;
@@ -1271,7 +1318,13 @@ static int on_event(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) 
 			return 0;
 		}
 		int idx = state_index(kind);
-		if (idx < 0) {
+		/* Disabled and hidden are read from the ABSENCE of two states each
+		 * (a11y_norm.c: neither enabled nor sensitive; not visible), and a
+		 * toolkit may announce only one of a pair: Firefox ESR, disabling a
+		 * button from script, leaves the other bit set here and the node
+		 * never reads disabled. So a change to either re-reads the set. */
+		if (idx < 0 || idx == 8 /* enabled */ || idx == 24 /* sensitive */ ||
+				idx == 25 /* showing */ || idx == 30 /* visible */) {
 			refetch(s, n, R_STATES);
 		} else {
 			uint32_t bit = 1u << (idx % 32);
@@ -1439,7 +1492,8 @@ void vitrin_a11y_surface_mapped(struct vitrin_shim *s) {
  *
  *   # a11y-mirror gen=.. pending=.. signals=.. applied=.. ignored=..
  *     refetches=.. settles=.. lates=.. rechecks=.. silent_drops=.. walks=..
- *     pushes=.. errors=.. relayouts=.. moved=..   (one line)
+ *     pushes=.. errors=.. relayouts=.. moved=.. transitions=.. settled=..
+ *     (one line)
  *   then, for each embedded root in (bus, path) byte order, its subtree in
  *   child order, one node per line, indented two spaces per level:
  *   <bus> <path> role=<u> states=<8 hex>.<8 hex> name=<q> desc=<q> text=<q|->
@@ -1542,7 +1596,7 @@ static void write_dump(struct vitrin_shim *s) {
 	fprintf(f,
 		"# a11y-mirror gen=%llu pending=%u signals=%llu applied=%llu ignored=%llu "
 		"refetches=%llu settles=%llu lates=%llu rechecks=%llu silent_drops=%llu walks=%llu "
-		"pushes=%llu errors=%llu relayouts=%llu moved=%llu\n",
+		"pushes=%llu errors=%llu relayouts=%llu moved=%llu transitions=%llu settled=%llu\n",
 		(unsigned long long)a->gen, a->pending, (unsigned long long)a->signals,
 		(unsigned long long)a->applied, (unsigned long long)a->ignored,
 		(unsigned long long)a->refetches, (unsigned long long)a->settles,
@@ -1550,7 +1604,8 @@ static void write_dump(struct vitrin_shim *s) {
 		(unsigned long long)a->silent_drops,
 		(unsigned long long)a->walks,
 		(unsigned long long)a->pushes, (unsigned long long)a->errors,
-		(unsigned long long)a->relayouts, (unsigned long long)a->moved);
+		(unsigned long long)a->relayouts, (unsigned long long)a->moved,
+		(unsigned long long)a->transitions, (unsigned long long)a->settled);
 	struct vitrin_a11y_plug roots[VITRIN_A11Y_MAX_PLUGS];
 	size_t n_roots = b->n_plugs;
 	memcpy(roots, b->plugs, n_roots * sizeof(roots[0]));
@@ -1599,6 +1654,7 @@ static uint32_t snap_visit(struct snap *sn, struct vitrin_a11y_node *m, int dept
 	out->text = m->text_iface ? (m->text != NULL ? m->text : "") : NULL;
 	out->has_extents = m->extents_ok;
 	memcpy(out->extents, m->ext, sizeof(out->extents));
+	out->in_transition = m->moving && m->extents_ok;
 	out->bus = m->bus;
 	out->path = m->path;
 	uint32_t *kids = &sn->kids[sn->kp];
@@ -1753,6 +1809,7 @@ void vitrin_a11y_finish(struct vitrin_shim *s) {
 	a->relayout_first = 0;
 	a->relayout_again = false;
 	a->sweeping = 0;
+	a->settle_at = 0;
 	a->active = false;
 	a->pending = 0;
 	a->inflight = 0;

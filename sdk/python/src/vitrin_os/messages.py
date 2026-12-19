@@ -15,8 +15,9 @@ Request opcodes (document order):
                              get_egress=4           (all since=2)
     vitrin_view:             capture_frame=0, observe_tree=1
                                                     (observe_tree since=2)
-    vitrin_actuator_pointer: move=0, button=1, scroll=2
-    vitrin_actuator_text:    type=0
+    vitrin_actuator_pointer: move=0, button=1, scroll=2, click_node=3
+                                                    (click_node since=2)
+    vitrin_actuator_text:    type=0, type_into=1    (type_into since=2)
     vitrin_launcher:         launch=0               (since=2)
     vitrin_layout_focus:     focus=0                (since=2)
     vitrin_layout_arrange:   set_fullscreen=0       (since=2)
@@ -54,7 +55,8 @@ particular core serves the verb.
 Event opcodes (document order):
     vitrin_handshake:        error=0, done=1
     vitrin_principal:        bound=0, attention=1        (attention since=2)
-    vitrin_grant:            resolved=0, refused=1
+    vitrin_grant:            resolved=0, refused=1, stale=2
+                                                    (stale since=2)
     vitrin_consent:          state=0
     vitrin_view:             frame_ready=0 (fd_count=1), tree_ready=1
                              (fd_count=1; since=2)
@@ -88,6 +90,10 @@ OP_MOVE = 0
 OP_BUTTON = 1
 OP_SCROLL = 2
 OP_TYPE = 0
+# The node-addressed siblings (P2.3.2; the SDK's half is P2.3.6), appended
+# after the version-1 primitives on the same facets.
+OP_CLICK_NODE = 3
+OP_TYPE_INTO = 1
 # Four of vitrin_grant's five since="2" structural mints, in document order.
 # The fifth is `get_egress` (opcode 4), listed in the table above and
 # deliberately not encoded here -- see the note under it.
@@ -346,6 +352,44 @@ def encode_type(text_oid: int, *, text: str) -> bytes:
     return enc.finish(text_oid, OP_TYPE)
 
 
+def _validate_node_act(node_id: int, expected_epoch: int) -> None:
+    """The two arguments a node-addressed act is fatal over before the wire.
+
+    A ``node_id`` of 0 is fatal ``invalid_argument`` (IDL), and so is an
+    ``expected_epoch`` above the view's epoch, which only the core can judge;
+    both are unsigned 32-bit on the wire.
+    """
+    if not 0 < node_id <= 0xFFFFFFFF:
+        raise ValueError(f"node_id {node_id} is not a nonzero uint32 (0 is fatal invalid_argument)")
+    if not 0 <= expected_epoch <= 0xFFFFFFFF:
+        raise ValueError(f"expected_epoch {expected_epoch} is not a uint32")
+
+
+def encode_click_node(pointer_oid: int, *, node_id: int, expected_epoch: int) -> bytes:
+    """`vitrin_actuator_pointer.click_node` (since 2): a click on a node."""
+    _validate_node_act(node_id, expected_epoch)
+    return (
+        MessageEncoder()
+        .put_uint(node_id)
+        .put_uint(expected_epoch)
+        .finish(pointer_oid, OP_CLICK_NODE)
+    )
+
+
+def encode_type_into(text_oid: int, *, node_id: int, text: str, expected_epoch: int) -> bytes:
+    """`vitrin_actuator_text.type_into` (since 2): text into a focused node.
+
+    The text obeys `type`'s rules (the control characters, 4096 bytes).
+    """
+    _validate_node_act(node_id, expected_epoch)
+    _validate_type_text(text)
+    enc = MessageEncoder()
+    enc.put_uint(node_id)
+    enc.put_string(text, max_bytes=protocol.MAX_TEXT_BYTES)
+    enc.put_uint(expected_epoch)
+    return enc.finish(text_oid, OP_TYPE_INTO)
+
+
 # ---------------------------------------------------------------------------
 # Event decoders (server -> client).
 # ---------------------------------------------------------------------------
@@ -411,6 +455,21 @@ class RefusedEvent:
     verb: int
     code: int
     retry_after_ms: int
+
+
+@dataclass(frozen=True)
+class StaleEvent:
+    """vitrin_grant.stale (since 2) — a node-addressed act not performed.
+
+    The compare-and-swap's answer: the grant authorized the act and the
+    target was not as observed. ``retry_after_epoch`` is 0, or for a node in
+    transition the epoch the core expects it to settle at (P2.3.4).
+    """
+
+    verb: int
+    node_id: int
+    current_epoch: int
+    retry_after_epoch: int
 
 
 @dataclass(frozen=True)
@@ -571,6 +630,7 @@ Event = (
     | AttentionEvent
     | ResolvedEvent
     | RefusedEvent
+    | StaleEvent
     | ConsentStateEvent
     | FrameReadyEvent
     | TreeReadyEvent
@@ -611,6 +671,15 @@ def _decode_resolved(dec: MessageDecoder, fd: int | None) -> ResolvedEvent:
 
 def _decode_refused(dec: MessageDecoder, fd: int | None) -> RefusedEvent:
     return RefusedEvent(verb=dec.uint(), code=dec.uint(), retry_after_ms=dec.uint())
+
+
+def _decode_stale(dec: MessageDecoder, fd: int | None) -> StaleEvent:
+    return StaleEvent(
+        verb=dec.uint(),
+        node_id=dec.uint(),
+        current_epoch=dec.uint(),
+        retry_after_epoch=dec.uint(),
+    )
 
 
 def _decode_launched(dec: MessageDecoder, fd: int | None) -> LaunchedEvent:
@@ -662,7 +731,11 @@ _EVENT_DECODERS: dict[
         0: (False, _decode_bound),
         1: (False, _decode_attention),
     },
-    "vitrin_grant": {0: (False, _decode_resolved), 1: (False, _decode_refused)},
+    "vitrin_grant": {
+        0: (False, _decode_resolved),
+        1: (False, _decode_refused),
+        2: (False, _decode_stale),
+    },
     "vitrin_consent": {0: (False, _decode_consent_state)},
     "vitrin_view": {0: (True, _decode_frame_ready), 1: (True, _decode_tree_ready)},
     "vitrin_launcher": {0: (False, _decode_launched)},

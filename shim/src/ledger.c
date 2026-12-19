@@ -114,7 +114,8 @@ static void record(struct vitrin_shim *s, enum wlr_log_importance level,
 }
 
 /* `record`, flushed regardless of level. Reserved for the `designation-*`
- * records; see the flush policy above for why those and no others. */
+ * and `semantic-*` records; see the flush policy above for why those and no
+ * others (the semantic ones are capped per outcome, ledger.h). */
 static void record_live(struct vitrin_shim *s, enum wlr_log_importance level,
 		const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 static void record_live(struct vitrin_shim *s, enum wlr_log_importance level,
@@ -339,6 +340,10 @@ static const char *const vitrin_v0_contract[] = {
 	 * report `globals-contract-drift` for it besides. */
 	"zwp_idle_inhibit_manager_v1",
 	"wl_data_device_manager",
+	/* The native tree extension (P2.5.2): Vitrin's own Wayland protocol,
+	 * protocol/vitrin-semantic-v1.xml, advertised to every app. Here for the
+	 * drift check's sake, like every global globals.c creates. */
+	"vitrin_semantic_manager_v1",
 	"zxdg_decoration_manager_v1",
 	"zwp_linux_dmabuf_v1", /* only with --dmabuf; see is_optional below */
 };
@@ -974,6 +979,67 @@ void vitrin_ledger_init(struct vitrin_shim *s) {
 	 * armed. vitrin_ledger_create_probes announces the real one. */
 }
 
+/* ---- the native tree's records (P2.5.2) ------------------------------ */
+
+static const char *const semantic_outcome_name[] = {
+	[VITRIN_LEDGER_SEMANTIC_RELAYED] = "relayed",
+	[VITRIN_LEDGER_SEMANTIC_UNCHANGED] = "unchanged",
+	[VITRIN_LEDGER_SEMANTIC_HELD] = "held",
+	[VITRIN_LEDGER_SEMANTIC_FAILED] = "failed",
+	[VITRIN_LEDGER_SEMANTIC_REFUSED] = "refused",
+};
+
+/* Count one outcome; true if its record is still under the cap. */
+static bool semantic_count(struct vitrin_ledger *l, enum vitrin_ledger_semantic_outcome o) {
+	l->semantic_outcomes[o]++;
+	if (l->semantic_printed[o] >= VITRIN_LEDGER_TREE_RECORDS) {
+		l->semantic_suppressed++;
+		return false;
+	}
+	l->semantic_printed[o]++;
+	return true;
+}
+
+void vitrin_ledger_semantic_surface(struct vitrin_shim *s) {
+	struct vitrin_ledger *l = &s->ledger;
+	l->semantic_surfaces++;
+	if (l->semantic_surfaces > VITRIN_LEDGER_TREE_RECORDS) {
+		l->semantic_suppressed++;
+		return;
+	}
+	if (!l->active) {
+		return;
+	}
+	record_live(s, WLR_INFO, "semantic-surface: seq=%llu surfaces=%llu",
+		(unsigned long long)++l->seq, (unsigned long long)l->semantic_surfaces);
+}
+
+void vitrin_ledger_semantic_tree(struct vitrin_shim *s,
+		enum vitrin_ledger_semantic_outcome outcome, uint32_t size, uint32_t nodes,
+		uint64_t digest, bool upstream, const char *error) {
+	struct vitrin_ledger *l = &s->ledger;
+	if (!semantic_count(l, outcome) || !l->active) {
+		return;
+	}
+	/* Flushed: a test reads this live, beside the mock core's trace. The
+	 * per-outcome cap is what keeps the write(2)s bounded. */
+	record_live(s, outcome == VITRIN_LEDGER_SEMANTIC_FAILED ? WLR_ERROR : WLR_INFO,
+		"semantic-tree: seq=%llu outcome=%s size=%u nodes=%u digest=%016llx upstream=%s%s%s",
+		(unsigned long long)++l->seq, semantic_outcome_name[outcome], size, nodes,
+		(unsigned long long)digest, upstream ? "core" : "none",
+		error != NULL ? " error=" : "", error != NULL ? error : "");
+}
+
+void vitrin_ledger_semantic_refused(struct vitrin_shim *s, const char *error, const char *rule,
+		uint32_t size) {
+	struct vitrin_ledger *l = &s->ledger;
+	if (!semantic_count(l, VITRIN_LEDGER_SEMANTIC_REFUSED) || !l->active) {
+		return;
+	}
+	record_live(s, WLR_ERROR, "semantic-tree: seq=%llu outcome=refused error=%s rule=%s size=%u",
+		(unsigned long long)++l->seq, error, rule, size);
+}
+
 void vitrin_ledger_finish(struct vitrin_shim *s) {
 	struct vitrin_ledger *l = &s->ledger;
 	if (!l->active) {
@@ -1068,6 +1134,20 @@ void vitrin_ledger_finish(struct vitrin_shim *s) {
 		(unsigned long long)l->designation_suppressed_clients,
 		(unsigned long long)l->designation_suppressed_refused,
 		(unsigned long long)l->designation_suppressed_writes);
+
+	/* The native tree's totals, always: "no tree was set" and "the bridge
+	 * contributed nothing" are both facts a reader checks (ledger.h). */
+	record_live(s, WLR_INFO,
+		"semantic-summary: surfaces=%llu relayed=%llu unchanged=%llu held=%llu failed=%llu "
+		"refused=%llu bridge_suppressed=%llu suppressed_records=%llu",
+		(unsigned long long)l->semantic_surfaces,
+		(unsigned long long)l->semantic_outcomes[VITRIN_LEDGER_SEMANTIC_RELAYED],
+		(unsigned long long)l->semantic_outcomes[VITRIN_LEDGER_SEMANTIC_UNCHANGED],
+		(unsigned long long)l->semantic_outcomes[VITRIN_LEDGER_SEMANTIC_HELD],
+		(unsigned long long)l->semantic_outcomes[VITRIN_LEDGER_SEMANTIC_FAILED],
+		(unsigned long long)l->semantic_outcomes[VITRIN_LEDGER_SEMANTIC_REFUSED],
+		(unsigned long long)s->up.trees_suppressed,
+		(unsigned long long)l->semantic_suppressed);
 
 	if (l->logger != NULL) {
 		wl_protocol_logger_destroy(l->logger);

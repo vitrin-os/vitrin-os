@@ -106,8 +106,12 @@
       included. The shim relays a tree at most once per commit of the
       surface, and need not relay a tree byte-identical to the one it
       relayed last, so a client may set its tree on every commit at no cost
-      upstream. When another toplevel comes to the front, the shim relays
-      that toplevel's current tree, if it has one.
+      upstream. While the surface has this object and no tree, the shim
+      relays the empty tree for it. When another toplevel comes to the
+      front, the shim relays that toplevel's current tree, if it has one;
+      if it has none and the tree the shim relayed last was a tree of this
+      interface, the shim relays the empty tree, so a tree upstream never
+      describes a window that is no longer in front.
 
       A client never sees an epoch. The core stamps the view's epoch on
       what it serves, and re-stamps a stored tree on a geometry change, so

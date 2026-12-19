@@ -543,7 +543,7 @@ $(grep '^globals-log:' "$LEDGER" || true)"
 # inside the field they landed in.
 got_v0="$(grep -o '^globals-touched: interface=[a-z0-9_]* class=v0' "$LEDGER" \
 	| sed 's/.*interface=\([a-z0-9_]*\) .*/\1/' | sort -u | tr '\n' ' ')"
-want_v0="wl_compositor wl_data_device_manager wl_output wl_seat wl_shm wl_subcompositor xdg_wm_base zwp_idle_inhibit_manager_v1 zwp_pointer_constraints_v1 zwp_pointer_gestures_v1 zwp_relative_pointer_manager_v1 zxdg_decoration_manager_v1 "
+want_v0="vitrin_semantic_manager_v1 wl_compositor wl_data_device_manager wl_output wl_seat wl_shm wl_subcompositor xdg_wm_base zwp_idle_inhibit_manager_v1 zwp_pointer_constraints_v1 zwp_pointer_gestures_v1 zwp_relative_pointer_manager_v1 zxdg_decoration_manager_v1 "
 [[ "$got_v0" == "$want_v0" ]] || fail "[d] the advertised v0 global set is not the contract
   got:  $got_v0
   want: $want_v0

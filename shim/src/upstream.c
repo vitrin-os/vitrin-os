@@ -34,6 +34,7 @@
 #include "constraint.h"
 #include "designation.h"
 #include "ledger.h"
+#include "semantic.h"
 #include "server.h"
 #include "upstream.h"
 #include "vitrin-protocol.h"
@@ -360,8 +361,45 @@ static bool send_tree(struct vitrin_shim *s) {
 	return ok;
 }
 
-void vitrin_upstream_stage_tree(struct vitrin_shim *s, int fd, uint32_t size) {
+int vitrin_upstream_tree_memfd(const uint8_t *data, size_t len) {
+	int fd = memfd_create("vitrin-tree", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+	if (fd < 0) {
+		return -1;
+	}
+	size_t off = 0;
+	while (off < len) {
+		ssize_t w = write(fd, data + off, len - off);
+		if (w < 0 && errno == EINTR) {
+			continue;
+		}
+		if (w <= 0) {
+			int saved = w < 0 ? errno : EIO;
+			close(fd);
+			errno = saved;
+			return -1;
+		}
+		off += (size_t)w;
+	}
+	if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL) != 0) {
+		int saved = errno;
+		close(fd);
+		errno = saved;
+		return -1;
+	}
+	return fd;
+}
+
+void vitrin_upstream_stage_tree(struct vitrin_shim *s, int fd, uint32_t size,
+		enum vitrin_tree_source source) {
 	struct vitrin_upstream *up = &s->up;
+	/* The arbiter (P2.5.2): one upstream tree, from one source. Checked
+	 * before the standalone branch so the count means the same thing with
+	 * and without a core. */
+	if (source == VITRIN_TREE_SOURCE_A11Y && vitrin_semantic_owns_tree(s)) {
+		close(fd);
+		up->trees_suppressed++;
+		return;
+	}
 	if (!up->active) {
 		close(fd);
 		return;
@@ -371,6 +409,7 @@ void vitrin_upstream_stage_tree(struct vitrin_shim *s, int fd, uint32_t size) {
 	}
 	up->tree_fd = fd;
 	up->tree_size = size;
+	up->trees_staged++;
 	/* A tree whose app drew nothing new would otherwise wait for the next
 	 * pixel change, which an idle app may never make. The tick this asks
 	 * for forwards pixels if the scene has any, and the tree alone if not

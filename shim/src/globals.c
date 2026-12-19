@@ -8,7 +8,8 @@
  *   wl_compositor, wl_subcompositor, xdg_wm_base, wl_seat,
  *   zwp_relative_pointer_manager_v1, zwp_pointer_gestures_v1,
  *   zwp_pointer_constraints_v1, zwp_idle_inhibit_manager_v1,
- *   wl_data_device_manager, zxdg_decoration_manager_v1
+ *   wl_data_device_manager, zxdg_decoration_manager_v1,
+ *   vitrin_semantic_manager_v1
  *   (+ zwp_linux_dmabuf_v1 iff --dmabuf)
  *
  * The global list is a contract, not a floor (see the issue / plan E6): each
@@ -56,6 +57,7 @@
 #include "clipboard.h"
 #include "constraint.h"
 #include "idle.h"
+#include "semantic.h"
 #include "server.h"
 
 /* Decline server-side decorations: whenever a client asks for a decoration
@@ -488,6 +490,14 @@ bool vitrin_create_globals(struct vitrin_shim *s) {
 	 * observable bind rather than silence (ledger.h). Last so that everything
 	 * above it is the real contract and everything after it is not, which is
 	 * also the order the ledger reports them in. */
+	/* vitrin_semantic_manager_v1 (P2.5.2): Vitrin's own protocol, so it cites
+	 * no `globals-demand` line -- no app can demand an interface that did not
+	 * exist. It is the native tree path of plan E2.5, and its evidence is the
+	 * plan row and docs/protocol/15-vitrin-semantic-v1.md. An app that does
+	 * not bind it is unaffected: the accessibility bridge describes it as
+	 * before. */
+	vitrin_semantic_create(s);
+
 	vitrin_ledger_create_probes(s);
 
 	return true;

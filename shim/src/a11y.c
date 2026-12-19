@@ -1671,33 +1671,6 @@ static uint32_t snap_visit(struct snap *sn, struct vitrin_a11y_node *m, int dept
 	return idx;
 }
 
-/* A sealed memfd holding `len` bytes of `data`, or -1. Sealed against
- * shrinking, growing and writing before it is sent, as push_tree's IDL
- * requires, so the bytes the core reads cannot change under it. */
-static int sealed_memfd(const uint8_t *data, size_t len) {
-	int fd = memfd_create("vitrin-tree", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-	if (fd < 0) {
-		return -1;
-	}
-	size_t off = 0;
-	while (off < len) {
-		ssize_t w = write(fd, data + off, len - off);
-		if (w < 0 && errno == EINTR) {
-			continue;
-		}
-		if (w <= 0) {
-			close(fd);
-			return -1;
-		}
-		off += (size_t)w;
-	}
-	if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL) != 0) {
-		close(fd);
-		return -1;
-	}
-	return fd;
-}
-
 /* Normalize the mirror and stage it for the next commit (upstream.c). */
 static void push_tree(struct vitrin_shim *s) {
 	struct vitrin_a11y *a = &s->a11y;
@@ -1757,7 +1730,7 @@ static void push_tree(struct vitrin_shim *s) {
 			kept, sn.n);
 		a->tree_cut_logged = true;
 	}
-	int fd = sealed_memfd(payload, len);
+	int fd = vitrin_upstream_tree_memfd(payload, len);
 	free(payload);
 	if (fd < 0) {
 		a->errors++;
@@ -1765,8 +1738,9 @@ static void push_tree(struct vitrin_shim *s) {
 		return;
 	}
 	a->trees++;
-	vitrin_upstream_stage_tree(s, fd, (uint32_t)len);
+	vitrin_upstream_stage_tree(s, fd, (uint32_t)len, VITRIN_TREE_SOURCE_A11Y);
 }
+
 
 void vitrin_a11y_round_end(struct vitrin_shim *s) {
 	struct vitrin_a11y *a = &s->a11y;

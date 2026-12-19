@@ -497,9 +497,12 @@ shim_exe = executable(
     'src/a11y_bus.c',
     'src/a11y.c',
     'src/a11y_norm.c',
+    'src/semantic.c',
   ),
   protocol_sources,
   protocol_headers,
+  semantic_server_header,
+  semantic_code,
   probe_catalogue_h,
   include_directories: inc,
   dependencies: shim_deps,
@@ -618,9 +621,12 @@ if wlcs_opt.enabled() or (wlcs_opt.auto() and wlcs_dep.found())
       'src/a11y_bus.c',
       'src/a11y.c',
       'src/a11y_norm.c',
+      'src/semantic.c',
     ),
     protocol_sources,
     protocol_headers,
+    semantic_server_header,
+    semantic_code,
     probe_catalogue_h,
     include_directories: inc,
     dependencies: shim_deps + [wlcs_dep, dependency('threads')],
@@ -901,6 +907,42 @@ if have_idle_client
     timeout: 60,
   )
 endif
+
+# --- P2.5.2: the native tree, served and relayed ----------------------------
+# `semantic-client` speaks vitrin-semantic-v1 from the app's side -- no toolkit
+# does yet -- and the script beside it is a COMPONENT test against
+# `mock_core.c`, never milestone acceptance (CLAUDE.md): it proves the shim
+# relays one push_tree per commit whose tree changed, none for one that did
+# not, in the frame's order, and refuses every malformed request on the app's
+# connection without relaying it. E2.5's gate is P2.5.5's real-app test.
+#
+# The client half of the protocol is the scanner's output above, run with
+# `--strict` like the server half the shim compiles.
+semantic_client = executable(
+  'semantic-client',
+  files('tests/semantic_client.c'),
+  semantic_client_header,
+  semantic_code,
+  xdg_shell_client_header,
+  xdg_shell_code,
+  include_directories: inc,
+  dependencies: [wayland_client],
+)
+
+test(
+  'native-tree',
+  find_program('bash'),
+  args: [
+    files('tests/acceptance/native_tree.sh'),
+  ],
+  env: {
+    'BUILD_DIR': meson.current_build_dir(),
+  },
+  depends: [shim_exe, mock_core, semantic_client],
+  # Two runs, each ended by the script when its client exits; (B) opens 28
+  # connections in turn. The budget is for a loaded runner, not the pace.
+  timeout: 120,
+)
 
 # --- P2.6.5 (#189): the shipped shim survives a real designation --------
 # A COMPONENT test, not milestone acceptance: it drives the real `vitrin-shim`

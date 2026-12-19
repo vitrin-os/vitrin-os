@@ -83,6 +83,13 @@ WANT_DMABUF="${WANT_DMABUF:-0}"
 #     as `class=probe advertised=1 binds=1 status=bound`. See include/idle.h,
 #     and note that docs/firefox.md still lists the interface among the refused
 #     ones with the argument that overturning it had to answer.
+#   vitrin_semantic_manager_v1 (P2.5.2): Vitrin's own Wayland protocol
+#     (protocol/vitrin-semantic-v1.xml), through which an app hands the shim a
+#     semantic tree of its own; the shim checks it and relays it upstream as
+#     `vitrin_shim_surface.push_tree`. No app can have demanded an interface
+#     that did not exist, so its evidence is the plan (E2.5) and
+#     docs/protocol/15-vitrin-semantic-v1.md rather than a ledger line. See
+#     include/semantic.h.
 #
 # The first two are app-internal by construction -- one client per shim means
 # both ends of any transfer, and both ends of any subsurface relation, are the
@@ -91,7 +98,7 @@ WANT_DMABUF="${WANT_DMABUF:-0}"
 # reaches; the constraints one and the idle inhibitor additionally ask the core
 # for something, and the core decides. See the arguments at their constructors
 # in src/globals.c.
-expected=(wl_compositor wl_subcompositor wl_shm wl_seat wl_output xdg_wm_base wl_data_device_manager zxdg_decoration_manager_v1 zwp_relative_pointer_manager_v1 zwp_pointer_gestures_v1 zwp_pointer_constraints_v1 zwp_idle_inhibit_manager_v1)
+expected=(wl_compositor wl_subcompositor wl_shm wl_seat wl_output xdg_wm_base wl_data_device_manager zxdg_decoration_manager_v1 zwp_relative_pointer_manager_v1 zwp_pointer_gestures_v1 zwp_pointer_constraints_v1 zwp_idle_inhibit_manager_v1 vitrin_semantic_manager_v1)
 if [[ "$WANT_DMABUF" == "1" ]]; then
 	expected+=(zwp_linux_dmabuf_v1)
 fi

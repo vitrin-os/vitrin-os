@@ -122,6 +122,43 @@
  *                        refused=N writes=N suppressed_clients=N
  *                        suppressed_refused=N suppressed_writes=N
  *
+ * THE NATIVE TREE'S RECORDS (P2.5.2, `vitrin_semantic_manager_v1`, semantic.h).
+ * Appended the same way, `version=1` unchanged:
+ *
+ *   semantic-surface: seq=N surfaces=N
+ *   semantic-tree:    seq=N outcome=relayed|unchanged|held|failed size=N nodes=N
+ *                     digest=HEX16 upstream=core|none [error=WHAT]
+ *   semantic-tree:    seq=N outcome=refused error=invalid_tree|invalid_fd|invalid_format
+ *                     rule=NAME size=N
+ *   semantic-summary: surfaces=N relayed=N unchanged=N held=N failed=N refused=N
+ *                     bridge_suppressed=N suppressed_records=N
+ *
+ * `relayed` is a tree the shim staged for the core's next commit; with
+ * `upstream=none` (--no-upstream) there is no core and the record says what
+ * would have gone up. `unchanged` is a committed tree byte-identical to the
+ * one staged last, which is not relayed again. `held` is a tree committed on
+ * a surface that was not the front toplevel's at that commit -- a toplevel's
+ * first tree is one, because wlroots applies it before the commit that maps
+ * the toplevel, and a `relayed` record for the same digest follows. `failed`
+ * is one the shim could not put in a memfd. `refused` is a set_tree the app
+ * was answered with a protocol error for; `rule` is the check that failed
+ * (semantic.c `vitrin_semantic_check_name`, or the fd's: not_a_memfd,
+ * not_sealed, shorter_than_size, unreadable). `digest` is FNV-1a 64 of the
+ * payload, the digest tests/mock_core.c traces for every push_tree, so a
+ * reader can match a tree the app set to the bytes the core read. A record
+ * with `nodes=0 size=16` is the empty tree, which the shim relays when the
+ * front toplevel stops describing itself (semantic.c `settle`).
+ *
+ * `semantic-surface` is one get_semantic_surface served; `surfaces` counts
+ * them. It and `semantic-tree` are APP-PACED (an app may set a tree every
+ * frame, or make objects in a loop), so at most VITRIN_LEDGER_TREE_RECORDS of
+ * each kind and outcome are printed and the rest counted into
+ * `suppressed_records`; the summary's totals count all of
+ * them. `bridge_suppressed` is the accessibility bridge's trees dropped while
+ * a native tree owned the upstream surface (upstream.c), emitted even when 0,
+ * because "the bridge contributed nothing" is a fact a test reads. The
+ * summary is written at teardown, whether or not anything was set.
+ *
  * `tier=in-realm` iff the socket's directory is exactly `/run/vitrin`, the
  * constant the realm's mount namespace presents at `--isolation=default`;
  * `host-path` is every other spelling, and is the tier at which any process
@@ -230,6 +267,12 @@ struct wl_interface;
  * record is at ERROR level on the stderr vitrind inherits. */
 #define VITRIN_LEDGER_DEMAND_RECORDS 8
 
+/* Per-outcome cap on the app-paced `semantic-tree` records (P2.5.2). Larger
+ * than the demand cap because each record is a distinct tree a reader may
+ * want to match to a push_tree, and still a bound: an app setting a tree at
+ * 60 Hz writes 64 lines per outcome and is counted after that. */
+#define VITRIN_LEDGER_TREE_RECORDS 64
+
 struct vitrin_ledger_row {
 	char interface[VITRIN_LEDGER_NAME_MAX];
 	/* We sent the client a `wl_registry.global` for this interface. Learned
@@ -297,6 +340,14 @@ struct vitrin_ledger {
 	uint64_t designation_suppressed_refused;
 	uint64_t designation_suppressed_writes;
 
+	/* The native tree's counters (P2.5.2): totals for `semantic-summary`,
+	 * indexed by `enum vitrin_ledger_semantic_outcome`, and how many of each
+	 * were printed, against VITRIN_LEDGER_TREE_RECORDS. */
+	uint64_t semantic_surfaces;
+	uint64_t semantic_outcomes[5];
+	uint64_t semantic_printed[5];
+	uint64_t semantic_suppressed;
+
 	/* `--globals-log PATH`, or NULL. Flushed after every record the run may
 	 * not survive to repeat -- `globals-demand` and `globals-error`, both at
 	 * WLR_ERROR -- and at teardown. Routine records ride the stdio buffer:
@@ -356,6 +407,32 @@ void vitrin_ledger_designation_client(struct vitrin_shim *s,
 void vitrin_ledger_designation_relay(struct vitrin_shim *s, uint32_t designation_id,
 	bool directory, bool read_write, uint32_t name_len,
 	enum vitrin_ledger_designation_outcome outcome, int err);
+
+/* ---- the native tree's emitters (P2.5.2, semantic.c) ------------------ */
+
+/* The `semantic-tree` outcomes, in the grammar's order. Values index
+ * `semantic_outcomes[]` and `semantic_printed[]`. */
+enum vitrin_ledger_semantic_outcome {
+	VITRIN_LEDGER_SEMANTIC_RELAYED = 0,
+	VITRIN_LEDGER_SEMANTIC_UNCHANGED = 1,
+	VITRIN_LEDGER_SEMANTIC_HELD = 2,
+	VITRIN_LEDGER_SEMANTIC_FAILED = 3,
+	VITRIN_LEDGER_SEMANTIC_REFUSED = 4,
+};
+
+/* A get_semantic_surface was served. */
+void vitrin_ledger_semantic_surface(struct vitrin_shim *s);
+
+/* One committed tree's fate (any outcome but REFUSED). `error` is printed
+ * when not NULL. Capped per outcome. */
+void vitrin_ledger_semantic_tree(struct vitrin_shim *s,
+	enum vitrin_ledger_semantic_outcome outcome, uint32_t size, uint32_t nodes,
+	uint64_t digest, bool upstream, const char *error);
+
+/* One set_tree answered with a protocol error: `error` is the protocol
+ * error's name, `rule` the check that failed. Capped like the others. */
+void vitrin_ledger_semantic_refused(struct vitrin_shim *s, const char *error, const char *rule,
+	uint32_t size);
 
 /* `app-domain: ...`, once, from `vitrin_app_landlock_prepare` (P2.6.11): the
  * second Landlock domain the app will enter, or `none` when the core asked for

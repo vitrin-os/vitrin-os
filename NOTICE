@@ -156,7 +156,10 @@ THIRD-PARTY — not ours to license
     alongside it. Vendored, not relicensed by anything in this file.
 
       * LiberationSans-Regular.ttf — Liberation Sans, unmodified
-        (LICENSE-OFL-1.1.txt).
+        (LICENSE-OFL-1.1.txt). Also compiled into the examples/native-demo
+        binary (P2.5.4), which draws its text with it rather than shipping
+        a font of its own; the binary is an example, not a release
+        artifact, and the face stays under the OFL there too.
       * kana-atlas-14px.bin — the picker's Japanese glyphs, RASTERIZED
         from Noto Sans CJK JP (LICENSE-OFL-1.1-NotoSansCJK.txt). Not a
         copy of that face and not a font at all: coverage bitmaps for

@@ -37,6 +37,18 @@
 //!                                real paths are untracked, staged, or
 //!                                committed.
 //!
+//! cargo xtask native-demo [--repaints N] [--no-build]
+//!                                Build examples/native-demo (P2.5.4) and run
+//!                                it under a bare `vitrin-shim --no-upstream`
+//!                                (resolved like `demo`'s, VITRIN_C_SHIM_BIN
+//!                                or shim/build). The app commits one frame
+//!                                and N more (default 100) with nothing
+//!                                changed; the check holds its stdout to the
+//!                                shim's ledger: its four controls named, its
+//!                                tree byte-stable, relayed once and found
+//!                                unchanged N times. No core: the real chain
+//!                                is ★P2.5.5's gate. src/native_demo.rs.
+//!
 //! cargo xtask bless [--filter S]  Regenerate the checked-in golden files --
 //!                                the single documented entrypoint for it.
 //!                                Drives the env-var-gated golden tests
@@ -220,6 +232,7 @@ mod isolation_matrix;
 mod kana_atlas;
 mod kernel_matrix;
 mod limits;
+mod native_demo;
 mod protocol_tables;
 mod semantic_map;
 mod session_matrix;
@@ -245,7 +258,7 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> &'static str {
-    "usage: cargo xtask codegen [--check]\n       cargo xtask demo [--headless] [--task K=V]...\n       cargo xtask bless [--filter SUBSTR]\n       cargo xtask session-matrix [--check]\n       cargo xtask isolation-matrix [--check]\n       cargo xtask kernel-matrix [--check]\n       cargo xtask limits-check [--tracker]\n       cargo xtask verb-sets [--check]\n       cargo xtask protocol-tables [--check]\n       cargo xtask semantic-map [--check]\n       cargo xtask kana-atlas [--check]\n       cargo xtask skip-scan\n       cargo xtask skip-census --min-tests N [--expect-self-marker] -- CMD [ARG...]"
+    "usage: cargo xtask codegen [--check]\n       cargo xtask demo [--headless] [--task K=V]...\n       cargo xtask native-demo [--repaints N] [--no-build]\n       cargo xtask bless [--filter SUBSTR]\n       cargo xtask session-matrix [--check]\n       cargo xtask isolation-matrix [--check]\n       cargo xtask kernel-matrix [--check]\n       cargo xtask limits-check [--tracker]\n       cargo xtask verb-sets [--check]\n       cargo xtask protocol-tables [--check]\n       cargo xtask semantic-map [--check]\n       cargo xtask kana-atlas [--check]\n       cargo xtask skip-scan\n       cargo xtask skip-census --min-tests N [--expect-self-marker] -- CMD [ARG...]"
 }
 
 fn run() -> Result<()> {
@@ -430,6 +443,36 @@ fn run() -> Result<()> {
             let report = protocol_tables::check(&workspace_root()?)?;
             println!("{report}");
             Ok(())
+        }
+        "native-demo" => {
+            // P2.5.4's launcher: examples/native-demo under a bare shim, checked
+            // against the shim's own ledger (src/native_demo.rs).
+            let mut opts = native_demo::Options {
+                repaints: 100,
+                build: true,
+            };
+            let mut rest = args[1..].iter();
+            while let Some(arg) = rest.next() {
+                match arg.as_str() {
+                    "--repaints" => {
+                        let n = rest.next().ok_or_else(|| {
+                            anyhow::anyhow!("--repaints needs a count\n\n{}", usage())
+                        })?;
+                        opts.repaints = n
+                            .parse()
+                            .with_context(|| format!("--repaints {n} is not a count"))?;
+                    }
+                    "--no-build" => opts.build = false,
+                    "-h" | "--help" => {
+                        println!("{}", usage());
+                        return Ok(());
+                    }
+                    other => bail!("unknown flag '{other}' for 'native-demo'\n\n{}", usage()),
+                }
+            }
+            let root = workspace_root()?;
+            let shim = resolve_shim_bin(&root)?;
+            native_demo::run(&root, &shim, &WLR_ENV, &opts)
         }
         "semantic-map" => {
             // Reads protocol/accesskit-map.txt, the IDL's two schema enums and

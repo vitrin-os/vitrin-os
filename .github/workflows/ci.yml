@@ -1997,6 +1997,29 @@ jobs:
           meson setup "${RUNNER_TEMP}/shim-build" shim
           meson compile -C "${RUNNER_TEMP}/shim-build"
 
+      - name: "Native demo, P2.5.4 (examples/native-demo under a bare vitrin-shim)"
+        # examples/native-demo is a Cargo workspace of its own, as fuzz/ is:
+        # egui's dependency graph stays out of the root lockfile and out of
+        # the root `cargo deny` budget, so neither the warm build above nor
+        # the `rust` job reaches it. Its fmt, clippy and unit tests (the
+        # AccessKit -> canonical_v1 conversion) run here, then the release
+        # build, then P2.5.4's acceptance: `cargo xtask native-demo` runs the
+        # app under the shim built above with no core, and holds the app's
+        # own account (four named controls, tree byte-stable over 100
+        # repaints) to the shim's ledger (one relayed tree with the app's
+        # digest, unchanged=100, refused=0). A COMPONENT check: the core is
+        # ★P2.5.5's gate, in the suite below, which runs the binary this
+        # step leaves at examples/native-demo/target/release/.
+        if: hashFiles('tests/integration/run.sh') != ''
+        env:
+          VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
+        run: |
+          cargo fmt --manifest-path examples/native-demo/Cargo.toml --check
+          cargo clippy --locked --manifest-path examples/native-demo/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path examples/native-demo/Cargo.toml
+          cargo build --release --locked --manifest-path examples/native-demo/Cargo.toml
+          cargo xtask native-demo --no-build
+
       - name: What confinement this runner actually grants (diagnostic, never fails)
         # Why this exists, and why it prints rather than asserts.
         #

@@ -4350,7 +4350,12 @@ mod tests {
         fx.push_tree(moving(Some("field"), "field"));
         let again = fx.slot.epoch();
         // The view's last span, since the field has none of its own.
-        stale_retry(&fx.use_(type_into(field, again)), field, again, again + span);
+        stale_retry(
+            &fx.use_(type_into(field, again)),
+            field,
+            again,
+            again + span,
+        );
         let used = fx.use_(click(field, again));
         stale_retry(&used, field, again, again + span);
         // What the flight recorder is told (P2.3.7): why, and the view's

@@ -623,7 +623,8 @@ impl TreeSlot {
             self.spans.insert(id, span);
             self.view_span = span;
         }
-        self.spans.retain(|id, _| rebound.tree.nodes.contains_key(id));
+        self.spans
+            .retain(|id, _| rebound.tree.nodes.contains_key(id));
         tracing::trace!(version, ?counts, "node epochs");
         self.counts.add(&counts);
         let tree = ReadTree {
@@ -1580,7 +1581,11 @@ mod tests {
         let first = slot.latch(read(&base())).unwrap();
         let id = core_id(&slot, "target");
         assert!(cause(&slot, id, first).is_empty(), "as observed: no cause");
-        assert_eq!(cause(&slot, id, first - 1), ["inserted"], "it arrived after");
+        assert_eq!(
+            cause(&slot, id, first - 1),
+            ["inserted"],
+            "it arrived after"
+        );
 
         // A move: geometry, and only for an expected epoch before it.
         let moved = slot.latch(read(&target_at(5, false))).unwrap();
@@ -1616,7 +1621,11 @@ mod tests {
         slot.clear();
         assert_eq!(cause(&slot, id, 0), ["gone"]);
         assert_eq!(
-            Moved::default().unpointable().unfocused().labels().collect::<Vec<_>>(),
+            Moved::default()
+                .unpointable()
+                .unfocused()
+                .labels()
+                .collect::<Vec<_>>(),
             ["no_point", "not_focused"]
         );
     }
@@ -1667,8 +1676,15 @@ mod tests {
         sib.bounds.as_mut().unwrap().x += 3;
         sib.states = vec![NodeState::InTransition as u32];
         let sib_began = slot.latch(read(&t)).unwrap();
-        assert_eq!(slot.settle_epoch(core_id(&slot, "sibling")), Some(sib_began + span));
-        assert_eq!(slot.settle_epoch(id), Some(again + span), "its own start kept");
+        assert_eq!(
+            slot.settle_epoch(core_id(&slot, "sibling")),
+            Some(sib_began + span)
+        );
+        assert_eq!(
+            slot.settle_epoch(id),
+            Some(again + span),
+            "its own start kept"
+        );
     }
 
     #[test]
@@ -1697,7 +1713,10 @@ mod tests {
         gone.nodes.get_mut(&2).unwrap().children = vec![4, 5];
         slot.latch(read(&gone)).unwrap();
         assert_eq!(slot.settle_epoch(id), None);
-        assert!(!slot.spans.contains_key(&id), "no span kept for a node the tree lost");
+        assert!(
+            !slot.spans.contains_key(&id),
+            "no span kept for a node the tree lost"
+        );
         slot.clear();
         assert!(slot.spans.is_empty());
     }

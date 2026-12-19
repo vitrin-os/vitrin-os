@@ -342,10 +342,17 @@ the `realm_died` its `invalid_tree` causes. Its evidence is component tests in
 `crates/vitrin-core/src/semantic/` and `crates/vitrin-core/src/session.rs`: a
 10^6-node tree and a 10^5-deep one are each refused for a measured peak-RSS
 delta under 8 MB, and a cycle in child links is refused rather than followed.
-There is also a fuzz target, `fuzz/fuzz_targets/tree_decode.rs`. The first app
-that binds the global (P2.5.4's `examples/native-demo/`) and the mock-free gate
-(P2.5.5) are still to land, so no claim on this page is yet proven against the
-shipped `vitrind`.
+There is also a fuzz target, `fuzz/fuzz_targets/tree_decode.rs`.
+
+The first app that binds the global is P2.5.4's
+[`examples/native-demo/`](../../examples/native-demo/README.md), an egui form
+that sets egui's AccessKit tree beside every buffer. `cargo xtask native-demo`
+runs it under a bare shim, with no core: its four controls are named, its tree
+is the same bytes over 100 repaints, and the shim's ledger shows that tree
+relayed once and found unchanged 100 times, with none refused. That is a
+component check of the app against the real shim. The mock-free gate (P2.5.5)
+is still to land, so no claim on this page is yet proven against the shipped
+`vitrind`.
 
 ## Growth
 

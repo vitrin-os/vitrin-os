@@ -1,0 +1,37 @@
+[package]
+name = "vitrin-native-demo"
+version = "0.0.0"
+publish = false
+edition = "2021"
+# egui 0.35's floor. The pinned toolchain (rust-toolchain.toml, 1.94.1) is
+# above it; egui 0.36 needs 1.95, which is why the demo is on 0.35.
+rust-version = "1.92"
+# Not a workspace member (see below), so nothing is inherited -- state it.
+# Apache-2.0 like everything under examples/ (NOTICE, D-016).
+license = "Apache-2.0"
+
+# A workspace of its own, as fuzz/ is. egui brings a GUI toolkit's dependency
+# graph (text shaping, font parsing, image types), and none of it belongs in
+# the root Cargo.lock, in `cargo build --workspace`, or in the root
+# `cargo deny` budget, which is written for the trusted core. CI builds,
+# lints and tests this crate in the `integration` job, where the shim it runs
+# under is built.
+[workspace]
+
+[dependencies]
+# P2.5.4's pin. AccessKit comes with it (0.24.1 at this version; the tree
+# conversion in src/tree.rs says how that meets the repository's 0.25.2
+# schema pin). Default features off: the default fonts are not shipped, the
+# demo draws with the Liberation Sans vendored under crates/vitrin-core.
+egui = { version = "=0.35.0", default-features = false }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
+# Generates the client side of protocol/vitrin-semantic-v1.xml at build time.
+# The interface tables it emits name `wayland_backend` directly.
+wayland-scanner = "0.31"
+wayland-backend = "0.3"
+# libxkbcommon by dlopen: the shim's keymap changes as an agent types.
+xkbcommon-dl = "0.4"
+rustix = { version = "1", features = ["fs", "mm", "event", "time"] }
+# The canonical_v1 writer and the strict reader (Apache-2.0, no dependencies).
+vitrin-protocol = { path = "../../crates/vitrin-protocol" }

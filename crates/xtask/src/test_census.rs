@@ -267,6 +267,20 @@ pub const CI_TEST_RUNS: &[CiTestRun] = &[
         debug: true,
         needle: "cargo test --manifest-path fuzz/Cargo.toml",
     },
+    CiTestRun {
+        // P2.5.4: examples/native-demo is a Cargo workspace of its own, as
+        // fuzz/ is, so only this row reaches its tests.
+        job: "integration",
+        package: Some("vitrin-native-demo"),
+        bin: None,
+        features: &[],
+        no_default_features: false,
+        filters: &[],
+        exact: false,
+        ignored: false,
+        debug: true,
+        needle: "cargo test --locked --manifest-path examples/native-demo/Cargo.toml",
+    },
 ];
 
 /// What it MEANS that no libtest run in CI selects a given `#[test]`.
@@ -937,6 +951,13 @@ fn collect_tests(root: &Path) -> Result<Vec<TestItem>> {
     if root.join("fuzz/Cargo.toml").is_file() {
         packages.push(("vitrin-fuzz".to_string(), root.join("fuzz")));
     }
+    // examples/native-demo (P2.5.4) is one too, for the same reason.
+    if root.join("examples/native-demo/Cargo.toml").is_file() {
+        packages.push((
+            "vitrin-native-demo".to_string(),
+            root.join("examples/native-demo"),
+        ));
+    }
 
     let mut out = Vec::new();
     for (package, dir) in &packages {
@@ -1115,10 +1136,11 @@ fn covers(run: &CiTestRun, test: &TestItem, build: &Build) -> Result<bool> {
         if package != test.package {
             return Ok(false);
         }
-    } else if test.package == "vitrin-fuzz" {
+    } else if test.package == "vitrin-fuzz" || test.package == "vitrin-native-demo" {
         // `--workspace` is the ROOT workspace, and fuzz/ is deliberately not
-        // a member of it (fuzz/README.md). This is the one package a
-        // `--workspace` row does not reach.
+        // a member of it (fuzz/README.md), nor is examples/native-demo
+        // (its Cargo.toml). These are the packages a `--workspace` row does
+        // not reach.
         return Ok(false);
     }
     if run.bin.is_some() && test.target != Target::MainBin {
@@ -1218,6 +1240,8 @@ pub fn check_test_coverage(
         }
         let manifest = if test.package == "vitrin-fuzz" {
             root.join("fuzz/Cargo.toml")
+        } else if test.package == "vitrin-native-demo" {
+            root.join("examples/native-demo/Cargo.toml")
         } else {
             root.join("crates").join(&test.package).join("Cargo.toml")
         };

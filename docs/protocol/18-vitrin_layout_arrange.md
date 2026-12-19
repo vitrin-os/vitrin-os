@@ -165,6 +165,22 @@ converge again the moment that realm is fullscreened.
 A client must not read a mode change as a guarantee that anything moved.
 Setting the mode a realm is already in is legal and is a no-op.
 
+### The view's epoch
+
+A `set_fullscreen` that **changes the realm's view size** moves that realm's
+[view epoch](06-vitrin_view.md) as a geometry change (D-018(5)), at the act and
+before the app has answered the `configure` with a single frame. An agent holding
+a node reference from an earlier observation is therefore answered
+[`vitrin_grant.stale`](04-vitrin_grant.md#stale) on its next
+[`click_node`](07-vitrin_actuator_pointer.md#click_node-since-2) or
+[`type_into`](08-vitrin_actuator_text.md#type_into-since-2), rather than acting
+at coordinates the arrangement has already moved. Waiting for the app's next
+frame to move the epoch would leave a window in which the click is admitted at
+the old place. A `set_fullscreen` that changes no size moves nothing: windowed
+never does, and fullscreen at the size the realm already has does not, which
+keeps the mode switch that [changes nothing an observer can
+see](#a-consequence-worth-stating-plainly) from costing an agent a retry.
+
 ### Arranging a hidden realm
 
 This request is defined for the granted realm **whether or not that realm

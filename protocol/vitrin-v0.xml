@@ -3736,6 +3736,13 @@
 
         Focusing the realm that is already focused is legal and is a no-op.
 
+        A focus that moves the output moves the view epoch of both realms,
+        the one that gains the output and the one that loses it, because
+        each one's stacking changed (D-018(5)). An agent holding a node
+        reference into either from an earlier observation is answered
+        vitrin_grant.stale on its next click_node or type_into. The no-op
+        focus moves nothing.
+
         Focus is rate-limited by the grant's max_event_rate like every
         other use, which is what stops a holder from flickering the output
         between realms faster than a human can read it.
@@ -3852,6 +3859,16 @@
         must not read a mode change as a guarantee that anything moved.
 
         Setting the mode a realm is already in is legal and is a no-op.
+
+        THE VIEW'S EPOCH. A set_fullscreen that changes the realm's view
+        size moves that realm's view epoch as a geometry change
+        (D-018(5)), at the act and before the app has answered the
+        configure with a single frame. An agent holding a node reference
+        from an earlier observation is therefore answered
+        vitrin_grant.stale on its next click_node or type_into, rather than
+        acting at coordinates the arrangement has already moved. A
+        set_fullscreen that changes no size moves nothing: windowed never
+        does, and fullscreen at the size the realm already has does not.
 
         This request is defined for the granted realm whether or not that
         realm holds the output. A realm arranged while hidden takes the

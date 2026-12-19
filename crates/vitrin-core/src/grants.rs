@@ -1067,12 +1067,21 @@ pub(crate) struct Constraints {
     pub one_shot: Option<bool>,
 }
 
+/// How many levels a grant may sit below its root: **1** (D-052, closing
+/// the PRD's open question Q4, the IETF AIMS "delegation-chain-depth"
+/// problem). A root grant may have children. A child is never a parent.
+/// The `vitrin_grant` IDL description states the same cap normatively, so
+/// the wire and this constant say one thing; raising it is a recorded
+/// decision and a change to that description, never a deployment setting.
+pub(crate) const MAX_DELEGATION_DEPTH: u32 = 1;
+
 /// One grant-table row, field-for-field the PRD Doc 2 section 5.2 shape --
 /// nothing added, nothing omitted. Liveness (spent/revoked) and the cached
 /// expiry deadline are table bookkeeping, deliberately *outside* this
 /// struct, so `Debug` renders exactly the canonical row.
 ///
-/// Construction is table-only ([`GrantTable::insert`]) and access is
+/// Construction is table-only ([`GrantTable::insert`], and
+/// [`GrantTable::insert_delegated`] for a child) and access is
 /// read-only (`&GrantRow`), so every invariant the insert path checks
 /// holds for every row ever observable.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1100,7 +1109,10 @@ pub(crate) struct GrantRow {
     /// Present-but-null until attenuation lands (a documented
     /// `vitrin_grant` version-2+ growth seam): the parent in the PRD's
     /// attenuation/revocation tree, `None` for every root grant --
-    /// and every MVP grant is a root.
+    /// and every grant the wire can create today is a root. When it is
+    /// `Some`, it names a root: the chain is at most
+    /// [`MAX_DELEGATION_DEPTH`] deep (D-052, closing Q4), and
+    /// [`GrantTable::insert_delegated`] is the only path that sets it.
     pub parent_grant_id: Option<GrantId>,
     /// Present-but-null until P2.7.4 (see [`PinnedAddrs`]): the addresses
     /// this grant's `net:` host resolved to at grant time. `None` on every
@@ -1150,6 +1162,13 @@ pub(crate) enum InsertError {
     /// `issued_at + expiry` is not representable as an `Instant`
     /// (unreachable via the wire's `u32` milliseconds).
     ExpiryUnrepresentable,
+    /// A delegated insert named a parent the table does not hold. A child
+    /// grant needs a row to be narrower than and to be revoked with.
+    UnknownParent { parent: GrantId },
+    /// A delegated insert would put the new grant `depth` levels below its
+    /// root, past [`MAX_DELEGATION_DEPTH`] (D-052): its parent is itself a
+    /// child, and a child is never a parent.
+    DelegationTooDeep { parent: GrantId, depth: u32 },
 }
 
 impl fmt::Display for InsertError {
@@ -1159,6 +1178,17 @@ impl fmt::Display for InsertError {
             InsertError::ExpiryUnrepresentable => {
                 f.write_str("grant expiry deadline is not representable")
             }
+            InsertError::UnknownParent { parent } => {
+                write!(
+                    f,
+                    "delegated grant names {parent}, which the table does not hold"
+                )
+            }
+            InsertError::DelegationTooDeep { parent, depth } => write!(
+                f,
+                "delegated grant under {parent} would sit at depth {depth}, past the \
+                 cap of {MAX_DELEGATION_DEPTH}"
+            ),
         }
     }
 }
@@ -1402,10 +1432,66 @@ impl GrantTable {
 
     /// Create a row from effective, consent-resolved values, at
     /// `issued_at` (the caller's injected clock reading). Returns the
-    /// assigned [`GrantId`].
+    /// assigned [`GrantId`]. The row is a root: `parent_grant_id` is `None`.
     pub fn insert(&mut self, spec: GrantSpec, issued_at: Instant) -> Result<GrantId, InsertError> {
+        self.insert_row(spec, None, issued_at)
+    }
+
+    /// Create a row as a child of `parent`, the one path that sets
+    /// `parent_grant_id`. It refuses, and creates nothing, when `parent` is
+    /// not in the table ([`InsertError::UnknownParent`]) or when the new row
+    /// would sit deeper than [`MAX_DELEGATION_DEPTH`] below its root
+    /// ([`InsertError::DelegationTooDeep`]).
+    ///
+    /// **No wire request reaches this yet.** `attenuate` is a documented
+    /// `vitrin_grant` growth seam that no Phase-2 epic builds (D-052). The
+    /// cap is enforced here, before the mechanism exists, so the request
+    /// that lands later is one more caller of this function and cannot be
+    /// a path around it. This function decides depth only. Whether the
+    /// child is narrower than its parent, and that revoking the parent
+    /// revokes it, are `attenuate`'s to define when it lands.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn insert_delegated(
+        &mut self,
+        parent: GrantId,
+        spec: GrantSpec,
+        issued_at: Instant,
+    ) -> Result<GrantId, InsertError> {
+        self.insert_row(spec, Some(parent), issued_at)
+    }
+
+    /// The depth `parent`'s child would have: 1 under a root, one more
+    /// under each further ancestor. `None` when the table does not hold
+    /// `parent`. The walk ends: a parent is inserted before its child, so
+    /// every step goes to a strictly smaller id.
+    fn child_depth(&self, parent: GrantId) -> Option<u32> {
+        let mut depth = 1;
+        let mut at = &self.entries.get(&parent)?.row;
+        while let Some(up) = at.parent_grant_id {
+            depth += 1;
+            at = &self.entries.get(&up)?.row;
+        }
+        Some(depth)
+    }
+
+    /// The one place a row is built: [`Self::insert`] and
+    /// [`Self::insert_delegated`] differ only in `parent`.
+    fn insert_row(
+        &mut self,
+        spec: GrantSpec,
+        parent: Option<GrantId>,
+        issued_at: Instant,
+    ) -> Result<GrantId, InsertError> {
         if spec.verbs.bits() == 0 {
             return Err(InsertError::EmptyVerbs);
+        }
+        if let Some(parent) = parent {
+            let depth = self
+                .child_depth(parent)
+                .ok_or(InsertError::UnknownParent { parent })?;
+            if depth > MAX_DELEGATION_DEPTH {
+                return Err(InsertError::DelegationTooDeep { parent, depth });
+            }
         }
         let deadline = match spec.expiry {
             Some(expiry) => Some(
@@ -1432,12 +1518,14 @@ impl GrantTable {
                 one_shot: None,
             },
             persistence: spec.persistence,
-            // Present-but-null: filled by Phase 3 provenance (E3.7), the
-            // version-2+ attenuation seam, and P2.7.4's DNS pinning
-            // respectively. `GrantSpec` has no field for any of them, so
-            // no caller can smuggle one in through this path.
+            // Present-but-null: filled by Phase 3 provenance (E3.7) and
+            // P2.7.4's DNS pinning respectively. `GrantSpec` has no field
+            // for either, so no caller can smuggle one in through this path.
             provenance_ref: None,
-            parent_grant_id: None,
+            // `None` from `insert`. From `insert_delegated` it is the
+            // parent the depth check above has just accepted, which is
+            // the only way it is ever `Some`.
+            parent_grant_id: parent,
             pinned_addrs: None,
             issued_at,
             issuer: spec.issuer,
@@ -3652,5 +3740,121 @@ mod tests {
         );
         assert_eq!(Refusal::from(RefusalReason::Expired), Refusal::Expired);
         assert_eq!(Refusal::from(RefusalReason::Revoked), Refusal::Revoked);
+    }
+
+    // -- delegation depth (P2.3.5, D-052) -----------------------------------
+
+    /// **A one-level chain is accepted.** A root may have children, any
+    /// number of them, and each child is a usable grant whose row names the
+    /// root as its parent.
+    #[test]
+    fn a_one_level_delegation_chain_is_accepted() {
+        let t0 = t0();
+        let mut table = GrantTable::new();
+        let root = table.insert(spec(DEMO, Verb::OBSERVE, None), t0).unwrap();
+        let first = table
+            .insert_delegated(root, spec(DEMO, Verb::OBSERVE, None), t0)
+            .unwrap();
+        let second = table
+            .insert_delegated(root, spec(DEMO, Verb::OBSERVE, None), t0)
+            .unwrap();
+        assert_eq!(table.get(root, t0).unwrap().0.parent_grant_id, None);
+        for child in [first, second] {
+            let (row, state) = table.get(child, t0).unwrap();
+            assert_eq!(row.parent_grant_id, Some(root));
+            assert_eq!(state, GrantState::Active);
+            assert!(table
+                .check_use_grant(child, &principal(DEMO), Verb::OBSERVE, t0)
+                .is_ok());
+        }
+    }
+
+    /// **P2.3.5's acceptance: the third grant of a chain is refused.** A
+    /// two-level chain, root then child, is built in the table, and a grant
+    /// under the child is refused `DelegationTooDeep` at depth 2. Nothing is
+    /// created: the refused insert spends no id, so the next grant gets the
+    /// id the refused one would have had.
+    #[test]
+    fn a_grant_under_a_child_is_refused_and_creates_nothing() {
+        let t0 = t0();
+        let mut table = GrantTable::new();
+        let root = table.insert(spec(DEMO, Verb::OBSERVE, None), t0).unwrap();
+        let child = table
+            .insert_delegated(root, spec(DEMO, Verb::OBSERVE, None), t0)
+            .unwrap();
+        assert_eq!(
+            table.insert_delegated(child, spec(DEMO, Verb::OBSERVE, None), t0),
+            Err(InsertError::DelegationTooDeep {
+                parent: child,
+                depth: 2
+            })
+        );
+        let next = table.insert(spec(DEMO, Verb::OBSERVE, None), t0).unwrap();
+        assert_eq!(next, GrantId(child.0 + 1), "the refusal spent no id");
+        assert!(table.get(GrantId(next.0 + 1), t0).is_none());
+    }
+
+    /// The depth is the length of the whole chain, not a look at the parent
+    /// alone. A chain deeper than any insert can build is planted in the
+    /// table by hand, and a grant under its deepest row is refused with the
+    /// full depth, so the walk counts every level.
+    #[test]
+    fn the_depth_counts_every_level_of_the_chain() {
+        let t0 = t0();
+        let mut table = GrantTable::new();
+        let root = table.insert(spec(DEMO, Verb::OBSERVE, None), t0).unwrap();
+        let mut deepest = root;
+        for _ in 0..3 {
+            let below = table.insert(spec(DEMO, Verb::OBSERVE, None), t0).unwrap();
+            table.entries.get_mut(&below).unwrap().row.parent_grant_id = Some(deepest);
+            deepest = below;
+        }
+        assert_eq!(
+            table.insert_delegated(deepest, spec(DEMO, Verb::OBSERVE, None), t0),
+            Err(InsertError::DelegationTooDeep {
+                parent: deepest,
+                depth: 4
+            })
+        );
+        assert_eq!(MAX_DELEGATION_DEPTH, 1);
+    }
+
+    /// A parent the table does not hold is refused, and creates nothing.
+    #[test]
+    fn a_grant_under_an_unknown_parent_is_refused() {
+        let t0 = t0();
+        let mut table = GrantTable::new();
+        let root = table.insert(spec(DEMO, Verb::OBSERVE, None), t0).unwrap();
+        let absent = GrantId(root.0 + 7);
+        assert_eq!(
+            table.insert_delegated(absent, spec(DEMO, Verb::OBSERVE, None), t0),
+            Err(InsertError::UnknownParent { parent: absent })
+        );
+        let next = table.insert(spec(DEMO, Verb::OBSERVE, None), t0).unwrap();
+        assert_eq!(next, GrantId(root.0 + 1));
+    }
+
+    /// The wire and the table say one thing. The `vitrin_grant` IDL
+    /// description states the cap normatively, and its number is this
+    /// module's constant, so a change to either alone is a red test.
+    #[test]
+    fn the_idl_states_the_same_delegation_cap() {
+        let idl = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../protocol/vitrin-v0.xml"
+        ))
+        .expect("the IDL exists");
+        let stated = format!("Delegation depth is capped at {MAX_DELEGATION_DEPTH}");
+        let at = idl
+            .find(&stated)
+            .unwrap_or_else(|| panic!("the IDL does not say {stated:?}"));
+        let grant = idl.find("<interface name=\"vitrin_grant\"").unwrap();
+        let next = idl[grant + 1..]
+            .find("<interface name=")
+            .map_or(idl.len(), |n| grant + 1 + n);
+        assert!(
+            (grant..next).contains(&at),
+            "the cap is stated in vitrin_grant's description"
+        );
     }
 }

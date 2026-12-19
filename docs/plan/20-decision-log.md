@@ -2193,6 +2193,52 @@ driver is the SDK's `find` and node-addressed actuation over the tree the shim
 pushes. And it does not turn the AccessKit column's cell into a claim before
 the harness has measured it.
 
+### D-052 — Grant delegation depth is capped at 1, normatively and in the grant table, before `attenuate` exists; Q4 closes
+
+**Status:** accepted (2026-12-18), append-only. **Executes** the P2.3.5 row of
+[02-phase-2-semantic-epochs.md](02-phase-2-semantic-epochs.md) §2 E2.3, which
+fixes the number; it reverses no decision. **Closes Q4** (Part B below; PRD
+§20 question 4, the IETF AIMS "delegation-chain-depth" problem), whose row
+said an interim cap of 1 was acceptable through Phase 2 and that the question
+had to close before spec 1.0-candidate.
+
+**Decision.** A grant is a **root**, created by `vitrin_realm.request_grant`,
+or a **child** minted from a root by the attenuation seam. **A child is never a
+parent**, so no chain is deeper than one level below its root.
+
+1. **Normative.** The `vitrin_grant` description in `protocol/vitrin-v0.xml`
+   and [04-vitrin_grant.md §Delegation depth](../protocol/04-vitrin_grant.md#delegation-depth)
+   say it as a MUST NOT: a server creates no grant whose parent has a parent,
+   and a request that would create one creates nothing. No message changes,
+   since every grant versions 1 and 2 can create is a root.
+2. **Structural.** `crates/vitrin-core/src/grants.rs` holds
+   `MAX_DELEGATION_DEPTH = 1`. A row is built at one place, `insert_row`, and
+   `parent_grant_id` is set only through `GrantTable::insert_delegated`, which
+   walks the parent chain and refuses `DelegationTooDeep` (or `UnknownParent`)
+   before an id is spent. `GrantSpec` still has no parent field. No wire
+   request reaches `insert_delegated` yet, so the cap is in place before the
+   only mechanism that could exceed it, and `attenuate` will be one more
+   caller of that function and no way around it.
+
+**Why 1, and why now.** Depth 1 is what Phase 2 can justify: one agent hands a
+narrower grant to a sub-agent it supervises. Nothing in Phase 2 builds
+`attenuate`, so no consumer needs a deeper chain, and a deeper one has no
+answer yet to the questions the AIMS problem names: who the human is consenting
+to, three hops down, and how revocation reaches a grandchild the parent never
+saw. The order is forced by the asymmetry. Raising the cap later breaks no
+holder. Lowering it after deeper chains are on the wire strands every holder of
+one. That is why it is fixed while it constrains nothing.
+
+**What this does not decide.** Whether a child must be narrower than its parent
+in verbs, resource and constraints; whether revoking a parent revokes its
+children, as PRD Doc 2 §5.2's revocation tree implies; and what `attenuate`
+answers when it refuses. Those belong to the request when it lands, and
+`insert_delegated` decides depth only.
+
+**Revisit.** P2.9.2's freeze records one, as its row asks for Q1, Q2 and Q4. A
+deeper cap is a new decision-log entry and an edit to both normative texts. It
+is never a deployment setting.
+
 ---
 
 ## Part B — Open questions (PRD §20), with owners and decide-by gates
@@ -2204,7 +2250,7 @@ Each row: the PRD §20 question (kept verbatim there; summarized here), the epic
 | Q1 | Epoch granularity vs. animation-heavy UIs | E2.3 | initial invalidation policy at E2.3 start; tuned empirically before spec 1.0-candidate (M2) |
 | Q2 | Semantic node-addressing stability across SPA-style rebuilds | E2.2 | v0 strategy (fingerprint re-identification + explicit invalidation) at E2.2 start; revisit with the coverage matrix (M2) |
 | Q3 | VLM fallback trust and confidence surfacing | E2.4 | E2.4 design; per-node confidence field frozen at spec 1.0-candidate |
-| Q4 | Grant delegation-chain depth | protocol spec | interim cap (depth = 1) acceptable through Phase 2; must close before spec 1.0-candidate (M2) |
+| Q4 | Grant delegation-chain depth | protocol spec | **CLOSED by [D-052](#d-052--grant-delegation-depth-is-capped-at-1-normatively-and-in-the-grant-table-before-attenuate-exists-q4-closes)** (2026-12-18): depth 1, normative in the `vitrin_grant` IDL description and structural in the grant table, before `attenuate` exists. **Residual, tracked in D-052, not here:** child narrowing and revocation cascade, which `attenuate` defines when it lands, and the revisit P2.9.2 records at spec 1.0-candidate |
 | Q5 | Portal-compat coverage on real apps | E3.5 | empirical; compat matrix published at M3 |
 | Q6 | Network buffer codec | E3.1 | evaluation during Phase 2; decision at E3.1 start |
 | Q7 | Identity-standard churn (AIMS, MCP auth) | none (mitigated by D-008) | standing review each milestone via the liaison table (WS-A) |

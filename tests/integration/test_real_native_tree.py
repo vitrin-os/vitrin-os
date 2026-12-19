@@ -83,7 +83,13 @@ import tempfile
 import time
 import unittest
 
-from harness import IntegrationTest, REPO, require_binaries, whole_realm_grant
+from harness import (
+    IntegrationTest,
+    REPO,
+    capture_when_ready,
+    require_binaries,
+    whole_realm_grant,
+)
 
 require_binaries()
 
@@ -286,7 +292,11 @@ class RealNativeTree(IntegrationTest):
         )
 
         # 2. The served tree is the app's: a window root and its controls.
+        #    The bridge line above is written before the app maps its window,
+        #    and until its first frame the core answers `observe` with
+        #    NoSurface; capture_when_ready waits that race out first.
         deadline = time.monotonic() + FIRST_TREE_S
+        capture_when_ready(grant, timeout=FIRST_TREE_S)
         while True:
             tree = grant.observe().tree
             if len(tree) > 1 or time.monotonic() > deadline:

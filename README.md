@@ -988,6 +988,14 @@ nothing until the grant resolves. Where prose and IDL disagree, **the IDL's
 | [`vitrin_powerbox`](docs/protocol/13-vitrin_powerbox.md) | Designation facet (since wire version 2) — ask the human to pick one file or one directory subtree and have the **descriptor** delivered to the realm; no path crosses the wire in either direction. **Served by `vitrind` since P2.6.6 landed the core-drawn picker** (issue #190); a deployment with no picker root it can open answers `internal` rather than serving a verb with nothing behind it, and the consent copy naming what approving it costs landed at P2.6.8 (issue #192, D-048) |
 | [`vitrin_egress`](docs/protocol/19-vitrin_egress.md) | Egress facet (since wire version 2) — one outbound connection to the single `host:port` the grant names, delivered as a socket fd. **No deployment serves the `egress` verb**: `vitrind` mints the facet and refuses every `request_connect` `not_granted` (issue #322), because the out-of-core mediating proxy does not exist |
 
+One protocol in `protocol/` is not part of this wire.
+[`vitrin-semantic-v1`](docs/protocol/15-vitrin-semantic-v1.md)
+(`protocol/vitrin-semantic-v1.xml`) is a **Wayland** extension that the shim
+serves to its app: an app that builds its own semantic tree sets it beside each
+buffer, and the shim relays it to the core as `vitrin_shim_surface.push_tree`,
+in the same bytes the accessibility bridge produces. No shim serves it yet
+(P2.5.2 is the shim half).
+
 ## Roadmap
 
 Condensed from [docs/PRD.md](docs/PRD.md) §8:

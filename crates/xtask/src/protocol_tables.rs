@@ -78,7 +78,19 @@ const CONVENTIONS: &str = "00-conventions.md";
 /// Every page in [`PROSE_DIR`] that is not an interface page, by name. The node
 /// schema page (P2.1.1) specifies two enums of `vitrin_view` and no interface
 /// of its own; naming it here keeps the bijection a bijection.
-const NON_INTERFACE_PAGES: &[&str] = &[CONVENTIONS, "12-semantic-nodes.md"];
+///
+/// `15-vitrin-semantic-v1.md` (P2.5.1) is an interface page, but not of this
+/// IDL: it describes `protocol/vitrin-semantic-v1.xml`, a Wayland extension in
+/// the wayland-scanner dialect that the shim serves to its app. Its interfaces
+/// are `vitrin_semantic_manager_v1` and `vitrin_semantic_surface_v1`, which
+/// `vitrin-v0.xml` must never declare, so the pairing this check holds cannot
+/// reach it. The wayland-scanner run in the shim's Meson build is what holds
+/// that file.
+const NON_INTERFACE_PAGES: &[&str] = &[
+    CONVENTIONS,
+    "12-semantic-nodes.md",
+    "15-vitrin-semantic-v1.md",
+];
 /// The heading that opens the per-argument string-bound registry.
 const BOUNDS_HEADING: &str = "### 2.3 Per-argument string bounds";
 /// The literal each interface page's header line opens with.

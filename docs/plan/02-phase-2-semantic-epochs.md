@@ -1433,6 +1433,7 @@ gap below it stays reserved.
 | `13-vitrin_powerbox.md` | Powerbox facet, `designate_file` (**landed**) | P2.6.5 (#189) |
 | `14-vitrin_shim_text_input.md` | IME | P2.8.1 |
 | `15-vitrin-semantic-v1.md` | Native app-facing extension (**landed**; a Wayland protocol the shim serves, so the page describes no interface of `vitrin-v0.xml`) | P2.5.1 |
+| `15-vitrin-semantic-v1-conformance.md` | The native path's conformance page: the client step by step, the payload byte by byte, the 27 refusals (**landed**; no interface of its own) | P2.5.6 |
 | `16-vitrin_launcher.md` | Realm-launch facet (**landed**) | WS-E.1.1 (#207) |
 | `17-vitrin_layout_focus.md` | Focus facet (**landed**) | WS-E.1.4 (#210) |
 | `18-vitrin_layout_arrange.md` | Arrangement facet (**landed**) | WS-E.1.4 (#210) |

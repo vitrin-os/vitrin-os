@@ -69,7 +69,9 @@ One page here is not a page of this wire at all:
 extension, `protocol/vitrin-semantic-v1.xml`, which an app speaks to its shim
 to hand it a semantic tree of its own. The shim relays that tree to the core
 as `vitrin_shim_surface.push_tree`, in the same bytes, so the extension adds
-nothing to this wire and none of this page's rules apply to it.
+nothing to this wire and none of this page's rules apply to it. Its companion,
+[the conformance page](15-vitrin-semantic-v1-conformance.md), is written for
+the author of a client of that extension.
 
 The gap is deliberate: page 14 is allocated to an interface that has not
 landed yet (`docs/plan/02-phase-2-semantic-epochs.md` §5), and taking an

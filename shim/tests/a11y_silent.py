@@ -352,7 +352,10 @@ def main():
             # marked each in transition, and the settle clock's sweeps found
             # each still VITRIN_A11Y_SETTLE_READS times in a row and cleared
             # it. A mark that outlived the move would never settle here.
-            header = settle(ctx, pre, 3, what)
+            # Only a sweep marks, so the late re-read above that wins a move
+            # leaves it unmarked too: wait for as many marks as sweeps found
+            # moves (`got`), not for 3.
+            header = settle(ctx, pre, got, what)
 
         # A sweep that finds nothing moved changes nothing and costs no push.
         # The dump is written at a push and only then, so an unchanged file

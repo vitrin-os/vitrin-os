@@ -58,6 +58,12 @@ MILESTONE_GATES=(
   test_real_a11y_isolation.py   # M2.2, isolation half (#332, ★P2.1.10; with ★P2.1.9 #331):
                                 # no route from a realm reaches the host session's
                                 # accessibility bus
+  test_real_semantic_delta_size.py # M2.3, measurement half (★P2.2.7; with ★P2.2.8):
+                                # the median observe_tree delta over the page
+                                # corpus is at most 8 KB
+  test_real_node_stability.py   # M2.3, correctness half (★P2.2.8; with ★P2.2.7):
+                                # a held node resolves to its element or raises
+                                # NodeInvalidated, with zero silent mis-bindings
 )
 # Named PROPERTY gates: mock-free, real-app, and equally invisible if they
 # vanish -- but deliberately NOT milestone gates. Kept in a second list rather

@@ -406,7 +406,7 @@ jobs:
         # test here; what a second itemised census would add is a block
         # readers learn to scroll past.
         #
-        # The SIX steps in this workflow that DO name a filter each carry
+        # The EIGHT steps in this workflow that DO name a filter each carry
         # their own floor, because for them "matched nothing" and "passed"
         # print the same exit code:
         #
@@ -426,6 +426,12 @@ jobs:
         #     `Ran N` with N >= 1 the same way, for the same reason;
         #   * `integration`'s semantic gate (★P2.1.9), which filters
         #     `unittest discover` to `test_real_semantic_firefox.py` and
+        #     asserts `Ran N` with N >= 1 the same way, for the same reason.
+        #   * `integration`'s delta-size gate (★P2.2.7), which filters
+        #     `unittest discover` to `test_real_semantic_delta_size.py` and
+        #     asserts `Ran N` with N >= 1 the same way, for the same reason.
+        #   * `integration`'s node-stability gate (★P2.2.8), which filters
+        #     `unittest discover` to `test_real_node_stability.py` and
         #     asserts `Ran N` with N >= 1 the same way, for the same reason.
         #
         # The `vitrin-ipc` and `session-keymap` slices below name no filter
@@ -1810,7 +1816,7 @@ jobs:
         if: hashFiles('tests/integration/run.sh') != ''
         run: |
           missing=0
-          for gate in test_real_app.py test_real_capture_fidelity.py test_real_actuation.py test_real_deadman.py test_real_consent.py test_demo.py test_real_ransomware.py test_real_semantic_firefox.py; do
+          for gate in test_real_app.py test_real_capture_fidelity.py test_real_actuation.py test_real_deadman.py test_real_consent.py test_demo.py test_real_ransomware.py test_real_semantic_firefox.py test_real_a11y_isolation.py test_real_semantic_delta_size.py test_real_node_stability.py; do
             if [ ! -f "tests/integration/$gate" ]; then
               echo "::error::named milestone gate tests/integration/$gate is missing -- unittest discover would not collect it and this job would stay green with that milestone's evidence contributing nothing. Restore it, or retire it from run.sh's MILESTONE_GATES, this list, and tests/integration/README.md's gate table together."
               missing=1
@@ -2226,6 +2232,72 @@ jobs:
             exit 1
           fi
           echo "Semantic gate: ${ran} test(s) actually ran"
+
+      - name: "Delta size, ★P2.2.7 (real vitrind -> real vitrin-shim -> Firefox -> SDK deltas)"
+        # tests/integration/test_real_semantic_delta_size.py: the median
+        # observe_tree delta over a scripted session on the checked-in page
+        # corpus (P2.2.1's identity corpus, driven step by step, and an
+        # article-sized page) is at most 8 KB, with the full-tree baseline and
+        # the ratio printed as the table docs/benchmarks/semantic-deltas.md
+        # publishes. M2.3's measurement gate. Same browser, same
+        # FAIL-not-skip rule and same `Ran N >= 1` bound as the step above,
+        # and the seventh filtered step (the `rust` job's list names them).
+        if: hashFiles('tests/integration/run.sh') != ''
+        env:
+          VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
+          VITRIN_DELTA_SIZE_OUT: ${{ runner.temp }}/semantic-deltas.json
+        run: |
+          log="${RUNNER_TEMP}/delta-size.log"
+          PYTHONPATH="$PWD/sdk/python/src" VITRIN_REPO="$PWD" \
+            python3 -m unittest discover -s tests/integration -p 'test_real_semantic_delta_size.py' -v \
+            2>&1 | tee "$log"
+          status="${PIPESTATUS[0]}"
+          if [ -f "$VITRIN_DELTA_SIZE_OUT" ]; then
+            { echo "## Delta size, ★P2.2.7"; echo ""; sed -n '/^| Part /,/^\[delta-size\] every step/p' "$log" | sed '$d'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          [ "$status" -eq 0 ] || exit "$status"
+          ran="$(sed -n 's/^Ran \([0-9][0-9]*\) test.*/\1/p' "$log" | tail -1)"
+          if [ -z "$ran" ] || [ "$ran" -lt 1 ]; then
+            echo "::error::the delta-size gate collected ${ran:-no} test(s). \`unittest discover -p 'test_real_semantic_delta_size.py'\` is a NAME FILTER, and a filter that matches nothing prints 'OK' and exits 0 -- this step would be green having measured nothing. Restore tests/integration/test_real_semantic_delta_size.py under that name, or retire this step in the same commit."
+            exit 1
+          fi
+          echo "Delta-size gate: ${ran} test(s) actually ran"
+
+      - name: "Node stability, ★P2.2.8 (real vitrind -> real vitrin-shim -> Firefox -> SDK NodeRef)"
+        # tests/integration/test_real_node_stability.py: across P2.2.1's
+        # identity corpus, driven step by step in the real chain, every held
+        # NodeRef resolves to the same element or raises NodeInvalidated --
+        # judged by the page's own labels and, one element a step, by the
+        # page's receipt band after a press at the node's bounds. Zero silent
+        # mis-bindings; per-class rates within 10 points of P2.2.1's offline
+        # numbers. M2.3's correctness gate. Same browser, same
+        # FAIL-not-skip rule and same `Ran N >= 1` bound as the steps above,
+        # and the eighth filtered step (the `rust` job's list names them).
+        if: hashFiles('tests/integration/run.sh') != ''
+        env:
+          VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
+        run: |
+          log="${RUNNER_TEMP}/node-stability.log"
+          PYTHONPATH="$PWD/sdk/python/src" VITRIN_REPO="$PWD" \
+            python3 -m unittest discover -s tests/integration -p 'test_real_node_stability.py' -v \
+            2>&1 | tee "$log"
+          status="${PIPESTATUS[0]}"
+          { echo "## Node stability, ★P2.2.8"; echo ""; sed -n '/^| Class /,/^\[node-stability\] silent/p' "$log"; } >> "$GITHUB_STEP_SUMMARY"
+          [ "$status" -eq 0 ] || exit "$status"
+          ran="$(sed -n 's/^Ran \([0-9][0-9]*\) test.*/\1/p' "$log" | tail -1)"
+          if [ -z "$ran" ] || [ "$ran" -lt 1 ]; then
+            echo "::error::the node-stability gate collected ${ran:-no} test(s). \`unittest discover -p 'test_real_node_stability.py'\` is a NAME FILTER, and a filter that matches nothing prints 'OK' and exits 0 -- this step would be green having held nothing. Restore tests/integration/test_real_node_stability.py under that name, or retire this step in the same commit."
+            exit 1
+          fi
+          echo "Node-stability gate: ${ran} test(s) actually ran"
+
+      - name: Keep the delta-size measurement
+        if: always() && hashFiles('tests/integration/run.sh') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: semantic-deltas
+          path: ${{ runner.temp }}/semantic-deltas.json
+          if-no-files-found: ignore
 
       - name: Integration suite DORMANT
         if: hashFiles('tests/integration/run.sh') == ''

@@ -128,8 +128,8 @@ name: CI
 #                 image. Nobody has loaded it on an INSTALLED Ubuntu system,
 #                 and nothing outside this job installs it at all (issue #293).
 #   fuzz-smoke    P1.9.3 (#46)'s other half: short cargo-fuzz (libFuzzer)
-#                 runs of fuzz/'s two targets (vitrin-protocol decode,
-#                 vitrin-ipc framing) on every PR, seeded from the
+#                 runs of fuzz/'s three targets (vitrin-protocol decode,
+#                 vitrin-ipc framing, the semantic tree reader) on every PR, seeded from the
 #                 checked-in fuzz/corpus/ so every past regression replays
 #                 on every PR. The 24 h pre-M1.5 campaign is a separate,
 #                 manual, documented procedure (fuzz/README.md) -- far too
@@ -3090,10 +3090,10 @@ jobs:
     # Quoted: the ": " inside the parenthetical would otherwise open a
     # nested mapping, per the same YAML gotcha the shim job's "Headless
     # acceptance" step names call out.
-    name: "fuzz-smoke (cargo-fuzz: protocol_decode, ipc_framing)"
+    name: "fuzz-smoke (cargo-fuzz: protocol_decode, ipc_framing, tree_decode)"
     runs-on: ubuntu-latest
     # Cold (no Swatinem/rust-cache hit yet): compiling libfuzzer-sys plus
-    # this workspace's two decoder crates, twice (once per target), can run
+    # this workspace's two decoder crates, once per target, can run
     # a couple of minutes before the first `-max_total_time` second is even
     # spent. Warm, this job is fast -- the budget below is for the cold case.
     timeout-minutes: 15
@@ -3127,6 +3127,7 @@ jobs:
         run: |
           cargo fuzz build --sanitizer none protocol_decode
           cargo fuzz build --sanitizer none ipc_framing
+          cargo fuzz build --sanitizer none tree_decode
 
       - name: Seed-corpus reachability (fuzz/ is its own workspace, so `cargo test` must be run in it)
         # WS-E.2.1 (#213). `fuzz/` is deliberately NOT a member of the root
@@ -3152,7 +3153,7 @@ jobs:
         # it (fuzz/README.md's "Running locally" note on why every command
         # here is careful about this).
         run: |
-          for target in protocol_decode ipc_framing; do
+          for target in protocol_decode ipc_framing tree_decode; do
             for seed in fuzz/corpus/"$target"/*; do
               echo "== replaying $seed =="
               cargo fuzz run --sanitizer none "$target" "$seed"
@@ -3169,7 +3170,7 @@ jobs:
         # second, read-seed-only argument, so this step can never dirty the
         # checked-in corpus.
         run: |
-          for target in protocol_decode ipc_framing; do
+          for target in protocol_decode ipc_framing tree_decode; do
             scratch="${RUNNER_TEMP}/fuzz-scratch-${target}"
             mkdir -p "$scratch"
             cargo fuzz run --sanitizer none "$target" "$scratch" fuzz/corpus/"$target" -- \

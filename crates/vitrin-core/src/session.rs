@@ -6055,6 +6055,21 @@ fn dispatch_shim<H: RuntimeHost>(
                 Ok(false) => {}
                 Err(fault) => {
                     tracing::warn!(%fault, "shim connection fatal");
+                    // A refused tree is journaled by name before the death
+                    // it causes (P2.5.3): `realm_died` says the shim
+                    // misbehaved, this says how.
+                    if let crate::shim::ShimFault::Violation(
+                        crate::shim::ShimViolation::InvalidTree(why),
+                    ) = &fault
+                    {
+                        host.split().0.kernel.recorder.record(
+                            crate::recorder::Event::TreeRefused {
+                                realm: realm_id,
+                                rule: why.label(),
+                                reader_rule: why.reader_rule(),
+                            },
+                        );
+                    }
                     // The core is closing, not the transport: the source is
                     // still registered, and the `Hangup` the lifecycle holds
                     // is what retires it.
@@ -15325,6 +15340,58 @@ mod tests {
     // end -- the real mock-shim binary through the production spawn path,
     // `push_tree` over a real socketpair, latched at commit, served over the
     // real agent socket through `serve_facet_use` and the chokepoint.
+
+    /// **A refused tree is journaled by its rule before the death it causes**
+    /// (P2.5.3). The mock shim pushes a cyclic tree with its second frame: the
+    /// envelope is clean, so it is the core's own reader that refuses it,
+    /// `invalid_tree` closes the realm, and the journal must say which rule
+    /// rather than only that the shim faulted. The first frame's tree is the
+    /// control: it latched, so the refusal is about the payload and not the
+    /// path. A component test (the mock shim), never milestone evidence.
+    #[test]
+    fn a_refused_tree_is_journaled_by_its_rule_before_the_realm_dies() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = Rig::new(
+            "tree-refused",
+            ConsentPolicyArg {
+                policy: crate::petitions::ConsentPolicy::AutoApprove,
+                config: PetitionConfig::default(),
+            },
+        );
+        rig.start_realm(&["--serve", "--bad-tree-at", "1", "--animate", "2"]);
+        let realm = RealmId::new(crate::realm::WELL_KNOWN_REALM_ID);
+        rig.pump_until(Duration::from_secs(10), |host| {
+            host.runtime
+                .kernel
+                .realms
+                .get(realm.as_str())
+                .is_some_and(|r| matches!(r.state(), crate::realm::RealmState::Exited { .. }))
+        });
+        let entries = rig.entries();
+        let kinds: Vec<&str> = entries.iter().map(|e| e.str("kind")).collect();
+        let refused = kinds
+            .iter()
+            .position(|k| *k == "tree_refused")
+            .unwrap_or_else(|| panic!("no tree_refused entry in {kinds:?}"));
+        let died = kinds
+            .iter()
+            .position(|k| *k == "realm_died")
+            .unwrap_or_else(|| panic!("no realm_died entry in {kinds:?}"));
+        assert!(
+            refused < died,
+            "the rule is journaled before the death it causes: {kinds:?}"
+        );
+        let entry = &entries[refused];
+        assert_eq!(entry.str("realm"), crate::realm::WELL_KNOWN_REALM_ID);
+        assert_eq!(entry.str("rule"), "malformed");
+        assert_eq!(entry.str("reader_rule"), "unreachable");
+        assert_eq!(entries[died].str("cause"), "connection_fault");
+        assert_eq!(
+            kinds.iter().filter(|k| **k == "tree_refused").count(),
+            1,
+            "one refusal, one entry"
+        );
+    }
 
     /// The view facet the rig's petition mints (`send_petition`'s `view`).
     const TREE_VIEW_ID: u32 = 6;

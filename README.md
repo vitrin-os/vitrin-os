@@ -994,7 +994,7 @@ One protocol in `protocol/` is not part of this wire.
 serves to its app: an app that builds its own semantic tree sets it beside each
 buffer, and the shim relays it to the core as `vitrin_shim_surface.push_tree`,
 in the same bytes the accessibility bridge produces. The shim serves it
-(P2.5.2); the core's half and the real-app gate are P2.5.3 and P2.5.5.
+(P2.5.2) and the core reads it safely (P2.5.3); the real-app gate is P2.5.5.
 
 ## Roadmap
 

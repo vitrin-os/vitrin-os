@@ -235,6 +235,34 @@ pub fn button_tree(name: &str) -> Vec<u8> {
     out
 }
 
+/// A tree the core must refuse (P2.5.3, `--bad-tree-at`): three nodes, sound
+/// as records, whose children 2 and 3 name each other, so they hang off
+/// nothing reachable from root 1. Within every bound and well framed, so the
+/// refusal it draws is the reader's `Unreachable` and not an envelope check.
+pub fn cyclic_tree() -> Vec<u8> {
+    let le = |v: u32| v.to_le_bytes();
+    let record = |id: u32, kid: Option<u32>| {
+        let mut words = vec![id, 3, 0, 0, 0, 0, 0, 0];
+        match kid {
+            Some(kid) => words.extend([1, kid]),
+            None => words.push(0),
+        }
+        words.push(0);
+        let mut body: Vec<u8> = words.into_iter().flat_map(le).collect();
+        let mut out = le(body.len() as u32).to_vec();
+        out.append(&mut body);
+        out
+    };
+    let mut out = b"VTRE".to_vec();
+    for word in [1, 3, 1] {
+        out.extend_from_slice(&le(word));
+    }
+    out.extend(record(1, None));
+    out.extend(record(2, Some(3)));
+    out.extend(record(3, Some(2)));
+    out
+}
+
 /// The synthetic tree the fixture pushes with frame `n` under `--tree`: a
 /// [`button_tree`] whose name carries the frame index, so two frames' trees
 /// differ and a test can tell which one it was served.
@@ -331,6 +359,10 @@ pub struct MockShim {
     /// With [`push_trees`](Self::push_trees), push [`list_tree`]`(n)`
     /// instead (P2.2.1).
     pub list_trees: bool,
+    /// With [`push_trees`](Self::push_trees), push [`cyclic_tree`] instead
+    /// at this frame (P2.5.3): a payload whose envelope is clean and whose
+    /// shape is not, so the core's own reader is what refuses it.
+    pub bad_tree_at: Option<u32>,
     next_buffer_id: u32,
     /// The last `push_tree` serial sent; the next is one more.
     tree_serial: u32,
@@ -366,6 +398,7 @@ impl MockShim {
             seat_id: None,
             push_trees: false,
             list_trees: false,
+            bad_tree_at: None,
             next_buffer_id: 1,
             tree_serial: 0,
         })
@@ -594,7 +627,9 @@ impl MockShim {
         for n in 0..frames {
             let buffer_id = self.attach_frame(n)?;
             if self.push_trees {
-                let tree = if self.list_trees {
+                let tree = if self.bad_tree_at == Some(n) {
+                    cyclic_tree()
+                } else if self.list_trees {
                     list_tree(n)
                 } else {
                     synthetic_tree(n)

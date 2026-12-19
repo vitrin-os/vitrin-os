@@ -169,6 +169,59 @@ pub(crate) enum InvalidTree {
     Malformed(TreeError),
 }
 
+impl InvalidTree {
+    /// The condition's name, from a closed vocabulary, for the recorder's
+    /// `tree_refused` entry (P2.5.3): never free-form text, so a journal
+    /// reader can switch on it, and never a byte of the payload.
+    pub fn label(&self) -> &'static str {
+        match self {
+            InvalidTree::OverBound { .. } => "over_bound",
+            InvalidTree::SerialNotIncreasing { .. } => "serial_not_increasing",
+            InvalidTree::Unsealed => "unsealed",
+            InvalidTree::Short { .. } => "short",
+            InvalidTree::Unreadable(_) => "unreadable",
+            InvalidTree::Malformed(_) => "malformed",
+        }
+    }
+
+    /// For `malformed`, the page's rule the reader refused it by, named as
+    /// the reader names it; `None` for the envelope conditions.
+    pub fn reader_rule(&self) -> Option<&'static str> {
+        let InvalidTree::Malformed(err) = self else {
+            return None;
+        };
+        Some(match err {
+            TreeError::TooLarge(_) => "too_large",
+            TreeError::Truncated => "truncated",
+            TreeError::TrailingBytes => "trailing_bytes",
+            TreeError::BadMagic => "bad_magic",
+            TreeError::BadFormat(_) => "bad_format",
+            TreeError::LengthMismatch { .. } => "length_mismatch",
+            TreeError::IdOrder { .. } => "id_order",
+            TreeError::BadRole { .. } => "bad_role",
+            TreeError::RecordFlags { .. } => "record_flags",
+            TreeError::BadStates { .. } => "bad_states",
+            TreeError::BadProperties { .. } => "bad_properties",
+            TreeError::NodeBounds { .. } => "node_bounds",
+            TreeError::TooManyNodes => "too_many_nodes",
+            TreeError::Root { .. } => "root",
+            TreeError::DanglingChild { .. } => "dangling_child",
+            TreeError::Parentage { .. } => "parentage",
+            TreeError::Unreachable { .. } => "unreachable",
+            // The delta rules: a full tree never reaches them, and a
+            // reader that one day did would still be named, not dropped.
+            TreeError::BaseVersion { .. } => "base_version",
+            TreeError::VersionOrder => "version_order",
+            TreeError::UnknownOp(_) => "unknown_op",
+            TreeError::OpOrder => "op_order",
+            TreeError::BadSplice { .. } => "bad_splice",
+            TreeError::BadRemove { .. } => "bad_remove",
+            TreeError::IdReuse { .. } => "id_reuse",
+            TreeError::BadPatch { .. } => "bad_patch",
+        })
+    }
+}
+
 impl fmt::Display for InvalidTree {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -234,7 +287,9 @@ impl PendingTree {
     ///
     /// The checks run cheapest first, and none reads the payload until all
     /// of them passed: a payload over the bound is refused before the fd is
-    /// touched, so a hostile `size` costs the core nothing. The payload is
+    /// touched, so a hostile `size` costs the core nothing, and one whose
+    /// header breaks a rule is refused after a 16-byte read, before the
+    /// payload is copied (P2.5.3). The payload is
     /// read last, from the core's own copy, so a writer that kept a mapping
     /// cannot change what was read. The serial moves only for a push that
     /// passed every check. The fd is the caller's and closes when the
@@ -263,11 +318,23 @@ impl PendingTree {
         if actual < u64::from(size) {
             return Err(InvalidTree::Short { size, actual });
         }
-        let mut bytes = vec![0u8; size as usize];
         let file = File::from(
             fd.try_clone()
                 .map_err(|err| InvalidTree::Unreadable(err.to_string()))?,
         );
+        // The header first (P2.5.3): a payload its own header refuses -- a
+        // node count over the bound above all, which is how a tree deeper
+        // or wider than any payload may be arrives -- is refused for the
+        // cost of 16 bytes, before `size` bytes are allocated for it. The
+        // rules and their order are the reader's (`Tree::check_header` is
+        // `Tree::decode`'s first step), so this refuses nothing the full
+        // read below would accept and names the same rule it would.
+        let mut header = [0u8; vitrin_protocol::tree::FULL_HEADER_BYTES];
+        let head = header.len().min(size as usize);
+        file.read_exact_at(&mut header[..head], 0)
+            .map_err(|err| InvalidTree::Unreadable(err.to_string()))?;
+        Tree::check_header(&header[..head], size as usize).map_err(InvalidTree::Malformed)?;
+        let mut bytes = vec![0u8; size as usize];
         file.read_exact_at(&mut bytes, 0)
             .map_err(|err| InvalidTree::Unreadable(err.to_string()))?;
         let tree = ReadTree::read(bytes.into_boxed_slice()).map_err(InvalidTree::Malformed)?;
@@ -553,6 +620,239 @@ mod tests {
         );
         // ... and the serial where the last good one put it.
         stage(&mut pending, &good, 6).unwrap();
+    }
+
+    // --- P2.5.3: what a tree that breaks a bound costs the core ------------
+
+    /// A chain of `n` nodes, each the only child of the one before, encoded
+    /// straight from the page rather than through [`Tree::encode`], so that a
+    /// payload the reader must refuse can be built at all. 48 bytes a node,
+    /// 44 for the last.
+    fn chain_bytes(n: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + 48 * n as usize);
+        out.extend_from_slice(b"VTRE");
+        for word in [1, n, 1] {
+            out.extend_from_slice(&u32::to_le_bytes(word));
+        }
+        for id in 1..=n {
+            let kids: &[u32] = if id < n { &[id + 1] } else { &[] };
+            let record_len = 40 + 4 * kids.len() as u32;
+            let mut words = vec![record_len, id, NodeRole::Label.to_wire(), 0, 0, 0, 0, 0, 0];
+            words.push(kids.len() as u32);
+            words.extend_from_slice(kids);
+            words.push(0);
+            for word in words {
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    /// The env var that runs [`a_tree_over_a_bound_is_refused_for_under_8_mb`]
+    /// as one measured case instead of as the parent of all three, and the
+    /// test name the parent re-runs its own binary with.
+    const CAP_CHILD: &str = "VITRIN_TREE_CAP_CHILD";
+    const CAP_CHILD_TEST: &str = "semantic::tests::a_tree_over_a_bound_is_refused_for_under_8_mb";
+
+    fn status_kib(field: &str) -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status
+            .lines()
+            .find(|l| l.starts_with(field))
+            .unwrap_or_else(|| panic!("no {field} in /proc/self/status"));
+        line[field.len()..]
+            .trim()
+            .trim_end_matches("kB")
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    /// One case, in a process of its own: build the payload into a sealed
+    /// memfd, drop every copy of it the test holds, reset the peak RSS
+    /// (`clear_refs` 5), stage it, and print what staging cost. In its own
+    /// process because a peak RSS is per process, and a sibling test on
+    /// another thread would otherwise be measured too.
+    fn measure_cap_case(case: &str) {
+        let (fd, size) = {
+            let bytes = match case {
+                // 10^6 nodes: over the payload bound before a byte is read.
+                "million_nodes" => chain_bytes(1_000_000),
+                // 10^5 deep: within the payload bound, over the node bound,
+                // which is what bounds depth.
+                "hundred_thousand_deep" => chain_bytes(100_000),
+                // A header that lies: a payload at the 16 MiB bound whose
+                // count is one over the node bound. The read that refuses it
+                // must not be the 16 MiB copy.
+                "forged_count_at_the_bound" => {
+                    let mut bytes = vec![0u8; MAX_TREE_BYTES as usize];
+                    bytes[..16].copy_from_slice(&[
+                        b'V', b'T', b'R', b'E', 1, 0, 0, 0, 0x01, 0x00, 0x01, 0x00, 1, 0, 0, 0,
+                    ]);
+                    bytes
+                }
+                other => panic!("unknown cap case {other}"),
+            };
+            (sealed(&bytes), bytes.len() as u32)
+        };
+        let mut pending = PendingTree::default();
+        std::fs::write("/proc/self/clear_refs", "5").unwrap();
+        let base = status_kib("VmRSS:");
+        let outcome = pending.stage(&fd, size, 1);
+        let peak = status_kib("VmHWM:");
+        println!(
+            "CAP case={case} size={size} delta_kib={} outcome={outcome:?}",
+            peak.saturating_sub(base)
+        );
+        assert!(outcome.is_err(), "{case} was accepted");
+        assert!(pending.take().is_none());
+    }
+
+    fn run_cap_case(case: &str) -> (u64, String) {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CAP_CHILD_TEST, "--nocapture", "--test-threads=1"])
+            .env(CAP_CHILD, case)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.status.success(),
+            "the {case} child failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // libtest prints the test's name on the line the child's output
+        // starts on, so the record is found by its tag, not at line start.
+        let line = stdout
+            .lines()
+            .find_map(|l| l.find("CAP case=").map(|at| &l[at..]))
+            .unwrap_or_else(|| panic!("the {case} child printed no CAP line:\n{stdout}"));
+        let delta = line
+            .split_whitespace()
+            .find_map(|f| f.strip_prefix("delta_kib="))
+            .unwrap()
+            .parse()
+            .unwrap();
+        (delta, line.to_string())
+    }
+
+    /// **P2.5.3's cap tests**: a 10^6-node tree and a 10^5-deep tree are
+    /// each refused, by the rule the page names, for a measured peak-RSS
+    /// delta under 8 MB, and so is a payload at the size bound whose header
+    /// lies about its node count. The process survives each (the child
+    /// returns, it does not abort). The bound the plan names is 8 MB; what
+    /// these cost is a 16-byte read, so the assertion has room for an
+    /// allocator's own arenas and nothing like a payload's copy.
+    ///
+    /// One test with two arms, each doing real work: run plainly, it is the
+    /// parent and re-runs itself once per case with [`CAP_CHILD`] set; run
+    /// with it set, it is that case's measurement.
+    #[test]
+    fn a_tree_over_a_bound_is_refused_for_under_8_mb() {
+        if let Ok(case) = std::env::var(CAP_CHILD) {
+            measure_cap_case(&case);
+        } else {
+            measure_every_cap_case();
+        }
+    }
+
+    fn measure_every_cap_case() {
+        const LIMIT_KIB: u64 = 8 * 1024;
+        for (case, rule) in [
+            ("million_nodes", "OverBound"),
+            ("hundred_thousand_deep", "TooManyNodes"),
+            ("forged_count_at_the_bound", "TooManyNodes"),
+        ] {
+            let (delta, line) = run_cap_case(case);
+            assert!(
+                line.contains(rule),
+                "{case} was refused for another rule: {line}"
+            );
+            assert!(
+                delta < LIMIT_KIB,
+                "{case} cost {delta} KiB of peak RSS, over the 8 MB bound: {line}"
+            );
+        }
+    }
+
+    /// **A cycle in parent links refuses rather than loops**: two nodes that
+    /// are each other's only child, cut off from the root, are refused by
+    /// the reachability walk -- which is a loop over a worklist, so it ends
+    /// after the nodes it can reach.
+    #[test]
+    fn a_cycle_in_parent_links_is_refused_not_looped() {
+        let mut nodes = BTreeMap::new();
+        let leaf = |children: Vec<u32>| Node {
+            role: NodeRole::Label.to_wire(),
+            children,
+            ..Node::default()
+        };
+        nodes.insert(1, leaf(vec![]));
+        nodes.insert(2, leaf(vec![3]));
+        nodes.insert(3, leaf(vec![2]));
+        let bytes = Tree { root: 1, nodes }.encode();
+        let mut pending = PendingTree::default();
+        assert!(matches!(
+            stage(&mut pending, &bytes, 1),
+            Err(InvalidTree::Malformed(TreeError::Unreachable { .. }))
+        ));
+        // A cycle through the root is a node with two parents, or the root
+        // as a child: refused as well, by the parentage rule.
+        let mut nodes = BTreeMap::new();
+        nodes.insert(1, leaf(vec![2]));
+        nodes.insert(2, leaf(vec![1]));
+        let bytes = Tree { root: 1, nodes }.encode();
+        assert!(matches!(
+            stage(&mut pending, &bytes, 2),
+            Err(InvalidTree::Malformed(TreeError::Root { .. }))
+        ));
+    }
+
+    /// **The deepest legal tree goes the whole way**: a chain at the node
+    /// bound is read, latched (rebinding every node to a core id), served
+    /// whole, latched again with its leaf renamed and served as a delta, and
+    /// served scoped to a node near the bottom -- on a test thread's stack,
+    /// which is far smaller than the core's, so a recursive walk anywhere on
+    /// the path is a stack overflow here rather than in a realm.
+    #[test]
+    fn the_deepest_legal_tree_is_latched_and_served_without_recursion() {
+        let n = vitrin_protocol::tree::MAX_NODES as u32;
+        let mut pending = PendingTree::default();
+        let first = chain_bytes(n);
+        stage(&mut pending, &first, 1).unwrap();
+        let mut slot = TreeSlot::default();
+        let mut served = ServedVersions::default();
+        let v1 = slot.latch(pending.take().unwrap()).unwrap();
+        let full = render_tree(&slot, 0, &mut served, None).unwrap();
+        assert_eq!(full.ready.version, v1);
+        assert_eq!(full.base, None);
+
+        let mut renamed = Tree::decode(&first).unwrap();
+        renamed
+            .nodes
+            .get_mut(&n)
+            .unwrap()
+            .properties
+            .insert(1, b"leaf".to_vec());
+        stage(&mut pending, &renamed.encode(), 2).unwrap();
+        let v2 = slot.latch(pending.take().unwrap()).unwrap();
+        let delta = render_tree(&slot, v1, &mut served, None).unwrap();
+        assert_eq!((delta.ready.version, delta.base), (v2, Some(v1)));
+
+        let deep = Tree::decode(slot.snapshot().bytes)
+            .unwrap()
+            .nodes
+            .keys()
+            .copied()
+            .nth(n as usize - 2)
+            .unwrap();
+        let scoped = render_tree(
+            &slot,
+            0,
+            &mut served,
+            Some(NodeSelector::parse(&format!("node:{deep}")).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(scoped.base, None);
     }
 
     #[test]

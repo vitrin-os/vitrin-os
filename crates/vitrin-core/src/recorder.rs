@@ -1525,6 +1525,23 @@ pub(crate) enum Event<'a> {
         /// journal reader has no way to know this machine's.
         percent: Option<u8>,
     },
+    /// A shim's `push_tree` the core refused (P2.5.3): `invalid_tree`, the
+    /// log-and-close condition of `vitrin_shim_surface`, so this realm's
+    /// `realm_died` with `connection_fault` follows it. Since E2.5 the
+    /// payload can be an app's own tree relayed by its shim
+    /// (docs/protocol/15-vitrin-semantic-v1.md), and a shim checks it first,
+    /// so this entry is the journal's evidence of a shim that relayed what it
+    /// should have refused, or forged one. It names the rule and never
+    /// carries a byte of the payload.
+    TreeRefused {
+        realm: &'a RealmId,
+        /// The IDL condition, from a closed vocabulary
+        /// ([`crate::semantic::InvalidTree::label`]).
+        rule: &'static str,
+        /// For `malformed`, the page's rule the reader refused it by
+        /// ([`crate::semantic::InvalidTree::reader_rule`]); `null` otherwise.
+        reader_rule: Option<&'static str>,
+    },
     RealmDied {
         realm: &'a RealmId,
         /// The shim that was serving the realm. It may already be reaped.
@@ -1607,6 +1624,7 @@ impl Event<'_> {
             Event::ScreenBlanked { .. } => "screen_blanked",
             Event::ScreenWoke { .. } => "screen_woke",
             Event::BacklightStepped { .. } => "backlight_stepped",
+            Event::TreeRefused { .. } => "tree_refused",
             Event::RealmDied { .. } => "realm_died",
             Event::RealmExited { .. } => "realm_exited",
             Event::ConnectionTeardown { .. } => "connection_teardown",
@@ -2199,6 +2217,18 @@ impl Event<'_> {
                 match percent {
                     Some(percent) => field_u64(out, "percent", u64::from(percent)),
                     None => field_null(out, "percent"),
+                }
+            }
+            Event::TreeRefused {
+                realm,
+                rule,
+                reader_rule,
+            } => {
+                field_display(out, "realm", realm);
+                field_str(out, "rule", rule);
+                match reader_rule {
+                    Some(reader_rule) => field_str(out, "reader_rule", reader_rule),
+                    None => field_null(out, "reader_rule"),
                 }
             }
             Event::RealmDied { realm, pid, cause } => {

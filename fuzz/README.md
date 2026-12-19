@@ -28,6 +28,7 @@ lockfile or compile times.
 |---|---|---|
 | `protocol_decode` | `vitrin-protocol` | Every one of the generated `<message>.decode(bytes, fd)` functions, directly, with arbitrary bytes and an arbitrary fd presence — no literal count here on purpose, because `DECODERS.len()` is asserted against the generated `MESSAGE_COUNT`, so a message added to the IDL fails that assertion rather than silently escaping the table. Pure in-memory: no socket at all. |
 | `ipc_framing` | `vitrin-ipc` | `Connection::recv_message`'s frame reassembly and `SCM_RIGHTS` fd matching, over a real `socketpair(2)` fed with arbitrary byte streams split across two raw `sendmsg(2)` calls with arbitrary attached-fd counts. |
+| `tree_decode` | `vitrin-protocol` | The semantic tree reader (`docs/protocol/12-semantic-nodes.md`) on arbitrary bytes, the payload an app's own tree arrives in since E2.5: `Tree::check_header`, which the core runs before it allocates, must agree with `Tree::decode`; a tree decode accepts must validate and survive its own encoding byte for byte; and the same holds for `Delta::decode`. Pure in-memory. P2.5.3 cites a 4 h clean run of it. |
 
 Each target's own doc comment (top of its `fuzz_targets/*.rs` file) is the
 normative description of its input layout and what it asserts — read that
@@ -46,7 +47,7 @@ libFuzzer's coverage-guided mutation (`-C passes=sancov-module` and the
 SanitizerCoverage counters/tables, all stable-compatible flags) — so
 mutation quality is unaffected, only memory-corruption-via-ASan detection
 is traded away. That trade is a reasonable one specifically for the code
-these two targets actually link: `vitrin-protocol` has no crate-level
+these targets actually link: `vitrin-protocol` has no crate-level
 `unsafe` at all, and this crate's `vitrin-ipc` dependency is pinned to
 its `client`-only feature slice (`default-features = false, features =
 ["client"]` in `fuzz/Cargo.toml`) — `Connection`/`Listener`/framing/

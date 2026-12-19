@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Regenerate the checked-in seed corpus for both fuzz targets.
+"""Regenerate the checked-in seed corpus for every fuzz target.
 
 Per the P1.9.3 (#46) acceptance criterion "fuzz corpus + regression inputs
 checked in", `fuzz/corpus/<target>/` holds a small, hand-curated set of
@@ -548,6 +548,96 @@ def verify_ipc_framing_seeds(seeds: dict[str, bytes]) -> None:
             )
 
 
+# --- tree_decode (P2.5.3) -------------------------------------------------
+#
+# Payloads, not frames: the target feeds its whole input to the tree reader.
+# Encoded here from docs/protocol/12-semantic-nodes.md directly, so a seed is
+# an independent encoding of the page and not the reader's own output. The
+# claims are mirrored by `fuzz/tests/seed_corpus_reachability.rs`, which feeds
+# each seed to the real reader: "ok:N" is a full tree of N nodes that reads,
+# "delta" one that reads as a delta, anything else the `TreeError` variant the
+# reader must refuse it with.
+
+ROLE_WINDOW, ROLE_BUTTON, ROLE_LABEL = 133, 18, 3
+PROP_NAME, PROP_SOURCE_KEY = 1, 0x8001
+
+
+def tree_record(node_id: int, role: int, *, bounds=None, states=(), kids=(), props=()) -> bytes:
+    body = u32(node_id) + u32(role)
+    if bounds is None:
+        body += u32(0) + u32(0) * 4
+    else:
+        body += u32(1) + b"".join(struct.pack("<i", v) for v in bounds)
+    body += u32(len(states)) + b"".join(u32(v) for v in states)
+    body += u32(len(kids)) + b"".join(u32(v) for v in kids)
+    body += u32(len(props)) + b"".join(u32(pid) + u32(len(val)) + val for pid, val in props)
+    return u32(len(body)) + body
+
+
+def tree_payload(root: int, records: list[bytes], *, node_count: int | None = None) -> bytes:
+    count = len(records) if node_count is None else node_count
+    return b"VTRE" + u32(1) + u32(count) + u32(root) + b"".join(records)
+
+
+def tree_decode_seeds() -> dict[str, bytes]:
+    window = [
+        tree_record(1, ROLE_WINDOW, bounds=(0, 0, 400, 300), kids=(2, 3),
+                    props=((PROP_NAME, b"window"),)),
+        tree_record(2, ROLE_BUTTON, bounds=(10, 10, 80, 24), states=(0,),
+                    props=((PROP_NAME, b"OK"), (PROP_SOURCE_KEY, b"btn"))),
+        tree_record(3, ROLE_LABEL, props=((PROP_NAME, "caf\u00e9".encode()),)),
+    ]
+    chain = [tree_record(i, ROLE_LABEL, kids=((i + 1,) if i < 64 else ())) for i in range(1, 65)]
+    cycle = [
+        tree_record(1, ROLE_WINDOW),
+        tree_record(2, ROLE_LABEL, kids=(3,)),
+        tree_record(3, ROLE_LABEL, kids=(2,)),
+    ]
+    unknown = [tree_record(1, ROLE_WINDOW, props=((4, b"x"), (PROP_SOURCE_KEY, b"k")))]
+    return {
+        "empty_tree": tree_payload(0, []),
+        "window_three_nodes": tree_payload(1, window),
+        "chain_64_deep": tree_payload(1, chain),
+        "unknown_property_skipped": tree_payload(1, unknown),
+        "cycle_cut_off": tree_payload(1, cycle),
+        "header_over_node_bound": tree_payload(1, [], node_count=65537),
+        # magic, format, base_version, version, root, op_count: no ops, so
+        # the version may equal its base (the page's "nothing changed").
+        "delta_empty": b"VTRD" + u32(1) + u32(5) + u32(5) + u32(1) + u32(0),
+    }
+
+
+#: What each tree_decode seed must do; `fuzz/tests/seed_corpus_reachability.rs`
+#: holds the same table and checks it against the real reader.
+TREE_DECODE_CLAIMS: dict[str, str] = {
+    "empty_tree": "ok:0",
+    "window_three_nodes": "ok:3",
+    "chain_64_deep": "ok:64",
+    "unknown_property_skipped": "ok:1",
+    "cycle_cut_off": "Unreachable",
+    "header_over_node_bound": "TooManyNodes",
+    "delta_empty": "delta",
+}
+
+
+def verify_tree_decode_seeds(seeds: dict[str, bytes]) -> None:
+    _distinct("tree_decode", seeds)
+    if set(seeds) != set(TREE_DECODE_CLAIMS):
+        raise SeedRotError(
+            "every tree_decode seed must declare what it claims to reach; "
+            f"unclaimed: {sorted(set(seeds) - set(TREE_DECODE_CLAIMS))}, "
+            f"claimed but absent: {sorted(set(TREE_DECODE_CLAIMS) - set(seeds))}"
+        )
+    for name, data in seeds.items():
+        claim = TREE_DECODE_CLAIMS[name]
+        magic = data[:4]
+        want = b"VTRD" if claim == "delta" else b"VTRE"
+        if magic != want:
+            raise SeedRotError(f"tree_decode/{name}: claims {claim} but starts {magic!r}")
+        if claim.startswith("ok:") and struct.unpack_from("<I", data, 8)[0] != int(claim[3:]):
+            raise SeedRotError(f"tree_decode/{name}: header node count is not {claim[3:]}")
+
+
 def verify_seeds(all_seeds: dict[str, dict[str, bytes]]) -> int:
     """Structurally verify the seeds this script *generates*; return the count.
 
@@ -570,6 +660,7 @@ def verify_seeds(all_seeds: dict[str, dict[str, bytes]]) -> int:
     verify_decoder_table_order()
     verify_protocol_decode_seeds(all_seeds["protocol_decode"])
     verify_ipc_framing_seeds(all_seeds["ipc_framing"])
+    verify_tree_decode_seeds(all_seeds["tree_decode"])
     return sum(len(s) for s in all_seeds.values())
 
 
@@ -612,6 +703,7 @@ def main(argv: list[str] | None = None) -> int:
     all_seeds = {
         "protocol_decode": protocol_decode_seeds(),
         "ipc_framing": ipc_framing_seeds(),
+        "tree_decode": tree_decode_seeds(),
     }
     # Unconditional: a regeneration must never be able to write a dead seed.
     total = verify_seeds(all_seeds)

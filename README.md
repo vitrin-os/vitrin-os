@@ -995,6 +995,9 @@ serves to its app: an app that builds its own semantic tree sets it beside each
 buffer, and the shim relays it to the core as `vitrin_shim_surface.push_tree`,
 in the same bytes the accessibility bridge produces. The shim serves it
 (P2.5.2) and the core reads it safely (P2.5.3); the real-app gate is P2.5.5.
+A toolkit author starts from its
+[conformance page](docs/protocol/15-vitrin-semantic-v1-conformance.md), which
+a C client of at most 300 lines was written from alone (P2.5.6).
 
 ## Roadmap
 

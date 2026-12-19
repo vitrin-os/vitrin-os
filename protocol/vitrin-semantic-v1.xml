@@ -188,7 +188,10 @@
         reported by its app. A payload that breaks any rule is the protocol
         error invalid_tree, and no part of it is relayed. A format that is
         not an entry of the format enum is the protocol error
-        invalid_format, checked first.
+        invalid_format, checked first. Then size is checked against the
+        16 MiB bound, also before the fd is read, so a size over it is
+        invalid_tree whatever the fd holds; then the fd (invalid_fd); then
+        the payload.
 
         source_key is the client's own name for the object a node was made
         from (an AccessKit NodeId's bytes, for example), compared only for

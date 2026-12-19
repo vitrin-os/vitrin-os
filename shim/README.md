@@ -335,7 +335,8 @@ the published site is fetched with no checksum at all
 meson setup build            # uses system wlroots-0.19 if available
 ninja -C build
 meson test -C build          # header-compiles, loader-independence, idle-inhibit,
-                             # native-tree,
+                             # native-tree, native-tree-minimal,
+                             # native-tree-minimal-size,
                              # xdg-conformance, focus-succession, wire-designation,
                              # designation-receive, designation-relay, inventories,
                              # a11y-private-bus, a11y-mirror-convergence,
@@ -490,7 +491,13 @@ reads exactly one `push_tree` per commit whose tree changed and none for one
 that did not, each after its frame's attach and damage and right before its
 commit, a 65536-deep chain whole, and the empty tree after a destroy; and each
 of 27 malformed requests is a protocol error on the app's connection with
-nothing relayed. It is a component test; E2.5's gate is P2.5.5's. `a11y_private_bus.sh` (P2.1.3) spawns
+nothing relayed. It is a component test; E2.5's gate is P2.5.5's. The test
+`native-tree-minimal` (P2.5.6) runs the same script, unchanged, with `CLIENT`
+set to [`tests/native_tree_minimal.c`](tests/native_tree_minimal.c), the
+spec's reference client: written only from the XML and
+[the conformance page](../docs/protocol/15-vitrin-semantic-v1-conformance.md),
+sharing no code with `semantic_client.c`, and held to 300 lines by
+`native-tree-minimal-size`. `a11y_private_bus.sh` (P2.1.3) spawns
 [`tests/a11y_bus_probe.c`](tests/a11y_bus_probe.c) through the shim as its app,
 with a decoy "host" session bus named in the shim's own environment, and proves
 the private accessibility bus is a 0700 socket in the runtime dir, that every

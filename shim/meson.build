@@ -944,6 +944,48 @@ test(
   timeout: 120,
 )
 
+# --- P2.5.6: the native path's reference client ------------------------------
+# tests/native_tree_minimal.c is written ONLY from
+# docs/protocol/15-vitrin-semantic-v1-conformance.md and the XML, and shares
+# no code with semantic-client or examples/native-demo. It must pass the SAME
+# acceptance script, unchanged: only CLIENT differs. A second test holds it to
+# the 300 lines the plan allows, so the bound is a check rather than a promise.
+native_tree_minimal = executable(
+  'native-tree-minimal',
+  files('tests/native_tree_minimal.c'),
+  semantic_client_header,
+  semantic_code,
+  xdg_shell_client_header,
+  xdg_shell_code,
+  include_directories: inc,
+  dependencies: [wayland_client],
+)
+
+test(
+  'native-tree-minimal',
+  find_program('bash'),
+  args: [
+    files('tests/acceptance/native_tree.sh'),
+  ],
+  env: {
+    'BUILD_DIR': meson.current_build_dir(),
+    'CLIENT': native_tree_minimal.full_path(),
+  },
+  depends: [shim_exe, mock_core, native_tree_minimal],
+  timeout: 120,
+)
+
+test(
+  'native-tree-minimal-size',
+  find_program('bash'),
+  args: [
+    '-c',
+    'n=$(wc -l < "$1"); echo "native_tree_minimal.c: $n lines (at most 300)"; [ "$n" -le 300 ]',
+    'size',
+    files('tests/native_tree_minimal.c'),
+  ],
+)
+
 # --- P2.6.5 (#189): the shipped shim survives a real designation --------
 # A COMPONENT test, not milestone acceptance: it drives the real `vitrin-shim`
 # binary against `tests/mock_core.c`, a hand-written stand-in for the trusted

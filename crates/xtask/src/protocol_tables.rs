@@ -90,6 +90,8 @@ const NON_INTERFACE_PAGES: &[&str] = &[
     CONVENTIONS,
     "12-semantic-nodes.md",
     "15-vitrin-semantic-v1.md",
+    // P2.5.6: page 15's companion for client authors, not an interface page.
+    "15-vitrin-semantic-v1-conformance.md",
 ];
 /// The heading that opens the per-argument string-bound registry.
 const BOUNDS_HEADING: &str = "### 2.3 Per-argument string bounds";

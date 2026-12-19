@@ -1,6 +1,6 @@
 # vitrin-semantic-v1 — an app's own semantic tree
 
-**Protocol:** `vitrin_semantic_v1`, a **Wayland** protocol · **Interfaces:** `vitrin_semantic_manager_v1` (version 1, 2 requests) and `vitrin_semantic_surface_v1` (version 1, 2 requests), no events · **Served by:** the shim, to the app it hosts · **IDL:** [`protocol/vitrin-semantic-v1.xml`](../../protocol/vitrin-semantic-v1.xml)
+**Protocol:** `vitrin_semantic_v1`, a **Wayland** protocol · **Interfaces:** `vitrin_semantic_manager_v1` (version 1, 2 requests) and `vitrin_semantic_surface_v1` (version 1, 2 requests), no events · **Served by:** the shim, to the app it hosts · **IDL:** [`protocol/vitrin-semantic-v1.xml`](../../protocol/vitrin-semantic-v1.xml) · **Writing a client:** [the conformance page](15-vitrin-semantic-v1-conformance.md)
 
 > **This is not a page of the Vitrin wire.** Every other interface page in this
 > directory describes `protocol/vitrin-v0.xml`, which a principal or a shim
@@ -179,6 +179,10 @@ bytes unchanged must itself keep, so it is held at the app's door:
 A payload that breaks any rule is the protocol error `invalid_tree`, and no
 part of it is relayed. A `format` that is not an entry of [`format`](#format)
 is the protocol error `invalid_format`, checked first, before the fd is read.
+Then `size` is checked against the 16 MiB bound, also before the fd is read,
+so a `size` over it is `invalid_tree` whatever the fd holds. Then the fd is
+checked (`invalid_fd`), and then the payload. The order decides the error only
+for a request that breaks two rules at once.
 
 **`source_key` is the client's name for a node's object.** On this path the
 key is the client's own: the bytes of an AccessKit `NodeId`, for example,
@@ -262,7 +266,10 @@ relayed last. A client may therefore set its tree on every commit, which is
 what a toolkit that rebuilds its tree each frame does, at no cost upstream.
 The relayed tree rides the first upstream `commit` that carries the pixels
 committed with it, or an upstream `commit` of its own if those pixels changed
-nothing on screen.
+nothing on screen. "At most" is literal: the shim relays the current tree when
+its next upstream `commit` goes, so a tree that a later commit overtook before
+then is never relayed. A client that needs every tree upstream commits again
+only after the previous commit's frame callback.
 
 **Before the first tree.** While the front toplevel's surface has the object
 and has set no tree, the shim relays the empty tree for it: the object is the
@@ -354,6 +361,15 @@ runs it under a bare shim, with no core: its four controls are named, its tree
 is the same bytes over 100 repaints, and the shim's ledger shows that tree
 relayed once and found unchanged 100 times, with none refused. That is a
 component check of the app against the real shim.
+
+The spec's reference client is P2.5.6's
+[`shim/tests/native_tree_minimal.c`](../../shim/tests/native_tree_minimal.c): at
+most 300 lines of C written only from the XML and the
+[conformance page](15-vitrin-semantic-v1-conformance.md), sharing no code with
+the demo. `native_tree.sh` passes against it unchanged (`meson test
+native-tree-minimal`), which is the evidence that the page and the XML are
+enough to write a client. The questions writing it raised are answered in that
+page's §5.
 
 The mock-free gate is ★P2.5.5's
 [`tests/integration/test_real_native_tree.py`](../../tests/integration/test_real_native_tree.py):

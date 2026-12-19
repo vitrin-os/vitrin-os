@@ -222,6 +222,12 @@ def check_push_tree(ctx, header):
     if not trees:
         fail("no push_tree reached the core", ctx)
     last = dict(kv.split("=", 1) for kv in trees[-1].split()[2:])
+    # P2.5.5: each push is named by its producer right before it, and every
+    # tree here came from the accessibility bridge.
+    sources = {dict(kv.split("=", 1) for kv in t.split()[2:]).get("source") for t in trees}
+    if sources != {"bridge"}:
+        fail("the pushes were named %s, not only bridge (set_tree_source)"
+             % sorted(map(str, sources)), ctx)
     _, mirror = read_mirror(ctx["mirror"])
     if int(last["nodes"]) != len(mirror):
         fail("the last pushed tree has %s nodes, the converged mirror %d"

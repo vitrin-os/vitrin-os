@@ -807,6 +807,10 @@ const char *vitrin_ledger_errno_name(int err) {
 	return fallback;
 }
 
+void vitrin_ledger_a11y_bridge(struct vitrin_shim *s, bool on) {
+	record(s, WLR_INFO, "a11y-bridge: %s", on ? "on" : "off (--no-a11y or VITRIN_SHIM_A11Y=off)");
+}
+
 void vitrin_ledger_app_domain(struct vitrin_shim *s, const char *withheld, const char *keeps) {
 	if (withheld == NULL) {
 		record(s, WLR_INFO,

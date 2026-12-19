@@ -126,6 +126,7 @@ static int sink = 0;
     X(vitrin_shim_surface_req_damage)                                        \
     X(vitrin_shim_surface_req_commit)                                        \
     X(vitrin_shim_surface_req_push_tree)                                     \
+    X(vitrin_shim_surface_req_set_tree_source)                              \
     X(vitrin_shim_surface_evt_frame_done)                                    \
     X(vitrin_shim_surface_evt_buffer_done)                                   \
     X(vitrin_shim_seat_evt_motion)                                           \
@@ -210,6 +211,7 @@ _Static_assert((int)vitrin_messages_listed == (int)VITRIN_MESSAGE_COUNT,
     X(vitrin_shim_session_idle_inhibit_state)                                \
     X(vitrin_shim_surface_kind)                                              \
     X(vitrin_shim_surface_buffer_status)                                     \
+    X(vitrin_shim_surface_tree_source)                                       \
     X(vitrin_shim_seat_key_state)                                            \
     X(vitrin_shim_seat_origin)                                               \
     X(vitrin_shim_seat_gesture_kind)                                         \

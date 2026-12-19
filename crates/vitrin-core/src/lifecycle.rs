@@ -1069,6 +1069,17 @@ impl RealmLifecycle {
         //    `Presenter::teardown_view` call, which names the realm.
         //    What is still session-wide is the retained framebuffer below,
         //    which belongs to the output rather than to any realm.
+        // 0. What reached the served tree, by producer (P2.5.5), read off
+        //    the connection before step 1 takes it. Journaled here, in the
+        //    funnel every death path shares, so a realm that is reaped or
+        //    shut down reports it as surely as one whose shim hung up.
+        if let Some(server) = teardown.shim.as_ref() {
+            teardown.recorder.record(Event::TreeSources {
+                realm: &self.realm_id,
+                counts: server.tree_sources(),
+            });
+        }
+
         match teardown.shim.take() {
             // `importer.take()`, not a reborrow: the importer is cleared
             // exactly once, with the realm, and this body runs exactly once

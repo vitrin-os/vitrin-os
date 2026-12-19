@@ -152,8 +152,15 @@ _Static_assert(VITRIN_SHIM_SEAT_EVT_GESTURE_END_OPCODE < VITRIN_SEAT_EVENT_SLOTS
  * `vitrin_shim_seat` event -- that interface's event list still ends at
  * `gesture_end` (opcode 9), so `VITRIN_SEAT_EVENT_SLOTS` is still 10 and
  * `delivered[]` is untouched. A performed click reaches this file as the
- * ordinary `motion` and `button` events it always did. */
-_Static_assert(VITRIN_MESSAGE_COUNT == 64,
+ * ordinary `motion` and `button` events it always did.
+ *
+ * Re-pinned 64 -> 65 by P2.5.5, the same check made against the one added
+ * message: `vitrin_shim_surface.set_tree_source` is a REQUEST on the shim
+ * surface, sent by upstream.c before each `push_tree`. It is not a
+ * `vitrin_shim_seat` event -- that interface's event list still ends at
+ * `gesture_end` (opcode 9), so `VITRIN_SEAT_EVENT_SLOTS` is still 10 and
+ * `delivered[]` is untouched. */
+_Static_assert(VITRIN_MESSAGE_COUNT == 65,
 	"a message was appended to the IDL -- read the paragraph above before touching "
 	"delivered[]");
 

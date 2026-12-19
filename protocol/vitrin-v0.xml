@@ -3148,6 +3148,34 @@
       <arg name="format" type="uint" enum="vitrin_view.tree_format" summary="the payload's serialization"/>
     </request>
 
+    <request name="set_tree_source" since="2">
+      <description summary="name the producer of the next push_tree's tree">
+        Says who produced the tree the next push_tree on this surface
+        carries. It travels beside the payload, never inside it: a tree has
+        one canonical_v1 encoding whichever producer wrote it, so the bytes
+        an app sets through its shim's native extension
+        (docs/protocol/15-vitrin-semantic-v1.md) and the bytes the shim's
+        accessibility bridge writes for the same tree are equal, and the
+        producer cannot be read from them. It applies to the next push_tree
+        on this surface only. A push_tree with no set_tree_source since the
+        previous push_tree on the surface has no stated producer. A second
+        set_tree_source before a push_tree replaces the first.
+
+        Accounting, never authority. The core counts the nodes of every tree
+        it latches by the producer named for it, and journals the counts
+        when the realm ends (the recorder's tree_sources entry). That count
+        is how a test proves that an app's own trees, and none of the
+        bridge's, reached the served tree. Nothing the core grants, refuses
+        or serves depends on it, and a shim could misname a producer as
+        easily as it could forge a payload: the count says what the shim
+        said.
+
+        Served status: served since P2.5.5. The reference shim sends it
+        before every push_tree.
+      </description>
+      <arg name="source" type="uint" enum="tree_source" summary="who produced the next push_tree's tree"/>
+    </request>
+
     <event name="frame_done">
       <description summary="frame pacing callback">
         The frame-callback relay: sent after a commit's content has been
@@ -3202,6 +3230,15 @@
       <entry name="import_failed" value="1" summary="dmabuf import failed; fall back to shm; buffer unused and released"/>
       <entry name="format_unsupported" value="2" summary="format not usable by the renderer; fall back to shm; buffer unused and released"/>
       <entry name="too_large" value="3" summary="buffer exceeds the renderer's limits; fall back to shm; buffer unused and released"/>
+    </enum>
+
+    <enum name="tree_source">
+      <description summary="who produced a semantic tree">
+        The producer set_tree_source names. Value 0 is invalid. Entries are
+        appended, never renumbered, like every enum here.
+      </description>
+      <entry name="bridge" value="1" summary="the shim's accessibility bridge, normalized from the app's accessibility stack"/>
+      <entry name="native" value="2" summary="the app itself, through vitrin-semantic-v1, relayed unchanged"/>
     </enum>
   </interface>
 

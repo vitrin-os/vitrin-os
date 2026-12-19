@@ -1542,6 +1542,18 @@ pub(crate) enum Event<'a> {
         /// ([`crate::semantic::InvalidTree::reader_rule`]); `null` otherwise.
         reader_rule: Option<&'static str>,
     },
+    /// What the semantic trees this realm's shim connection latched came
+    /// from (P2.5.5), by the producer the shim named for each with
+    /// `vitrin_shim_surface.set_tree_source`: trees, and the nodes they held.
+    /// Written once per realm, immediately before its `realm_died`, when the
+    /// realm had a shim connection. Accounting only. It is how ★P2.5.5's gate
+    /// proves that a native app's trees reached the served tree and the
+    /// accessibility bridge's did not, and it says what the shim said: a
+    /// shim can misname a producer as easily as it can forge a payload.
+    TreeSources {
+        realm: &'a RealmId,
+        counts: crate::shim::TreeSourceCounts,
+    },
     RealmDied {
         realm: &'a RealmId,
         /// The shim that was serving the realm. It may already be reaped.
@@ -1625,6 +1637,7 @@ impl Event<'_> {
             Event::ScreenWoke { .. } => "screen_woke",
             Event::BacklightStepped { .. } => "backlight_stepped",
             Event::TreeRefused { .. } => "tree_refused",
+            Event::TreeSources { .. } => "tree_sources",
             Event::RealmDied { .. } => "realm_died",
             Event::RealmExited { .. } => "realm_exited",
             Event::ConnectionTeardown { .. } => "connection_teardown",
@@ -2230,6 +2243,15 @@ impl Event<'_> {
                     Some(reader_rule) => field_str(out, "reader_rule", reader_rule),
                     None => field_null(out, "reader_rule"),
                 }
+            }
+            Event::TreeSources { realm, counts } => {
+                field_display(out, "realm", realm);
+                field_u64(out, "bridge_trees", counts.bridge_trees);
+                field_u64(out, "bridge_nodes", counts.bridge_nodes);
+                field_u64(out, "native_trees", counts.native_trees);
+                field_u64(out, "native_nodes", counts.native_nodes);
+                field_u64(out, "unstated_trees", counts.unstated_trees);
+                field_u64(out, "unstated_nodes", counts.unstated_nodes);
             }
             Event::RealmDied { realm, pid, cause } => {
                 field_display(out, "realm", realm);

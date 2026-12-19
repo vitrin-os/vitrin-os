@@ -316,6 +316,9 @@ struct core {
 	/* push_tree (P2.1.5): the envelope the real core checks, checked here
 	 * the same way so a shim that sends a bad one is a named FAIL. */
 	uint32_t tree_version;
+	/* The producer set_tree_source named for the next push_tree (P2.5.5):
+	 * 0 for none, else a vitrin_shim_surface.tree_source value. */
+	uint32_t next_tree_source;
 	uint64_t trees;
 
 	/* accounting the acceptance script asserts on */
@@ -1420,13 +1423,32 @@ static void handle_push_tree(struct core *c, const uint8_t *f, size_t len, int f
 		(void)!pread(fd, count, 4, 8);
 		c->tree_version = req.version;
 		c->trees++;
-		trace("EV push_tree version=%u size=%u nodes=%u digest=%016llx", req.version,
-			req.size,
+		const char *source = c->next_tree_source == VITRIN_SHIM_SURFACE_TREE_SOURCE_NATIVE ?
+			"native" : c->next_tree_source == VITRIN_SHIM_SURFACE_TREE_SOURCE_BRIDGE ?
+			"bridge" : "none";
+		trace("EV push_tree version=%u size=%u source=%s nodes=%u digest=%016llx",
+			req.version, req.size, source,
 			(unsigned)count[0] | (unsigned)count[1] << 8 | (unsigned)count[2] << 16 |
 				(unsigned)count[3] << 24,
 			(unsigned long long)tree_digest(fd, req.size));
 	}
+	c->next_tree_source = 0; /* it names one push_tree (IDL) */
 	close(fd);
+}
+
+/* set_tree_source (P2.5.5): the producer of the next push_tree. Traced, and
+ * kept for that push's own trace line. */
+static void handle_set_tree_source(struct core *c, const uint8_t *f, size_t len) {
+	uint32_t oid = 0;
+	vitrin_shim_surface_req_set_tree_source_t req;
+	vitrin_decode_status_t st =
+		vitrin_shim_surface_req_set_tree_source_decode(f, len, -1, &oid, &req);
+	if (st != VITRIN_DECODE_OK) {
+		fail(c, "set_tree_source decode: %s", vitrin_decode_status_string(st));
+		return;
+	}
+	c->next_tree_source = (uint32_t)req.source;
+	trace("EV set_tree_source source=%u", (unsigned)req.source);
 }
 
 static void dispatch(struct core *c, const uint8_t *f, size_t len, int fd) {
@@ -1469,6 +1491,8 @@ static void dispatch(struct core *c, const uint8_t *f, size_t len, int fd) {
 			handle_damage(c, f, len);
 		} else if (hdr.opcode == VITRIN_SHIM_SURFACE_REQ_COMMIT_OPCODE) {
 			handle_commit(c, f, len);
+		} else if (hdr.opcode == VITRIN_SHIM_SURFACE_REQ_SET_TREE_SOURCE_OPCODE) {
+			handle_set_tree_source(c, f, len);
 		} else {
 			fail(c, "unknown surface opcode %u", hdr.opcode);
 		}

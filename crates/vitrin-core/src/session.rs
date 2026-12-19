@@ -13010,9 +13010,15 @@ mod tests {
         // chokepoint as `move` and `type`, into the realm their grant names.
         // They read the arrangement (a click lands where the node is drawn)
         // and change none of it, so invariant 2 is not at stake.
+        //
+        // Re-pinned 64 -> 65 by P2.5.5, decision taken: the one message is
+        // `vitrin_shim_surface.set_tree_source`, a request on the shim
+        // connection class no principal can address. It names the producer
+        // of the next `push_tree` for the core's accounting and arranges,
+        // stacks and routes nothing, so invariant 2 is not at stake.
         assert_eq!(
             vitrin_protocol::generated::MESSAGE_COUNT,
-            64,
+            65,
             "a message was added to the IDL. If it is a request on \
              vitrin_layout_arrange or vitrin_layout_focus, D-018(2) invariant 2 is at \
              stake: this scene shows one realm, unstacked and unoverlapped, so it cannot \
@@ -15391,6 +15397,85 @@ mod tests {
             1,
             "one refusal, one entry"
         );
+    }
+
+    /// **What the served tree came from is journaled before the realm dies**
+    /// (P2.5.5). The mock shim names `native` before every push; the
+    /// `tree_sources` entry must count those trees and their nodes under
+    /// `native`, none under `bridge` or unstated, and sit before
+    /// `realm_died`. Then the same run without `--tree-source`: every tree
+    /// is unstated. A component test (the mock shim), never milestone
+    /// evidence: ★P2.5.5's gate reads the same entry from the shipped chain.
+    #[test]
+    fn tree_sources_are_counted_by_the_producer_the_shim_named() {
+        let _fd = crate::capture::tests::fd_lock();
+        for (args, native) in [
+            (
+                &[
+                    "--serve",
+                    "--tree",
+                    "--tree-source",
+                    "native",
+                    "--animate",
+                    "3",
+                ][..],
+                true,
+            ),
+            (&["--serve", "--tree", "--animate", "3"][..], false),
+        ] {
+            let mut rig = Rig::new(
+                "tree-sources",
+                ConsentPolicyArg {
+                    policy: crate::petitions::ConsentPolicy::AutoApprove,
+                    config: PetitionConfig::default(),
+                },
+            );
+            rig.start_realm(args);
+            let realm = RealmId::new(crate::realm::WELL_KNOWN_REALM_ID);
+            // All three frames latched, then a real kill: the mock serves
+            // until its core hangs up, and a SIGKILL is a death path that
+            // never says goodbye, so the count must not depend on one.
+            rig.pump_until(Duration::from_secs(10), |host| {
+                host.runtime
+                    .realms
+                    .get(&realm)
+                    .and_then(|r| r.server.as_ref())
+                    .is_some_and(|server| {
+                        let c = server.tree_sources();
+                        c.native_trees + c.unstated_trees >= 3
+                    })
+            });
+            let pid = rig.realm(realm.as_str()).life.pid();
+            // SAFETY: a plain signal to the shim this rig spawned.
+            assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+            rig.pump_until(Duration::from_secs(10), |host| {
+                host.runtime
+                    .kernel
+                    .realms
+                    .get(realm.as_str())
+                    .is_some_and(|r| matches!(r.state(), crate::realm::RealmState::Exited { .. }))
+            });
+            let entries = rig.entries();
+            let kinds: Vec<&str> = entries.iter().map(|e| e.str("kind")).collect();
+            let at = kinds
+                .iter()
+                .position(|k| *k == "tree_sources")
+                .unwrap_or_else(|| panic!("no tree_sources entry in {kinds:?}"));
+            let died = kinds.iter().position(|k| *k == "realm_died").unwrap();
+            assert!(at < died, "counted before the death: {kinds:?}");
+            let e = &entries[at];
+            let n = |k: &str| e.u64(k);
+            let (named, unnamed) = if native {
+                ("native", "unstated")
+            } else {
+                ("unstated", "native")
+            };
+            assert_eq!(n(&format!("{named}_trees")), 3, "{args:?}");
+            assert!(n(&format!("{named}_nodes")) >= 3, "{args:?}");
+            assert_eq!(n(&format!("{unnamed}_trees")), 0, "{args:?}");
+            assert_eq!(n("bridge_trees"), 0);
+            assert_eq!(n("bridge_nodes"), 0);
+        }
     }
 
     /// The view facet the rig's petition mints (`send_petition`'s `view`).

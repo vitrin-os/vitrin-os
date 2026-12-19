@@ -65,11 +65,15 @@ MILESTONE_GATES=(
                                 # a held node resolves to its element or raises
                                 # NodeInvalidated, with zero silent mis-bindings
   test_real_epoch_cas.py        # M2.4, epoch/CAS half (★P2.3.7, primary; with
-                                # ★P2.4.7 and ★P2.5.5, unwritten): over >= 500
+                                # ★P2.4.7, unwritten, and ★P2.5.5): over >= 500
                                 # observe-then-act cycles on an animation-heavy
                                 # page, zero false accepts and at most 5% false
                                 # rejects, each refusal attributed; PRD Doc 2
                                 # §18 steps 4-5 run verbatim inside it
+  test_real_native_tree.py      # M2.4, native half (★P2.5.5; with ★P2.3.7 and
+                                # ★P2.4.7): an agent fills examples/native-demo's
+                                # form by find(role, name) and node acts alone,
+                                # the bridge off and zero bridge nodes counted
 )
 # Named PROPERTY gates: mock-free, real-app, and equally invisible if they
 # vanish -- but deliberately NOT milestone gates. Kept in a second list rather

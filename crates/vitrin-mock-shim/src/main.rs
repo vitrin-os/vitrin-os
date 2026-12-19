@@ -200,6 +200,17 @@ fn main() -> ExitCode {
     shim.list_trees = flag("--tree-list");
     shim.bad_tree_at = value("--bad-tree-at");
     shim.push_trees = flag("--tree") || shim.list_trees || shim.bad_tree_at.is_some();
+    // `--tree-source native|bridge` (P2.5.5): name that producer with
+    // `set_tree_source` before every push.
+    shim.tree_source = args
+        .iter()
+        .position(|a| a == "--tree-source")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| match v.as_str() {
+            "native" => Some(vitrin_protocol::generated::vitrin_shim_surface::TreeSource::Native),
+            "bridge" => Some(vitrin_protocol::generated::vitrin_shim_surface::TreeSource::Bridge),
+            _ => None,
+        });
 
     if let Some(frames) = value("--animate") {
         let _ = shim.run_paced_animation(frames);

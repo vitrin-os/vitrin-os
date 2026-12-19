@@ -116,6 +116,15 @@ struct wlr_buffer;
 /* `vitrin_shim_session.configure`'s realm argument bound (conventions 2.3). */
 #define VITRIN_REALM_MAX_BYTES 64
 
+/* Who produced a staged tree (P2.5.2). One upstream surface carries one
+ * tree from one source at a time: while the front toplevel describes itself
+ * through `vitrin_semantic_surface_v1`, a tree from the bridge is dropped
+ * here rather than staged, so the two are never mixed (semantic.h). */
+enum vitrin_tree_source {
+	VITRIN_TREE_SOURCE_A11Y,   /* normalized from AT-SPI2 (a11y.c) */
+	VITRIN_TREE_SOURCE_NATIVE, /* the app's own, relayed (semantic.c) */
+};
+
 /* One pooled shm buffer: a memfd, its mapping, and the cookie naming it
  * upstream.
  *
@@ -188,6 +197,10 @@ struct vitrin_upstream {
 	 * increasing, one per push_tree sent. */
 	int tree_fd; /* -1 when nothing is staged */
 	uint32_t tree_size;
+	/* Who produced the staged tree: named upstream with `set_tree_source`
+	 * right before its `push_tree` (P2.5.5), so the core can count what
+	 * reached the served tree by producer. */
+	enum vitrin_tree_source tree_source;
 	uint32_t tree_serial;
 	uint64_t trees_sent;
 	uint64_t tree_only_commits;
@@ -198,15 +211,6 @@ struct vitrin_upstream {
 	 * surface (P2.5.2): the count the ledger's `semantic-summary` reports as
 	 * `bridge_suppressed`. */
 	uint64_t trees_suppressed;
-};
-
-/* Who produced a staged tree (P2.5.2). One upstream surface carries one
- * tree from one source at a time: while the front toplevel describes itself
- * through `vitrin_semantic_surface_v1`, a tree from the bridge is dropped
- * here rather than staged, so the two are never mixed (semantic.h). */
-enum vitrin_tree_source {
-	VITRIN_TREE_SOURCE_A11Y,   /* normalized from AT-SPI2 (a11y.c) */
-	VITRIN_TREE_SOURCE_NATIVE, /* the app's own, relayed (semantic.c) */
 };
 
 /* Put the upstream state in its "this process owns nothing" shape: no

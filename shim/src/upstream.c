@@ -343,6 +343,20 @@ static bool send_tree(struct vitrin_shim *s) {
 		return true;
 	}
 	uint8_t frame[VITRIN_ENCODE_BUF];
+	/* Its producer first (P2.5.5): beside the payload, never inside it, so
+	 * the bytes stay equal whoever wrote them (page 15). It names the next
+	 * push_tree only, so it is sent before every one. */
+	vitrin_shim_surface_req_set_tree_source_t named = {
+		.source = up->tree_source == VITRIN_TREE_SOURCE_NATIVE ?
+			VITRIN_SHIM_SURFACE_TREE_SOURCE_NATIVE : VITRIN_SHIM_SURFACE_TREE_SOURCE_BRIDGE,
+	};
+	int32_t m = vitrin_shim_surface_req_set_tree_source_encode(&named, VITRIN_SURFACE_ID, frame,
+		sizeof(frame));
+	if (!send_frame(s, frame, m, -1)) {
+		close(up->tree_fd);
+		up->tree_fd = -1;
+		return false;
+	}
 	vitrin_shim_surface_req_push_tree_t req = {
 		.fd = up->tree_fd,
 		.size = up->tree_size,
@@ -409,6 +423,7 @@ void vitrin_upstream_stage_tree(struct vitrin_shim *s, int fd, uint32_t size,
 	}
 	up->tree_fd = fd;
 	up->tree_size = size;
+	up->tree_source = source;
 	up->trees_staged++;
 	/* A tree whose app drew nothing new would otherwise wait for the next
 	 * pixel change, which an idle app may never make. The tick this asks

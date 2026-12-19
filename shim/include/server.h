@@ -71,6 +71,13 @@ struct vitrin_config {
 	/* Also write the accessibility collector's mirror (a11y.h) to this
 	 * path at every push. NULL = off. A diagnostic, like globals_log. */
 	const char *a11y_mirror;
+	/* Run without the accessibility bridge (P2.5.5): `--no-a11y`, or
+	 * VITRIN_SHIM_A11Y=off by the same rule as the two above, which is how
+	 * a real-core gate asks for it. No realm bus, no AT-SPI2 collector, so
+	 * a tree the core receives can only be the app's own. The app still
+	 * loses every inherited bus address: switching the bridge off never
+	 * hands the app the host's session bus instead. */
+	bool a11y_off;
 	/* Advertise the probe catalogue: interfaces the shim does NOT implement,
 	 * offered purely so that an app's demand for one becomes an observable
 	 * `wl_registry.bind`. A DIAGNOSTIC MODE -- it lies to the client, so it

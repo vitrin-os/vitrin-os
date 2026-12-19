@@ -401,7 +401,8 @@ than silent.
 
 ```bash
 ./build/vitrin-shim [--socket NAME] [--dmabuf] [--no-upstream] [--width W] [--height H]
-                    [--globals-log PATH] [--probe-globals[=IFACE,IFACE,...]]
+                    [--globals-log PATH] [--a11y-mirror PATH] [--no-a11y]
+                    [--probe-globals[=IFACE,IFACE,...]]
                     [--app-landlock=MODE --app-landlock-keep=PATH...]
 ```
 
@@ -419,6 +420,16 @@ not spawned.
 one record per line with no log prefix — what CI archives and what the
 acceptance script greps. `--probe-globals` is the diagnostic mode described
 above; read the warning it prints before using it.
+
+`--no-a11y`, or `VITRIN_SHIM_A11Y=off` in the environment (P2.5.5), runs the
+shim without its accessibility bridge: no realm bus, no `dbus-daemon`, no
+AT-SPI2 collector. The app still loses every inherited bus address and is
+given none, so switching the bridge off never hands it the host's session bus
+instead. The ledger records which run it was, once: `a11y-bridge: on` or
+`a11y-bridge: off`. Only the exact word `off` switches it off. A real core
+passes the variable through a realm's `env_allow`, which is how
+`tests/integration/test_real_native_tree.py` proves a native app's trees were
+its own.
 
 Normally the core runs it — there is nothing to run it against by hand,
 since it exits unless fd 3 is a core connection. `--no-upstream` drops that

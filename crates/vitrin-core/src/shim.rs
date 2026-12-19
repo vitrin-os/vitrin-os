@@ -359,6 +359,45 @@ struct SurfaceState {
     /// The semantic tree staged by `push_tree` (P2.1.6): double-buffered
     /// like the buffer and the damage, latched by the same `commit`.
     pending_tree: crate::semantic::PendingTree,
+    /// The producer `set_tree_source` named for the next `push_tree`
+    /// (P2.5.5), until that push takes it.
+    next_tree_source: Option<shim_surface::TreeSource>,
+    /// The producer named for the staged tree, latched with it.
+    staged_tree_source: Option<shim_surface::TreeSource>,
+}
+
+/// What this connection's latched trees came from, by the producer the shim
+/// named with `set_tree_source` (P2.5.5): trees latched, and the nodes they
+/// held. Accounting only -- nothing granted, refused or served reads it. The
+/// recorder's `tree_sources` entry journals it when the realm ends, which is
+/// how ★P2.5.5's gate proves zero bridge-sourced nodes reached the served
+/// tree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TreeSourceCounts {
+    pub bridge_trees: u64,
+    pub bridge_nodes: u64,
+    pub native_trees: u64,
+    pub native_nodes: u64,
+    /// Trees pushed with no `set_tree_source` before them.
+    pub unstated_trees: u64,
+    pub unstated_nodes: u64,
+}
+
+impl TreeSourceCounts {
+    fn add(&mut self, source: Option<shim_surface::TreeSource>, nodes: usize) {
+        let nodes = nodes as u64;
+        let (trees, total) = match source {
+            Some(shim_surface::TreeSource::Bridge) => {
+                (&mut self.bridge_trees, &mut self.bridge_nodes)
+            }
+            Some(shim_surface::TreeSource::Native) => {
+                (&mut self.native_trees, &mut self.native_nodes)
+            }
+            None => (&mut self.unstated_trees, &mut self.unstated_nodes),
+        };
+        *trees += 1;
+        *total += nodes;
+    }
 }
 
 /// The zero-copy buffer the core is currently holding (P1.3.5): a
@@ -400,6 +439,8 @@ pub(crate) struct ShimServer {
     /// Zero-copy instrumentation: every core-side CPU copy of client
     /// pixels (the shm copy-in — the only such site) is recorded here.
     copy_meter: CopyMeter,
+    /// What the trees latched on this connection came from (P2.5.5).
+    tree_sources: TreeSourceCounts,
     /// The `selection` answer this shim sent and the runtime has not yet
     /// drained (WS-E.2.1, issue #213).
     ///
@@ -459,10 +500,16 @@ impl ShimServer {
             owed_frame_dones: VecDeque::new(),
             retained_dmabuf: None,
             copy_meter: CopyMeter::default(),
+            tree_sources: TreeSourceCounts::default(),
             selection_answer: None,
             pointer_constraint_ask: None,
             idle_inhibit_ask: None,
         }
+    }
+
+    /// What this connection's latched trees came from (P2.5.5).
+    pub fn tree_sources(&self) -> TreeSourceCounts {
+        self.tree_sources
     }
 
     /// Take this shim's pending `selection` answer, if it sent one.
@@ -813,6 +860,16 @@ impl ShimServer {
                     self.handle_push_tree(object_id, req)?;
                     Ok(false)
                 }
+                shim_surface::requests::SetTreeSource::OPCODE => {
+                    let (_, req) =
+                        shim_surface::requests::SetTreeSource::decode(&msg.bytes, msg.fd)
+                            .map_err(ShimViolation::from)?;
+                    self.surfaces
+                        .get_mut(&object_id)
+                        .expect("dispatch routed on a known surface id")
+                        .next_tree_source = Some(req.source);
+                    Ok(false)
+                }
                 _ => Err(ShimViolation::UnknownOpcode { object_id, opcode }.into()),
             }
         } else if self.seat_id == Some(object_id) {
@@ -962,6 +1019,9 @@ impl ShimServer {
             .pending_tree
             .stage(&req.fd, req.size, req.version)
             .map_err(ShimViolation::InvalidTree)?;
+        // The producer named for this push goes with it, and a push with
+        // none named has none, whatever an earlier push had (IDL).
+        state.staged_tree_source = state.next_tree_source.take();
         tracing::trace!(
             surface = surface_id,
             size = req.size,
@@ -1199,14 +1259,17 @@ impl ShimServer {
         // latches nothing of the tree either. A commit with no new push keeps
         // the committed tree (IDL). Re-borrowed: `apply_buffer` needed
         // `self` whole.
-        if let Some(tree) = self
-            .surfaces
-            .get_mut(&surface_id)
-            .and_then(|state| state.pending_tree.take())
-        {
+        if let Some((tree, source)) = self.surfaces.get_mut(&surface_id).and_then(|state| {
+            let tree = state.pending_tree.take()?;
+            Some((tree, state.staged_tree_source.take()))
+        }) {
             let bytes = tree.bytes.len();
+            let nodes = tree.tree.nodes.len();
             match scene.commit_tree(tree) {
                 Some(version) => {
+                    // Counted once it is latched, so the count is of trees
+                    // that reached the served tree, as its entry says.
+                    self.tree_sources.add(source, nodes);
                     tracing::trace!(
                         surface = surface_id,
                         bytes,

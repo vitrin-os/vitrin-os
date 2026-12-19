@@ -1,6 +1,6 @@
 # vitrin_shim_surface — the shim-to-core buffer path
 
-**Interface version:** 2 · **Connection class:** shim · **Messages:** 4 requests + 2 events (`push_tree` since 2)
+**Interface version:** 2 · **Connection class:** shim · **Messages:** 5 requests + 2 events (`push_tree` and `set_tree_source` since 2)
 
 > Framing, object-id rules, the error taxonomy, delivery classification, and versioning are defined once in [00-conventions.md](./00-conventions.md) and are not restated here. This page documents only what `vitrin_shim_surface` adds.
 
@@ -101,6 +101,22 @@ Stages the surface's semantic tree for the next `commit` (P2.1.2). Tree state is
 
 **Served status.** `push_tree` is **served since P2.1.6** ([#328](https://github.com/vitrin-os/vitrin-os/issues/328)). The reference core checks the envelope above, copies the payload in, reads it (since P2.2.4), latches it at the next `commit` beside the buffer, and drops it with the surface when the shim connection dies. The first shim that sends it, P2.1.5 ([#327](https://github.com/vitrin-os/vitrin-os/issues/327)), lands with #328, so no shipped shim met a core that did not serve it; it writes every payload within the page's bounds, so none is refused by the read.
 
+### set_tree_source (since 2)
+
+```
+set_tree_source(source: uint<tree_source>)
+```
+
+Says who produced the tree that the **next** `push_tree` on this surface carries (P2.5.5). It applies to that one `push_tree`: a `push_tree` with no `set_tree_source` since the previous `push_tree` on the surface has no stated producer, and a second `set_tree_source` before a `push_tree` replaces the first.
+
+**Beside the payload, never inside it.** A tree has one `canonical_v1` encoding whoever wrote it. The bytes an app sets through its shim's native extension ([15 — vitrin-semantic-v1](15-vitrin-semantic-v1.md)) and the bytes the shim's accessibility bridge writes for the same tree are equal, which is what makes "one node model from two producers" a byte comparison (C6). So the producer cannot be read from the payload, and putting it there would break the equality it exists to keep.
+
+**Accounting, never authority.** The core counts the nodes of every tree it latches by the producer named for it, and journals the counts when the realm ends: the recorder's `tree_sources` entry, beside `realm_died`. That count is how ★P2.5.5's gate proves that a native app's trees reached the served tree and none of the bridge's did. Nothing the core grants, refuses or serves depends on it. A shim could misname a producer as easily as it could forge a payload, so the count says what the shim said, and the gate reads it beside the shim's own ledger.
+
+**Failure modes.** None of its own. A `source` that is not a `tree_source` entry fails decoding, as every out-of-range enum value does, and the core closes the connection as a malformed message.
+
+**Served status.** Served since P2.5.5. The reference shim sends it before every `push_tree`: `bridge` for a tree its accessibility bridge normalized, `native` for one an app set itself.
+
 ## Events
 
 Neither event is a reply to a request in the reply-bearing sense; both are server-originated facts about buffers and pacing. `buffer_done`, however, is an exactly-once terminal per `attach` and is the interface's one recoverable-signal carrier (its failure statuses drive the dmabuf-to-shm fallback).
@@ -157,6 +173,15 @@ The disposition of one `attach`, carried by `buffer_done`.
 | `import_failed` | 1 | dmabuf import failed; fall back to shm; buffer unused and released |
 | `format_unsupported` | 2 | format not usable by the renderer; fall back to shm; buffer unused and released |
 | `too_large` | 3 | buffer exceeds the renderer's limits; fall back to shm; buffer unused and released |
+
+### tree_source
+
+Who produced a semantic tree, as `set_tree_source` names it. Value 0 is invalid.
+
+| entry | value | meaning |
+|---|---|---|
+| `bridge` | 1 | the shim's accessibility bridge, normalized from the app's accessibility stack |
+| `native` | 2 | the app itself, through vitrin-semantic-v1, relayed unchanged |
 
 ### format (shared, defined elsewhere)
 
@@ -215,7 +240,7 @@ If the shim is killed mid-loop, the socketpair reaches EOF. The core closes ever
 
 Version 1 freezes the three request signatures and the two event signatures forever; growth is [additive](./00-conventions.md#74-growth-rules-wayland-style). The named version-2+ seams for this interface:
 
-- **The semantic tree** *(landed at version 2, P2.1.2)*. `push_tree` appended at request opcode 3, as double-buffered surface state that `commit` latches. E2.5's native path relays a native app's tree through this same request, so "one node model from two producers" is a byte comparison of two `push_tree` payloads (C6). The app hands its shim that tree over [`vitrin-semantic-v1`](./15-vitrin-semantic-v1.md) (P2.5.1), a Wayland extension the shim serves; nothing on this interface changes for it.
+- **The semantic tree** *(landed at version 2, P2.1.2)*. `push_tree` appended at request opcode 3, as double-buffered surface state that `commit` latches. E2.5's native path relays a native app's tree through this same request, so "one node model from two producers" is a byte comparison of two `push_tree` payloads (C6). The app hands its shim that tree over [`vitrin-semantic-v1`](./15-vitrin-semantic-v1.md) (P2.5.1), a Wayland extension the shim serves; nothing on this interface changes for it. The one thing the payload cannot say, which of the two producers wrote it, arrived beside it at P2.5.5: `set_tree_source`, appended at request opcode 4, with its `tree_source` enum.
 
 - **Explicit dmabuf modifiers and multi-planar formats.** Version 1's `attach` is single-plane with a linear modifier implied — deliberately no modifier or plane-count argument. Richer buffers arrive as a since-gated *parameter builder* request (linux-dmabuf precedent): a small object accumulates one fd per message, so the one-fd-per-message framing invariant never becomes a wall. `attach` itself is untouched.
 - **The `kind`, `format`, and `buffer_status` enums are open.** New fd kinds, pixel formats, and failure dispositions are appended with immutable values; nothing shifts. `format` is shared with `vitrin_view`, so a format added there is available here automatically.

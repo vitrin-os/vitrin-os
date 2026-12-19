@@ -183,6 +183,14 @@ deep_nodes="$(grep '^EV push_tree ' "$CORE_LOG" | sed -n 4p)"
 	|| fail "the destroy's push_tree is not the 16-byte empty tree"
 ok "a 65536-deep chain was checked and relayed whole, and the destroy relayed the empty tree"
 
+# P2.5.5: the producer travels beside each tree, never inside it. The mock
+# core traces the set_tree_source it saw before each push_tree (source=...),
+# and a relayed app's tree is named native, every time.
+mapfile -t sources < <(grep '^EV push_tree ' "$CORE_LOG" | sed 's/.* source=\([a-z]*\) .*/\1/' | sort -u)
+[[ "${sources[*]:-}" == native ]] || fail "the pushes were named '${sources[*]:-}', not native:
+$(grep -E '^EV (set_tree_source|push_tree) ' "$CORE_LOG")"
+ok "set_tree_source named every push native, right before it"
+
 # t0 and t1 were committed with a buffer, so their trees must ride a frame
 # that attaches one. t2, deep and the destroy were not: their frame may be a
 # tree-only commit or a re-presentation of unchanged pixels -- which of the two

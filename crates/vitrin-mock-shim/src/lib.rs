@@ -363,6 +363,9 @@ pub struct MockShim {
     /// at this frame (P2.5.3): a payload whose envelope is clean and whose
     /// shape is not, so the core's own reader is what refuses it.
     pub bad_tree_at: Option<u32>,
+    /// When set, every [`push_tree`](Self::push_tree) is preceded by
+    /// `set_tree_source` naming this producer (P2.5.5, `--tree-source`).
+    pub tree_source: Option<shim_surface::TreeSource>,
     next_buffer_id: u32,
     /// The last `push_tree` serial sent; the next is one more.
     tree_serial: u32,
@@ -399,6 +402,7 @@ impl MockShim {
             push_trees: false,
             list_trees: false,
             bad_tree_at: None,
+            tree_source: None,
             next_buffer_id: 1,
             tree_serial: 0,
         })
@@ -559,6 +563,11 @@ impl MockShim {
     /// strictly as the IDL requires. Latched by the next
     /// [`commit`](Self::commit). Returns the serial sent.
     pub fn push_tree(&mut self, payload: &[u8]) -> Result<u32, MockShimError> {
+        if let Some(source) = self.tree_source {
+            let named = shim_surface::requests::SetTreeSource { source };
+            self.conn
+                .send_message(&named.encode(self.surface_id), None)?;
+        }
         self.tree_serial += 1;
         let push = shim_surface::requests::PushTree {
             fd: sealed_memfd_with_bytes(payload)?,

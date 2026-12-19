@@ -294,6 +294,7 @@ static void parse_args(int argc, char **argv, struct vitrin_config *cfg) {
 	cfg->height = 720;
 	cfg->globals_log = NULL;
 	cfg->a11y_mirror = NULL;
+	cfg->a11y_off = false;
 	cfg->probe_globals = false;
 	cfg->probe_filter = NULL;
 	cfg->app_argv = NULL;
@@ -335,6 +336,8 @@ static void parse_args(int argc, char **argv, struct vitrin_config *cfg) {
 			cfg->globals_log = argv[++i];
 		} else if (strcmp(argv[i], "--a11y-mirror") == 0 && i + 1 < argc) {
 			cfg->a11y_mirror = argv[++i];
+		} else if (strcmp(argv[i], "--no-a11y") == 0) {
+			cfg->a11y_off = true;
 		} else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
 			cfg->width = atoi(argv[++i]);
 		} else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
@@ -358,7 +361,7 @@ static void parse_args(int argc, char **argv, struct vitrin_config *cfg) {
 		} else {
 			fprintf(stderr,
 				"usage: %s [--socket NAME] [--dmabuf] [--no-upstream] "
-				"[--width W] [--height H] [--globals-log PATH] [--a11y-mirror PATH] "
+				"[--width W] [--height H] [--globals-log PATH] [--a11y-mirror PATH] [--no-a11y] "
 				"[--probe-globals[=IFACE,IFACE,...]] "
 				"[--app-landlock=MODE --app-landlock-keep=PATH...]\n",
 				argv[0]);
@@ -402,6 +405,15 @@ static void parse_args(int argc, char **argv, struct vitrin_config *cfg) {
 		const char *env = getenv("VITRIN_SHIM_A11Y_MIRROR");
 		if (env != NULL && env[0] != '\0') {
 			cfg->a11y_mirror = env;
+		}
+	}
+	/* The bridge switch (P2.5.5) likewise. Only the exact word `off` turns
+	 * it off; the ledger's `a11y-bridge:` record says which run this was,
+	 * so a misspelt value is visible rather than silently believed. */
+	if (!cfg->a11y_off) {
+		const char *env = getenv("VITRIN_SHIM_A11Y");
+		if (env != NULL && strcmp(env, "off") == 0) {
+			cfg->a11y_off = true;
 		}
 	}
 	if (!cfg->probe_globals) {
@@ -487,9 +499,16 @@ int main(int argc, char **argv) {
 	 * must be the shim's before the app can ask for them, and the app's
 	 * environment is composed from its address. Fatal on failure, the same
 	 * posture as the two sockets either side of it. */
-	if (!vitrin_a11y_bus_init(&s)) {
+	if (s.cfg.a11y_off) {
+		/* Switched off (P2.5.5): nothing is spawned or registered, and
+		 * every teardown step below is a no-op on the zeroed state. */
+		s.a11y_bus.daemon_pid = -1;
+		vitrin_ledger_a11y_bridge(&s, false);
+	} else if (!vitrin_a11y_bus_init(&s)) {
 		wlr_log(WLR_ERROR, "accessibility bus bring-up failed");
 		goto err;
+	} else {
+		vitrin_ledger_a11y_bridge(&s, true);
 	}
 	if (!vitrin_create_globals(&s)) {
 		wlr_log(WLR_ERROR, "global creation failed");

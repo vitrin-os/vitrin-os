@@ -248,10 +248,13 @@ tree of any other toplevel would describe pixels that are not.
 shim never merges them with, substitutes for them, or adds to them a tree from
 another source, its accessibility bridge included. "Zero accessibility-bridge
 involvement" (E2.5's exit criterion) is therefore a property of the protocol.
-A test checks it with a core-side count of bridge-sourced nodes, which P2.5.5
-adds: `push_tree` does not yet say which producer a tree came from, and the
-payload must stay byte-equal between the two, so that count needs a field
-beside the payload rather than inside it.
+A test checks it with a core-side count of bridge-sourced nodes. The payload
+must stay byte-equal between the two producers, so the producer travels beside
+it: the shim sends `vitrin_shim_surface.set_tree_source` (`bridge` or `native`)
+right before each `push_tree` (P2.5.5,
+[page 10](10-vitrin_shim_surface.md#set_tree_source-since-2)), and the core
+counts the trees it latches, and their nodes, by that name. The count is
+journaled as `tree_sources` when the realm ends.
 
 **At most once per commit.** The shim relays a tree at most once per `commit`
 of the surface, and it need not relay a tree byte-identical to the one it
@@ -321,7 +324,7 @@ connection. They do not replace the core's.
 
 ## Served status
 
-**Served by the shim and read by the core; the gate is P2.5.5.** This page and
+**Served by the shim, read by the core, and gated (★P2.5.5).** This page and
 the XML are P2.5.1. The reference shim advertises `vitrin_semantic_manager_v1`
 to every app from P2.5.2 (`shim/src/semantic.c`), holds each payload to the
 rules above and relays the front toplevel's trees as `push_tree`. Its evidence
@@ -350,9 +353,18 @@ that sets egui's AccessKit tree beside every buffer. `cargo xtask native-demo`
 runs it under a bare shim, with no core: its four controls are named, its tree
 is the same bytes over 100 repaints, and the shim's ledger shows that tree
 relayed once and found unchanged 100 times, with none refused. That is a
-component check of the app against the real shim. The mock-free gate (P2.5.5)
-is still to land, so no claim on this page is yet proven against the shipped
-`vitrind`.
+component check of the app against the real shim.
+
+The mock-free gate is ★P2.5.5's
+[`tests/integration/test_real_native_tree.py`](../../tests/integration/test_real_native_tree.py):
+the shipped `vitrind`, the shipped shim and that app, driven by the real SDK.
+The shim runs with its accessibility bridge switched off
+(`VITRIN_SHIM_A11Y=off`, recorded in its ledger as `a11y-bridge: off`). The
+agent fills the form with `find(role, name)` and node-addressed acts under
+`expected_epoch` only, and the app's receipt names exactly the text typed. The
+core's `tree_sources` entry then shows the served trees came from the app:
+`bridge_nodes=0`, native nodes above zero. The gate's own source is parsed to
+show the agent's path names no pixel.
 
 ## Growth
 

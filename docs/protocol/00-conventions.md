@@ -951,8 +951,8 @@ still holds.
 ### 6.2 Fire-and-forget requests
 
 `move`, `button`, `scroll`, `click_node` (`vitrin_actuator_pointer`); `type`,
-`type_into` (`vitrin_actuator_text`); `attach`, `damage`, `commit`, `push_tree`
-(`vitrin_shim_surface`); `focus` ([`vitrin_layout_focus`](17-vitrin_layout_focus.md))
+`type_into` (`vitrin_actuator_text`); `attach`, `damage`, `commit`, `push_tree`,
+`set_tree_source` (`vitrin_shim_surface`); `focus` ([`vitrin_layout_focus`](17-vitrin_layout_focus.md))
 and `set_fullscreen` ([`vitrin_layout_arrange`](18-vitrin_layout_arrange.md));
 `selection`, `pointer_constraint` and `idle_inhibit`
 (`vitrin_shim_session`). Every message named after `commit` is *since 2*, and
@@ -1194,7 +1194,7 @@ messages, and nothing else:
 | `vitrin_shim_session` | events `request_selection`, `offer_selection`, `pointer_constraint_state`, `designation`; requests `selection`, `pointer_constraint`, `idle_inhibit` |
 | `vitrin_shim_seat` | events `relative_motion`, `gesture_begin`, `gesture_swipe_update`, `gesture_pinch_update`, `gesture_end` |
 | `vitrin_view` | request `observe_tree`, event `tree_ready` (P2.1.2) |
-| `vitrin_shim_surface` | request `push_tree` (P2.1.2) |
+| `vitrin_shim_surface` | requests `push_tree` (P2.1.2) and `set_tree_source` (P2.5.5) |
 
 `egress` (128) appended **no message at all** when the bit landed, and it is
 listed above with
@@ -1208,7 +1208,7 @@ that negotiated version 1 sees neither the mint nor the facet, and may still
 name the verb in a petition and be answered `unsupported`. `designate_file`
 (64) did not take that shape: its bit and its facet landed together at P2.6.5.
 
-Plus, at the same version and for the same reason, fifteen enums that carry
+Plus, at the same version and for the same reason, sixteen enums that carry
 arguments of those messages and are defined nowhere else:
 `vitrin_shim_session.selection_status`,
 `vitrin_shim_session.pointer_constraint_kind`,
@@ -1223,8 +1223,9 @@ arguments of those messages and are defined nowhere else:
 `vitrin_powerbox.refusal`,
 `vitrin_egress.failure`,
 `vitrin_view.tree_format`,
-`vitrin_view.tree_flags` and
-`vitrin_view.observe_options`. And three more that carry **no** message argument at
+`vitrin_view.tree_flags`,
+`vitrin_view.observe_options` and
+`vitrin_shim_surface.tree_source` (P2.5.5). And three more that carry **no** message argument at
 all, because they are the vocabulary of the semantic tree payload rather than
 of a message: `vitrin_view.node_role` and `vitrin_view.node_state`, the node
 schema of [12 — semantic nodes](12-semantic-nodes.md) (P2.1.1), and

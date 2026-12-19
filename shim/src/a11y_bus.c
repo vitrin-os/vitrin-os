@@ -1045,16 +1045,20 @@ char **vitrin_a11y_bus_compose_env(const struct vitrin_shim *s) {
 		}
 		k++;
 	}
-	if (asprintf(&envp[k], "AT_SPI_BUS_ADDRESS=%s", b->address) < 0) {
-		envp[k] = NULL;
-		goto oom;
+	/* With the bridge switched off (P2.5.5) the inherited addresses are
+	 * still dropped above and none is added: the app gets no bus at all. */
+	if (b->active) {
+		if (asprintf(&envp[k], "AT_SPI_BUS_ADDRESS=%s", b->address) < 0) {
+			envp[k] = NULL;
+			goto oom;
+		}
+		k++;
+		if (asprintf(&envp[k], "DBUS_SESSION_BUS_ADDRESS=%s", b->address) < 0) {
+			envp[k] = NULL;
+			goto oom;
+		}
+		k++;
 	}
-	k++;
-	if (asprintf(&envp[k], "DBUS_SESSION_BUS_ADDRESS=%s", b->address) < 0) {
-		envp[k] = NULL;
-		goto oom;
-	}
-	k++;
 	envp[k] = NULL;
 	return envp;
 

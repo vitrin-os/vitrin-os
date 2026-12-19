@@ -444,6 +444,11 @@ void vitrin_ledger_semantic_refused(struct vitrin_shim *s, const char *error, co
  * reader having to know which flags the core was started with. */
 void vitrin_ledger_app_domain(struct vitrin_shim *s, const char *withheld, const char *keeps);
 
+/* `a11y-bridge: on|off`, once, after the bridge's bring-up (P2.5.5): whether
+ * this run had an accessibility bridge at all. A gate that claims a tree
+ * was the app's own reads `off` here before it reads any count. */
+void vitrin_ledger_a11y_bridge(struct vitrin_shim *s, bool on);
+
 /* The symbolic name of an errno (`EAGAIN`, `EPIPE`, ...), for `errno=NAME`
  * fields and for the shim log's send-failure suffix. Never NULL: an errno
  * without a known name renders as `E<number>`, which is still greppable and

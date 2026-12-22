@@ -886,8 +886,9 @@ pub(crate) struct IsolationFacts {
     pub namespaces_verified: Vec<&'static str>,
     /// Whether `stat("/proc/<shim>/root")`'s `st_dev` differed from `/`'s.
     pub root_dev_differs: Option<bool>,
-    /// How many canary paths were probed through `/proc/<shim>/root`, and
-    /// whether every one of them was unreachable. The count is journaled so a
+    /// How many canary paths were probed through `/proc/<shim>/root` (one whose
+    /// configured path goes through a symlink counts twice, once per spelling),
+    /// and whether every one of them was unreachable. The count is journaled so a
     /// shrinking canary list is visible in the log rather than only in a test.
     pub canaries_probed: usize,
     pub canaries_unreachable: Option<bool>,
@@ -3274,12 +3275,16 @@ fn verify_root_view(
     // own inode reachable by its own name. The same comparison also *narrows*
     // the check, because a mount table that shadowed a canary with a decoy of
     // the same name no longer passes by accident.
+    // Each canary is probed under every spelling the host has for it. Probing
+    // only the operator's own missed a home bound at its resolved path while
+    // `$HOME` went through a symlink, and journaled that realm as confined
+    // (GHSA-hhg4-crvh-2v5q).
     let mut probed = 0usize;
     for canary in &conf.canaries {
         // Resolved now rather than at startup: this is the identity the realm
         // must not be able to reach *at this instant*, and the whole point of
         // running the probe on every spawn is that startup was a while ago.
-        let host = fs::symlink_metadata(canary).map_err(|e| {
+        let spellings = canary_spellings(canary).map_err(|e| {
             refuse(
                 ConfinementFault::RootView,
                 format!(
@@ -3290,38 +3295,44 @@ fn verify_root_view(
                 ),
             )
         })?;
-        let probe = format!("{root}{}", canary.display());
-        probed += 1;
-        match fs::symlink_metadata(&probe) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(refuse(
-                    ConfinementFault::RootView,
-                    format!(
-                        "probing {} through the realm's root failed with {e} rather than \
-                         `not found`. Fail closed: an error is not evidence of absence",
-                        canary.display()
-                    ),
-                ))
+        for (path, _) in &spellings {
+            let probe = format!("{root}{}", path.display());
+            probed += 1;
+            match fs::symlink_metadata(&probe) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(refuse(
+                        ConfinementFault::RootView,
+                        format!(
+                            "probing {} through the realm's root failed with {e} rather than \
+                             `not found`. Fail closed: an error is not evidence of absence",
+                            path.display()
+                        ),
+                    ))
+                }
+                Ok(inside)
+                    if spellings
+                        .iter()
+                        .any(|(_, host)| *host == (inside.dev(), inside.ino())) =>
+                {
+                    return Err(refuse(
+                        ConfinementFault::RootView,
+                        format!(
+                            "{} is REACHABLE from inside the realm -- same device {} and same \
+                             inode {}, so it is the host's own file and not a same-named stub. \
+                             This is the check that catches a helper which unshared its \
+                             namespaces and mounted nothing",
+                            path.display(),
+                            inside.dev(),
+                            inside.ino()
+                        ),
+                    ))
+                }
+                // Present, but a different inode: the mount table's own stub
+                // directory, which holds nothing and leads nowhere the rest of
+                // the table does not already permit.
+                Ok(_) => {}
             }
-            Ok(inside) if (inside.dev(), inside.ino()) == (host.dev(), host.ino()) => {
-                return Err(refuse(
-                    ConfinementFault::RootView,
-                    format!(
-                        "{} is REACHABLE from inside the realm -- same device {} and same inode \
-                         {}, so it is the host's own file and not a same-named stub. This is the \
-                         check that catches a helper which unshared its namespaces and mounted \
-                         nothing",
-                        canary.display(),
-                        host.dev(),
-                        host.ino()
-                    ),
-                ))
-            }
-            // Present, but a different inode: the mount table's own stub
-            // directory, which holds nothing and leads nowhere the rest of
-            // the table does not already permit.
-            Ok(_) => {}
         }
     }
 
@@ -3340,6 +3351,20 @@ fn verify_root_view(
         canaries_unreachable: true,
         writable,
     })
+}
+
+/// Every spelling of `canary` worth probing inside the realm, each with the
+/// host identity behind it: the path as configured, and the path it resolves to
+/// when that differs.
+fn canary_spellings(canary: &Path) -> io::Result<Vec<(PathBuf, (u64, u64))>> {
+    let id = |m: fs::Metadata| (m.dev(), m.ino());
+    let mut spellings = vec![(canary.to_path_buf(), id(fs::symlink_metadata(canary)?))];
+    let resolved = fs::canonicalize(canary)?;
+    if resolved != canary {
+        let host = id(fs::symlink_metadata(&resolved)?);
+        spellings.push((resolved, host));
+    }
+    Ok(spellings)
 }
 
 /// The mount points the realm can write, from the child's own `mountinfo`.
@@ -3414,8 +3439,15 @@ fn verify_shim_exe(shim_host_pid: i32) -> Result<(), SpawnError> {
 ///
 /// `/usr` and `/etc` are in the table at their own paths, so an app under
 /// either needs nothing. Anything else needs its containing directory, bound
-/// at the same in-realm path -- and three of those are refused outright,
-/// because binding them would undo the table rather than extend it.
+/// at the same in-realm path -- and any directory that is, or contains, `/home`
+/// or the operator's home is refused outright, because binding it would undo
+/// the table rather than extend it.
+///
+/// `app` arrives canonical, so the trees it is held against have to be compared
+/// in that spelling too. Against the raw text of `$HOME`, a `/home` that is a
+/// symlink (to `/data/home`, or `/var/home` on an ostree system) never matched
+/// and the whole home was bound (GHSA-hhg4-crvh-2v5q). The inode comparison
+/// covers the alias no spelling shows: the same tree bind-mounted elsewhere.
 fn app_dir_to_bind(
     app: &Path,
     binds: &[PathBuf],
@@ -3434,18 +3466,30 @@ fn app_dir_to_bind(
     if binds.iter().any(|b| dir.starts_with(b)) {
         return Ok(None);
     }
-    let forbidden: Vec<PathBuf> = ["/", "/home"]
+    let mut hidden: Vec<PathBuf> = ["/", "/home"]
         .iter()
         .map(PathBuf::from)
-        .chain(home.map(PathBuf::from))
+        .chain(home.filter(|h| !h.is_empty()).map(PathBuf::from))
         .collect();
-    if forbidden.iter().any(|f| f == dir) {
+    // A path that does not resolve has nothing behind it to expose; its raw
+    // spelling stays in the list either way.
+    let resolved: Vec<PathBuf> = hidden
+        .iter()
+        .filter_map(|h| fs::canonicalize(h).ok())
+        .collect();
+    hidden.extend(resolved);
+    let identity = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    let bound = identity(dir);
+    let exposes = |h: &PathBuf| {
+        h.starts_with(dir) || (bound.is_some() && h.ancestors().any(|a| identity(a) == bound))
+    };
+    if hidden.iter().any(exposes) {
         return Err(refuse(
             ConfinementFault::MountTable,
             format!(
                 "the app {} lives directly in {}, so confining it would mean binding that \
-                 whole directory into the realm -- which is the tree this confinement exists \
-                 to hide. Move the binary, or declare a narrower `binds` entry in realm.toml",
+                 whole directory into the realm -- which is, or contains, the tree this \
+                 confinement exists to hide. Move the binary, or declare a narrower `binds` entry in realm.toml",
                 app.display(),
                 dir.display()
             ),
@@ -7040,6 +7084,101 @@ pub(crate) mod tests {
             .ok(),
             Some(None)
         );
+    }
+
+    #[test]
+    fn the_app_directory_bind_refuses_a_home_reached_through_a_symlink() {
+        // GHSA-hhg4-crvh-2v5q. `launch_confined` hands this function a
+        // canonical program path, and `$HOME` used to be compared as raw text:
+        // with `$HOME` spelled through a symlink the two never matched, and an
+        // app sitting in the home directory got the whole home bound.
+        let base = fs::canonicalize(scratch()).unwrap();
+        let real = base.join("data/home/op");
+        fs::create_dir_all(real.join("bin")).unwrap();
+        std::os::unix::fs::symlink("data/home", base.join("home")).unwrap();
+        let spelled = base.join("home/op").to_str().unwrap().to_string();
+
+        // In the home itself, and in each directory above it that would carry
+        // the home along.
+        for dir in ["data/home/op", "data/home", "data"] {
+            let err = app_dir_to_bind(&base.join(dir).join("app"), &[], Some(spelled.clone()))
+                .expect_err("a directory exposing the home must be refused");
+            assert_eq!(err.cause_class(), "mount_table", "{dir}: {err}");
+        }
+        // Non-vacuity: a directory below the home, and one beside it, still bind.
+        for dir in ["data/home/op/bin", "opt"] {
+            let dir = base.join(dir);
+            assert_eq!(
+                app_dir_to_bind(&dir.join("app"), &[], Some(spelled.clone())).ok(),
+                Some(Some(dir))
+            );
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_canary_spelled_through_a_symlink_is_probed_at_its_resolved_path_too() {
+        // The other half of GHSA-hhg4-crvh-2v5q: the realm that had the home
+        // bound at its resolved path was journaled `canaries_unreachable`,
+        // because only the operator's spelling was probed.
+        let base = fs::canonicalize(scratch()).unwrap();
+        let real = base.join("real");
+        fs::create_dir(&real).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink("real", &link).unwrap();
+        let identity = |p: &Path| {
+            let m = fs::symlink_metadata(p).unwrap();
+            (m.dev(), m.ino())
+        };
+
+        assert_eq!(
+            canary_spellings(&link).unwrap(),
+            vec![
+                (link.clone(), identity(&link)),
+                (real.clone(), identity(&real))
+            ]
+        );
+        assert_eq!(
+            canary_spellings(&real).unwrap(),
+            vec![(real.clone(), identity(&real))],
+            "a canary with one spelling is probed once"
+        );
+        fs::remove_dir(&real).unwrap();
+        assert!(
+            canary_spellings(&link).is_err(),
+            "a canary that resolves to nothing proves nothing, so it must not pass"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_home_bound_at_its_resolved_path_is_a_reachable_canary() {
+        // End to end through a real confined spawn: the operator's own `binds`
+        // entry skips `app_dir_to_bind`, so the canary is the only thing left
+        // to notice that the home is in the realm.
+        let _fd = fd_lock();
+        vitrin_skip::skip_unless!(vitrin_skip::CONFINEMENT, namespaces());
+        vitrin_skip::skip_unless!(vitrin_skip::HOST_TOOLING, reachable_canary_present());
+        let mut h = Harness::new("symlinked-canary");
+        let link = h.base.join("home");
+        std::os::unix::fs::symlink("/usr/bin", &link).unwrap();
+        let mut confinement = h.confinement();
+        let scratch = confinement.canaries[0].clone();
+        confinement.canaries.push(link);
+        let bin = mock_shim_bin();
+        let realm = realm_with_spawn("realm-0", &bin, &["--serve".to_string()], &[]);
+        let paths = h.paths().confined(confinement);
+        let err = spawn_realm_with_env(
+            &realm,
+            &paths,
+            &mut h.recorder,
+            SpawnOrigin::Startup,
+            |_| None,
+        )
+        .expect_err("a canary reachable at its resolved path must refuse the spawn");
+        assert_eq!(err.cause_class(), "root_view", "{err}");
+        assert!(err.to_string().contains("REACHABLE"), "{err}");
+        let _ = fs::remove_file(&scratch);
     }
 
     #[test]

@@ -106,6 +106,15 @@ the journal:
     is that the refusal arrives at the namespace instead of at the mount, which
     is the difference between an app that degrades and an app that aborts.
 
+`RealConfinementSymlinkedHome` -- the home guard holds in every spelling
+(GHSA-hhg4-crvh-2v5q):
+
+6d. With the core's `$HOME` going through a symlink, an app sitting in that home
+    is refused exactly as under the plain spelling, and so is a realm whose
+    `binds` names the home. The control is the same symlinked `$HOME` with the
+    app one directory down: that realm starts, and its app cannot read a file in
+    the home.
+
 `RealConfinementJournal` -- the flight recorder carries what the **parent**
 observed, not what the child claimed:
 
@@ -218,7 +227,9 @@ from __future__ import annotations
 import errno
 import os
 import pathlib
+import shutil
 import socket
+import tempfile
 import threading
 import time
 
@@ -229,6 +240,7 @@ from harness import (
     LANDLOCK_MIN_ABI,
     SUPERVISOR_COMM,
     VITRIND,
+    CoreFailed,
     IntegrationTest,
     await_shims,
     children_of,
@@ -1899,6 +1911,67 @@ class RealConfinementDevices(_RealChain):
             f"permission refusal would be the kernel disagreeing with the group list rather "
             f"than the mount table doing the work. Report:\n{confined.raw}",
         )
+
+
+class RealConfinementSymlinkedHome(_RealChain):
+    """`$HOME` spelled through a symlink is still the operator's home."""
+
+    REPORT = "home-probe.txt"
+
+    def setUp(self) -> None:
+        super().setUp()
+        # In the operator's real `$HOME`, never `/tmp`: every realm gets its own
+        # `/tmp`, which would hide the secret whatever the guard did.
+        base = pathlib.Path(tempfile.mkdtemp(prefix=".vitrin-homes-", dir=self.home)).resolve()
+        self.addCleanup(shutil.rmtree, base, ignore_errors=True)
+        self.real = base / "data" / "op"
+        (self.real / "bin").mkdir(parents=True)
+        (base / "home").symlink_to("data")
+        self.linked = base / "home" / "op"
+        self.secret = self.real / "id_key"
+        self.secret.write_text("HOME SECRET\n")
+        shell = pathlib.Path(shutil.which("sh") or "/bin/sh").resolve()
+        for name in ("app", "bin/app"):
+            shutil.copy(shell, self.real / name)
+
+    def boot(self, home: pathlib.Path, app: str | None, **kwargs: object):
+        script = (
+            f'out="$XDG_RUNTIME_DIR/{self.REPORT}"; '
+            f'if read -r line < "{self.secret}"; then echo "read $line" > "$out"; '
+            'else echo denied > "$out"; fi; exec sleep 60'
+        )
+        return self.core(
+            size=REALM_SIZE,
+            shim=str(self.shim_bin),
+            command=str(self.real / app) if app else self.app_bin,
+            args=["-c", script] if app else self.probe_argv(),
+            env_allow=tuple(WLR_ENV),
+            extra_env={**WLR_ENV, "HOME": str(home)},
+            isolation="default",
+            **kwargs,
+        )
+
+    def test_a_home_behind_a_symlink_is_never_bound_into_a_realm(self):
+        # The control first: this home, this spelling, and a realm that starts.
+        core = self.boot(self.linked, "bin/app")
+        report = core.realm_dir() / self.REPORT
+        deadline = time.monotonic() + 20
+        text = ""
+        while not text.endswith("\n") and time.monotonic() < deadline:
+            time.sleep(0.05)
+            text = report.read_text() if report.exists() else ""
+        self.assertEqual(text, "denied\n", core.output()[-2000:])
+        core.terminate()
+
+        for home in (self.real, self.linked):
+            with self.subTest("the app sits in the home", home=home.parent.name):
+                with self.assertRaises(CoreFailed) as refused:
+                    self.boot(home, "app")
+                self.assertIn("lives directly in", str(refused.exception))
+            with self.subTest("the operator's binds name the home", home=home.parent.name):
+                with self.assertRaises(CoreFailed) as refused:
+                    self.boot(home, None, binds=(str(self.real),))
+                self.assertIn("is REACHABLE from inside the realm", str(refused.exception))
 
 
 class RealConfinementRefusesTheUnverifiable(_RealChain):

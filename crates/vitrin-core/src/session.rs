@@ -3080,6 +3080,11 @@ fn journal_delivered<H: PreemptionHook>(
 /// 2. the ledger still holds that designation (so the obligation is real),
 /// 3. `now` is before that ticket's own deadline.
 ///
+/// That bounds one picker. A row of them is bounded by the human: both timers
+/// honour this only until one picker deadline past the idle time, counted from
+/// the last physical input, so agents that take turns asking cannot keep an
+/// unattended session awake or unlocked (GHSA-c9c5-c4fp-93j7).
+///
 /// There is nothing to release. The ledger's sweep removes the ticket at its
 /// deadline, and even before the sweep runs, condition 3 reads the deadline
 /// off the ticket itself — so the answer flips to `false` at the deadline
@@ -3370,7 +3375,8 @@ pub(crate) fn service_blank_round<H: PreemptionHook>(
     // site that already samples this round's instant, rather than merged into
     // one record — so widening what an app may inhibit can never widen what a
     // picker suppresses, or the reverse.
-    let held_by_picker = picker_holds_the_screen_awake(runtime, grab, now);
+    let held_by_picker =
+        picker_holds_the_screen_awake(runtime, grab, now) && activity.picker_may_hold(now);
     activity.tick(now, inhibited || held_by_picker);
     // A wake that outran its deadline with no flip behind it is abandoned, so
     // the session is not left in a state where every subsequent press is
@@ -8340,6 +8346,107 @@ mod tests {
             "and it ended without anything having been released, which is the point"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn hum_idle_lock_run(two: bool) -> Option<u64> {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = Rig::new(
+            "hum-idle",
+            ConsentPolicyArg {
+                policy: crate::petitions::ConsentPolicy::AutoApprove,
+                config: PetitionConfig::default(),
+            },
+        );
+        let (dir, root) = picker_fixture("hum-idle");
+        rig.host.runtime.kernel.picker_root = Some(root);
+        let grab = rig.attach_grab();
+        let t0 = Instant::now();
+        let who = [
+            PrincipalIdentity::parse(DEMO_IDENTITY).unwrap(),
+            PrincipalIdentity::parse("vitrin://local/agent/two").unwrap(),
+        ];
+        let grants = [
+            designation_grant(&mut rig, &who[0], t0),
+            designation_grant(&mut rig, &who[1], t0),
+        ];
+        let mut screen = crate::lock::LockScreen::new(
+            crate::chord::ModChord::parse(crate::lock::DEFAULT_LOCK_CHORD).unwrap(),
+            Some(Duration::from_secs(60)),
+            None,
+            Rc::new(RefCell::new(crate::backend::blank::SessionActivity::new(
+                None, t0,
+            ))),
+        );
+        let mut lock_surface =
+            crate::lock::LockSurface::new(crate::consent::TrustedIndicator::for_test());
+        let mut surface =
+            crate::consent::ConsentSurface::new(crate::consent::TrustedIndicator::for_test());
+        let mut locked_at = None;
+        for s in 0..3600u64 {
+            let now = t0 + Duration::from_secs(s);
+            sweep_at(&mut rig.host, now);
+            service_picker_round(
+                &mut grab.borrow_mut(),
+                &mut rig.host.runtime,
+                &mut surface,
+                now,
+                PromptVisibility::Reachable,
+            );
+            service_lock_round(
+                &mut screen,
+                &mut lock_surface,
+                &mut rig.host.runtime,
+                &grab,
+                "esc",
+                now,
+            );
+            if screen.is_locked() {
+                locked_at = Some(s);
+                break;
+            }
+            // each agent asks again as soon as its previous ask was answered; nobody is at the machine
+            for (i, w) in who.iter().enumerate() {
+                if (i == 1 && (!two || s < 45)) || rig.host.runtime.kernel.designations.owes(w) {
+                    continue;
+                }
+                open_designation(&mut rig, w, grants[i], now + Duration::from_secs(90));
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        locked_at
+    }
+
+    /// GHSA-c9c5: `--lock-idle 60`, nobody present for an hour.
+    #[test]
+    fn hum_pickers_cannot_hold_the_idle_lock_off_for_ever() {
+        let one = hum_idle_lock_run(false);
+        let two = hum_idle_lock_run(true);
+        println!("idle lock raised after: one asking principal {one:?} s, two asking principals {two:?} s");
+        assert!(
+            one.is_some(),
+            "control: with one asker the lock comes up at its first expiry"
+        );
+        assert!(
+            two.is_some(),
+            "two principals taking turns kept an absent human's session unlocked for an hour"
+        );
+        assert!(
+            two < Some(60 + 90 + 5),
+            "past the idle time plus one picker: {two:?}"
+        );
+    }
+
+    /// GHSA-c9c5: the same bound for the idle blank.
+    #[test]
+    fn a_picker_holds_the_blank_for_one_deadline_past_the_idle_time() {
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut a = crate::backend::blank::SessionActivity::new(Some(Duration::from_secs(60)), t0);
+        assert!(a.picker_may_hold(at(149)));
+        assert!(!a.picker_may_hold(at(150)));
+        a.note_physical(at(149));
+        assert!(a.picker_may_hold(at(298)));
+        assert!(!a.picker_may_hold(at(299)));
     }
 
     /// GHSA-grcc: the off-switch must not leave a dead picker holding the keyboard.

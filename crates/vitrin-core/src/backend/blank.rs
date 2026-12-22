@@ -494,6 +494,17 @@ impl SessionActivity {
         }
     }
 
+    /// Whether a raised file picker may still hold the blank off: until one
+    /// picker deadline past the idle time since the last physical input,
+    /// however many pickers follow one another (GHSA-c9c5-c4fp-93j7). The
+    /// lock's half is in [`crate::lock::LockScreen::tick`].
+    pub(crate) fn picker_may_hold(&self, now: Instant) -> bool {
+        self.after.is_some_and(|after| {
+            now.saturating_duration_since(self.last)
+                < after.saturating_add(crate::enforcement::PICKER_DEADLINE)
+        })
+    }
+
     /// Advance the idle countdown for one dispatch round. Returns whether the
     /// phase changed.
     ///

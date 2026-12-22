@@ -115,6 +115,7 @@ use vitrin_protocol::generated::vitrin_actuator_pointer::ButtonState;
 use vitrin_protocol::generated::vitrin_shim_seat::{KeyState, Origin};
 
 use crate::chord::{ChordMatcher, ModChord};
+use crate::enforcement::PICKER_DEADLINE;
 use crate::input::{ConsumingGate, Gate, GateOnlyHook, PreemptionHook, SeatInput, SeatInputKind};
 
 use super::passphrase::{wipe, PassphraseFile, MAX_ATTEMPT_BYTES};
@@ -494,19 +495,11 @@ impl LockScreen {
     /// could suppress a security control could disable it (D-033(1),
     /// `an_idle_inhibit_holds_the_blank_and_not_the_lock`). This term comes
     /// from the *core's own* card, is bounded by the designation ledger's
-    /// deadline, and no confined app can raise one — only an admitted
+    /// deadline and, for a row of cards, by the last physical input, and no confined app can raise one — only an admitted
     /// `vitrin_powerbox` ask can, which means a human already approved a
     /// `designate_file` grant.
     pub fn tick(&mut self, now: Instant, held_by_picker: bool) -> bool {
         if self.locked.is_some() {
-            return false;
-        }
-        if held_by_picker {
-            // Note that this does NOT touch the activity clock: the countdown
-            // resumes from where it was the moment the picker comes down,
-            // rather than restarting. A designation the human ignored for
-            // eighty-nine seconds must not buy the session a fresh idle
-            // timeout.
             return false;
         }
         // The seat is somebody else's right now (D-030(7)). Time the human
@@ -547,6 +540,13 @@ impl LockScreen {
             .saturating_duration_since(activity.last_activity())
             .saturating_add(self.seat_absence_carry);
         if idle_for < after {
+            return false;
+        }
+        // One picker's worth of patience past the idle time and no more,
+        // however many pickers follow one another (GHSA-c9c5-c4fp-93j7). This
+        // does not touch the activity clock: a designation the human ignored
+        // for eighty-nine seconds must not buy the session a fresh timeout.
+        if held_by_picker && idle_for < after.saturating_add(PICKER_DEADLINE) {
             return false;
         }
         drop(activity);

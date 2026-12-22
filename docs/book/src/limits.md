@@ -2131,6 +2131,12 @@ agent is never told why it sees black); and routing the lock through the
 enforcement chokepoint as a synthetic human principal (which invents a wire
 principal the identity layer does not have).
 
+**A raised file picker delays `--lock-idle`, by 90 seconds at most.** The card is
+yours to answer, so the idle lock does not take it away from you at once. But the
+90 seconds count from the end of your idle time, not from each picker, so agents
+that take turns asking cannot keep an empty chair's session unlocked
+(GHSA-c9c5-c4fp-93j7). `--blank-idle` has the same rule.
+
 The instrument for "stop everything" is unchanged and still works while locked:
 **hold the dead-man chord**, which revokes every grant in the session, denies
 every pending petition and clears the clipboard slot. The lock card says all of

@@ -64,6 +64,9 @@
 //! - `--linger SECS` — with `--serve`, paint one frame and then commit a
 //!   descriptor that takes `SECS` seconds to close
 //!   ([`MockShim::commit_lingering_dmabuf`]), then serve on.
+//! - `--wide-tree N` — with `--serve`, commit one frame whose tree is a root
+//!   and `N - 1` children, then serve: the largest trees an app may push,
+//!   for tests of what judging a use against one costs the core.
 //! - `--seat` — with `--serve`, mint the input-delivery object
 //!   ([`MockShim::get_seat`]) during bring-up, so the core's `ShimServer`
 //!   has a seat to address. A real shim mints one; the fixture defaulted to
@@ -247,6 +250,15 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    // `--wide-tree N` (GHSA-27vv-7chx-fj7h): one frame and one tree of `N`
+    // nodes, once; the app then never changes.
+    if let Some(nodes) = value("--wide-tree") {
+        if let Err(err) = shim.commit_wide_tree(nodes) {
+            eprintln!("vitrin-mock-shim: --wide-tree failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
 
     if let Some(frames) = value("--animate") {
         let _ = shim.run_paced_animation(frames);

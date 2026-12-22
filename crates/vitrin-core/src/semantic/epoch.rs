@@ -141,6 +141,7 @@
 //! list. A list with no counters could only be guessed again. They are
 //! traced at each latch, and the totals are kept on the slot.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap};
 
 use vitrin_protocol::generated::vitrin_view::{NodeProperty, NodeRole, NodeState};
@@ -148,6 +149,7 @@ use vitrin_protocol::tree::Node;
 
 use super::delta::TreeHistory;
 use super::identity::{Identity, Tier};
+use super::scope::TreeIndex;
 use super::{ReadTree, Tree, EMPTY_TREE};
 
 /// What moved a view's epoch. Carried to the trace log only: every cause
@@ -526,6 +528,8 @@ struct Current {
     /// Every node in transition, by core id, and the version its transition
     /// began at (P2.3.4).
     transitions: BTreeMap<u32, u32>,
+    /// What judging a use reads of `tree`, built at the first use that asks.
+    index: OnceCell<TreeIndex>,
 }
 
 /// The nodes of `new`, latched at `version`, that carry `in_transition`, each
@@ -636,6 +640,7 @@ impl TreeSlot {
             since: version,
             node_epochs,
             transitions: in_transition,
+            index: OnceCell::new(),
         }) {
             // Current from its latch until the step before this one.
             self.history.retire(old.since, version - 1, old.tree.bytes);
@@ -761,6 +766,15 @@ impl TreeSlot {
     /// what a `node:` grant is judged against at a use (P2.2.6).
     pub fn tree(&self) -> Option<&Tree> {
         self.current.as_ref().map(|c| &c.tree.tree)
+    }
+
+    /// The [`TreeIndex`] of [`Self::tree`], built once per latched tree and
+    /// dropped with it, so what a use costs does not grow with how many uses
+    /// one tree is asked about.
+    pub fn index(&self) -> Option<&TreeIndex> {
+        self.current
+            .as_ref()
+            .map(|c| c.index.get_or_init(|| TreeIndex::of(&c.tree.tree)))
     }
 
     /// The trees the view showed before this one.

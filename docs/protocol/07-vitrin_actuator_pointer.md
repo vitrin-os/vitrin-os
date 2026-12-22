@@ -112,7 +112,7 @@ The pointer **stays where the click put it**, so a later `move`, `button` or `sc
 - The grant is judged before the node is compared. A click through a grant that is not granted, expired or revoked is refused that, and **never** answered `stale`: a holder whose authority is gone learns nothing of whether the node changed.
 - Under a `node:` grant the target must be in the granted subtree **now**. A target outside it, or no longer in the tree, is refused `not_granted`, never `stale`: an id the grant does not reach is not compared.
 - `no_surface` is judged before the comparison.
-- The comparison comes before `consent_held`, `preempted` and the rate bucket, so a stale click spends no token and is not held back for a prompt or a hand it would still be stale after.
+- The comparison comes before `consent_held`, `preempted` and the rate bucket, so a stale click spends no token and is not held back for a prompt or a hand it would still be stale after. It counts against the connection's [refused-use ceiling](04-vitrin_grant.md#the-refused-use-ceiling) instead.
 
 **Delivery:** fire-and-forget; an admitted click produces no wire acknowledgement. **Failure:** every refusal is the actuation set on `vitrin_grant.refused(actuate_pointer, …)`, coalescible as for the primitives above. A click not performed because its target is not as observed is answered by `vitrin_grant.stale(actuate_pointer, node_id, …)` instead, which is **not** a refusal and is **never coalesced**: every one is answered, in request order, so a `sync` after a batch of clicks bounds the discovery of every one.
 

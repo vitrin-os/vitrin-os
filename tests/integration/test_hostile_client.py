@@ -55,6 +55,7 @@ from harness import (
 
 require_binaries()
 
+import vitrin_os  # noqa: E402  (needs PYTHONPATH)
 from vitrin_os import errors, messages, protocol, wire  # noqa: E402  (needs PYTHONPATH)
 
 #: `vitrin_handshake` is bound at this fixed object id on every principal
@@ -662,6 +663,128 @@ class SlowToCloseDescriptorDoesNotStallTheCore(IntegrationTest):
             time.sleep(0.02)
         self.assertNotIn("realm_died", core.kinds())
         self._assert_sigterm_ends_it(core)
+
+
+class RefusedUsesDoNotStallTheCore(IntegrationTest):
+    """GHSA-27vv-7chx-fj7h: uses that are judged and never performed.
+
+    A use outside a `node:` grant's subtree, and a stale `click_node`, spend
+    no token of the grant's event rate. Each used to walk the realm's whole
+    tree for its answer, so a client holding one approved grant at one event
+    per second kept the core busy for as long as it liked.
+
+    Component tests, like the rest of this module: the large tree comes from
+    `vitrin-mock-shim --wide-tree`, confined in a real realm by the shipped
+    core.
+    """
+
+    NODES = 20_000
+    #: What one honest `sync` may take while the flood runs. Generous for a
+    #: slow runner; the unfixed core answers none in this time.
+    ANSWER_WITHIN_S = 5.0
+
+    def _core_with_a_wide_tree(self):
+        core = self.core(
+            shim=MOCK_SHIM,
+            command=MOCK_SHIM,
+            args=["--serve", "--seat", "--wide-tree", str(self.NODES)],
+        )
+        victim = core.connect()
+        grant = whole_realm_grant(victim)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                root = grant.observe_tree().tree.root
+            except errors.NoSurface:
+                root = None
+            if root is not None:
+                return core, victim, root.id
+            time.sleep(0.05)
+        self.fail("the realm's tree never arrived")
+
+    def _flood_and_probe(self, core, victim, attacker, one: bytes) -> None:
+        """Write `one` without pause on `attacker` while `victim` syncs, and
+        require both: the victim is answered, and the attacker is thrown out
+        by name."""
+        sock = attacker._transport._sock
+        sock.settimeout(None)
+        block = one * (65536 // len(one))
+        cut_off = threading.Event()
+
+        def write() -> None:
+            try:
+                while True:
+                    sock.sendall(block)
+            except OSError:
+                cut_off.set()
+
+        def drain() -> None:
+            # Read everything, so the slow-reader rule is not what ends this.
+            try:
+                while sock.recv(1 << 16):
+                    pass
+            except OSError:
+                pass
+
+        threads = [threading.Thread(target=t, daemon=True) for t in (write, drain)]
+        victim._transport._sock.settimeout(self.ANSWER_WITHIN_S)
+        for thread in threads:
+            thread.start()
+        waits = []
+        try:
+            for _ in range(10):
+                started = time.monotonic()
+                try:
+                    victim.sync()
+                except (OSError, errors.VitrinError) as exc:
+                    self.fail(f"an honest client's sync failed during the flood: {exc!r}")
+                waits.append(time.monotonic() - started)
+                self.assertLess(waits[-1], self.ANSWER_WITHIN_S)
+            print(f"[refused-uses] worst honest sync: {max(waits) * 1e3:.1f} ms", flush=True)
+            self.assertTrue(
+                cut_off.wait(self.ANSWER_WITHIN_S),
+                "a client flooding refused uses kept its connection",
+            )
+            victim.sync()
+            self.assertIsNone(core.proc.poll(), "the core must stay up")
+        finally:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # the core closed it first
+            for thread in threads:
+                thread.join(5)
+        core.terminate()
+        self.assertIn("resource_exhausted: refused-use ceiling exceeded", core.output())
+
+    def test_uses_outside_a_node_grant_starve_nobody(self):
+        core, victim, root = self._core_with_a_wide_tree()
+        attacker = core.connect()
+        # Text needs the tree's one focused node inside the subtree. This
+        # tree has none, so every `type` is out of scope, whatever the node.
+        grant = attacker.request_grant(
+            resource=f"node:{root}",
+            verbs=("actuate.pointer", "actuate.text"),
+            max_event_rate=1,
+            persistence=vitrin_os.Persistence.WHILE_RUNNING,
+        ).await_consent()
+        self._flood_and_probe(
+            core, victim, attacker, messages.encode_type(grant.text.id, text="x")
+        )
+
+    def test_stale_clicks_starve_nobody(self):
+        core, victim, _root = self._core_with_a_wide_tree()
+        attacker = core.connect()
+        grant = attacker.request_grant(
+            verbs=("actuate.pointer",),
+            max_event_rate=1,
+            persistence=vitrin_os.Persistence.WHILE_RUNNING,
+        ).await_consent()
+        # An id no tree holds, at an epoch the view has had: always stale.
+        click = messages.encode_click_node(
+            grant.pointer.id, node_id=4_000_000_000, expected_epoch=1
+        )
+        self._flood_and_probe(core, victim, attacker, click)
 
 
 if __name__ == "__main__":

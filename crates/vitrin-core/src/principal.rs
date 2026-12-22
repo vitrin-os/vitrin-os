@@ -479,7 +479,8 @@ pub(crate) enum PrincipalViolation {
     /// view's state.
     EpochAhead { object_id: u32, expected_epoch: u32 },
     /// `resource_exhausted`: a documented per-connection bound was
-    /// breached ([`MAX_LIVE_REALMS`], object-id exhaustion).
+    /// breached ([`MAX_LIVE_REALMS`], object-id exhaustion, the refused-use
+    /// ceiling).
     ResourceExhausted(&'static str),
     /// `internal`: a server-side failure poisoned this request (a
     /// can't-happen condition surfacing typed rather than as a panic --
@@ -1906,6 +1907,17 @@ impl PrincipalServer {
             detail,
             outcome: &outcome,
         });
+        // Uses that are judged and not performed spend no rate token, so they
+        // have a ceiling of their own. After the entry above: the use that
+        // crosses it is journaled like every other.
+        if !self
+            .chokepoint
+            .within_refused_use_ceiling(&outcome, ctx.now)
+        {
+            return Err(
+                PrincipalViolation::ResourceExhausted("refused-use ceiling exceeded").into(),
+            );
+        }
         // The `once` rung's active-to-spent transition, recorded from the
         // same outcome so the grant table never learns a recorder exists.
         // (A transport death inside `enforce_use` returns above, so a use
@@ -6046,6 +6058,46 @@ pub(crate) mod tests {
         expect_error(&mut client, WireError::ResourceExhausted);
     }
 
+    /// GHSA-27vv-7chx-fj7h: a refused use spends no rate token, so refused
+    /// uses have a ceiling of their own, and a client past it is closed. A
+    /// 1000 Hz stream that is refused every time stays under it.
+    #[test]
+    fn a_flood_of_refused_uses_is_fatal_and_a_fast_pointer_is_not() {
+        let _fd = crate::capture::tests::fd_lock();
+        let verifier = demo_verifier();
+        let (mut server, mut core, mut client, mut shared) = setup();
+        bind_with_realm(&mut server, &mut core, &mut client, &verifier, &mut shared);
+        // The petition stays pending, so every use is refused `not_granted`,
+        // voiced once and coalesced after that.
+        client
+            .send_message(&petition_frame().encode(3), None)
+            .unwrap();
+        process_n(&mut server, &mut core, &verifier, &mut shared, 1).unwrap();
+        expect_consent_state(&mut client, 5, ConsentState::Queued);
+        let moved = pointer::requests::Move { x: 1, y: 1 }.encode(7);
+        for _ in 0..5_000 {
+            client.send_message(&moved, None).unwrap();
+            process_n(&mut server, &mut core, &verifier, &mut shared, 1)
+                .expect("1000 refused moves a second are not a flood");
+            shared.now += Duration::from_millis(1);
+        }
+        expect_refused(&mut client, 4, Verb::ACTUATE_POINTER, Refusal::NotGranted);
+        // The same moves at one instant: the burst, then the end.
+        let mut fatal = None;
+        for sent in 0..2_000 {
+            client.send_message(&moved, None).unwrap();
+            let done = process_n(&mut server, &mut core, &verifier, &mut shared, 1);
+            if done.is_err() {
+                fatal = Some((sent, done));
+                break;
+            }
+        }
+        let (sent, done) = fatal.expect("refused uses without end must be fatal");
+        assert!(sent >= 1000, "closed after only {sent} refused uses");
+        expect_violation(done, "refused-use ceiling");
+        expect_error(&mut client, WireError::ResourceExhausted);
+    }
+
     #[test]
     fn petition_rate_refills_with_time() {
         let _fd = crate::capture::tests::fd_lock();
@@ -8762,10 +8814,10 @@ pub(crate) mod tests {
 
     /// The DoS the flight recorder must not become: the chokepoint refuses
     /// `not_granted` at its FIRST step, before the token bucket, so a
-    /// facet whose grant never resolved granted is judged with no rate
-    /// ceiling at all. The wire coalesces those refusals; the log must be
-    /// bounded too, or an ungranted principal gets an unbounded,
-    /// unratelimited disk-growth and compositor-stall vector for free.
+    /// facet whose grant never resolved granted is judged with no ceiling
+    /// but the connection's refused-use one, 1024 a second. The wire
+    /// coalesces those refusals; the log must be bounded too, or an
+    /// ungranted principal gets an unbounded disk-growth vector for free.
     #[test]
     fn an_ungranted_principals_refusal_flood_cannot_grow_the_log_without_bound() {
         let _fd = crate::capture::tests::fd_lock();
@@ -8784,6 +8836,8 @@ pub(crate) mod tests {
         for _ in 0..FLOOD {
             client.send_message(&move_to(1, 1), None).unwrap();
             process_n(&mut server, &mut core, &verifier, &mut shared, 1).unwrap();
+            // Under the refused-use ceiling, which would end the run early.
+            shared.now += Duration::from_millis(1);
         }
         let during_flood = std::fs::metadata(&shared.log_path).unwrap().len();
         // Teardown ends the run and flushes its outstanding count, so

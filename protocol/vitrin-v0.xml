@@ -3127,7 +3127,10 @@
         damage: tree state is double-buffered and applied at commit, so a
         committed tree never describes pixels that are not on screen. A
         commit with no new push_tree keeps the current tree; a second
-        push_tree before commit replaces the pending one.
+        push_tree before commit replaces the pending one. A connection has
+        one pending tree: a push_tree on one surface also discards the one
+        pending on another, whose next commit then keeps its current tree.
+        So a shim sends push_tree right before the commit it belongs to.
 
         fd is a memfd holding size bytes of the payload in format (a
         tree_format value), as docs/protocol/12-semantic-nodes.md
@@ -3135,8 +3138,8 @@
         is sent, so its bytes cannot change after the core has read them.
         version is the shim's own tree serial for this surface and MUST
         increase strictly with every push_tree on it; it is not the view's
-        epoch, which the core stamps. The core copies the payload in and
-        keeps nothing of the fd.
+        epoch, which the core stamps. The core keeps the fd until the
+        commit, copies the payload in then, and closes it.
 
         The shim normalizes; the core reads, stores and serves. A payload
         over the page's size bound, a serial that does not increase, an
@@ -3144,15 +3147,26 @@
         that breaks one of the page's full-tree rules is the log-and-close
         condition invalid_tree. The core reads the payload because it
         serves deltas between the trees it stores, and a tree it cannot
-        read could be neither a delta's base nor its result; reading it at
-        the push refuses it at its source rather than at an observer. A
-        format value that is not a tree_format entry fails decoding, as
+        read could be neither a delta's base nor its result; reading it
+        before it is latched refuses it at its source rather than at an
+        observer. The envelope and the payload's 16-byte header are checked
+        at the push, the rest at the commit, and a commit whose tree is
+        refused latches nothing. A format value that is not a tree_format entry fails decoding, as
         every out-of-range enum value does, and closes the connection as a
         malformed message.
 
+        Reading a tree takes time that grows with it, and the core lets
+        only the connection that sent it wait: it handles nothing the shim
+        sends after such a commit until the commit has latched. It latches
+        at most one tree per presented frame, so a shim that waits for
+        frame_done, as commit asks, does not wait for that. It also bounds
+        the nodes a connection has read per second (the reference core:
+        131072, after a burst of one tree at the bound), and a commit over
+        that rate waits; it is not an error.
+
         Served status: served since P2.1.6 (#328). The reference core
-        checks the envelope above, copies the payload in, reads it (since
-        P2.2.4), latches it at the next commit, and drops it with the
+        checks the envelope above, and at the next commit copies the
+        payload in, reads it (since P2.2.4), latches it, and drops it with the
         surface when the shim connection dies. P2.1.5 (#327), the first
         shim that sends it, lands with #328, so no shipped shim met a core
         that did not, and it writes the payload with the page's bounds, so

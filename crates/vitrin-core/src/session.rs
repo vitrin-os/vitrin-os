@@ -100,6 +100,7 @@ use calloop::timer::{TimeoutAction, Timer};
 use calloop::{LoopHandle, RegistrationToken};
 use vitrin_ipc::{
     Connection, ConnectionEvent, ConnectionSource, Listener, ListenerEvent, ListenerSource, Outbox,
+    TransportError,
 };
 
 use crate::admission::{
@@ -1665,7 +1666,7 @@ fn attach_spawned_realm<H: RuntimeHost>(
     let pid = spawned.pid();
 
     // Step 2: `configure` on the still-blocking fd, before calloop owns it.
-    let server = spawned.start_shim_session(geom)?;
+    let mut server = spawned.start_shim_session(geom)?;
 
     let parts = spawned.into_parts();
     let handle = host.loop_handle();
@@ -1696,6 +1697,7 @@ fn attach_spawned_realm<H: RuntimeHost>(
         Ok::<_, Box<dyn Error>>(Hangup::registered(move || releaser.remove(token)))
     })?;
     let outbox = registered.expect("adopt runs `place` exactly once on the success path");
+    server.read_trees_on_a_thread(outbox.waker());
 
     // **The output's first binding**, and a placeholder in exactly the sense
     // [`seat_target`]'s fallback is one: the first realm to attach gets the
@@ -6105,70 +6107,24 @@ fn dispatch_shim<H: RuntimeHost>(
         // referring to the same open file description in each receiver, which
         // is what `dup` produces, so the two share a file offset. Two opens
         // would be two race windows and could name two different inodes.
+        //
+        // The other reason for a turn is a commit whose tree has been read
+        // (`crate::semantic::worker`). The flag does not say which, so both
+        // are looked at.
         ConnectionEvent::Woken => {
-            deliver_realm_copy(host, realm_id, conn);
+            let live = serve_shim(host, realm_id, conn, |server, scene, importer, mut send| {
+                server.finish_commit(scene, importer, &mut send)
+            });
+            if live {
+                deliver_realm_copy(host, realm_id, conn);
+            }
         }
         ConnectionEvent::Message(msg) => {
-            let (runtime, view) = host.split();
-            let Runtime { realms, dirty, .. } = runtime;
-            let Some(realm) = realms.get_mut(realm_id) else {
-                return;
-            };
-            let Some(server) = realm.server.as_mut() else {
-                return;
-            };
-            let mut send = |frame: &[u8]| vitrin_ipc::reply(conn, frame, None);
-            // The nested backend hands back a real importer bound to its
-            // live GLES renderer here (issue #117/P1.3.5); headless has no
-            // GPU renderer at all and inherits the trait's `None` default.
-            // Either way a `kind=dmabuf` commit with no import capability
-            // resolves as the designed `import_failed` shm fallback.
-            //
-            // Scoped to this inner block, and dispatched before it ends:
-            // `importer` owns a `Box<dyn DmabufImporter + '_>`, whose drop
-            // glue is opaque to dropck (the concrete embedder type is
-            // erased), so the borrow of `view` it carries must end at an
-            // explicit point rather than at its last syntactic use — and
-            // `view.request_present()`/`close_realm(host, ..)` below both
-            // need `view`/`host` free again.
-            // **This realm's** scene, named by the id the source's callback
-            // carried (WS-E.1.3): a commit lands in the committing realm's
-            // own scene, so the last committer no longer owns the only
-            // surface in the session.
-            let outcome = view.scene_and_importer(realm_id, |scene, importer| {
+            let live = serve_shim(host, realm_id, conn, |server, scene, importer, mut send| {
                 server.handle_message(msg, scene, importer, &mut send)
             });
-            match outcome {
-                // THE anti-amplification line. Not a redraw, not a
-                // `presented` — a flag. See the module docs.
-                Ok(true) => {
-                    *dirty = true;
-                    view.request_present();
-                }
-                Ok(false) => {}
-                Err(fault) => {
-                    tracing::warn!(%fault, "shim connection fatal");
-                    // A refused tree is journaled by name before the death
-                    // it causes (P2.5.3): `realm_died` says the shim
-                    // misbehaved, this says how.
-                    if let crate::shim::ShimFault::Violation(
-                        crate::shim::ShimViolation::InvalidTree(why),
-                    ) = &fault
-                    {
-                        host.split().0.kernel.recorder.record(
-                            crate::recorder::Event::TreeRefused {
-                                realm: realm_id,
-                                rule: why.label(),
-                                reader_rule: why.reader_rule(),
-                            },
-                        );
-                    }
-                    // The core is closing, not the transport: the source is
-                    // still registered, and the `Hangup` the lifecycle holds
-                    // is what retires it.
-                    close_realm(host, realm_id, DeathCause::of_shim_fault(fault));
-                    return;
-                }
+            if !live {
+                return;
             }
             // Only on a live connection, and only after the message was
             // accepted: a `selection` answer parked by a shim the core is about
@@ -6193,6 +6149,93 @@ fn dispatch_shim<H: RuntimeHost>(
             close_realm(host, realm_id, DeathCause::from(&reason));
         }
     }
+}
+
+/// Run one step of this realm's shim server and act on what came of it: a
+/// latched commit asks for a frame, a fault closes the realm. Returns whether
+/// the connection is still served.
+fn serve_shim<H: RuntimeHost>(
+    host: &mut H,
+    realm_id: &RealmId,
+    conn: &mut calloop::generic::NoIoDrop<Connection>,
+    step: impl FnOnce(
+        &mut ShimServer,
+        &mut Scene,
+        Option<&mut dyn DmabufImporter>,
+        &mut dyn FnMut(&[u8]) -> Result<(), TransportError>,
+    ) -> Result<bool, crate::shim::ShimFault>,
+) -> bool {
+    let (runtime, view) = host.split();
+    let Runtime { realms, dirty, .. } = runtime;
+    let Some(realm) = realms.get_mut(realm_id) else {
+        return false;
+    };
+    let Some(server) = realm.server.as_mut() else {
+        return false;
+    };
+    let mut send = |frame: &[u8]| vitrin_ipc::reply(conn, frame, None);
+    // The nested backend hands back a real importer bound to its
+    // live GLES renderer here (issue #117/P1.3.5); headless has no
+    // GPU renderer at all and inherits the trait's `None` default.
+    // Either way a `kind=dmabuf` commit with no import capability
+    // resolves as the designed `import_failed` shm fallback.
+    //
+    // Scoped to this inner block, and dispatched before it ends:
+    // `importer` owns a `Box<dyn DmabufImporter + '_>`, whose drop
+    // glue is opaque to dropck (the concrete embedder type is
+    // erased), so the borrow of `view` it carries must end at an
+    // explicit point rather than at its last syntactic use — and
+    // `view.request_present()`/`close_realm(host, ..)` below both
+    // need `view`/`host` free again.
+    // **This realm's** scene, named by the id the source's callback
+    // carried (WS-E.1.3): a commit lands in the committing realm's
+    // own scene, so the last committer no longer owns the only
+    // surface in the session.
+    let outcome = view.scene_and_importer(realm_id, |scene, importer| {
+        step(server, scene, importer, &mut send)
+    });
+    // One message at a time while a commit waits for its tree: what
+    // the shim sent after it stays in the socket, and the shim, alone,
+    // waits with it.
+    if server.commit_in_hand() {
+        realm.outbox.pause_reading();
+    } else {
+        realm.outbox.resume_reading();
+    }
+    match outcome {
+        // THE anti-amplification line. Not a redraw, not a
+        // `presented` — a flag. See the module docs.
+        Ok(true) => {
+            *dirty = true;
+            view.request_present();
+        }
+        Ok(false) => {}
+        Err(fault) => {
+            tracing::warn!(%fault, "shim connection fatal");
+            // A refused tree is journaled by name before the death
+            // it causes (P2.5.3): `realm_died` says the shim
+            // misbehaved, this says how.
+            if let crate::shim::ShimFault::Violation(crate::shim::ShimViolation::InvalidTree(why)) =
+                &fault
+            {
+                host.split()
+                    .0
+                    .kernel
+                    .recorder
+                    .record(crate::recorder::Event::TreeRefused {
+                        realm: realm_id,
+                        rule: why.label(),
+                        reader_rule: why.reader_rule(),
+                    });
+            }
+            // The core is closing, not the transport: the source is
+            // still registered, and the `Hangup` the lifecycle holds
+            // is what retires it.
+            close_realm(host, realm_id, DeathCause::of_shim_fault(fault));
+            return false;
+        }
+    }
+    true
 }
 
 /// Write the realm's `vitrin_shim_session.designation`.
@@ -9294,32 +9337,32 @@ mod tests {
                 config: PetitionConfig::default(),
             },
         );
+        let bound = |host: &TestHost| {
+            let conns = host.runtime.conns.values();
+            conns.filter(|conn| conn.server.is_bound()).count()
+        };
+        let wait = Duration::from_secs(20);
         let mut honest = agent(&rig.socket);
         send_preamble(&mut honest);
-        rig.pump(Duration::from_millis(100));
+        rig.pump_until(wait, |host| bound(host) == 1);
 
-        let mut crowd = Vec::new();
-        for _ in 0..3 {
-            crowd.extend((0..MAX_UNAUTHENTICATED).map(|_| agent(&rig.socket)));
-            rig.pump(Duration::from_millis(100));
-        }
-        let runtime = &rig.host.runtime;
-        assert_eq!(runtime.connection_count(), MAX_UNAUTHENTICATED + 1);
-        let bound: Vec<_> = runtime
-            .conns
-            .iter()
-            .filter(|(_, conn)| conn.server.is_bound())
-            .map(|(id, _)| *id)
+        let _crowd: Vec<_> = (0..3 * MAX_UNAUTHENTICATED)
+            .map(|_| agent(&rig.socket))
             .collect();
-        assert_eq!(bound.len(), 1, "the authenticated connection was displaced");
-        assert_eq!(bound.first(), runtime.conns.keys().next());
-
-        // The newest arrival is served although the house is full.
+        // The newest arrival is served although the house is full. Connections
+        // are accepted in order, so by then the whole crowd has been.
         let mut late = agent(&rig.socket);
         send_preamble(&mut late);
-        rig.pump(Duration::from_millis(100));
-        let bound = rig.host.runtime.conns.values();
-        assert_eq!(bound.filter(|conn| conn.server.is_bound()).count(), 2);
+        rig.pump_until(wait, |host| bound(host) == 2);
+
+        let conns = &rig.host.runtime.conns;
+        // It took the place of one more of the crowd, and then left the queue.
+        assert_eq!(conns.len(), MAX_UNAUTHENTICATED - 1 + 2);
+        let (_, first) = conns.first_key_value().expect("connections");
+        assert!(
+            first.server.is_bound(),
+            "the authenticated one was displaced"
+        );
     }
 
     /// With the principals' share of the table spent, a newcomer is refused
@@ -9335,14 +9378,17 @@ mod tests {
             },
         );
         rig.host.runtime.principal_fd_ceiling = 3;
-        let _refused = agent(&rig.socket);
-        rig.pump(Duration::from_millis(100));
+        let mut refused = agent(&rig.socket);
+        let hung_up = std::thread::spawn(move || refused.recv_message());
+        rig.pump_until(Duration::from_secs(20), |_| hung_up.is_finished());
+        assert!(matches!(hung_up.join().unwrap(), Ok(None)));
         assert_eq!(rig.host.runtime.connection_count(), 0);
 
         rig.host.runtime.principal_fd_ceiling = RawFd::MAX;
         let _accepted = agent(&rig.socket);
-        rig.pump(Duration::from_millis(100));
-        assert_eq!(rig.host.runtime.connection_count(), 1);
+        rig.pump_until(Duration::from_secs(20), |host| {
+            host.runtime.connection_count() == 1
+        });
     }
 
     /// The shim socketpair is really serviced by the loop: a **forked**
@@ -14718,11 +14764,10 @@ mod tests {
         let tree =
             crate::semantic::ReadTree::read(vitrin_mock_shim::button_tree("ok").into_boxed_slice())
                 .expect("the mock shim's button tree reads");
-        rig.host
-            .view
-            .scenes
-            .scene_mut(realm)
-            .commit_tree(tree)
+        let scene = rig.host.view.scenes.scene_mut(realm);
+        let prepared = scene.tree_slot().latch_base().prepare(tree);
+        scene
+            .commit_tree(prepared)
             .expect("the view's clock is not spent");
     }
 

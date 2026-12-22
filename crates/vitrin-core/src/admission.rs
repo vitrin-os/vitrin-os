@@ -29,15 +29,16 @@ use rustix::process::{getrlimit, Resource};
 pub(crate) const MAX_UNAUTHENTICATED: usize = 32;
 const _: () = assert!(MAX_UNAUTHENTICATED >= 2 * vitrin_ipc::MAX_ACCEPTS_PER_DISPATCH);
 
-/// Principal connections in total. Two descriptors each, so a full house of
-/// them fits below the ceiling even at a soft limit of 1024.
+/// Principal connections in total. Two descriptors each, so at a soft limit of
+/// 1024 [`principal_fd_ceiling`] is reached first, at about a hundred.
 pub(crate) const MAX_PRINCIPAL_CONNECTIONS: usize = 128;
 
-/// Descriptors kept from principals: what [`crate::realm::MAX_REALMS`] realms
-/// can use (19 each, derived at that constant), the most one `recvmsg` from a
-/// shim can install before the core judges it (253), and 64 for the core
-/// itself, its display backend included.
-const RESERVED_FDS: u64 = crate::realm::MAX_REALMS as u64 * 19 + 253 + 64;
+/// Descriptors kept from principals: the most
+/// [`MAX_REALMS`](crate::realm::MAX_REALMS) realms can use, the most one
+/// `recvmsg` from a shim can install before the core judges it (253), and 64
+/// for the core itself, its display backend included.
+const RESERVED_FDS: u64 =
+    (crate::realm::MAX_REALMS * crate::realm::MAX_FDS_PER_REALM) as u64 + 253 + 64;
 
 /// The first descriptor number principals may not use, from this process's
 /// own soft limit.
@@ -46,7 +47,9 @@ pub(crate) fn principal_fd_ceiling() -> RawFd {
 }
 
 /// Under a limit too small for the whole reserve, principals keep a quarter
-/// of the table: a core nobody can connect to is no use either.
+/// of the table: a core nobody can connect to is no use either. The usual
+/// 1024 is such a limit. The three quarters left still hold every realm at
+/// its worst and the core, short only of a whole 253 on top of that.
 fn ceiling_for(soft_limit: Option<u64>) -> RawFd {
     let Some(soft) = soft_limit else {
         return RawFd::MAX;
@@ -86,9 +89,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_usual_limit_holds_a_full_house_and_the_reserve() {
+    fn the_usual_limit_holds_every_realm_and_a_burst_of_agents() {
         let ceiling = ceiling_for(Some(1024)) as u64;
-        assert_eq!(1024 - ceiling, RESERVED_FDS);
+        assert_eq!(ceiling, 256);
+        assert!(1024 - ceiling >= RESERVED_FDS - 253);
+        // Next to the 59 that 16 honest realms and the core were measured at.
+        assert!(ceiling - 59 >= 2 * 2 * MAX_UNAUTHENTICATED as u64);
+    }
+
+    #[test]
+    fn a_large_limit_keeps_the_whole_reserve_and_a_full_house() {
+        let ceiling = ceiling_for(Some(4096)) as u64;
+        assert_eq!(4096 - ceiling, RESERVED_FDS);
         assert!(ceiling >= 2 * MAX_PRINCIPAL_CONNECTIONS as u64);
     }
 

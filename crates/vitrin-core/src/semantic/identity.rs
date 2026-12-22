@@ -91,7 +91,7 @@
 //!
 //! # Where it runs
 //!
-//! On the serving path: [`TreeSlot::latch`](super::TreeSlot::latch) rebinds
+//! On the serving path: [`LatchBase::prepare`](super::LatchBase::prepare) rebinds
 //! every pushed tree before it swaps it in, so the tree a view stores, the
 //! trees it retains as delta bases and every reply an observer receives
 //! carry core ids, never the shim's preorder positions. An id this module
@@ -136,7 +136,7 @@ pub(crate) struct Rebind {
 
 /// The view has handed out every `u32` id. Ids are never reused within a
 /// view, so the view's identity cannot continue; the slot then empties, as
-/// it does for a spent epoch ([`TreeSlot::latch`](super::TreeSlot::latch)).
+/// it does for a spent epoch ([`TreeSlot::finish`](super::TreeSlot::finish)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Exhausted;
 
@@ -148,7 +148,7 @@ impl fmt::Display for Exhausted {
 
 /// One view's node identity: the next id it hands out. The previous tree
 /// is the caller's (the slot's current tree), passed to every rebind.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Identity {
     /// The next fresh id. Never 0 (the payload's "no node"), never reused;
     /// a `u64` so that handing out `u32::MAX` itself cannot overflow it.
@@ -221,7 +221,7 @@ impl Identity {
     /// Assign core ids to `tree`, the view's next committed tree, given
     /// `prev`, the view's tree before it **in core ids** (`None` for the
     /// first tree, or once the source went away: then nothing carries).
-    /// `tree` is read and well-formed (it passed the reader at push).
+    /// `tree` is read and well-formed (it passed the reader).
     pub fn rebind(&mut self, prev: Option<&Tree>, tree: Tree) -> Result<Rebind, Exhausted> {
         let new = Indexed::new(&tree);
         let n = new.len();

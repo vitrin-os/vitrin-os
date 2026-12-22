@@ -13,7 +13,7 @@
 //!   ([`Scene::commit_with_damage`](crate::scene::Scene::commit_with_damage)),
 //!   and a surface dropped back to the background
 //!   ([`Scene::clear_surface`](crate::scene::Scene::clear_surface));
-//! - **the tree**: a commit that latches a pushed tree ([`TreeSlot::latch`]);
+//! - **the tree**: a commit that latches a pushed tree ([`TreeSlot::finish`]);
 //! - **view geometry**: the output's view size changing under the realm
 //!   ([`RealmScenes::set_view_size`](crate::scene::realms::RealmScenes::set_view_size));
 //! - **stacking**: the realm gaining or losing the output
@@ -39,7 +39,7 @@
 //! # An observer cannot read a half-applied tree
 //!
 //! The tree and the counter live in one value, [`TreeSlot`], and that value
-//! changes in exactly two ways: [`TreeSlot::latch`] moves the counter and
+//! changes in exactly two ways: [`TreeSlot::finish`] moves the counter and
 //! swaps in a whole payload in one `&mut self` call, and [`TreeSlot::bump`]
 //! moves the counter alone. No method hands out a mutable view of a stored
 //! tree, so no code can edit one in place. A reader gets a [`TreeSnapshot`]:
@@ -49,6 +49,21 @@
 //! when it is served. That is a property of the types, not of the event
 //! loop's scheduling. E2.2's later work (identity, deltas) builds the next
 //! tree on the side and swaps it in here, and cannot do otherwise.
+//!
+//! # A latch in two halves (GHSA-xw4h-mw8h-qx9r)
+//!
+//! What a tree costs grows with the tree, whose size is the shim's to choose,
+//! so nothing of that cost is paid on the event loop. [`LatchBase::prepare`]
+//! does all of it, on the connection's worker thread ([`super::worker`]),
+//! against a shared, immutable reading of the tree the view shows.
+//! [`TreeSlot::finish`] is the other half: one step of the counter and one
+//! swap, however large the tree. The version is not known until then, because
+//! a layout change may move the counter meanwhile, so whatever `prepare`
+//! computes that names it is written as "this tree's own latch"
+//! ([`At::Latch`]) and read against the version the tree got.
+//!
+//! Freeing a tree costs as much as building one, so that leaves the loop too
+//! (`Drop for Current`).
 //!
 //! What it does not join: a capture is served from the session's view cache,
 //! refreshed at the next composite, and `frame_ready` carries no epoch on the
@@ -142,6 +157,7 @@
 //! traced at each latch, and the totals are kept on the slot.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use vitrin_protocol::generated::vitrin_view::{NodeProperty, NodeRole, NodeState};
 use vitrin_protocol::tree::Node;
@@ -404,10 +420,30 @@ impl Moved {
     }
 }
 
+/// A version named from inside a tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum At {
+    /// The version the tree holding this was latched at, [`Current::since`]:
+    /// unknown while the tree is being prepared.
+    Latch,
+    /// An earlier tree's.
+    Version(u32),
+}
+
+impl At {
+    /// The version, for a tree latched at `since`.
+    fn version(self, since: u32) -> u32 {
+        match self {
+            At::Latch => since,
+            At::Version(version) => version,
+        }
+    }
+}
+
 /// A node's own epoch (P2.3.1), and what set it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct NodeEpoch {
-    at: u32,
+    at: At,
     /// The classes of the change at `at`, or [`Moved::INSERTED`].
     why: u16,
 }
@@ -423,27 +459,27 @@ fn parents(tree: &Tree) -> HashMap<u32, u32> {
     out
 }
 
-/// The node epochs of `new`, latched at `version`, against the tree it
-/// replaces and that tree's node epochs. `counts` gets this latch's work.
+/// The node epochs of `new` against the tree it replaces and that tree's
+/// node epochs. `counts` gets this latch's work.
 fn node_epochs(
-    prev: Option<(&Tree, &BTreeMap<u32, NodeEpoch>)>,
+    prev: Option<&Current>,
     new: &Tree,
-    version: u32,
     counts: &mut InvalidationCounts,
 ) -> BTreeMap<u32, NodeEpoch> {
     let inserted = NodeEpoch {
-        at: version,
+        at: At::Latch,
         why: Moved::INSERTED,
     };
     let new_parents = parents(new);
-    let Some((old_tree, old_epochs)) = prev else {
+    let Some(prev) = prev else {
         counts.inserted += new.nodes.len() as u64;
         return new.nodes.keys().map(|&id| (id, inserted)).collect();
     };
+    let old_tree = &prev.tree.tree;
     let old_parents = parents(old_tree);
     let mut out = BTreeMap::new();
     for (&id, node) in &new.nodes {
-        let epoch = match (old_tree.nodes.get(&id), old_epochs.get(&id)) {
+        let epoch = match (old_tree.nodes.get(&id), prev.node_epochs.get(&id)) {
             (Some(old), Some(&was)) => {
                 let classes = invalidations(
                     old,
@@ -457,14 +493,17 @@ fn node_epochs(
                     } else {
                         counts.unlisted += 1;
                     }
-                    was
+                    NodeEpoch {
+                        at: At::Version(was.at.version(prev.since)),
+                        why: was.why,
+                    }
                 } else {
                     let mut why = 0;
                     for class in classes {
                         counts.count(class);
                         why |= Moved::class(class);
                     }
-                    NodeEpoch { at: version, why }
+                    NodeEpoch { at: At::Latch, why }
                 }
             }
             _ => {
@@ -499,7 +538,8 @@ fn node_epochs(
 /// them.
 #[derive(Debug, Default)]
 pub(crate) struct TreeSlot {
-    current: Option<Current>,
+    /// Shared with the worker preparing the next tree against it.
+    current: Option<Arc<Current>>,
     history: TreeHistory,
     epoch: ViewEpoch,
     identity: Identity,
@@ -508,9 +548,6 @@ pub(crate) struct TreeSlot {
     layout_floor: u32,
     /// Everything per-node invalidation has done in this view.
     counts: InvalidationCounts,
-    /// The span, in epochs, of each node's last transition (P2.3.4), by core
-    /// id: only nodes the stored tree holds.
-    spans: BTreeMap<u32, u32>,
     /// The span of the last transition any node of the view completed.
     view_span: u32,
 }
@@ -525,127 +562,231 @@ struct Current {
     node_epochs: BTreeMap<u32, NodeEpoch>,
     /// Every node in transition, by core id, and the version its transition
     /// began at (P2.3.4).
-    transitions: BTreeMap<u32, u32>,
+    transitions: BTreeMap<u32, At>,
+    /// Every node whose transition this tree ended, by core id, and the
+    /// version it began at: its last span is from there to `since`.
+    settled: BTreeMap<u32, u32>,
+    /// The span, in epochs, of the last transition of every other node that
+    /// has had one, by core id.
+    spans: BTreeMap<u32, u32>,
 }
 
-/// The nodes of `new`, latched at `version`, that carry `in_transition`, each
-/// with the version its transition began at: kept from `prev` for a node that
-/// was already in transition, `version` for one that just entered it.
-/// Returns them, and each node `prev` held in transition that `new` still
-/// holds settled, with its span.
+impl Current {
+    /// The span, in epochs, of node `id`'s last completed transition.
+    fn span(&self, id: u32) -> Option<u32> {
+        let ended_here = self.settled.get(&id).map(|began| self.since - began);
+        ended_here.or_else(|| self.spans.get(&id).copied())
+    }
+}
+
+/// Trees up to this many nodes are freed where they are dropped: starting a
+/// thread costs more.
+const FREED_IN_PLACE: usize = 512;
+
+impl Drop for Current {
+    /// Freeing a tree walks every allocation in it, which for the largest is
+    /// tens of milliseconds, and trees are dropped on the event loop. So a
+    /// large one is freed on a thread of its own. One per tree latched, and
+    /// what a shim may latch is bounded ([`super::worker::NodeBudget`]).
+    fn drop(&mut self) {
+        if self.tree.tree.nodes.len() <= FREED_IN_PLACE {
+            return;
+        }
+        let parts = (
+            std::mem::take(&mut self.tree.tree),
+            std::mem::take(&mut self.node_epochs),
+            std::mem::take(&mut self.transitions),
+            std::mem::take(&mut self.settled),
+            std::mem::take(&mut self.spans),
+        );
+        // With no thread to be had, the closure is dropped here, and `parts`
+        // with it: late, and still freed.
+        let _ = std::thread::Builder::new()
+            .name("vitrin-tree-free".into())
+            .spawn(move || drop(parts));
+    }
+}
+
+/// The nodes of `new` that carry `in_transition`, each with the version its
+/// transition began at: kept from `prev` for a node that was already in
+/// transition, this latch's for one that just entered it. And each node
+/// `prev` held in transition that `new` holds settled, with the version its
+/// transition began at.
 fn transitions(
-    prev: Option<&BTreeMap<u32, u32>>,
+    prev: Option<&Current>,
     new: &Tree,
-    version: u32,
     counts: &mut InvalidationCounts,
-) -> (BTreeMap<u32, u32>, Vec<(u32, u32)>) {
+) -> (BTreeMap<u32, At>, BTreeMap<u32, u32>) {
+    let began_before = |id: u32| {
+        let prev = prev?;
+        Some(prev.transitions.get(&id)?.version(prev.since))
+    };
     let flag = NodeState::InTransition as u32;
     let mut now = BTreeMap::new();
+    let mut settled = BTreeMap::new();
     for (&id, node) in &new.nodes {
+        let before = began_before(id);
         if node.states.binary_search(&flag).is_ok() {
-            let began = match prev.and_then(|p| p.get(&id)) {
-                Some(&began) => began,
-                None => {
-                    counts.transitions += 1;
-                    version
-                }
-            };
-            now.insert(id, began);
-        }
-    }
-    let mut settled = Vec::new();
-    for (&id, &began) in prev.into_iter().flatten() {
-        if new.nodes.contains_key(&id) && !now.contains_key(&id) {
+            if before.is_none() {
+                counts.transitions += 1;
+            }
+            now.insert(id, before.map_or(At::Latch, At::Version));
+        } else if let Some(began) = before {
             counts.settled += 1;
-            settled.push((id, version - began));
+            settled.insert(id, began);
         }
     }
     (now, settled)
 }
 
-impl TreeSlot {
-    /// Latch a committed tree: move the epoch, rebind the tree to core ids
-    /// against the one it replaces, and swap it in, as one step. Returns
-    /// the version it is served at, or `None` when the epoch is spent or the
-    /// view has handed out every node id, in which case the slot empties
-    /// rather than serving a tree under a reused number.
+/// What the next tree of a view is prepared against: the tree the view shows
+/// and its ids, as they are when a commit asks for it. `Send`, and a snapshot:
+/// nothing the slot does meanwhile changes it.
+#[derive(Debug)]
+pub(crate) struct LatchBase {
+    prev: Option<Arc<Current>>,
+    identity: Identity,
+}
+
+/// A tree ready to be latched, all of its size-dependent work done.
+#[derive(Debug)]
+pub(crate) struct Prepared {
+    /// What it was prepared against. Good for nothing else.
+    base: Option<Arc<Current>>,
+    identity: Identity,
+    /// Its `since` is set at the latch. `None` once the view has handed out
+    /// every node id.
+    next: Option<Current>,
+    counts: InvalidationCounts,
+}
+
+impl Prepared {
+    /// The tree's nodes and encoded bytes, for the log and the accounting.
+    pub fn size(&self) -> (usize, usize) {
+        self.next
+            .as_ref()
+            .map_or((0, 0), |n| (n.tree.tree.nodes.len(), n.tree.bytes.len()))
+    }
+}
+
+impl LatchBase {
+    /// Rebind `pushed` to core ids against the tree it will replace, derive
+    /// its node epochs, and encode it: everything about a latch that takes
+    /// longer the larger the tree. Runs on the connection's worker thread.
     ///
     /// `pushed` is in the shim's ids; what is stored, and served, is the
     /// same tree in core ids, re-encoded. A shim's ids are preorder
     /// positions that mean nothing in its next push, so they never leave
     /// the core.
-    pub fn latch(&mut self, pushed: ReadTree) -> Option<u32> {
+    pub fn prepare(self, pushed: ReadTree) -> Prepared {
+        let LatchBase { prev, mut identity } = self;
+        let mut counts = InvalidationCounts::default();
+        let rebound = match identity.rebind(prev.as_ref().map(|c| &c.tree.tree), pushed.tree) {
+            Ok(rebound) => rebound,
+            Err(exhausted) => {
+                tracing::warn!("{exhausted}: the view's tree is dropped");
+                return Prepared {
+                    base: prev,
+                    identity,
+                    next: None,
+                    counts,
+                };
+            }
+        };
+        let of_tier = |tier| rebound.tiers.iter().filter(|t| **t == tier).count();
+        tracing::trace!(
+            by_key = of_tier(Tier::SourceKey),
+            by_fingerprint = of_tier(Tier::Fingerprint),
+            fresh = of_tier(Tier::Fresh),
+            invalidated = rebound.invalidated.len(),
+            "node identity"
+        );
+        let node_epochs = node_epochs(prev.as_deref(), &rebound.tree, &mut counts);
+        let (transitions, settled) = transitions(prev.as_deref(), &rebound.tree, &mut counts);
+        let spans = prev
+            .iter()
+            .flat_map(|prev| {
+                let ids = prev.spans.keys().chain(prev.settled.keys());
+                ids.filter_map(|&id| Some((id, prev.span(id)?)))
+            })
+            .filter(|(id, _)| rebound.tree.nodes.contains_key(id) && !settled.contains_key(id))
+            .collect();
+        tracing::trace!(?counts, "node epochs");
+        Prepared {
+            base: prev,
+            identity,
+            next: Some(Current {
+                tree: ReadTree {
+                    bytes: rebound.tree.encode().into(),
+                    tree: rebound.tree,
+                },
+                since: 0,
+                node_epochs,
+                transitions,
+                settled,
+                spans,
+            }),
+            counts,
+        }
+    }
+}
+
+impl TreeSlot {
+    /// What to prepare the view's next tree against.
+    pub fn latch_base(&self) -> LatchBase {
+        LatchBase {
+            prev: self.current.clone(),
+            identity: self.identity.clone(),
+        }
+    }
+
+    /// Latch a committed tree: move the epoch and swap the prepared tree in,
+    /// as one step whose cost does not depend on the tree. Returns the
+    /// version it is served at, or `None` when the epoch is spent or the view
+    /// has handed out every node id, in which case the slot empties rather
+    /// than serving a tree under a reused number.
+    pub fn finish(&mut self, prepared: Prepared) -> Option<u32> {
         let Some(version) = self.epoch.bump(EpochCause::Tree) else {
             self.empty();
             return None;
         };
-        let prev = self.current.as_ref().map(|c| &c.tree.tree);
-        let rebound = match self.identity.rebind(prev, pushed.tree) {
-            Ok(rebound) => rebound,
-            Err(exhausted) => {
-                tracing::warn!(version, "{exhausted}: the view's tree is dropped");
-                self.empty();
-                return None;
-            }
-        };
-        tracing::trace!(
-            version,
-            by_key = rebound
-                .tiers
-                .iter()
-                .filter(|t| **t == Tier::SourceKey)
-                .count(),
-            by_fingerprint = rebound
-                .tiers
-                .iter()
-                .filter(|t| **t == Tier::Fingerprint)
-                .count(),
-            fresh = rebound.tiers.iter().filter(|t| **t == Tier::Fresh).count(),
-            invalidated = rebound.invalidated.len(),
-            "node identity"
-        );
-        let mut counts = InvalidationCounts::default();
-        let node_epochs = node_epochs(
-            self.current
-                .as_ref()
-                .map(|c| (&c.tree.tree, &c.node_epochs)),
-            &rebound.tree,
-            version,
-            &mut counts,
-        );
-        let (in_transition, settled) = transitions(
-            self.current.as_ref().map(|c| &c.transitions),
-            &rebound.tree,
-            version,
-            &mut counts,
-        );
-        for (id, span) in settled {
-            self.spans.insert(id, span);
-            self.view_span = span;
+        // A connection has one commit in hand at a time and a realm one
+        // connection, so nothing can have latched since `latch_base`. If
+        // something had, the ids `prepared` carries could already name other
+        // nodes, so it would have to go.
+        let current = self.current.as_ref().map(Arc::as_ptr);
+        if prepared.base.as_ref().map(Arc::as_ptr) != current {
+            tracing::error!(version, "a tree was prepared against another tree: dropped");
+            self.empty();
+            return None;
         }
-        self.spans
-            .retain(|id, _| rebound.tree.nodes.contains_key(id));
-        tracing::trace!(version, ?counts, "node epochs");
-        self.counts.add(&counts);
-        let tree = ReadTree {
-            bytes: rebound.tree.encode().into_boxed_slice(),
-            tree: rebound.tree,
+        self.identity = prepared.identity;
+        let Some(mut next) = prepared.next else {
+            self.empty();
+            return None;
         };
-        if let Some(old) = self.current.replace(Current {
-            tree,
-            since: version,
-            node_epochs,
-            transitions: in_transition,
-        }) {
+        next.since = version;
+        if let Some((_, began)) = next.settled.last_key_value() {
+            self.view_span = version - began;
+        }
+        self.counts.add(&prepared.counts);
+        if let Some(old) = self.current.replace(Arc::new(next)) {
             // Current from its latch until the step before this one.
-            self.history.retire(old.since, version - 1, old.tree.bytes);
+            self.history
+                .retire(old.since, version - 1, Arc::clone(&old.tree.bytes));
         }
         Some(version)
     }
 
+    /// Both halves at once, for a test that has a tree and wants it latched.
+    #[cfg(test)]
+    pub fn latch(&mut self, pushed: ReadTree) -> Option<u32> {
+        self.finish(self.latch_base().prepare(pushed))
+    }
+
     /// Move the epoch for a change that is not a tree: a frame, the view's
     /// geometry, its stacking. The stored tree stays, now current at the new
-    /// value. `None` when spent, and the slot empties as in [`Self::latch`].
+    /// value. `None` when spent, and the slot empties as in [`Self::finish`].
     ///
     /// A geometry or stacking change moves every node's epoch with it
     /// (P2.3.1): it invalidates every coordinate an agent holds for the view.
@@ -672,7 +813,7 @@ impl TreeSlot {
     // this module (`enforcement::compare_and_swap`, P2.3.2).
     pub fn node_epoch(&self, id: u32) -> Option<u32> {
         let current = self.current.as_ref()?;
-        let own = current.node_epochs.get(&id)?.at;
+        let own = current.node_epochs.get(&id)?.at.version(current.since);
         Some(own.max(self.layout_floor))
     }
 
@@ -694,7 +835,7 @@ impl TreeSlot {
             return Moved::gone();
         };
         let mut why = 0;
-        if own.at > expected {
+        if own.at.version(current.since) > expected {
             why |= own.why;
         }
         if self.layout_floor > expected {
@@ -716,8 +857,9 @@ impl TreeSlot {
     // this module (`enforcement::compare_and_swap`), which refuses an act
     // aimed at such a node whatever its epoch.
     pub fn settle_epoch(&self, id: u32) -> Option<u32> {
-        let began = *self.current.as_ref()?.transitions.get(&id)?;
-        let span = self.spans.get(&id).copied().unwrap_or(self.view_span);
+        let current = self.current.as_ref()?;
+        let began = current.transitions.get(&id)?.version(current.since);
+        let span = current.span(id).unwrap_or(self.view_span);
         let next = self.epoch.current().saturating_add(1);
         Some(began.saturating_add(span).max(next))
     }
@@ -748,7 +890,6 @@ impl TreeSlot {
     fn empty(&mut self) {
         self.current = None;
         self.history.clear();
-        self.spans.clear();
     }
 
     /// The stored tree and the first version it was current at, `None` when
@@ -1064,7 +1205,7 @@ mod tests {
                         let m = &mut models[r];
                         m.serial += 1;
                         m.pending
-                            .stage(&sealed(&tree), tree.len() as u32, m.serial)
+                            .stage(sealed(&tree).into(), tree.len() as u32, m.serial)
                             .unwrap();
                     }
                     // A commit: new pixels, then the staged tree if any,
@@ -1074,9 +1215,11 @@ mod tests {
                         scene.commit(SurfaceContent::from_rgba(client_pixels(8, 8), 8, 8).unwrap());
                         let m = &mut models[r];
                         m.epoch += 1;
-                        if let Some(tree) = m.pending.take() {
-                            let bytes = tree.bytes.clone();
-                            assert_eq!(scene.commit_tree(tree), Some(m.epoch + 1));
+                        if let Some(staged) = m.pending.take() {
+                            let tree = staged.read().unwrap();
+                            let bytes = tree.bytes.as_ref().into();
+                            let prepared = scene.tree_slot().latch_base().prepare(tree);
+                            assert_eq!(scene.commit_tree(prepared), Some(m.epoch + 1));
                             m.epoch += 1;
                             m.tree = Some(bytes);
                         }
@@ -1701,23 +1844,27 @@ mod tests {
         assert_eq!(slot.settle_epoch(id), None);
     }
 
+    fn span_of(slot: &TreeSlot, id: u32) -> Option<u32> {
+        slot.current.as_ref()?.span(id)
+    }
+
     #[test]
     fn a_removed_node_takes_its_transition_and_its_span_with_it() {
         let mut slot = TreeSlot::default();
         slot.latch(read(&target_at(0, true))).unwrap();
         let id = core_id(&slot, "target");
         slot.latch(read(&target_at(0, false))).unwrap();
-        assert!(slot.spans.contains_key(&id));
+        assert!(span_of(&slot, id).is_some());
         let mut gone = base();
         gone.nodes.remove(&3);
         gone.nodes.get_mut(&2).unwrap().children = vec![4, 5];
         slot.latch(read(&gone)).unwrap();
         assert_eq!(slot.settle_epoch(id), None);
         assert!(
-            !slot.spans.contains_key(&id),
+            span_of(&slot, id).is_none(),
             "no span kept for a node the tree lost"
         );
         slot.clear();
-        assert!(slot.spans.is_empty());
+        assert_eq!(span_of(&slot, id), None);
     }
 }

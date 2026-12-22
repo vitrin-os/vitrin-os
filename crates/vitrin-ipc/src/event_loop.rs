@@ -53,6 +53,12 @@
 //!   connection and gets its next share on the next iteration. The time bound
 //!   is checked *between* frames, so one frame's own handling is not cut
 //!   short; its cost is the handler's to bound.
+//! - **Work the core does elsewhere.** A frame whose handling is too long for
+//!   the loop goes to another thread, and the frames behind it must wait for
+//!   it, or they would overtake it. [`Outbox::pause_reading`] stops delivery
+//!   on that one connection until [`Outbox::resume_reading`], and a
+//!   [`Waker`] is how the other thread says it is done. What the peer sends
+//!   meanwhile stays in its socket, so the wait is the peer's own.
 //! - **Connections the core closed.** The callback answers every event with a
 //!   [`ControlFlow`]. [`ControlFlow::Break`] means the core has closed this
 //!   connection, and not one further frame of it is delivered.
@@ -96,6 +102,8 @@ use std::io;
 use std::ops::ControlFlow;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use calloop::generic::{Generic, NoIoDrop};
@@ -336,7 +344,11 @@ pub struct ConnectionSource {
     /// is still read by the interest recomputation that delivers it. A
     /// connection built with [`ConnectionSource::new`] holds the sole
     /// reference to its flag, so nothing can ever set it.
-    wake: Rc<Cell<bool>>,
+    ///
+    /// Atomic because a [`Waker`] sets it from another thread.
+    wake: Arc<AtomicBool>,
+    /// [`Outbox::pause_reading`] is in force: deliver no frame.
+    paused: Rc<Cell<bool>>,
 }
 
 /// The source-side half of an [`Outbox`]: the queue itself plus the
@@ -409,7 +421,32 @@ pub struct Outbox {
     /// Shared with the owning [`ConnectionSource`]; see
     /// [`Outbox::wake`]. Distinct from `queue` because a wake is not a
     /// queue entry: it carries no bytes at all.
-    wake: Rc<Cell<bool>>,
+    wake: Arc<AtomicBool>,
+    /// Shared with the owning [`ConnectionSource`]; see
+    /// [`Outbox::pause_reading`].
+    paused: Rc<Cell<bool>>,
+}
+
+/// [`Outbox::wake`] for another thread: the one part of an [`Outbox`] that is
+/// `Send`. It can ask for a turn on the connection and nothing else.
+#[derive(Clone, Debug)]
+pub struct Waker {
+    ping: Ping,
+    wake: Arc<AtomicBool>,
+}
+
+impl Waker {
+    /// Ask the loop for one [`ConnectionEvent::Woken`], as [`Outbox::wake`]
+    /// does and with the same limits: a turn asked for on a connection that
+    /// has left the loop never comes.
+    ///
+    /// Whatever the turn is for must be in place before this call.
+    pub fn wake(&self) {
+        // Flag first, then ping: a dispatch that saw the ping before the flag
+        // would find nothing to deliver, and nothing would dispatch it again.
+        self.wake.store(true, Ordering::Release);
+        self.ping.ping();
+    }
 }
 
 impl Outbox {
@@ -501,16 +538,35 @@ impl Outbox {
     /// `Woken` to arrive. Pinned by
     /// `tests/woken.rs::a_wake_is_never_delivered_once_the_connection_is_condemned`.
     pub fn wake(&self) {
-        // Flag first, then ping — the same discipline `send` states, for the
-        // same reason. A dispatch that observed the ping before the flag was
-        // set would find `wake.get()` false in the interest recomputation,
-        // take no write-interest, and leave the request sitting with nothing
-        // left to dispatch it: it would then wait for an unrelated readiness
-        // that a silent peer never produces. `Outbox` is `!Send` (it holds
-        // `Rc`s), so today nothing can interleave here — the order is written
-        // down rather than resting on that.
-        self.wake.set(true);
-        self.ping.ping();
+        self.waker().wake();
+    }
+
+    /// A handle another thread can ask for a turn with.
+    pub fn waker(&self) -> Waker {
+        Waker {
+            ping: self.ping.clone(),
+            wake: Arc::clone(&self.wake),
+        }
+    }
+
+    /// Deliver no further [`ConnectionEvent::Message`] on this connection
+    /// until [`resume_reading`](Self::resume_reading). Called from the
+    /// handler of a message, it takes effect before the next one.
+    ///
+    /// Only reading stops. Replies still go out, a [`wake`](Self::wake) is
+    /// still delivered, and a failed send still ends the connection. The end
+    /// of the stream is a kind of reading, though: a peer that hangs up
+    /// meanwhile is noticed after the pause.
+    pub fn pause_reading(&self) {
+        self.paused.set(true);
+    }
+
+    /// End a [`pause_reading`](Self::pause_reading).
+    pub fn resume_reading(&self) {
+        if self.paused.replace(false) {
+            // Only a dispatch of the source can take read-interest again.
+            self.ping.ping();
+        }
     }
 
     /// Frames queued but not yet handed to the connection. Zero on any
@@ -523,7 +579,7 @@ impl Outbox {
     /// Whether a [`wake`](Self::wake) has been asked for and its
     /// [`ConnectionEvent::Woken`] not yet delivered.
     pub fn wake_pending(&self) -> bool {
-        self.wake.get()
+        self.wake.load(Ordering::Acquire)
     }
 }
 
@@ -546,7 +602,8 @@ impl ConnectionSource {
             outbox: None,
             // Nobody else holds a clone, so this can never be set: without an
             // `Outbox` there is no `wake` to call.
-            wake: Rc::new(Cell::new(false)),
+            wake: Arc::new(AtomicBool::new(false)),
+            paused: Rc::new(Cell::new(false)),
         })
     }
 
@@ -573,16 +630,24 @@ impl ConnectionSource {
         // ([`Outbox::wake`]) and the source clears it when it delivers the
         // turn. It is deliberately *not* inside `OutboxSink` -- see the
         // field's own comment on `ConnectionSource`.
-        let wake = Rc::new(Cell::new(false));
+        let wake = Arc::new(AtomicBool::new(false));
+        let paused = Rc::new(Cell::new(false));
         let source = Self {
             inner: Generic::new(conn, Interest::READ, Mode::Level),
             outbox: Some(OutboxSink {
                 ping: ping_source,
                 queue: Rc::clone(&queue),
             }),
-            wake: Rc::clone(&wake),
+            wake: Arc::clone(&wake),
+            paused: Rc::clone(&paused),
         };
-        Ok((source, Outbox { queue, ping, wake }))
+        let outbox = Outbox {
+            queue,
+            ping,
+            wake,
+            paused,
+        };
+        Ok((source, outbox))
     }
 
     /// The peer credentials captured when the connection was created --
@@ -621,6 +686,7 @@ impl EventSource for ConnectionSource {
             inner,
             outbox,
             wake,
+            paused,
         } = self;
 
         // The outbox half of this source, if any. Its ping is a *second*
@@ -710,7 +776,8 @@ impl EventSource for ConnectionSource {
             // picked up by the next iteration: bytes still in the socket keep
             // it readable, and frames already read are what the interest
             // recomputation below re-arms for.
-            while delivered < MAX_FRAMES_PER_DISPATCH
+            while !paused.get()
+                && delivered < MAX_FRAMES_PER_DISPATCH
                 && (delivered == 0 || started.elapsed() < MAX_RECEIVE_TIME_PER_DISPATCH)
             {
                 // SAFETY: as above -- `get_mut` yields `&mut Connection`
@@ -778,7 +845,9 @@ impl EventSource for ConnectionSource {
                 //   callback is classified by the machinery that already
                 //   exists for exactly that (and so no turn is handed out on
                 //   a connection this dispatch has already condemned).
-                if wake.replace(false) && callback(ConnectionEvent::Woken, conn_nodrop).is_break() {
+                if wake.swap(false, Ordering::AcqRel)
+                    && callback(ConnectionEvent::Woken, conn_nodrop).is_break()
+                {
                     closed_by_core = true;
                     return Ok(PostAction::Continue);
                 }
@@ -822,7 +891,7 @@ impl EventSource for ConnectionSource {
         // reaches. Write-interest is what gets the *connection's* fd
         // dispatched without the peer having said anything, and an idle
         // socket with room in its send buffer is write-ready immediately.
-        // Drop `|| wake.get()` and a wake on a silent peer — the only kind
+        // Drop the `wake` term and a wake on a silent peer — the only kind
         // worth asking for — is never delivered at all.
         //
         // The buffered-frames term is the same trick for the same reason:
@@ -833,16 +902,39 @@ impl EventSource for ConnectionSource {
         // then the frames wait until it reads some, which is the
         // backpressure it asked for. Each such dispatch delivers at least
         // one frame, so this cannot spin.
+        //
+        // A paused connection is watched for neither. The kernel reports a
+        // peer that hung up whatever the interest, so level-triggered it
+        // would be dispatched again and again for something nobody may read
+        // yet; one-shot, it is reported once. One-shot also disarms after
+        // every event, so while there is something to write it is re-armed
+        // each time. An owed wake takes read-interest as well: a peer that
+        // is itself blocked on writing to us may not be reading, and the
+        // turn must not wait for that.
         if matches!(post, PostAction::Continue) {
             let conn = inner.get_ref();
-            let want_write =
-                conn.queued_send_bytes() > 0 || wake.get() || conn.has_buffered_message();
-            if inner.interest.writable != want_write {
-                inner.interest = if want_write {
-                    Interest::BOTH
-                } else {
-                    Interest::READ
+            let owes_turn = wake.load(Ordering::Acquire);
+            let to_write = conn.queued_send_bytes() > 0 || owes_turn;
+            let (interest, mode) = if paused.get() {
+                let interest = Interest {
+                    readable: owes_turn,
+                    writable: to_write,
                 };
+                (interest, Mode::OneShot)
+            } else {
+                let interest = Interest {
+                    readable: true,
+                    writable: to_write || conn.has_buffered_message(),
+                };
+                (interest, Mode::Level)
+            };
+            let one_shot = |mode| matches!(mode, Mode::OneShot);
+            let changed = inner.interest.readable != interest.readable
+                || inner.interest.writable != interest.writable
+                || one_shot(inner.mode) != one_shot(mode);
+            if changed || (one_shot(mode) && to_write) {
+                inner.interest = interest;
+                inner.mode = mode;
                 post = PostAction::Reregister;
             }
         }

@@ -470,7 +470,7 @@ pub(crate) const CONFIG_FILE_NAME: &str = "realm.toml";
 /// |---|---|---|
 /// | Processes | one `vitrin-shim`, which execs one app | 32 |
 /// | Runtime tree | one directory, one `<id>.lock`, one `wayland-0` inode | 16 of each |
-/// | Core-side descriptors | **3** permanent + at most [`crate::shim::MAX_LIVE_SURFACES`] = 16 staged attach fds, so **≤ 19** | **≤ 304** |
+/// | Core-side descriptors | **3** permanent + a staged buffer and a staged tree on each of at most [`crate::shim::MAX_LIVE_SURFACES`] = 16 surfaces, so **≤ 35** ([`MAX_FDS_PER_REALM`]) | **≤ 560** |
 /// | **Core-side pixels** | **two** view-sized RGBA copies: the realm's [`crate::scene::Scene`] surface and its `session::Runtime::view_cache` entry | **32 of them** |
 /// | Core-side bytes (transport) | the transport's bounded queues: `MAX_SEND_QUEUE_BYTES` (256 KiB) + one 64 KiB read scratch + at most one partial frame -- well under a MiB | low tens of MiB |
 ///
@@ -533,10 +533,10 @@ pub(crate) const CONFIG_FILE_NAME: &str = "realm.toml";
 ///
 /// **The binding constraint has moved from descriptors to memory**, exactly
 /// as the third draft predicted it would if a per-realm copy became real.
-/// At the cap, descriptors reach ≤ 304 -- ~31% of the 1024 soft
+/// At the cap, descriptors reach ≤ 560 -- ~55% of the 1024 soft
 /// `RLIMIT_NOFILE` this repo already sizes against
-/// ([`vitrin_ipc::MAX_SEND_QUEUE_FDS`]'s rationale), the same fraction as
-/// before -- while pixels reach 500 MiB on a 2560x1600 panel.
+/// ([`vitrin_ipc::MAX_SEND_QUEUE_FDS`]'s rationale), and that only with every
+/// shim staging all it may; the measured 59 is what honest ones use -- while pixels reach 500 MiB on a 2560x1600 panel.
 ///
 /// **16 still holds, and this is why**: 586 MiB is ~7% of an 8 GiB laptop
 /// and ~4% of 16 GiB, on a machine that is by construction also running 16
@@ -559,7 +559,7 @@ pub(crate) const CONFIG_FILE_NAME: &str = "realm.toml";
 /// repeat the mistake: the product `cap x width x height x 8 bytes`. At
 /// 2560x1600 a cap of 64 would cost 2.0 GiB of core-side pixels alone, which
 /// is where "a percentage of RAM" stops being the right frame -- and 64
-/// realms would want ≤ 1216 descriptors, *past* the 1024 soft limit. So at
+/// realms would want ≤ 2240 descriptors, *past* the 1024 soft limit. So at
 /// that scale **both** constraints bind, and neither may be inherited from
 /// here. Sixteen is also a human-scale ceiling for "apps on one
 /// desktop", which is what this cap is for: it is a *policy* on how many
@@ -626,6 +626,12 @@ pub(crate) const CONFIG_FILE_NAME: &str = "realm.toml";
 /// apps it has already closed would make the verb useless after one
 /// afternoon.
 pub(crate) const MAX_REALMS: usize = 16;
+
+/// The most descriptors one realm can have open in the core at rest: the
+/// "Core-side descriptors" row of [`MAX_REALMS`]'s inventory. A commit whose
+/// tree is being read is covered: nothing more is read from that shim until
+/// it is done, and its tree came out of its surface's staged one.
+pub(crate) const MAX_FDS_PER_REALM: usize = 3 + 2 * crate::shim::MAX_LIVE_SURFACES;
 
 /// Environment variable names `env_allow` may not carry, each paired with
 /// the reason its refusal states. Two kinds, one rule: **configuration does

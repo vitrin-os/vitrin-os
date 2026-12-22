@@ -176,6 +176,8 @@ use vitrin_protocol::generated::vitrin_view::Format;
 
 use crate::dmabuf::{CopyMeter, DmabufImporter, DmabufSpec, ImportDenied};
 use crate::scene::{DamageRect, Scene, SurfaceContent, BYTES_PER_PIXEL};
+use crate::semantic::worker::TreeWorker;
+use crate::semantic::{LatchBase, Prepared, StagedTree};
 
 /// The shim-session bootstrap object: implicit object 1 on a shim
 /// connection, never created by a message (conventions section 3).
@@ -366,6 +368,14 @@ struct PendingBuffer {
     stride: u32,
 }
 
+/// A `commit` whose tree is being read.
+struct HeldCommit {
+    surface_id: u32,
+    /// The tree, until it goes to the worker: a commit whose predecessor's
+    /// tree has not been presented yet keeps it here.
+    waiting: Option<(StagedTree, LatchBase)>,
+}
+
 /// The closer `msg`'s fd belongs to, taken before `decode` consumes the fd so
 /// that the decoded one can be guarded again. A message without an fd gets an
 /// unused closer, and its `decode` fails.
@@ -467,6 +477,13 @@ pub(crate) struct ShimServer {
     copy_meter: CopyMeter,
     /// What the trees latched on this connection came from (P2.5.5).
     tree_sources: TreeSourceCounts,
+    /// Reads this connection's trees off the event loop.
+    tree_worker: TreeWorker,
+    /// The commit waiting for its tree, if one is. While it waits, nothing
+    /// this shim sends may be handled ([`Self::commit_in_hand`]).
+    held_commit: Option<HeldCommit>,
+    /// A latched tree has not been presented yet, so the next one waits.
+    tree_unpresented: bool,
     /// The `selection` answer this shim sent and the runtime has not yet
     /// drained (WS-E.2.1, issue #213).
     ///
@@ -527,10 +544,32 @@ impl ShimServer {
             retained_dmabuf: None,
             copy_meter: CopyMeter::default(),
             tree_sources: TreeSourceCounts::default(),
+            tree_worker: TreeWorker::in_place(),
+            held_commit: None,
+            tree_unpresented: false,
             selection_answer: None,
             pointer_constraint_ask: None,
             idle_inhibit_ask: None,
         }
+    }
+
+    /// Read this connection's trees on a thread of its own from now on, and
+    /// have `waker` ask for a turn when one is ready, for
+    /// [`finish_commit`](Self::finish_commit).
+    ///
+    /// Every embedder that serves more than this one connection must call
+    /// this: without it a commit's tree is read in place, for as long as the
+    /// shim's tree takes.
+    pub fn read_trees_on_a_thread(&mut self, waker: vitrin_ipc::Waker) {
+        self.tree_worker.use_thread(waker);
+    }
+
+    /// Whether a `commit` is waiting for its tree. Until
+    /// [`finish_commit`](Self::finish_commit) has latched it, the embedder
+    /// must not hand over the shim's next message: that message was sent
+    /// after the commit and may not take effect before it.
+    pub fn commit_in_hand(&self) -> bool {
+        self.held_commit.is_some()
     }
 
     /// What this connection's latched trees came from (P2.5.5).
@@ -720,8 +759,10 @@ impl ShimServer {
     /// the retained zero-copy buffer between commits, so swapping or
     /// dropping it mid-connection would orphan that buffer's release.
     ///
-    /// Returns `Ok(true)` iff a `commit` was latched — the embedder should
-    /// recomposite (redraw) and, once that content has been presented, call
+    /// Returns `Ok(true)` iff a `commit` was latched (one that waits for its
+    /// tree is not, yet: [`commit_in_hand`](Self::commit_in_hand)) — the
+    /// embedder should recomposite (redraw) and, once that content has been
+    /// presented, call
     /// [`presented`](Self::presented) so the owed `frame_done` goes out.
     /// `Err` means the connection must die: log the fault and close (see
     /// [`ShimFault`] for the two funnels).
@@ -735,6 +776,7 @@ impl ShimServer {
     where
         F: FnMut(&[u8]) -> Result<(), TransportError>,
     {
+        debug_assert!(!self.commit_in_hand(), "a message overtook a held commit");
         let object_id = msg.header.object_id;
         let opcode = msg.header.opcode;
         if object_id == SHIM_SESSION_ID {
@@ -877,15 +919,14 @@ impl ShimServer {
                 shim_surface::requests::Commit::OPCODE => {
                     shim_surface::requests::Commit::decode(&msg.bytes, msg.fd)
                         .map_err(ShimViolation::from)?;
-                    self.handle_commit(object_id, scene, importer, send)?;
-                    Ok(true)
+                    self.handle_commit(object_id, scene, importer, send)
                 }
                 shim_surface::requests::PushTree::OPCODE => {
                     let closer = closer_of(&msg);
                     let (_, req) = shim_surface::requests::PushTree::decode(&msg.bytes, msg.fd)
                         .map_err(ShimViolation::from)?;
                     let fd = closer.guard(req.fd);
-                    self.handle_push_tree(object_id, &fd, req.size, req.version)?;
+                    self.handle_push_tree(object_id, fd, req.size, req.version)?;
                     Ok(false)
                 }
                 shim_surface::requests::SetTreeSource::OPCODE => {
@@ -927,6 +968,10 @@ impl ShimServer {
     where
         F: FnMut(&[u8]) -> Result<(), TransportError>,
     {
+        self.tree_unpresented = false;
+        if let Some((tree, base)) = self.held_commit.as_mut().and_then(|h| h.waiting.take()) {
+            self.tree_worker.start(tree, base);
+        }
         while let Some(surface_id) = self.owed_frame_dones.pop_front() {
             let event = shim_surface::events::FrameDone { time_ms };
             send(&event.encode(surface_id))?;
@@ -1027,16 +1072,20 @@ impl ShimServer {
         Ok(())
     }
 
-    /// `push_tree` (P2.1.6): check the envelope and copy the payload in as
-    /// this surface's pending tree. Nothing reaches the scene until
-    /// `commit`, so a tree is never served for pixels that are not yet
-    /// latched. Legal before the first `attach`: it only stages, and the
-    /// commit that would latch it is the request the `bad_order` razor
-    /// guards. The core keeps nothing of the fd (IDL).
+    /// `push_tree` (P2.1.6): check the envelope and keep the sealed payload's
+    /// descriptor as this surface's pending tree. Nothing is read and nothing
+    /// reaches the scene until `commit`, so a tree is never served for pixels
+    /// that are not yet latched. Legal before the first `attach`: it only
+    /// stages, and the commit that would latch it is the request the
+    /// `bad_order` razor guards.
+    ///
+    /// A connection has one pending tree: a push on one surface drops
+    /// another's (IDL), so what a shim can leave with the core is one
+    /// descriptor, not one per surface.
     fn handle_push_tree(
         &mut self,
         surface_id: u32,
-        fd: &ReceivedFd,
+        fd: ReceivedFd,
         size: u32,
         serial: u32,
     ) -> Result<(), ShimViolation> {
@@ -1051,6 +1100,11 @@ impl ShimServer {
         // The producer named for this push goes with it, and a push with
         // none named has none, whatever an earlier push had (IDL).
         state.staged_tree_source = state.next_tree_source.take();
+        for (&other, state) in &mut self.surfaces {
+            if other != surface_id {
+                state.pending_tree.take();
+            }
+        }
         tracing::trace!(surface = surface_id, size, serial, "shim push_tree staged");
         Ok(())
     }
@@ -1216,19 +1270,15 @@ impl ShimServer {
         Ok(())
     }
 
-    /// `commit`: atomically latch pending state. The one call site of
-    /// [`Scene::commit_with_damage`] on the shim path — copy-in happens
-    /// entirely here, before the scene changes, so composition never
-    /// observes a partially applied frame — and the one call site of
-    /// [`DmabufImporter::import`], so zero-copy content latches at exactly
-    /// the same seam.
+    /// `commit`: latch the pending state, now if it has no tree and once the
+    /// tree is read if it has. Returns whether it latched.
     fn handle_commit<F>(
         &mut self,
         surface_id: u32,
         scene: &mut Scene,
         importer: Option<&mut dyn DmabufImporter>,
         send: &mut F,
-    ) -> Result<(), ShimFault>
+    ) -> Result<bool, ShimFault>
     where
         F: FnMut(&[u8]) -> Result<(), TransportError>,
     {
@@ -1244,7 +1294,73 @@ impl ShimServer {
         if self.owed_frame_dones.len() >= MAX_OWED_FRAME_DONES {
             return Err(ShimViolation::ResourceExhausted("unanswered-commit cap exceeded").into());
         }
+        let Some(tree) = state.pending_tree.take() else {
+            self.latch_commit(surface_id, None, scene, importer, send)?;
+            return Ok(true);
+        };
+        // The base cannot go stale while the commit waits: only a latch
+        // replaces it, and this is the next one.
+        let base = scene.tree_slot().latch_base();
+        let waiting = if self.tree_unpresented {
+            Some((tree, base))
+        } else {
+            self.tree_worker.start(tree, base);
+            None
+        };
+        self.held_commit = Some(HeldCommit {
+            surface_id,
+            waiting,
+        });
+        // Read in place, it is ready already.
+        self.finish_commit(scene, importer, send)
+    }
 
+    /// Latch the commit in hand if its tree is ready, and say whether it was.
+    ///
+    /// A payload that breaks a rule of the page is the log-and-close
+    /// condition `invalid_tree`, and nothing of its commit latches.
+    pub fn finish_commit<F>(
+        &mut self,
+        scene: &mut Scene,
+        importer: Option<&mut dyn DmabufImporter>,
+        send: &mut F,
+    ) -> Result<bool, ShimFault>
+    where
+        F: FnMut(&[u8]) -> Result<(), TransportError>,
+    {
+        let Some(surface_id) = self.held_commit.as_ref().map(|held| held.surface_id) else {
+            return Ok(false);
+        };
+        let Some(outcome) = self.tree_worker.finished() else {
+            return Ok(false);
+        };
+        self.held_commit = None;
+        let tree = outcome.map_err(ShimViolation::InvalidTree)?;
+        self.latch_commit(surface_id, Some(tree), scene, importer, send)?;
+        Ok(true)
+    }
+
+    /// Atomically latch pending state, and `tree` with it. The one call site of
+    /// [`Scene::commit_with_damage`] on the shim path — copy-in happens
+    /// entirely here, before the scene changes, so composition never
+    /// observes a partially applied frame — and the one call site of
+    /// [`DmabufImporter::import`], so zero-copy content latches at exactly
+    /// the same seam.
+    fn latch_commit<F>(
+        &mut self,
+        surface_id: u32,
+        tree: Option<Prepared>,
+        scene: &mut Scene,
+        importer: Option<&mut dyn DmabufImporter>,
+        send: &mut F,
+    ) -> Result<(), ShimFault>
+    where
+        F: FnMut(&[u8]) -> Result<(), TransportError>,
+    {
+        let state = self
+            .surfaces
+            .get_mut(&surface_id)
+            .expect("dispatch routed on a known surface id");
         // Damage is latched (and logged — per-rectangle wire travel exists
         // so damage-only updates are verifiable in the core log) whether or
         // not a new buffer is pending. Folded to one bounding box here — the
@@ -1286,17 +1402,17 @@ impl ShimServer {
             }
         }
 
-        // The staged tree latches with the same commit (P2.1.6). After the
-        // buffer, so a commit that closes the connection on a lying buffer
-        // latches nothing of the tree either. A commit with no new push keeps
-        // the committed tree (IDL). Re-borrowed: `apply_buffer` needed
-        // `self` whole.
-        if let Some((tree, source)) = self.surfaces.get_mut(&surface_id).and_then(|state| {
-            let tree = state.pending_tree.take()?;
-            Some((tree, state.staged_tree_source.take()))
-        }) {
-            let bytes = tree.bytes.len();
-            let nodes = tree.tree.nodes.len();
+        // The tree latches with the same commit (P2.1.6). After the buffer,
+        // so a commit that closes the connection on a lying buffer latches
+        // nothing of the tree either. A commit with no new push keeps the
+        // committed tree (IDL).
+        if let Some(tree) = tree {
+            let source = self
+                .surfaces
+                .get_mut(&surface_id)
+                .and_then(|state| state.staged_tree_source.take());
+            let (nodes, bytes) = tree.size();
+            self.tree_unpresented = true;
             match scene.commit_tree(tree) {
                 Some(version) => {
                     // Counted once it is latched, so the count is of trees
@@ -1311,8 +1427,8 @@ impl ShimServer {
                 }
                 None => tracing::error!(
                     surface = surface_id,
-                    "this view has committed 2^32 trees and its version clock is spent; \
-                     serving the empty tree rather than reusing a version"
+                    "this view can number no further trees (its version clock or its node \
+                     ids are spent); serving the empty tree rather than reusing one"
                 ),
             }
         }
@@ -3161,6 +3277,148 @@ pub(crate) mod tests {
                 "{case:?} waited {took:?} in close(2)"
             );
         }
+    }
+
+    fn send_tree(shim: &mut Connection, surface_id: u32, version: u32, bytes: &[u8]) {
+        let push = shim_surface::requests::PushTree {
+            fd: vitrin_mock_shim::sealed_memfd_with_bytes(bytes).unwrap(),
+            size: bytes.len() as u32,
+            version,
+            format: vitrin_protocol::generated::vitrin_view::TreeFormat::CanonicalV1,
+        };
+        shim.send_message(&push.encode(surface_id), Some(push.fd.as_fd()))
+            .unwrap();
+    }
+
+    /// [`setup`] with one surface per id of `surfaces`, each with a buffer
+    /// attached and nothing committed.
+    fn setup_attached(surfaces: &[u32]) -> (ShimServer, Scene, Connection, Connection) {
+        let (mut server, mut scene, mut core, mut shim) = setup();
+        shim.recv_message().unwrap().unwrap(); // configure
+        for &surface in surfaces {
+            shim.send_message(
+                &session::requests::CreateSurface { surface }.encode(SHIM_SESSION_ID),
+                None,
+            )
+            .unwrap();
+            let format = Format::Xrgb8888;
+            send_attach(
+                &mut shim,
+                surface,
+                1,
+                memfd(&[0; 4]),
+                Kind::Shm,
+                format,
+                1,
+                1,
+                4,
+            );
+        }
+        process_n(&mut server, &mut scene, &mut core, 2 * surfaces.len()).unwrap();
+        (server, scene, core, shim)
+    }
+
+    /// Poll the commit in hand until it latches or is refused.
+    fn finish(
+        server: &mut ShimServer,
+        scene: &mut Scene,
+        core: &mut Connection,
+    ) -> Result<(), ShimFault> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !server.finish_commit(scene, None, &mut |frame| core.send_message(frame, None))? {
+            assert!(std::time::Instant::now() < deadline, "the tree never came");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    /// GHSA-xw4h-mw8h-qx9r: a commit with a tree latches when the tree has
+    /// been read, whole, and at most one does per presented frame.
+    #[test]
+    fn a_commit_waits_for_its_tree_and_the_next_tree_for_a_presentation() {
+        let _fd = crate::capture::tests::fd_lock();
+        let (mut server, mut scene, mut core, mut shim) = setup_attached(&[SURFACE_ID]);
+        // No loop here: the wakes go nowhere and the test polls instead.
+        let (idle, _peer) = Connection::pair().unwrap();
+        let (_source, outbox) = vitrin_ipc::ConnectionSource::with_outbox(idle).unwrap();
+        server.read_trees_on_a_thread(outbox.waker());
+
+        send_tree(
+            &mut shim,
+            SURFACE_ID,
+            1,
+            &vitrin_mock_shim::button_tree("one"),
+        );
+        send_commit(&mut shim, SURFACE_ID);
+        let latched = process_n(&mut server, &mut scene, &mut core, 2).unwrap();
+        assert!(!latched, "a commit with a tree waits for it");
+        assert!(server.commit_in_hand());
+        assert_eq!(scene.surface_size(), None, "no pixels ahead of their tree");
+        assert!(!server.wants_presentation());
+        finish(&mut server, &mut scene, &mut core).unwrap();
+        assert!(!server.commit_in_hand());
+        assert_eq!(scene.surface_size(), Some((1, 1)));
+        let first = scene.tree().version;
+        assert_ne!(first, 0, "the tree latched with them");
+        assert!(server.wants_presentation());
+
+        // The first tree has not been presented: the second is not even read.
+        send_tree(
+            &mut shim,
+            SURFACE_ID,
+            2,
+            &vitrin_mock_shim::button_tree("two"),
+        );
+        send_commit(&mut shim, SURFACE_ID);
+        process_n(&mut server, &mut scene, &mut core, 2).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut send = |frame: &[u8]| core.send_message(frame, None);
+        assert!(!server.finish_commit(&mut scene, None, &mut send).unwrap());
+        assert!(server.held_commit.as_ref().unwrap().waiting.is_some());
+        assert_eq!(scene.tree().version, first);
+        server.presented(1, &mut send).unwrap();
+        finish(&mut server, &mut scene, &mut core).unwrap();
+        assert!(scene.tree().version > first);
+    }
+
+    /// A tree the reader refuses takes its whole commit with it.
+    #[test]
+    fn a_commit_whose_tree_is_malformed_latches_nothing() {
+        let _fd = crate::capture::tests::fd_lock();
+        for on_a_thread in [false, true] {
+            let (mut server, mut scene, mut core, mut shim) = setup_attached(&[SURFACE_ID]);
+            let (idle, _peer) = Connection::pair().unwrap();
+            let (_source, outbox) = vitrin_ipc::ConnectionSource::with_outbox(idle).unwrap();
+            if on_a_thread {
+                server.read_trees_on_a_thread(outbox.waker());
+            }
+            let good = vitrin_mock_shim::button_tree("ok");
+            send_tree(&mut shim, SURFACE_ID, 1, &good[..good.len() - 1]);
+            process_n(&mut server, &mut scene, &mut core, 1).expect("its header is sound");
+            send_commit(&mut shim, SURFACE_ID);
+            let outcome = process_n(&mut server, &mut scene, &mut core, 1)
+                .and_then(|_| finish(&mut server, &mut scene, &mut core).map(|()| true));
+            assert_violation(outcome, "invalid_tree");
+            assert_eq!(scene.surface_size(), None);
+            assert_eq!(scene.tree().version, 0);
+        }
+    }
+
+    /// One pending tree per connection: what a shim can leave with the core
+    /// does not grow with its surfaces.
+    #[test]
+    fn a_tree_pushed_on_one_surface_discards_the_one_pending_on_another() {
+        let _fd = crate::capture::tests::fd_lock();
+        let (mut server, mut scene, mut core, mut shim) = setup_attached(&[2, 3]);
+        let tree = vitrin_mock_shim::button_tree("ok");
+        send_tree(&mut shim, 2, 1, &tree);
+        send_tree(&mut shim, 3, 1, &tree);
+        send_commit(&mut shim, 2);
+        process_n(&mut server, &mut scene, &mut core, 3).unwrap();
+        assert_eq!(scene.tree().version, 0, "surface 2 has no tree to latch");
+        send_commit(&mut shim, 3);
+        process_n(&mut server, &mut scene, &mut core, 1).unwrap();
+        assert_ne!(scene.tree().version, 0, "surface 3 still has its own");
     }
 
     #[test]

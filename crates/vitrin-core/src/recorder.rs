@@ -2421,7 +2421,8 @@ fn write_epoch_reference(out: &mut String, detail: Option<ActuationDetail>) {
 /// `cause` -- why a `stale` use was stale (P2.3.7's attribution): the
 /// labels of [`Moved`](crate::semantic::Moved), in its order. PRD Doc 2 §7's
 /// classes that set the node's own epoch past the expected one
-/// (`geometry`, `role`, `enabled_visible`, `text`, `reparent`), or
+/// (`geometry`, `role`, `enabled_visible`, `text`, `reparent`) and
+/// `naming` (`semantic/naming.rs`), or
 /// `inserted` when that epoch is the node's insertion under a fresh id;
 /// `layout` when the view's geometry or stacking changed after it;
 /// `in_transition`; `gone` when no stored tree holds the node; `no_point`
@@ -2452,6 +2453,7 @@ fn write_invalidations(out: &mut String, c: crate::semantic::InvalidationCounts)
         ("enabled_visible", c.enabled_visible),
         ("text", c.text),
         ("reparent", c.reparent),
+        ("naming", c.naming),
         ("unlisted", c.unlisted),
         ("kept", c.kept),
         ("inserted", c.inserted),

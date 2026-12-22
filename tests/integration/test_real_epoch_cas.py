@@ -5,8 +5,8 @@ Shipped `vitrind` + the real C shim + the pinned Firefox ESR on a checked-in
 animation-heavy page (`shim/tests/firefox/pages/epoch-cas.html`), driven by
 the real Python SDK over a real socket. The page never stops drawing: a
 button slides to and fro forever, a clock and a progress bar change every
-50 ms, and two decorations only repaint. Its five targets (T1 to T4 and a
-text field) stand still unless its seeded schedule changes them, one change
+50 ms, and two decorations only repaint. Its six targets (T1 to T4, a text
+field, and "Row", the button of a list's first item) stand still unless its seeded schedule changes them, one change
 per press on its "Step" button.
 
 # One cycle
@@ -19,7 +19,7 @@ per press on its "Step" button.
 4. The watcher observes until the change is in the core's tree: the page's
    line says the step is done and, for an invalidating class, the target in
    the tree shows it (moved, a link, disabled, a new value, gone, under
-   "Spare").
+   "Spare", another row's text around it).
 5. The actor acts on the target it observed in 2: `click_node` with
    `expected_epoch` the epoch of that observation.
 
@@ -34,16 +34,17 @@ not a measurement of the policy.
 
 Stated before the run, as the plan's ★P2.3.7 row does:
 
-- **False accept**: the core performed an act whose target had changed in
-  one of PRD Doc 2 §7's invalidating ways since it was observed (the
-  cycle's class is one), or an act that the page saw land anywhere but on
+- **False accept**: the core performed an act whose target had changed since
+  it was observed, in one of PRD Doc 2 §7's invalidating ways or by being
+  drawn as another row's (`recycled`, GHSA-xrf2-jw24-f5hh: the same
+  toolkit objects, at the same place, showing another row), or an act that the page saw land anywhere but on
   the target at the generation the actor observed, or that it never saw.
   **One instance fails the gate.**
 - **False reject**: the core refused, `stale`, an act whose target had not
   changed (the cycle's class is non-invalidating). The rate is false
   rejects over non-invalidating cycles, and it must be **at most 5%**.
 - Every refusal is attributed: the flight recorder's `cause` for that
-  stale answer, P2.3.1's classes plus `inserted`, `layout`,
+  stale answer, P2.3.1's classes and `naming`, plus `inserted`, `layout`,
   `in_transition` and `gone`, and the view's invalidation counters beside
   it.
 
@@ -107,9 +108,10 @@ VISIBLE_WAIT_S = 5.0
 PRESS_WAIT_S = 3.0
 POLL_S = 0.01
 
-TARGETS = ("T1", "T2", "T3", "T4", "Field")
-INVALIDATING = ("geometry", "role", "enabled_visible", "text", "removed", "reparent")
-NON_INVALIDATING = ("none", "cosmetic", "sibling_text", "sibling_move", "sibling_insert")
+TARGETS = ("T1", "T2", "T3", "T4", "Field", "Row")
+INVALIDATING = ("geometry", "role", "enabled_visible", "text", "removed", "reparent", "recycled")
+NON_INVALIDATING = ("none", "cosmetic", "sibling_text", "sibling_move", "sibling_insert",
+                    "other_row")
 IN_TRANSITION = int(NodeState.IN_TRANSITION)
 DISABLED = int(NodeState.DISABLED)
 FOCUSED = int(NodeState.FOCUSED)
@@ -153,7 +155,17 @@ def record(tree, name: str):
         tuple(sorted(int(s) for s in n.states if int(s) != FOCUSED)),
         n.value,
         None if parent is None else parent.name,
+        row_text(tree, name) if name == "Row" else None,
     )
+
+
+def row_text(tree, button: str) -> str | None:
+    """The text of the list item `button` is in, its own nodes' aside."""
+    n = named(tree, button)
+    item = None if n is None else tree.parent(n)
+    if item is None:
+        return None
+    return next((k.value or k.name for k in tree.children(item) if k.id != n.id), None)
 
 
 def other(tree):
@@ -185,6 +197,10 @@ def shows(cls: str, el: str, before, tree) -> bool:
     if cls == "reparent":
         parent = tree.parent(new)
         return parent is not None and parent.name == "Spare"
+    if cls == "recycled":
+        return row_text(tree, "Row") != row_text(before, "Row")
+    if cls == "other_row":
+        return row_text(tree, "Beside") != row_text(before, "Beside")
     if cls == "sibling_move":
         a, b = other(before), other(tree)
         return a is not None and b is not None and a.bounds != b.bounds

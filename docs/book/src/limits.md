@@ -1881,6 +1881,17 @@ interface is very large, tens of thousands of nodes, updates at most a few
 times a second: a commit that carries a tree waits for the tree, so its pixels
 wait too.
 
+**An agent can be sure of a button only by what names it.** An app may keep a
+button and change what it is for: a list that draws another row into the same
+elements, a dialog that changes its question in place. The core refuses an act
+aimed at the button as it was observed, when the change is in the button's own
+name, in the name or a heading of something it is inside, or anywhere in the
+row, list item or dialog it is in. It does not see a change in plain text
+beside the button anywhere else, because a clock beside a button looks the same
+and would leave the button refused for as long as it runs. And a `node:` grant
+stays on the button through such a change: a grant given for one row of a list
+that recycles its rows covers whichever row is drawn there next.
+
 <!-- limit: agent-cursor-visible-realm-only -->
 **The agent cursor is drawn only for the visible realm.** The core paints a
 small crosshair where an agent is pointing, so a human can see that an agent

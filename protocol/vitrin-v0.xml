@@ -2268,10 +2268,14 @@
         epoch is the view epoch at which it last changed in a way that
         makes an act aimed at it stale - its bounds, its role, its
         disabled or hidden state, the value of a text target, its removal
-        or reparenting - and never earlier than the view's last geometry
-        or stacking change, which moves every node at once (PRD Doc 2 §7;
-        D-018(5)). A change outside that list, or to another node, leaves
-        it where it was. Otherwise nothing is delivered and the click is
+        or reparenting, or what names it - and never earlier than the
+        view's last geometry or stacking change, which moves every node at
+        once (PRD Doc 2 §7; D-018(5)). What names a node is its own name,
+        its ancestors' names and headings, and the text of the row, list
+        item or dialog it is in: an app may draw another row into the same
+        toolkit objects, and the node is then another element's although
+        its own record is as it was. Any other change, to it or to another
+        node, leaves it where it was. Otherwise nothing is delivered and the click is
         answered by vitrin_grant.stale. An expected_epoch above the view's
         current epoch names an epoch the view never had, which a correct
         client could not hold: fatal invalid_argument, decided after the

@@ -128,6 +128,7 @@ use crate::recorder::ObservationDigest;
 
 mod delta;
 mod epoch;
+mod naming;
 mod scope;
 pub(crate) mod worker;
 
@@ -854,7 +855,14 @@ mod tests {
     fn the_deepest_legal_tree_is_latched_and_served_without_recursion() {
         let n = vitrin_protocol::tree::MAX_NODES as u32;
         let mut pending = PendingTree::default();
-        let first = chain_bytes(n);
+        // Keyed, as the shim keys every node: without keys a changed leaf
+        // changes the content of every node above it and nothing is carried.
+        let mut keyed = Tree::decode(&chain_bytes(n)).unwrap();
+        let key = vitrin_protocol::generated::vitrin_view::NodeProperty::SourceKey.to_wire();
+        for (id, node) in &mut keyed.nodes {
+            node.properties.insert(key, id.to_le_bytes().to_vec());
+        }
+        let first = keyed.encode();
         stage(&mut pending, &first, 1).unwrap();
         let mut slot = TreeSlot::default();
         let mut served = ServedVersions::default();

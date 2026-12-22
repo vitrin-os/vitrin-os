@@ -2407,8 +2407,8 @@ enum SettleFailure {
     RealmDied,
     /// The asking connection went away.
     ConnectionGone,
-    /// The kernel would not resolve what the human chose, or the picker had
-    /// nothing selected.
+    /// The kernel would not resolve what the human chose, or the picker's
+    /// folder could not be listed and no card went up.
     Unresolvable,
 }
 
@@ -2577,7 +2577,7 @@ pub(crate) fn service_picker_round<H: PreemptionHook>(
     // whenever anything the human could see moved.
     if changed && settle.is_none() {
         if let (Some(id), Some(session)) =
-            (grab.raised_designation(), runtime.kernel.picker.as_ref())
+            (grab.raised_designation(), runtime.kernel.picker.as_mut())
         {
             if let Some(ticket) = runtime.kernel.designations.peek(id) {
                 let content = session.card(&ticket.principal().clone(), &ticket.realm().clone());
@@ -2626,7 +2626,13 @@ pub(crate) fn service_picker_round<H: PreemptionHook>(
         if let Some(id) = runtime.kernel.designations.front_open() {
             match raise_picker_for(grab, runtime, consent, id, now) {
                 Ok(()) => changed = true,
-                Err(failure) => settle_refused(runtime, id, failure, now),
+                Err(failure) => {
+                    if let Some(ticket) = runtime.kernel.designations.peek(id) {
+                        let who = ticket.principal().clone();
+                        runtime.kernel.designations.hold(&who, now);
+                    }
+                    settle_refused(runtime, id, failure, now);
+                }
             }
         }
     }
@@ -2692,7 +2698,7 @@ fn raise_picker_for<H: PreemptionHook>(
         ),
         None => return Err(SettleFailure::TimedOut),
     };
-    let session =
+    let mut session =
         crate::picker::session::PickerSession::open(id, ask, root.as_fd()).map_err(|err| {
             tracing::warn!(%id, ?err, "the picker root could not be listed for this designation");
             SettleFailure::Unresolvable
@@ -4054,6 +4060,7 @@ fn dispatch_principal<H: RuntimeHost>(
                         ask.ask,
                         ask.spent_once,
                         ask.deadline,
+                        now,
                     ) {
                         Ok(designation) => Ok(designation),
                         Err(refusal) => {
@@ -7796,6 +7803,7 @@ mod tests {
                 AskedFor::File { write: false },
                 false,
                 deadline,
+                Instant::now(),
             )
             .expect("the ledger admits this ask")
     }

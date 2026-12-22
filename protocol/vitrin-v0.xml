@@ -664,7 +664,10 @@
         "invalid_argument"). expiry_ms of 0 means bounded only by the
         persistence rung. max_event_rate is in events per second, governs
         observation and actuation alike, and 0 selects the server's default
-        ceiling - never unlimited. persistence is the requested rung; the
+        ceiling - never unlimited. A server MAY hold the grant to less than
+        was asked, and the reference core never grants more than 1000 a
+        second; the consent surface shows the human the ceiling the grant
+        will have. persistence is the requested rung; the
         durable rungs (until_revoked, always) exist in the enum from day
         one but resolve "unsupported" in version 1, pending provenance
         verification in a later phase. verbs obeys the same rule: a bit a
@@ -4209,7 +4212,8 @@
         max_event_rate like every other use of a grant, which is what stops
         an agent from raising pickers faster than a human can dismiss them;
         the per-principal single-card rule (refused "busy") is the other
-        half of the same protection.
+        half of the same protection. An ask that ended before any card was
+        up is paced too: the server MAY answer "busy" for a moment after it.
 
         REQUEST-ORDER PAIRING IS NORMATIVE AND IS A KNOWN OPEN GAP HERE.
         The rule above binds every implementation, and the reference
@@ -4437,8 +4441,8 @@
       </description>
       <entry name="cancelled" value="0" summary="the human dismissed the picker without choosing; the ordinary answer, and asking again later is legal"/>
       <entry name="timed_out" value="1" summary="the picker was raised and expired unanswered, on the deployment's own deadline; distinct from cancelled because nobody decided anything"/>
-      <entry name="busy" value="2" summary="no card could be raised for this principal right now, so nothing was put in front of the human and asking again later is legal. TWO conditions produce it and they are deliberately not distinguished: a card for this principal is already up (at most one at a time, because two stacked in front of one human is the consent-fatigue shape the busy petition outcome already names), or the deployment's designation ledger is at its own resource bound. Merging them keeps the retry advice identical - which it is - and refuses to widen a cross-principal observation, though it does not remove one: an agent with no ask of its own outstanding that hears busy learns that the deployment's designation capacity is exhausted by somebody else, one bit, at whatever rate its max_event_rate allows. That is named here rather than left to be discovered, on vitrin_grant.refusal.capacity's terms; a deployment that cannot afford it bounds its ledger per principal, which the one-card rule already very nearly does"/>
-      <entry name="unresolvable" value="3" summary="the human chose, and the core would not designate it: the entry could not be resolved without following a symlink or losing a race between the confirmation and the open, or what a file ask named is not a regular file (a FIFO, a socket, a device, a directory), so the core refuses rather than delivering a descriptor that may not name what the human saw; says nothing about whether the entry exists"/>
+      <entry name="busy" value="2" summary="no card could be raised for this principal right now, so nothing was put in front of the human and asking again later is legal. THREE conditions produce it and they are deliberately not distinguished: a card for this principal is already up (at most one at a time, because two stacked in front of one human is the consent-fatigue shape the busy petition outcome already names), its previous ask ended a moment ago without any card, or the deployment's designation ledger is at its own resource bound. Merging them keeps the retry advice identical - which it is - and refuses to widen a cross-principal observation, though it does not remove one: an agent with no ask of its own outstanding that hears busy learns that the deployment's designation capacity is exhausted by somebody else, one bit, at whatever rate its max_event_rate allows. That is named here rather than left to be discovered, on vitrin_grant.refusal.capacity's terms; a deployment that cannot afford it bounds its ledger per principal, which the one-card rule already very nearly does"/>
+      <entry name="unresolvable" value="3" summary="the core would not designate anything: its picker folder could not be listed, so no card went up, or the human chose and the entry could not be resolved without following a symlink or losing a race between the confirmation and the open, or what a file ask named is not a regular file (a FIFO, a socket, a device, a directory), so the core refuses rather than delivering a descriptor that may not name what the human saw; says nothing about whether the entry exists"/>
     </enum>
   </interface>
 

@@ -33,15 +33,15 @@
 //!
 //! # What the human sees is what the digest saw
 //!
-//! [`super::listing::build`] wants the digest of the pixels a row draws, so
+//! [`super::listing::marks`] wants the digest of the pixels a row draws, so
 //! that two rows which *render* alike get told apart in the gutter. This
-//! module supplies that by actually rasterizing each row — the transcript,
-//! elided to the name field's width, drawn through [`crate::paint::text`] and
-//! hashed. Digesting the transcript *text* instead would have been far
-//! cheaper and would have made the whole repair vacuous: transcripts are
-//! globally injective by [`crate::paint::transcript`]'s own proof, so a
-//! text-keyed digest finds no collisions ever and the gutter would stay empty
-//! by construction while claiming to protect against look-alikes.
+//! module supplies that by actually rasterizing the rows the card is about to
+//! draw — the transcript, elided to the name field's width, drawn through
+//! [`crate::paint::text`] and hashed. Digesting the transcript *text* instead
+//! would have been far cheaper and would have made the whole repair vacuous:
+//! transcripts are globally injective by [`crate::paint::transcript`]'s own
+//! proof, so a text-keyed digest finds no collisions ever and the gutter would
+//! stay empty by construction while claiming to protect against look-alikes.
 //!
 //! **That obligation used to be owed and unmet**, and it is met now.
 //! [`NAME_FIELD_PX`] is the width this module elides and digests at, and
@@ -82,7 +82,7 @@ use crate::paint::transcript::{encode, Transcript};
 use crate::scene::BYTES_PER_PIXEL;
 
 use super::keys::{Motion, PickerStep};
-use super::listing::{self, Listing, ListingError, RowDigest};
+use super::listing::{self, Listing, RowDigest};
 use super::resolve::{self, EffectiveMode, ResolveError};
 
 /// The width, in pixels, of the name field a row is drawn in.
@@ -111,13 +111,14 @@ const ROW_BASELINE: i32 = 22;
 
 /// The most entries this module will list in one directory.
 ///
-/// A bound on work, not a policy: every entry is transcribed **and
-/// rasterized**, so an unbounded directory is an unbounded amount of the
-/// trusted core's time inside one dispatch turn. Directories larger than this
+/// A bound on work, not a policy: every entry is read, sorted and transcribed,
+/// so an unbounded directory is an unbounded amount of the trusted core's time
+/// inside one dispatch turn. (Rasterizing is bounded by the card instead, see
+/// [`super::listing`].) Directories larger than this
 /// are refused rather than truncated — showing a human the first 8192 of
 /// 40000 entries, with no way to reach the rest and nothing saying so, is the
 /// silent-narrowing failure this repository's docs are written to avoid.
-const MAX_ENTRIES: usize = 8192;
+pub(crate) const MAX_ENTRIES: usize = 8192;
 
 /// Where the keyboard's next step lands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,8 +155,6 @@ pub(crate) enum PickerError {
     Unreadable(ResolveError),
     /// More entries than [`MAX_ENTRIES`].
     TooManyEntries(usize),
-    /// The listing could not be made pairwise distinguishable.
-    Indistinguishable(ListingError),
 }
 
 /// The row the human is on, resolved into everything an `openat2` needs.
@@ -265,7 +264,6 @@ impl PickerRoot {
 }
 
 /// One raised picker.
-#[derive(Debug)]
 pub(crate) struct PickerSession {
     id: DesignationId,
     ask: AskedFor,
@@ -289,6 +287,7 @@ pub(crate) struct PickerSession {
     cursor: Option<usize>,
     query: String,
     focus: Focus,
+    ink: RowInk,
 }
 
 impl PickerSession {
@@ -304,7 +303,7 @@ impl PickerSession {
         let here = root
             .try_clone_to_owned()
             .map_err(|_| PickerError::Unreadable(ResolveError::Denied))?;
-        let (entries, listing) = read_and_build(here.as_fd())?;
+        let (entries, listing) = read_listing(here.as_fd())?;
         let shown = listing.filter("");
         Ok(Self {
             id,
@@ -318,6 +317,7 @@ impl PickerSession {
             cursor: None,
             query: String::new(),
             focus: Focus::Listing,
+            ink: RowInk::new(),
         })
     }
 
@@ -423,7 +423,9 @@ impl PickerSession {
     /// from here, because this type never learns them: a picker walks
     /// directories and knows nothing about who asked, which is the separation
     /// that keeps [`super::resolve`] free of any notion of authority.
-    pub(crate) fn card(&self, principal: &PrincipalIdentity, realm: &RealmId) -> PickerContent {
+    ///
+    /// `&mut` for the glyph cache alone.
+    pub(crate) fn card(&mut self, principal: &PrincipalIdentity, realm: &RealmId) -> PickerContent {
         PickerContent {
             principal: principal.clone(),
             realm: realm.clone(),
@@ -454,23 +456,28 @@ impl PickerSession {
     /// What it costs: scrolling down keeps the cursor pinned to the last
     /// visible row rather than letting it travel to the middle. That is a
     /// legible behaviour, and it is the cheaper half of the trade.
-    fn panel(&self) -> PanelContent {
+    fn panel(&mut self) -> PanelContent {
         let window = PANEL_ROWS as usize;
         let offset = self
             .cursor
             .map_or(0, |cursor| cursor.saturating_sub(window.saturating_sub(1)));
-        let rows: Vec<PanelRow> = self
-            .shown
+        // One row more on each side for the marks -- see `listing`'s docs.
+        let from = offset.saturating_sub(1);
+        let to = (offset + window + 1).min(self.shown.len());
+        let near = &self.shown[from..to];
+        let ink = &mut self.ink;
+        let marks = listing::marks(&self.listing, near, |t| ink.digest(t));
+        let rows: Vec<PanelRow> = near
             .iter()
-            .skip(offset)
+            .zip(marks)
+            .skip(offset - from)
             .take(window)
-            .filter_map(|&row| self.listing.rows.get(row))
-            .map(|row| PanelRow {
-                name: row.transcript.clone(),
-                // The mark is core-minted (`#1`..`#999`) and goes through
+            .map(|(&row, mark)| PanelRow {
+                name: self.listing.rows[row].transcript().clone(),
+                // The mark is core-minted (`#1`..`#8192`) and goes through
                 // `encode` anyway -- see `PanelRow::tag` on why one exception
                 // would cost the claim the field types make.
-                tag: row.tag.as_ref().map(|tag| encode(tag.as_bytes())),
+                tag: mark.map(|mark| encode(mark.as_bytes())),
             })
             .collect();
         PanelContent {
@@ -607,8 +614,8 @@ impl PickerSession {
                 return Applied::Unchanged;
             }
         };
-        let (entries, listing) = match read_and_build(next.as_fd()) {
-            Ok(built) => built,
+        let (entries, listing) = match read_listing(next.as_fd()) {
+            Ok(read) => read,
             Err(err) => {
                 tracing::debug!(?err, "picker cannot list the selected directory");
                 return Applied::Unchanged;
@@ -655,8 +662,8 @@ impl PickerSession {
                 }
             }
         };
-        let (entries, listing) = match read_and_build(next.as_fd()) {
-            Ok(built) => built,
+        let (entries, listing) = match read_listing(next.as_fd()) {
+            Ok(read) => read,
             Err(err) => {
                 tracing::debug!(?err, "picker cannot list the parent directory");
                 return Applied::Unchanged;
@@ -686,7 +693,7 @@ impl PickerSession {
     }
 }
 
-/// **Test seam.** The digest [`listing::build`] would key `name`'s row on.
+/// **Test seam.** The digest [`listing::marks`] would judge `name`'s row by.
 ///
 /// Exists so [`crate::consent::render`]'s tests can ask *this* module whether
 /// two names collide, instead of reimplementing the elide-and-rasterize
@@ -718,13 +725,10 @@ fn joined(components: &[OsString]) -> Vec<u8> {
     out
 }
 
-/// Read one directory and build its distinguishable listing.
-fn read_and_build(dir: BorrowedFd<'_>) -> Result<(Vec<Entry>, Listing), PickerError> {
+/// Read one directory. Nothing is rasterized here (GHSA-qjrr-fvr4-g8hc).
+fn read_listing(dir: BorrowedFd<'_>) -> Result<(Vec<Entry>, Listing), PickerError> {
     let entries = read_entries(dir)?;
-    let names: Vec<Vec<u8>> = entries.iter().map(|e| e.name.clone()).collect();
-    let mut ink = RowInk::new();
-    let listing =
-        listing::build(&names, |t| ink.digest(t)).map_err(PickerError::Indistinguishable)?;
+    let listing = Listing::new(entries.iter().map(|entry| entry.name.clone()));
     Ok((entries, listing))
 }
 
@@ -788,11 +792,10 @@ fn resolve_error_of(err: rustix::io::Errno) -> ResolveError {
     }
 }
 
-/// The row rasterizer [`super::listing::build`] asks for: real pixels, real
+/// The row rasterizer [`super::listing::marks`] asks for: real pixels, real
 /// digest.
 ///
-/// Holds the font cache and one scratch buffer across a whole listing, so a
-/// directory of N entries pays one allocation rather than N.
+/// Holds the font cache and one scratch buffer for the picker's whole life.
 struct RowInk {
     text: Text,
     buf: Vec<u8>,
@@ -941,7 +944,7 @@ mod tests {
             Err(ResolveError::Contained) => {}
             Ok(fd) => {
                 let (_e, listing) =
-                    read_and_build(fd.as_fd()).expect("the re-resolved directory lists");
+                    read_listing(fd.as_fd()).expect("the re-resolved directory lists");
                 assert!(
                     listing
                         .rows
@@ -956,7 +959,7 @@ mod tests {
 
         // The picker is still inside the directory it opened, because it
         // holds that directory's descriptor and never re-resolves its name.
-        let (_e, listing) = read_and_build(s.here.as_fd()).expect("the held directory still lists");
+        let (_e, listing) = read_listing(s.here.as_fd()).expect("the held directory still lists");
         assert_eq!(listing.rows.len(), 1);
         assert_eq!(listing.rows[0].name, b"inside.txt".to_vec());
         fs::remove_dir_all(&root).ok();
@@ -1085,6 +1088,78 @@ mod tests {
         s.apply(PickerStep::Move(Motion::Down));
         assert_eq!(s.selected_name(), Some(&b"a.txt"[..]));
         assert_eq!(s.apply(PickerStep::Confirm), Applied::Confirmed);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// **A full directory of look-alikes opens, and its card marks them**
+    /// (GHSA-qjrr-fvr4-g8hc).
+    ///
+    /// It used to be refused, after every one of its rows had been drawn on
+    /// the event loop, with no card for the human to see. The mark a file has
+    /// is the same wherever the window stands.
+    #[test]
+    fn a_full_directory_of_look_alikes_still_opens() {
+        let root = scratch("alike");
+        for i in 0..MAX_ENTRIES {
+            fs::write(root.join(format!("{}{i:05}", "il.".repeat(80))), b"").unwrap();
+        }
+        let (_hold, mut s) = session(&root, AskedFor::File { write: false });
+        fs::remove_dir_all(&root).ok();
+        assert_eq!(s.visible(), MAX_ENTRIES);
+
+        let who = PrincipalIdentity::parse("vitrin://local/agent/demo").expect("identity");
+        let realm = RealmId::new("realm-0");
+        let marks = |s: &mut PickerSession| -> Vec<String> {
+            let rows = s.card(&who, &realm).panel.rows;
+            let mark = |row: &PanelRow| {
+                row.tag
+                    .as_ref()
+                    .expect("a look-alike is marked")
+                    .text
+                    .clone()
+            };
+            rows.iter().map(mark).collect()
+        };
+        assert_eq!(
+            marks(&mut s),
+            ["#1", "#2", "#3", "#4", "#5", "#6", "#7", "#8"]
+        );
+        for _ in 0..10 {
+            s.apply(PickerStep::Move(Motion::Down));
+        }
+        assert_eq!(
+            marks(&mut s),
+            ["#3", "#4", "#5", "#6", "#7", "#8", "#9", "#10"]
+        );
+        s.apply(PickerStep::Move(Motion::Last));
+        assert_eq!(marks(&mut s)[7], "#8192");
+        for ch in "08190".chars() {
+            s.apply(PickerStep::Filter(ch));
+        }
+        assert_eq!(s.visible(), 1);
+        assert_eq!(s.selected_name(), None, "the filter hid the selected row");
+    }
+
+    /// A row alike with the one just outside the window is marked already, so
+    /// the mark does not appear only once the human scrolls.
+    #[test]
+    fn a_look_alike_just_outside_the_window_is_marked() {
+        let root = scratch("edge");
+        for i in 0..7 {
+            fs::write(root.join(format!("a{i}")), b"").unwrap();
+        }
+        for i in 0..2 {
+            fs::write(root.join(format!("{}{i}", "b".repeat(200))), b"").unwrap();
+        }
+        let (_hold, mut s) = session(&root, AskedFor::File { write: false });
+        let who = PrincipalIdentity::parse("vitrin://local/agent/demo").expect("identity");
+        let rows = s.card(&who, &RealmId::new("realm-0")).panel.rows;
+        assert_eq!(rows.len(), 8);
+        assert_eq!(
+            rows[7].tag.as_ref().map(|tag| tag.text.as_str()),
+            Some("#8")
+        );
+        assert!(rows[..7].iter().all(|row| row.tag.is_none()));
         fs::remove_dir_all(&root).ok();
     }
 
@@ -1264,7 +1339,7 @@ mod tests {
         );
     }
 
-    /// The digest is a pure function of the text, as `listing::build`'s
+    /// The digest is a pure function of the text, as `listing::marks`'s
     /// contract requires: the same transcript must digest the same however
     /// many rows came before it.
     #[test]
@@ -1466,7 +1541,7 @@ mod tests {
     #[test]
     fn an_empty_listing_highlights_no_row() {
         let root = scratch("card-empty");
-        let (_hold, s) = session(&root, AskedFor::File { write: false });
+        let (_hold, mut s) = session(&root, AskedFor::File { write: false });
         let card = s.card(
             &PrincipalIdentity::parse("vitrin://local/agent/demo").expect("identity"),
             &RealmId::new("realm-0"),
@@ -1518,7 +1593,7 @@ mod tests {
         let stem = "quarterly-report-for-the-board-of-directors-2026-draft";
         fs::write(root.join(format!("{stem}-a.pdf")), b"x").unwrap();
         fs::write(root.join(format!("{stem}-b.pdf")), b"x").unwrap();
-        let (_hold, s) = session(&root, AskedFor::File { write: false });
+        let (_hold, mut s) = session(&root, AskedFor::File { write: false });
         let card = s.card(
             &PrincipalIdentity::parse("vitrin://local/agent/demo").expect("identity"),
             &RealmId::new("realm-0"),

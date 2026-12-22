@@ -245,8 +245,9 @@ PROPERTY_GATES=(
                                 # while a real client repaints 32x32 px, and
                                 # the file picker is drawn while it takes the
                                 # keys. The one gate that runs `try_redraw`.
-                                # GHSA-q2hq-g3ff-m3ff: a typed line answers no
-                                # picker.
+                                # GHSA-q2hq-g3ff-m3ff, GHSA-qjrr-fvr4-g8hc: a
+                                # typed line answers no picker, and a folder
+                                # of look-alikes does not stop the core.
                                 # Needs Xvfb and libXtst; about a minute.
 )
 # The rest of the suite: modules that are neither a milestone gate nor a named

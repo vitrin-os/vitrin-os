@@ -457,15 +457,15 @@ is a different promise from one that is scheduled.
   other characters draw normally, and the two *combining* kana sound marks are
   absent like every other combining mark. **No issue tracks it**: the subset is
   a decided bound with its derivation written beside the asset.
-- **Row distinctness is per listing, not global.** Two files in *different*
-  directories may render alike. Global pixel-injectivity is impossible — a row
-  is a bounded raster, and the set of legal filenames is not finite — so what
-  the picker guarantees is that **no two rows of one listing** render alike:
-  each row is digested by the pixels it actually draws, and where two rows
-  collide the core marks them apart in a reserved gutter — or refuses the
-  listing when the gutter cannot label the group. It does not claim a name is
-  unique across the filesystem, and it cannot. **No issue tracks it**, because
-  it is a boundary rather than a gap.
+- **Row distinctness is about the rows on screen, not global.** Two files that
+  are never on the picker's card together may render alike. Global
+  pixel-injectivity is impossible — a row is a bounded raster, and the set of
+  legal filenames is not finite — so what the picker guarantees is that **no two
+  rows on the card at once** render alike: each drawn row is digested by the
+  pixels it actually draws, and where two rows collide the core marks them apart
+  in a reserved gutter with their place in the folder. It does not claim a name
+  is unique across the filesystem, and it cannot. **No issue tracks it**,
+  because it is a boundary rather than a gap.
 - **The trusted band's automated witness covers the headless backend only.** The
   band's unspoofability is machine-checked where CI can read a framebuffer and
   asserted, not checked, on the bare-metal backend a human would actually look

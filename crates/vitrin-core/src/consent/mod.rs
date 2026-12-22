@@ -256,6 +256,8 @@ pub(crate) struct PromptContent {
     pub persistence: PersistenceRung,
     /// The requested lifetime in milliseconds; `0` = bounded by the rung.
     pub expiry_ms: u32,
+    /// The ceiling the grant's row will state, in uses per second.
+    pub max_event_rate: std::num::NonZeroU32,
     /// **The program a `realm_launch` approval would let this principal
     /// start** (WS-E.1.1, issue #207), or `None` when the petition does not
     /// name that verb.
@@ -337,7 +339,7 @@ pub(crate) struct PromptContent {
 /// What it does **not** buy, and what still has to hold elsewhere: two
 /// distinct transcripts can still rasterize alike. That is caught by
 /// [`crate::paint::script::DENIED_APPEARANCE`] for same-group confusables and
-/// by [`crate::picker::listing`]'s per-listing digest for everything else —
+/// by [`crate::picker::listing`]'s digest of the drawn rows for everything else —
 /// the digest being the reason [`Self::rows`] carries a `tag`.
 ///
 /// The price paid for reading the names is real and worth naming: a panel
@@ -394,10 +396,10 @@ pub(crate) struct PanelRow {
     /// [`Transcript`] and not a `String`.
     pub name: Transcript,
     /// The gutter mark, present exactly when
-    /// [`crate::picker::listing::build`] found this row rendering the same as
-    /// another in the same listing.
+    /// [`crate::picker::listing::marks`] found this row rendering the same as
+    /// another beside it.
     ///
-    /// A `Transcript` too, though its content is core-minted (`#1`..`#999`)
+    /// A `Transcript` too, though its content is core-minted (`#1`..`#8192`)
     /// and could not be anything else. Uniformity is the point: "every glyph
     /// of variable text on this card came out of `encode`" is a claim a
     /// reviewer can check by reading the field types, and one exception would
@@ -974,6 +976,7 @@ pub(crate) mod tests {
             verbs: Verb::OBSERVE | Verb::ACTUATE_POINTER | Verb::ACTUATE_TEXT,
             persistence: PersistenceRung::WhileRunning,
             expiry_ms: 60_000,
+            max_event_rate: std::num::NonZeroU32::new(20).unwrap(),
             // No `realm_launch` in the fixture's verb set, so no program is
             // named -- the golden card stays what it was, and the launch
             // card is a separate fixture beside it.
@@ -1203,6 +1206,7 @@ pub(crate) mod tests {
             verbs: Verb::DESIGNATE_FILE,
             persistence: PersistenceRung::Once,
             expiry_ms: 60_000,
+            max_event_rate: std::num::NonZeroU32::new(20).unwrap(),
             command: None,
             panel: None,
         }

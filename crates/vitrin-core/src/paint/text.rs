@@ -499,7 +499,7 @@ impl Text {
     ///
     /// Two callers need the same cut for different things, and they must not
     /// compute it twice. [`crate::picker::session`] digests the pixels of the
-    /// elided name — that digest is what the per-listing collision repair
+    /// elided name — that digest is what the picker's collision repair
     /// keys on — while [`crate::consent::render`] draws the same elided name
     /// with each of its [`super::transcript::Class`] runs in its own colour,
     /// which means it needs the cut expressed as an offset it can clip run
@@ -667,7 +667,7 @@ impl Text {
 /// the check is and is not. It is [`route`]: every character must have a
 /// decision other than [`Route::Escape`]. It is **not** a judgement about
 /// whether the resulting string is *safe to show* — the mixed-script rule
-/// ([`script::permitted`]) and the per-listing digest are separate defences
+/// ([`script::permitted`]) and the digest of the drawn rows are separate defences
 /// that a caller applies before it gets here. `Vetted` says "these glyphs
 /// exist and this renderer can place them", nothing more.
 ///

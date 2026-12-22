@@ -782,7 +782,14 @@ its id is in no later tree and is **never reissued** within the view. So a grant
 whose node is gone does not follow a guess to a look-alike; every capture is
 wholly redacted, every tree read is the empty tree, every actuation refuses
 `not_granted`, from then on. A wrong re-identification would be authority
-redirection, so the reading is fail-closed.
+redirection, so the reading is fail-closed. In particular, an element the app
+rebuilt is gone: where the shim names toolkit objects (every node it reads
+over AT-SPI), a new object is a new node, however like the old one it looks.
+In the recorded Firefox corpus a full re-render keeps 12.3% of the elements
+that are still there (9.9% on the live chain, in CI), the container it
+re-renders into and nothing inside it;
+in-place text changes and sibling inserts keep all of them. An agent whose
+page re-renders asks for a new grant.
 
 Consequences worth stating rather than deriving:
 
@@ -794,6 +801,12 @@ Consequences worth stating rather than deriving:
   is redacted down to them; one whose bounds overstate it uncovers pixels the
   app drew there itself. Nothing an app states reaches past its own surface:
   not the trusted band, not the letterbox, never another realm.
+- **A node is a toolkit object, not a row of data.** An app may draw another
+  row into the same objects. The core cannot see that the object now stands for
+  something else, so the node, and a grant on it, stay. An act at the epoch
+  observed before is `stale`; one at a fresh epoch is judged against the
+  element that is there now. A grant meant for one row of a list that recycles
+  its rows covers whatever row is drawn there.
 - **Rectangles, not masks.** Another element the app draws inside the granted
   rectangles (a popup, an overlapping sibling) is visible there, and a pointer
   there reaches it.

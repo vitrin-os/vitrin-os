@@ -77,9 +77,9 @@ pub(crate) struct PlacedSurface {
 /// node's subtree as one range of a preorder, the bounds in the same order,
 /// and the tree's one focused node.
 ///
-/// The view's slot builds it at the first use that asks and drops it with the
-/// tree it describes ([`crate::semantic::TreeSlot::index`]), so it is never an
-/// index of another tree. Without it every use under a `node:` grant walked
+/// It is built where the tree is prepared, off the event loop, and lives and
+/// goes with that tree ([`crate::semantic::TreeSlot::index`]), so it is never
+/// an index of another one. Without it every use under a `node:` grant walked
 /// the subtree and scanned the whole tree for focus, and a refused use spends
 /// no token, so one client could make the core do that without end
 /// (GHSA-27vv-7chx-fj7h).

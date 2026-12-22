@@ -225,8 +225,11 @@
 //!   is exiting; nothing of this realm should outlive it.
 //! - **Either way the next start self-heals**, because
 //!   [`crate::spawn`]'s stale-directory purge proves the previous owner is
-//!   gone with the realm `flock` and then deletes. Removal here is tidiness
-//!   with a safety argument, never the thing correctness rests on.
+//!   gone with the realm `flock` and then deletes. The tree was the app's to
+//!   arrange, so the purge restores access an app took away with `chmod`, and a
+//!   tree it still cannot delete is renamed aside rather than refusing the
+//!   session. Removal here is tidiness with a safety argument, never the thing
+//!   correctness rests on.
 //!
 //! The removal itself reuses [`crate::spawn::remove_runtime_dir`] rather
 //! than calling `remove_dir_all`, so the crate's one recursive delete stays

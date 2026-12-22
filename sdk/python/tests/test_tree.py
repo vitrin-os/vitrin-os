@@ -365,6 +365,18 @@ def test_sixty_four_properties_are_within_the_bound() -> None:
     assert decode_tree(_payload([_record(1, props=props)], root=1)).root is not None
 
 
+def test_the_whole_trees_properties_are_bounded_unknown_ones_included() -> None:
+    # 524288 is 8192 records of 64; one property more is one too many, and
+    # nothing but this bound says so.
+    props = [_prop(0x100 + i, b"") for i in range(64)]
+    full = [_record(i, props=props) for i in range(2, 8194)]
+    kids = list(range(2, 8194))
+    assert decode_tree(_payload([_record(1, children=kids), *full], root=1)).root is not None
+    over = _payload([_record(1, children=kids, props=props[:1]), *full], root=1)
+    with pytest.raises(MalformedTree, match="524288 properties"):
+        decode_tree(over)
+
+
 def test_payload_over_16_mib_is_rejected_before_parsing() -> None:
     payload = _tree3() + b"\x00" * (16 * 1024 * 1024)
     with pytest.raises(MalformedTree, match="16777216-byte bound"):

@@ -3,7 +3,7 @@
 <!--
   The page of the epoch/CAS gate, P2.3.7: tests/integration/test_real_epoch_cas.py.
 
-  An animation-heavy page with five targets an agent acts on, and a seeded
+  An animation-heavy page with six targets an agent acts on, and a seeded
   schedule of changes to them, one per press on "Step".
 
   What never stops: "Ticker", a button sliding to and fro on a CSS animation
@@ -16,7 +16,8 @@
 
   The targets: buttons T1 to T4 and the text field "Field", in the groups
   "Left" and "Right". Every one is placed absolutely, so no change to
-  another element can move it. "Search" is the button PRD Doc 2 §18 steps
+  another element can move it. The sixth, "Row", is the button of the first
+  item of a list of two; the second item's is "Beside". "Search" is the button PRD Doc 2 §18 steps
   4-5 look for (examples/prd-18/steps_4_5.py), and the schedule never
   touches it. "Other" and "Extra" are bystanders the schedule changes
   instead of a target.
@@ -26,14 +27,18 @@
   holds each class as many times as its weight, shuffled, and a new deck
   is dealt when one runs out, so every 100 cycles hold each class exactly
   that many times and no class is left short by chance (a weighted draw
-  once gave text 18 cycles in 500). The six invalidating classes are PRD
-  Doc 2 §7's list, applied to the target: geometry (it jumps 160 px down),
+  once gave text 18 cycles in 500). Six of the seven invalidating classes
+  are PRD Doc 2 §7's list, applied to the target: geometry (it jumps 160 px down),
   role (role="link"), enabled_visible (disabled), text (Field's value is
   set), removed (taken out of the page), reparent (moved into the group
-  "Spare", where it stays at the same place on the screen). The five
+  "Spare", where it stays at the same place on the screen). The seventh,
+  recycled, is what a virtual list does (GHSA-xrf2-jw24-f5hh): another
+  row's text is drawn into the elements of Row's item, and Row itself, its
+  record and its place, stays exactly as it was. The six
   non-invalidating ones leave the target as it is: none, cosmetic (its
   colour changes), sibling_text ("Other" is renamed), sibling_move ("Other"
-  moves), sibling_insert ("Extra" appears or goes, in the target's group).
+  moves), sibling_insert ("Extra" appears or goes, in the target's group),
+  other_row (another row is drawn into Beside's item; the target is Row).
   Every invalidating step is followed by a "restore" step that undoes it, so
   each cycle starts from the same page; a removed target comes back as a
   new element.
@@ -42,7 +47,7 @@
   invalidating change and each restore. The line "cas:" says everything
   the gate needs, on every change:
 
-    cas:done=D next=CLASS/EL gens=T1:0,T2:0,T3:0,T4:0,Field:0 presses=P last=EL#G search=S miss=M
+    cas:done=D next=CLASS/EL gens=T1:0,T2:0,T3:0,T4:0,Field:0,Row:0 presses=P last=EL#G search=S miss=M
 
   D steps applied; the next step's class and element; each target's
   generation; P presses on a target, the last on EL at generation G; S
@@ -84,6 +89,9 @@
   #pulse { position: absolute; left: 820px; top: 120px; width: 120px; height: 120px;
            animation: pulse 700ms linear infinite alternate; }
   @keyframes pulse { from { background: #222222; } to { background: #dddddd; } }
+  #rows { margin: 0; padding: 0; list-style: none; }
+  #rows span { position: absolute; left: 580px; font-size: 12px; }
+  #rows .b { left: 640px; }
   #cas { position: absolute; left: 20px; top: 480px; margin: 0; font-size: 12px; }
   #clock { position: absolute; left: 20px; top: 510px; margin: 0; }
   #progress { position: absolute; left: 200px; top: 510px; width: 300px; height: 16px; }
@@ -96,6 +104,10 @@
 <div class="g" role="group" aria-label="Left" id="left"></div>
 <div class="g" role="group" aria-label="Right" id="right"></div>
 <div class="g" role="group" aria-label="Spare" id="spare"></div>
+<ul id="rows">
+<li><span id="row-text" style="top: 200px">Invoice 5</span><button class="b" id="row" type="button" data-t="Row" style="top: 180px">Row</button></li>
+<li><span id="beside-text" style="top: 280px">Invoice 6</span><button class="b" id="beside" type="button" style="top: 260px">Beside</button></li>
+</ul>
 <button class="b" id="ticker" type="button">Ticker</button>
 <div id="spin" aria-hidden="true"></div>
 <div id="pulse" aria-hidden="true"></div>
@@ -115,10 +127,12 @@
   const EXTRA_AT = { left: [500, 100], right: [300, 180] };
   // [class, weight, invalidating]
   const CLASSES = [
-    ["geometry", 7, true], ["role", 6, true], ["enabled_visible", 7, true],
-    ["text", 6, true], ["removed", 7, true], ["reparent", 7, true],
-    ["none", 20, false], ["cosmetic", 10, false], ["sibling_text", 10, false],
+    ["geometry", 6, true], ["role", 5, true], ["enabled_visible", 6, true],
+    ["text", 5, true], ["removed", 6, true], ["reparent", 6, true],
+    ["recycled", 6, true],
+    ["none", 10, false], ["cosmetic", 10, false], ["sibling_text", 10, false],
     ["sibling_move", 10, false], ["sibling_insert", 10, false],
+    ["other_row", 10, false],
   ];
 
   let seed = SEED;
@@ -141,11 +155,12 @@
       }
     }
     const [cls, inv] = deck.pop();
-    const el = cls === "text" ? "Field" : cls === "role" ? pick(BUTTONS) : pick(TARGETS);
+    const el = cls === "recycled" || cls === "other_row" ? "Row" : cls === "text" ? "Field" : cls === "role" ? pick(BUTTONS) : pick(TARGETS);
     return { cls, el, inv };
   }
 
-  const gens = Object.fromEntries(TARGETS.map((t) => [t, 0]));
+  const COUNTED = TARGETS.concat(["Row"]);
+  const gens = Object.fromEntries(COUNTED.map((t) => [t, 0]));
   const els = {};
   function make(name) {
     const [group, x, y] = HOME[name];
@@ -175,7 +190,7 @@
   let pending = null;  // the invalidating step a restore undoes
   const cas = document.getElementById("cas");
   function write() {
-    const g = TARGETS.map((t) => `${t}:${gens[t]}`).join(",");
+    const g = COUNTED.map((t) => `${t}:${gens[t]}`).join(",");
     cas.textContent =
       `cas:done=${done} next=${next.cls}/${next.el} gens=${g} ` +
       `presses=${presses} last=${last} search=${search} miss=${miss}`;
@@ -183,7 +198,7 @@
 
   function apply(s) {
     const e = els[s.el];
-    const [group, x, y] = HOME[s.el];
+    const [group, x, y] = HOME[s.el] || [];
     switch (s.cls) {
       case "geometry": e.style.top = (y + 160) + "px"; break;
       case "role": e.setAttribute("role", "link"); break;
@@ -212,6 +227,12 @@
           document.getElementById(group).appendChild(extra);
         }
         break;
+      case "recycled": document.getElementById("row-text").textContent = "Invoice 4"; break;
+      case "other_row": {
+        const t = document.getElementById("beside-text");
+        t.textContent = t.textContent === "Invoice 6" ? "Invoice 7" : "Invoice 6";
+        break;
+      }
       case "none": break;
     }
     if (s.inv) gens[s.el]++;
@@ -219,7 +240,7 @@
 
   function restore(s) {
     const e = els[s.el];
-    const [group, , y] = HOME[s.el];
+    const [group, , y] = HOME[s.el] || [];
     switch (s.cls) {
       case "geometry": e.style.top = y + "px"; break;
       case "role": e.removeAttribute("role"); break;
@@ -227,6 +248,7 @@
       case "text": e.value = "a"; break;
       case "removed": make(s.el); break;
       case "reparent": document.getElementById(group).appendChild(e); break;
+      case "recycled": document.getElementById("row-text").textContent = "Invoice 5"; break;
     }
     gens[s.el]++;
   }

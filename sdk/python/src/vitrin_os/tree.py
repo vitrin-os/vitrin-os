@@ -275,12 +275,14 @@ def _describe(role: NodeRole | str | None, name: str | None) -> str:
 class _Reader:
     """Bounds-checked little-endian reads over one byte range."""
 
-    __slots__ = ("_data", "_end", "_pos")
+    __slots__ = ("_data", "_end", "_pos", "properties")
 
     def __init__(self, data: memoryview, start: int, end: int) -> None:
         self._data = data
         self._pos = start
         self._end = end
+        #: How many properties the record had, the skipped ones included.
+        self.properties = 0
 
     @property
     def remaining(self) -> int:
@@ -337,6 +339,7 @@ def decode_tree(payload: bytes, *, accept_synthetic: bool = False) -> Tree:
     nodes: dict[int, Node] = {}
     pos = _HEADER.size
     previous_id = 0
+    properties = 0
     for index in range(node_count):
         if size - pos < 4:
             raise MalformedTree(f"record {index} of {node_count} is missing: the payload ended")
@@ -344,8 +347,14 @@ def decode_tree(payload: bytes, *, accept_synthetic: bool = False) -> Tree:
         pos += 4
         if record_len > size - pos:
             raise MalformedTree(f"record {index}'s record_len {record_len} runs past the payload")
-        node = _decode_record(_Reader(data, pos, pos + record_len), index, accept_synthetic)
+        reader = _Reader(data, pos, pos + record_len)
+        node = _decode_record(reader, index, accept_synthetic)
         pos += record_len
+        properties += reader.properties
+        if properties > protocol.MAX_TREE_PROPERTIES:
+            raise MalformedTree(
+                f"the tree has over {protocol.MAX_TREE_PROPERTIES} properties, its bound"
+            )
         if node.id <= previous_id:
             raise MalformedTree(
                 f"record {index} has id {node.id} after {previous_id}: ids are nonzero "
@@ -413,6 +422,7 @@ def _decode_record(reader: _Reader, index: int, accept_synthetic: bool) -> Node:
             f"{where} has {property_count} properties, "
             f"over the {protocol.MAX_NODE_PROPERTIES} bound"
         )
+    reader.properties = property_count
     strings: dict[str, str] = {}
     confidence: int | None = None
     previous_property = -1

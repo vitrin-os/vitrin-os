@@ -29,11 +29,12 @@ stops drawing:
 - a clock line and a progress bar, rewritten every 50 ms;
 - a spinner and a pulsing panel, hidden from the tree, that only repaint.
 
-Over the run the view's epoch moved from 135 to 27245, and most of those moves
+Over the run the view's epoch moved from 44 to 12086, and most of those moves
 changed no target.
 
-**The targets** are four buttons and a text field. Each is placed
-absolutely, so no other change can move it. A seeded schedule changes one of
+**The targets** are four buttons, a text field, and the button of the first
+item of a list ("Row"). Each is placed absolutely, so no other change can
+move it. A seeded schedule changes one of
 them, or leaves them all alone, at each press on the page's Step button.
 
 **One cycle:**
@@ -48,8 +49,9 @@ them, or leaves them all alone, at each press on the page's Step button.
 So every change reached the core between the agent's observation and its
 act. That is what the invalidation policy is asked to judge.
 
-**The classes.** Six change the target in one of PRD Doc 2 §7's
-invalidating ways, and the act must be refused:
+**The classes.** Seven change the target, and the act must be refused. Six
+are PRD Doc 2 §7's invalidating ways. The seventh, `recycled`, is what a
+virtual list does (GHSA-xrf2-jw24-f5hh):
 
 | Class | The change |
 |---|---|
@@ -59,8 +61,9 @@ invalidating ways, and the act must be refused:
 | text | the field's value is set from script |
 | removed | the target is taken out of the page |
 | reparent | the target moves into another group, at the same place on the screen |
+| recycled | another row's text is drawn into the target's list item; the target itself is untouched |
 
-Five leave the target as it is, and the act must land:
+Six leave the target as it is, and the act must land:
 
 | Class | The change |
 |---|---|
@@ -69,9 +72,10 @@ Five leave the target as it is, and the act must land:
 | sibling_text | a bystander button is renamed |
 | sibling_move | a bystander button moves |
 | sibling_insert | a button appears in, or goes from, the target's group |
+| other_row | another row's text is drawn into the list item beside the target's |
 
-Each block of 100 cycles holds 40 invalidating ones (7, 6, 7, 6, 7, 7) and 60
-others (20, 10, 10, 10, 10), shuffled. Every invalidating change is undone
+Each block of 100 cycles holds 40 invalidating ones (6, 5, 6, 5, 6, 6, 6) and
+60 others (10 of each), shuffled. Every invalidating change is undone
 by a separate step before the next cycle, so each cycle starts from the same
 page.
 
@@ -86,31 +90,33 @@ change and every restore. A cycle's verdict:
   had not changed.
 
 Every refusal is joined to its flight-recorder entry. That entry's `cause`
-names why the node was stale: P2.3.1's classes, `inserted`, `layout`,
+names why the node was stale: P2.3.1's classes, `naming`, `inserted`, `layout`,
 `in_transition` or `gone`. Beside the cause, the entry holds the view's
 invalidation counters.
 
 ## Results
 
-**Measured locally, not in CI.** Measured on 2026-12-19 on the development
-VPS (in a container that permits realms), Firefox ESR 140.12.0esr, software
-rendering. CI's `integration` job runs the same test in its own step and
-uploads every cycle as the `epoch-cas` artifact. Its numbers are the numbers
-of record, and will replace these.
+Measured in CI on 2026-12-22 (run 51051538450, pull request #405), Firefox
+ESR 140.12.0esr, software rendering. CI's `integration` job runs the test in
+its own step and uploads every cycle as the `epoch-cas` artifact. These
+numbers replace a local run of 2026-12-19, which had neither `recycled` nor
+`other_row`.
 
 | Class | Cycles | Performed | Refused stale | False accepts | False rejects | Causes of the refusals (flight recorder) |
 |---|---|---|---|---|---|---|
-| geometry (invalidating) | 35 | 0 | 35 | 0 | 0 | geometry + in_transition 35 |
-| role (invalidating) | 30 | 0 | 30 | 0 | 0 | gone 30 |
-| enabled_visible (invalidating) | 35 | 0 | 35 | 0 | 0 | enabled_visible 35 |
-| text (invalidating) | 30 | 0 | 30 | 0 | 0 | text 30 |
-| removed (invalidating) | 35 | 0 | 35 | 0 | 0 | gone 35 |
-| reparent (invalidating) | 35 | 0 | 35 | 0 | 0 | gone 35 |
-| none | 100 | 100 | 0 | 0 | 0 | - |
+| geometry (invalidating) | 30 | 0 | 30 | 0 | 0 | geometry + in_transition 30 |
+| role (invalidating) | 25 | 0 | 25 | 0 | 0 | gone 25 |
+| enabled_visible (invalidating) | 30 | 0 | 30 | 0 | 0 | enabled_visible 30 |
+| text (invalidating) | 25 | 0 | 25 | 0 | 0 | text 25 |
+| removed (invalidating) | 30 | 0 | 30 | 0 | 0 | gone 30 |
+| reparent (invalidating) | 30 | 0 | 30 | 0 | 0 | gone 30 |
+| recycled (invalidating) | 30 | 0 | 30 | 0 | 0 | naming 30 |
+| none | 50 | 50 | 0 | 0 | 0 | - |
 | cosmetic | 50 | 50 | 0 | 0 | 0 | - |
 | sibling_text | 50 | 50 | 0 | 0 | 0 | - |
 | sibling_move | 50 | 50 | 0 | 0 | 0 | - |
 | sibling_insert | 50 | 50 | 0 | 0 | 0 | - |
+| other_row | 50 | 50 | 0 | 0 | 0 | - |
 
 | Measure | Value |
 |---|---|
@@ -118,15 +124,15 @@ of record, and will replace these.
 | **False accepts** | **0** (threshold: 0) |
 | **False rejects** | **0 of 300 valid acts (0%)** (threshold: 5%) |
 | Correct refusals | 200 of 200 invalidating cycles |
-| View epoch over the run | 135 to 27245 |
-| Epochs between the agent's observation and the change in the core's tree (p50 / p99 / max) | 7 / 18 / 26 |
-| A change made in the page to seen in the core's tree, ms (p50 / p99 / max) | 92 / 319 / 734 |
+| View epoch over the run | 44 to 12086 |
+| Epochs between the agent's observation and the change in the core's tree (p50 / p99 / max) | 6 / 8 / 8 |
+| A change made in the page to seen in the core's tree, ms (p50 / p99 / max) | 228 / 306 / 340 |
 | PRD Doc 2 §18 steps 4-5 runs | 6, all completed, all 6 acts landed on Search |
 
-P2.3.1's counters over the run, from the last stale entry's
-`invalidations`: geometry 4147, role 0, enabled_visible 70, text 62,
-reparent 0, unlisted 8929, kept 727591, inserted 273, removed 193, layout 1,
-transitions 808, settled 806.
+The counters over the run, from the last stale entry's `invalidations`:
+geometry 5450, role 0, enabled_visible 60, text 50, reparent 0, naming 451,
+unlisted 7529, kept 544385, inserted 260, removed 168, layout 1, transitions
+872, settled 869.
 
 Percentiles are nearest-rank.
 
@@ -134,25 +140,30 @@ Percentiles are nearest-rank.
 
 - **Both thresholds are met.** No act was performed on a changed target, and
   no act on an unchanged target was refused, though the view's epoch moved a
-  median 7 times between each observation and its act. The view-level
+  median 6 times between each observation and its act. The view-level
   counter moves on every frame and every push; the per-node epochs P2.3.1
   derives from it are what keeps the sliding button, the clock and the
   progress bar from invalidating the targets.
-- **The counters say why.** Of 727591 nodes the latches carried, 8929 changed
-  in a way PRD Doc 2 §7 does not list: the clock's and the receipt's text,
+- **The counters say why.** 7529 times a latch carried a node that had changed
+  in a way no class names, against 544385 times unchanged: the clock's and the receipt's text,
   the progress bar's value, a focus moving. Their epochs did not move, and
   none of the 300 valid acts was refused. The targets and the bystander
-  moved about 120 times in all, so most of the 4147 geometry invalidations
+  moved about 110 times in all, so most of the 5450 geometry invalidations
   are the sliding button's. None of them touched a target.
 - **Role and reparent changes read as gone.** For both, the core's node
   identity (P2.2.1) did not carry the node into the next tree, so every one
-  of those 65 acts was refused as `gone`: the stored tree no longer held the
+  of those 55 acts was refused as `gone`: the stored tree no longer held the
   node the agent named. Firefox likely builds a new accessible for the
   element in both cases. This run does not show which, only that identity
   did not match it. The refusal is right, and so is the agent's next step,
   which is to observe again. But P2.3.1's own `role` and `reparent` counters
   read 0 over the whole run. On this browser they were never what refused
   an act.
+- **A recycled row is refused by its text alone.** All 30 `recycled` acts
+  were refused for `naming`: the button kept its id, its record and its place,
+  and only the text beside it changed. Before that class existed the core
+  performed such an act (GHSA-xrf2-jw24-f5hh). Redrawing the row beside the
+  target's refused none of 50.
 - **A target that jumps is refused twice over.** Every geometry refusal also
   carried `in_transition`, with a `retry_after_epoch`: the collector marks a
   node that moved until two sweeps in a row find it still
@@ -174,7 +185,7 @@ Percentiles are nearest-rank.
   (`shim/include/a11y.h`, MOVED WITHOUT A WORD). An act in that window is
   outside the policy this page measures. The window is the collector's, and
   it is published there. Here, a change reached the core's tree a median
-  92 ms after the page made it, and at most 734 ms.
+  228 ms after the page made it, and at most 340 ms.
 - **Other toolkits.** In Firefox a role change or a reparent reads as a
   node gone (above). A toolkit whose node identity survives either change
   would exercise P2.3.1's own `role` and `reparent` classes, which no run

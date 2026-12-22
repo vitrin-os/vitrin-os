@@ -47,7 +47,7 @@
 //!   [`RETAINED_BYTES`] of their encoded bytes, beside the current tree.
 //!   Exceeding either drops the oldest, never grows; a tree larger than the
 //!   whole budget is not retained at all. The retained bytes are the bytes
-//!   the shim pushed, which passed the reader at push, so a retained tree is
+//!   the shim pushed, which passed the reader before it was latched, so a retained tree is
 //!   decoded again only when it is a delta's base.
 //! - **per view object**, the last [`SERVED_VERSIONS`] versions it was
 //!   served: numbers only, never trees. A version older than that is
@@ -69,6 +69,7 @@
 //! node: an invalidated id is a `remove`, and no later tree reissues it.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use vitrin_protocol::tree::{self, Delta, Tree};
 
@@ -95,7 +96,7 @@ pub(crate) const SERVED_VERSIONS: usize = 8;
 struct Past {
     first: u32,
     last: u32,
-    bytes: Box<[u8]>,
+    bytes: Arc<[u8]>,
 }
 
 /// One view's past trees, oldest first, within [`RETAINED_TREES`] and
@@ -109,7 +110,7 @@ pub(crate) struct TreeHistory {
 impl TreeHistory {
     /// The tree that was current over `first..=last` has been replaced: keep
     /// it as a base, then drop the oldest while either bound is exceeded.
-    pub fn retire(&mut self, first: u32, last: u32, bytes: Box<[u8]>) {
+    pub fn retire(&mut self, first: u32, last: u32, bytes: Arc<[u8]>) {
         self.bytes += bytes.len();
         self.past.push_back(Past { first, last, bytes });
         while self.past.len() > RETAINED_TREES || self.bytes > RETAINED_BYTES {
@@ -896,7 +897,7 @@ mod tests {
     fn the_history_never_exceeds_its_count_or_its_bytes() {
         let mut history = TreeHistory::default();
         for v in 1..=3 * RETAINED_TREES as u32 {
-            history.retire(v, v, vec![0u8; 10].into_boxed_slice());
+            history.retire(v, v, vec![0u8; 10].into());
             assert!(history.retained().0 <= RETAINED_TREES);
         }
         assert_eq!(history.retained(), (RETAINED_TREES, 10 * RETAINED_TREES));
@@ -910,15 +911,15 @@ mod tests {
         // Bytes: two half-budget trees and a third push the first out.
         let half = RETAINED_BYTES / 2;
         let mut history = TreeHistory::default();
-        history.retire(1, 1, vec![0u8; half].into_boxed_slice());
-        history.retire(2, 2, vec![0u8; half].into_boxed_slice());
+        history.retire(1, 1, vec![0u8; half].into());
+        history.retire(2, 2, vec![0u8; half].into());
         assert_eq!(history.retained(), (2, RETAINED_BYTES));
-        history.retire(3, 3, vec![0u8; 1].into_boxed_slice());
+        history.retire(3, 3, vec![0u8; 1].into());
         assert_eq!(history.retained(), (2, half + 1));
         assert!(history.at(1).is_none());
 
         // A tree over the whole budget is not retained at all.
-        history.retire(4, 4, vec![0u8; RETAINED_BYTES + 1].into_boxed_slice());
+        history.retire(4, 4, vec![0u8; RETAINED_BYTES + 1].into());
         assert_eq!(history.retained(), (0, 0));
     }
 

@@ -39,9 +39,12 @@ import os
 import signal
 import socket
 import struct
+import sys
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 
 from harness import (
     DEMO_IDENTITY,
@@ -785,6 +788,108 @@ class RefusedUsesDoNotStallTheCore(IntegrationTest):
             grant.pointer.id, node_id=4_000_000_000, expected_epoch=1
         )
         self._flood_and_probe(core, victim, attacker, click)
+
+
+class HeavyTreesDoNotStallTheCore(IntegrationTest):
+    """GHSA-xw4h-mw8h-qx9r: semantic trees that are cheap to send and dear to read.
+
+    A `push_tree` is 20 bytes and a descriptor. The core used to read the tree
+    behind it at once, on its only thread, and keep it until a commit that need
+    not come: a few hundred bytes stopped every other client for seconds and
+    held gigabytes.
+
+    Component tests, like the rest of this module; the hostile shim is
+    `vitrin-mock-shim --heavy-trees`, confined in a real realm. Every tree it
+    sends is within the format's bounds and exactly at two of them (nodes, and
+    properties in all), so none is refused.
+    """
+
+    #: One such tree costs tens of milliseconds to read in a release build and
+    #: far more in a debug one. A core that reads them on its loop needs many
+    #: times this for what each test sends.
+    ANSWER_WITHIN_S = 2.0
+    #: What the core may spend on trees nobody committed, and everything else
+    #: these seconds hold. Reading 60 of them takes over 3 s in a release
+    #: build, however well the reading is spread out.
+    CPU_WITHIN_S = 2.0
+
+    def _heavy_core(self, how: str, count: int = 1):
+        # A log file, not the harness's pipe: the core logs two lines for each
+        # client `_slowest_answer` sends, more than a pipe holds.
+        logs = tempfile.TemporaryDirectory()
+        self.addCleanup(logs.cleanup)
+        return self.core(
+            shim=MOCK_SHIM,
+            command=MOCK_SHIM,
+            args=["--serve", "--heavy-trees", how, str(count)],
+            log_file=os.path.join(logs.name, "core.log"),
+        )
+
+    def _slowest_answer(self, core, for_s: float) -> float:
+        """The longest a new client waited for `bound`, over `for_s` seconds."""
+        slowest = 0.0
+        until = time.monotonic() + for_s
+        while time.monotonic() < until:
+            with RawPeer(core.socket) as peer:
+                started = time.monotonic()
+                _send_hello(peer)
+                try:
+                    frame = peer.recv_frame(60.0)
+                except socket.timeout:
+                    self.fail("an honest client got no answer in 60 s")
+                self.assertIsNotNone(frame, "the core closed an honest connection")
+                self.assertEqual(frame[:2], (2, BOUND_OPCODE))
+                slowest = max(slowest, time.monotonic() - started)
+            time.sleep(0.02)
+        return slowest
+
+    def _peak_rss_mib(self, core) -> float:
+        for line in Path(f"/proc/{core.pid}/status").read_text().splitlines():
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) / 1024
+        self.fail("no VmHWM in the core's status")
+
+    def _cpu_s(self, core) -> float:
+        fields = Path(f"/proc/{core.pid}/stat").read_text().rpartition(")")[2].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+    def test_trees_replaced_before_a_commit_cost_nothing(self):
+        core = self._heavy_core("staged", 60)
+        slowest = self._slowest_answer(core, for_s=4.0)
+        cpu = self._cpu_s(core)
+        print(f"60 staged trees: slowest answer {slowest:.3f} s, cpu {cpu:.2f} s", file=sys.stderr)
+        self.assertLess(slowest, self.ANSWER_WITHIN_S)
+        self.assertLess(cpu, self.CPU_WITHIN_S, "the core read trees nobody committed")
+        self.assertNotIn("realm_died", core.kinds())
+
+    def test_a_tree_staged_on_every_surface_is_not_held_in_memory(self):
+        core = self._heavy_core("surfaces", 15)
+        slowest = self._slowest_answer(core, for_s=4.0)
+        peak = self._peak_rss_mib(core)
+        print(
+            f"trees on 15 more surfaces: peak {peak:.0f} MiB, slowest answer {slowest:.3f} s",
+            file=sys.stderr,
+        )
+        # The payload alone is 7 MiB, and reading one takes about 100.
+        self.assertLess(peak, 100, "the core read trees nobody committed")
+        self.assertLess(slowest, self.ANSWER_WITHIN_S)
+        self.assertNotIn("realm_died", core.kinds())
+
+    def test_a_tree_with_every_commit_delays_only_its_own_realm(self):
+        core = self._heavy_core("commits")
+        slowest = self._slowest_answer(core, for_s=8.0)
+        peak = self._peak_rss_mib(core)
+        print(
+            f"a tree with every commit: slowest answer {slowest:.3f} s, peak {peak:.0f} MiB",
+            file=sys.stderr,
+        )
+        self.assertLess(slowest, self.ANSWER_WITHIN_S)
+        self.assertNotIn("realm_died", core.kinds(), "every message was legal")
+        os.kill(core.pid, signal.SIGUSR1)
+        deadline = time.monotonic() + self.ANSWER_WITHIN_S
+        while "dead_man_triggered" not in core.kinds():
+            self.assertLess(time.monotonic(), deadline, "the dead-man switch did not fire")
+            time.sleep(0.02)
 
 
 if __name__ == "__main__":

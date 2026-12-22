@@ -772,7 +772,8 @@ redirection, so the reading is fail-closed. In particular, an element the app
 rebuilt is gone: where the shim names toolkit objects (every node it reads
 over AT-SPI), a new object is a new node, however like the old one it looks.
 In the recorded Firefox corpus a full re-render keeps 12.3% of the elements
-that are still there, the container it re-renders into and nothing inside it;
+that are still there (9.9% on the live chain, in CI), the container it
+re-renders into and nothing inside it;
 in-place text changes and sibling inserts keep all of them. An agent whose
 page re-renders asks for a new grant.
 

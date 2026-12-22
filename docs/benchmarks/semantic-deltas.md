@@ -54,8 +54,8 @@ checks the median of each page on its own as well as of the whole session.
 
 ## Results
 
-Measured in CI on 2026-12-18 UTC (GitHub Actions run 50374201993, pull
-request #381, commit 192ad58), Firefox ESR 140.12.0esr, with the collector
+Measured in CI on 2026-12-22 UTC (GitHub Actions run 51051538450, pull
+request #405, commit 296109e), Firefox ESR 140.12.0esr, with the collector
 re-reading every node's bounds after the app draws (P2.2.8's fix,
 `shim/include/a11y.h`, MOVED WITHOUT A WORD). All numbers are bytes.
 Percentiles are nearest-rank. "Full/delta, totals" divides the summed
@@ -64,23 +64,23 @@ on which the core sent a full tree instead of a delta (none did).
 
 | Part | Steps | Delta p50 | Delta p90 | Delta max | Full tree p50 | Full tree p90 | Full tree max | Full/delta, totals | Full/delta, medians | Full-tree replies |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **Session** | 144 | **513** | 2673 | 24674 | 8938 | 67383 | 77899 | 8.7x | 17.4x | 0 |
-| Identity corpus | 128 | 427 | 1599 | 2673 | 8862 | 9922 | 10443 | 13.3x | 20.8x | 0 |
+| **Session** | 144 | **579** | 2728 | 24783 | 8938 | 67383 | 77899 | 8.0x | 15.4x | 0 |
+| Identity corpus | 128 | 547 | 2151 | 2728 | 8862 | 9922 | 10443 | 11.9x | 16.2x | 0 |
 | corpus: text | 44 | 139 | 813 | 1660 | 8634 | 9439 | 9453 | 26.7x | 62.1x | 0 |
 | corpus: sibling | 43 | 433 | 1007 | 1861 | 8806 | 9620 | 10099 | 16.2x | 20.3x | 0 |
-| corpus: rerender | 41 | 1194 | 2136 | 2673 | 8985 | 9926 | 10443 | 7.8x | 7.5x | 0 |
-| **Article page** | 16 | **7846** | 20597 | 24674 | 73561 | 73625 | 77899 | 6.5x | 9.4x | 0 |
+| corpus: rerender | 41 | 1202 | 2191 | 2728 | 8985 | 9926 | 10443 | 6.4x | 7.5x | 0 |
+| **Article page** | 16 | **7846** | 20597 | 24783 | 73561 | 73625 | 77899 | 6.1x | 9.4x | 0 |
 | article: more | 2 | 7826 | 7846 | 7846 | 67102 | 73486 | 73486 | 9.0x | 8.6x | 0 |
-| article: filter | 3 | 18630 | 24674 | 24674 | 67385 | 73495 | 73495 | 4.8x | 3.6x | 0 |
-| article: sort | 3 | 13266 | 13327 | 13327 | 73506 | 73561 | 73561 | 5.5x | 5.5x | 0 |
+| article: filter | 3 | 18739 | 24783 | 24783 | 67385 | 73495 | 73495 | 4.7x | 3.6x | 0 |
+| article: sort | 3 | 17350 | 17373 | 17373 | 73506 | 73561 | 73561 | 4.2x | 4.2x | 0 |
 | article: refs | 2 | 1286 | 5714 | 5714 | 73575 | 77899 | 77899 | 21.6x | 57.2x | 0 |
 | article: page | 3 | 3389 | 3421 | 3421 | 73621 | 73621 | 73621 | 21.7x | 21.7x | 0 |
 | article: scroll | 3 | 20597 | 20597 | 20597 | 73625 | 73625 | 73625 | 3.6x | 3.6x | 0 |
 
 **The threshold is met, and for the article page only just.** The
-session's median delta is 513 bytes. The article page's alone is 7846
-bytes, 346 bytes under 8 KB. At the median an agent receives 17 times fewer
-bytes than a full tree would cost, and about 9 times fewer over the whole
+session's median delta is 579 bytes. The article page's alone is 7846
+bytes, 346 bytes under 8 KB. At the median an agent receives 15 times fewer
+bytes than a full tree would cost, and 8 times fewer over the whole
 session.
 
 **These numbers replace a first measurement that was wrong in the
@@ -99,18 +99,17 @@ What the distribution says:
   A scroll is 20.6 KB, 28% of the full tree, because every node's bounds
   are absolute (its place in the surface) and a scroll changes them all.
   Filtering the contents removes entries near the top and moves every node
-  below them: 18.6 KB at the median, against 590 bytes when the bounds were
+  below them: 18.7 KB at the median, against 590 bytes when the bounds were
   stale. In the corpus, a sibling inserted or removed moves its later
   siblings: 433 bytes at the median, against 242.
 - **Re-renders cost the most in the corpus, as P2.2.2 expected.** A full
-  single-page-app re-render (`corpus: rerender`) has a median of 1.19 KB,
+  single-page-app re-render (`corpus: rerender`) has a median of 1.20 KB,
   against 139 bytes for an in-place text update. P2.2.1's identity carries
-  only some of the rebuilt nodes (60% in its offline corpus). Each node it
-  cannot carry is removed and inserted again, and an insert carries the
-  whole record.
-- **The table sorts stay at 13.3 KB.** Sorting reorders a parent's
-  children, so tier 2 cannot carry the rows, and every row is removed and
-  inserted. This is the delta size the plan's risk R2.2 describes for a
+  no node the page rebuilt (GHSA-xrf2-jw24-f5hh; until then it carried some
+  of them, and the median was 1.19 KB). Each node it cannot carry is
+  removed and inserted again, and an insert carries the whole record.
+- **The table sorts cost 17.4 KB**, 13.3 KB before that change. Sorting
+  rebuilds the rows, so every row is removed and inserted. This is the delta size the plan's risk R2.2 describes for a
   structural change, and the hybrid format (P2.2.2) keeps it to that table
   rather than the whole tree.
 - **The article page's margin is thin, and on a slower host it was gone.**

@@ -242,8 +242,9 @@ mod tests {
         assert_eq!(msg.name, "src");
 
         let bytes = powerbox_refusal_frame(20, Refusal::Busy);
-        let (object_id, msg) = vitrin_powerbox::events::Refused::decode(&bytes, None)
-            .expect("the built frame decodes");
+        let (object_id, msg) =
+            vitrin_powerbox::events::Refused::decode(&bytes, None::<std::os::fd::OwnedFd>)
+                .expect("the built frame decodes");
         assert_eq!(object_id, 20);
         assert_eq!(msg.code, Refusal::Busy);
     }

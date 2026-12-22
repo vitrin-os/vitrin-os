@@ -15,7 +15,7 @@
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::ops::ControlFlow;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -552,7 +552,7 @@ fn parked_fd_replies_flush_with_fds_attached() {
                 let msg = c.recv_message().unwrap().expect("a parked fd reply");
                 assert_eq!(msg.header.opcode, i as u8, "replies flush in wire order");
                 let fd = msg.fd.expect("fd must ride its declaring frame");
-                let file = std::fs::File::from(fd);
+                let file = std::fs::File::from(OwnedFd::from(fd));
                 let mut tag = [0u8; 1];
                 file.read_at(&mut tag, 0).unwrap();
                 assert_eq!(tag[0], i as u8, "fd delivered attached to the wrong frame");

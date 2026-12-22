@@ -470,6 +470,20 @@ pub(crate) mod tests {
     /// would pass even if a typo in `test_path` selected no test at all.
     const FD_ISOLATED_MARKER: &str = "VITRIN_FD_BASELINE_RAN";
 
+    /// Wait until the transport has closed every fd it was given to close.
+    /// Dropping a connection or a received fd hands the close to another
+    /// thread, so a count taken right after the drop would race it.
+    pub(crate) fn await_pending_closes() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while vitrin_ipc::received_fd::pending_closes() > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "received fds are still waiting to be closed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// Number of open fds in this process, via `/proc/self/fd`. The
     /// `read_dir` handle itself appears in the listing, but identically in
     /// every measurement, so equality comparisons are exact.
@@ -490,6 +504,7 @@ pub(crate) mod tests {
              must run only inside run_fd_isolated's re-exec'd child; a \
              baseline read on the shared harness pool is the #74/#80 race"
         );
+        await_pending_closes();
         std::fs::read_dir("/proc/self/fd")
             .expect("/proc/self/fd is readable on Linux")
             .count()

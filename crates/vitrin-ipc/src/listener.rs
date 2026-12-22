@@ -17,7 +17,7 @@
 
 use std::fs;
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -25,6 +25,7 @@ use rustix::fs::{flock, fstat, stat, FlockOperation};
 use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 
 use crate::connection::Connection;
+use crate::ReceivedFd;
 
 /// Pending-connection queue length. Accepts are serviced from the core's
 /// event loop, so this only needs to absorb a burst of simultaneous
@@ -92,7 +93,9 @@ fn lock_at(lock_path: &Path, socket_path: &Path) -> io::Result<fs::File> {
 /// A bound, listening Unix socket that yields [`Connection`]s with their
 /// peer credentials already captured.
 pub struct Listener {
-    fd: OwnedFd,
+    /// Closed like a peer's descriptor: connections nobody accepted yet, and
+    /// whatever fds were sent on them, are closed with it.
+    fd: ReceivedFd,
     socket_path: PathBuf,
     lock_path: PathBuf,
     /// Held for the listener's lifetime; the kernel drops the `flock` when
@@ -143,7 +146,7 @@ impl Listener {
         net::listen(&fd, LISTEN_BACKLOG)?;
 
         Ok(Listener {
-            fd,
+            fd: fd.into(),
             socket_path,
             lock_path,
             _lock_file: lock_file,

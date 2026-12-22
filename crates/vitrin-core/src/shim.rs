@@ -165,9 +165,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::fs::File;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
 
-use vitrin_ipc::{Message, TransportError};
+use vitrin_ipc::{Closer, Message, ReceivedFd, TransportError};
 use vitrin_protocol::error::DecodeError;
 use vitrin_protocol::generated::vitrin_shim_session as session;
 use vitrin_protocol::generated::vitrin_shim_surface as shim_surface;
@@ -357,12 +358,19 @@ pub(crate) struct ShimConfig {
 /// commit that consumes it (or the supersede/teardown that releases it).
 struct PendingBuffer {
     buffer_id: u32,
-    fd: std::os::fd::OwnedFd,
+    fd: ReceivedFd,
     kind: shim_surface::Kind,
     format: Format,
     width: u32,
     height: u32,
     stride: u32,
+}
+
+/// The closer `msg`'s fd belongs to, taken before `decode` consumes the fd so
+/// that the decoded one can be guarded again. A message without an fd gets an
+/// unused closer, and its `decode` fails.
+fn closer_of(msg: &Message) -> Closer {
+    msg.fd.as_ref().map(ReceivedFd::closer).unwrap_or_default()
 }
 
 /// Per-surface protocol state: the double-buffered pending set.
@@ -873,9 +881,11 @@ impl ShimServer {
                     Ok(true)
                 }
                 shim_surface::requests::PushTree::OPCODE => {
+                    let closer = closer_of(&msg);
                     let (_, req) = shim_surface::requests::PushTree::decode(&msg.bytes, msg.fd)
                         .map_err(ShimViolation::from)?;
-                    self.handle_push_tree(object_id, req)?;
+                    let fd = closer.guard(req.fd);
+                    self.handle_push_tree(object_id, &fd, req.size, req.version)?;
                     Ok(false)
                 }
                 shim_surface::requests::SetTreeSource::OPCODE => {
@@ -1022,12 +1032,13 @@ impl ShimServer {
     /// `commit`, so a tree is never served for pixels that are not yet
     /// latched. Legal before the first `attach`: it only stages, and the
     /// commit that would latch it is the request the `bad_order` razor
-    /// guards. The fd closes when `req` drops at the end of this call --
-    /// the core keeps nothing of it (IDL).
+    /// guards. The core keeps nothing of the fd (IDL).
     fn handle_push_tree(
         &mut self,
         surface_id: u32,
-        req: shim_surface::requests::PushTree,
+        fd: &ReceivedFd,
+        size: u32,
+        serial: u32,
     ) -> Result<(), ShimViolation> {
         let state = self
             .surfaces
@@ -1035,17 +1046,12 @@ impl ShimServer {
             .expect("dispatch routed on a known surface id");
         state
             .pending_tree
-            .stage(&req.fd, req.size, req.version)
+            .stage(fd, size, serial)
             .map_err(ShimViolation::InvalidTree)?;
         // The producer named for this push goes with it, and a push with
         // none named has none, whatever an earlier push had (IDL).
         state.staged_tree_source = state.next_tree_source.take();
-        tracing::trace!(
-            surface = surface_id,
-            size = req.size,
-            serial = req.version,
-            "shim push_tree staged"
-        );
+        tracing::trace!(surface = surface_id, size, serial, "shim push_tree staged");
         Ok(())
     }
 
@@ -1061,8 +1067,11 @@ impl ShimServer {
     where
         F: FnMut(&[u8]) -> Result<(), TransportError>,
     {
+        let closer = closer_of(&msg);
         let (_, req) = shim_surface::requests::Attach::decode(&msg.bytes, msg.fd)
             .map_err(ShimViolation::from)?;
+        // Before anything below can refuse the buffer: refusing it closes it.
+        let fd = closer.guard(req.fd);
 
         // Geometry validation before anything else — a zero dimension or a
         // stride that cannot hold a row is `invalid_buffer` regardless of
@@ -1096,7 +1105,7 @@ impl ShimServer {
             // reads cannot block on attacker-controlled I/O. No seals are
             // *required* (shim buffers stay unsealed); the fd merely has to
             // be seal-capable.
-            if rustix::fs::fcntl_get_seals(&req.fd).is_err() {
+            if rustix::fs::fcntl_get_seals(&fd).is_err() {
                 return Err(ShimViolation::InvalidBuffer(
                     "kind=shm fd is not memfd/shmem-backed (F_GET_SEALS failed)".into(),
                 )
@@ -1104,7 +1113,7 @@ impl ShimServer {
             }
             // The fd's actual size must cover the declared geometry.
             let required = u128::from(req.stride) * u128::from(req.height);
-            let actual = rustix::fs::fstat(&req.fd)
+            let actual = rustix::fs::fstat(&fd)
                 .map(|st| st.st_size.max(0) as u128)
                 .unwrap_or(0);
             if actual < required {
@@ -1160,7 +1169,7 @@ impl ShimServer {
         state.ever_attached = true;
         state.pending_buffer = Some(PendingBuffer {
             buffer_id: req.buffer_id,
-            fd: req.fd,
+            fd,
             kind: req.kind,
             format: req.format,
             width: req.width,
@@ -1371,7 +1380,8 @@ impl ShimServer {
         // never a mapping — into freshly owned RGBA bytes. A short read
         // means the fd lied since attach (e.g. shrunk: shim buffers are
         // unsealed) — the invalid_buffer log-and-close condition.
-        let file = File::from(pending.fd);
+        // `handle_attach` proved the fd is memory, so it may close in place.
+        let file = File::from(OwnedFd::from(pending.fd));
         let rgba = copy_in(
             &file,
             pending.width,
@@ -2552,11 +2562,7 @@ pub(crate) mod tests {
             self.supported.contains(&format)
         }
 
-        fn import(
-            &mut self,
-            _spec: &DmabufSpec,
-            _fd: std::os::fd::OwnedFd,
-        ) -> Result<(), ImportDenied> {
+        fn import(&mut self, _spec: &DmabufSpec, _fd: ReceivedFd) -> Result<(), ImportDenied> {
             self.import_calls += 1;
             let outcome = self
                 .outcomes
@@ -3070,6 +3076,91 @@ pub(crate) mod tests {
             process_n(&mut server, &mut scene, &mut core, 2),
             "not memfd/shmem-backed",
         );
+    }
+
+    /// GHSA-324v-j43p-g446: every way this server gives up a shim's fd, on an
+    /// fd whose close sleeps for a minute. The refusals themselves are right,
+    /// and refusing an fd closes it.
+    #[test]
+    fn an_fd_that_is_slow_to_close_never_holds_the_core() {
+        let _fd = crate::capture::tests::fd_lock();
+        #[derive(Debug, Clone, Copy)]
+        enum Drops {
+            ShmNotMemory,
+            BadGeometry,
+            DmabufWithoutImporter,
+            Superseded,
+            UnsealedTree,
+            Teardown,
+        }
+        for case in [
+            Drops::ShmNotMemory,
+            Drops::BadGeometry,
+            Drops::DmabufWithoutImporter,
+            Drops::Superseded,
+            Drops::UnsealedTree,
+            Drops::Teardown,
+        ] {
+            let (mut server, mut scene, mut core, mut shim) = setup();
+            shim.recv_message().unwrap().unwrap(); // configure
+            let create = session::requests::CreateSurface {
+                surface: SURFACE_ID,
+            };
+            shim.send_message(&create.encode(SHIM_SESSION_ID), None)
+                .unwrap();
+            process_n(&mut server, &mut scene, &mut core, 1).unwrap();
+
+            // `_far` keeps the fd slow until the case is over.
+            let (fd, _far) = vitrin_mock_shim::lingering_socket(60).unwrap();
+            if let Drops::UnsealedTree = case {
+                let push = shim_surface::requests::PushTree {
+                    fd,
+                    size: 0,
+                    version: 1,
+                    format: vitrin_protocol::generated::vitrin_view::TreeFormat::CanonicalV1,
+                };
+                shim.send_message(&push.encode(SURFACE_ID), Some(push.fd.as_fd()))
+                    .unwrap();
+            } else {
+                let (kind, width) = match case {
+                    Drops::ShmNotMemory => (Kind::Shm, 1),
+                    Drops::BadGeometry => (Kind::Dmabuf, 0),
+                    _ => (Kind::Dmabuf, 1),
+                };
+                let format = Format::Xrgb8888;
+                send_attach(&mut shim, SURFACE_ID, 1, fd, kind, format, width, 1, 4);
+            }
+
+            let started = std::time::Instant::now();
+            let outcome = process_n(&mut server, &mut scene, &mut core, 1);
+            match case {
+                Drops::ShmNotMemory => assert_violation(outcome, "not memfd/shmem-backed"),
+                Drops::BadGeometry => assert_violation(outcome, "zero dimension"),
+                Drops::UnsealedTree => assert_violation(outcome, "invalid_tree"),
+                Drops::DmabufWithoutImporter => {
+                    outcome.unwrap();
+                    send_commit(&mut shim, SURFACE_ID);
+                    process_n(&mut server, &mut scene, &mut core, 1).unwrap();
+                }
+                Drops::Superseded => {
+                    outcome.unwrap();
+                    let next = memfd(&[0; 4]);
+                    let format = Format::Xrgb8888;
+                    send_attach(&mut shim, SURFACE_ID, 2, next, Kind::Shm, format, 1, 1, 4);
+                    process_n(&mut server, &mut scene, &mut core, 1).unwrap();
+                }
+                Drops::Teardown => {
+                    outcome.unwrap();
+                    drop(server);
+                }
+            }
+            drop(core);
+            let took = started.elapsed();
+            assert!(
+                took < std::time::Duration::from_secs(20),
+                "{case:?} waited {took:?} in close(2)"
+            );
+        }
     }
 
     #[test]

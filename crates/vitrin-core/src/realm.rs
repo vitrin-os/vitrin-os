@@ -478,7 +478,7 @@ pub(crate) const CONFIG_FILE_NAME: &str = "realm.toml";
 ///
 /// | # | Descriptor | Opened by | Held by |
 /// |---|---|---|---|
-/// | 1 | the core's end of the identity socketpair | `Connection::pair` in [`crate::spawn::spawn_realm`] | the realm's `ConnectionSource` |
+/// | 1 | the core's end of the identity socketpair | `Connection::pair_with_peer_fd` in [`crate::spawn::spawn_realm`] | the realm's `ConnectionSource` |
 /// | 2 | the realm's `<id>.lock` `flock` | `RuntimeDirGuard::create`, same function | `RealmLifecycle::_realm_lock`, released only at teardown |
 /// | 3 | the **outbox ping eventfd** | `calloop::ping::make_ping` inside `ConnectionSource::with_outbox` | the same source, for the life of the realm |
 ///

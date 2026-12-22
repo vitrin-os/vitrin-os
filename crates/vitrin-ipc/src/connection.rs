@@ -25,9 +25,15 @@ use vitrin_protocol::wire::{FrameHeader, HEADER_LEN};
 
 use crate::error::{LocalMisuse, PeerViolation, TransportError};
 use crate::{
-    MAX_FDS_PER_MESSAGE, MAX_MESSAGE_SIZE, MAX_SEND_QUEUE_BYTES, MAX_SEND_QUEUE_FDS,
-    MAX_UNCLAIMED_FDS,
+    Closer, ReceivedFd, MAX_DEFERRED_CLOSES, MAX_FDS_PER_MESSAGE, MAX_MESSAGE_SIZE,
+    MAX_SEND_QUEUE_BYTES, MAX_SEND_QUEUE_FDS, MAX_UNCLAIMED_FDS,
 };
+
+/// The most fds the kernel lets one `sendmsg` carry (`SCM_MAX_FD`), and so the
+/// ancillary capacity of every `recvmsg` here. With less room the kernel would
+/// close the surplus itself, inside `recvmsg` and on the receiving thread,
+/// where a close can block.
+const KERNEL_MAX_FDS: usize = 253;
 
 /// Kernel-reported peer credentials (`SO_PEERCRED`), captured once when the
 /// [`Connection`] is created -- at `accept(2)` time for accepted
@@ -65,8 +71,8 @@ pub struct Message {
     pub bytes: Vec<u8>,
     /// The fd received via `SCM_RIGHTS` iff `header.fd_count == 1`.
     /// Close-on-exec from birth (`MSG_CMSG_CLOEXEC`); closed on drop if
-    /// unused.
-    pub fd: Option<OwnedFd>,
+    /// unused, without ever blocking the dropping thread ([`ReceivedFd`]).
+    pub fd: Option<ReceivedFd>,
 }
 
 /// One received `SCM_RIGHTS` fd batch awaiting the frame that declares it.
@@ -87,7 +93,7 @@ struct PendingFd {
     /// `recvmsg` ends at (or inside) the fd-bearing segment, the true
     /// attach offset is `< span_end`.
     span_end: u64,
-    fd: OwnedFd,
+    fd: ReceivedFd,
 }
 
 /// One outgoing frame parked by the non-blocking send path
@@ -108,8 +114,17 @@ struct QueuedFrame {
 }
 
 /// A connected transport endpoint over a Unix stream socket.
+///
+/// Dropping one shuts the socket down at once, so the peer sees the end of
+/// the stream, and leaves the close itself to the connection's [`Closer`]:
+/// closing a socket also closes every fd still queued in it. The shutdown
+/// reaches every duplicate of the socket, so a socket another process is to
+/// use must not be wrapped here first; see
+/// [`pair_with_peer_fd`](Connection::pair_with_peer_fd).
 pub struct Connection {
-    fd: OwnedFd,
+    fd: ReceivedFd,
+    /// Where every fd received on this connection goes to be closed.
+    closer: Closer,
     peer_cred: PeerCred,
     /// Reassembly buffer. `recv_buf[recv_pos..]` is received but not yet
     /// returned as frames; everything before `recv_pos` is already consumed
@@ -206,8 +221,10 @@ impl Connection {
         // `struct ucred`, so pid 0 is representable and mapped to `None`.
         let cred = nix::sys::socket::getsockopt(&fd, nix::sys::socket::sockopt::PeerCredentials)
             .map_err(io::Error::from)?;
+        let closer = Closer::default();
         Ok(Connection {
-            fd,
+            fd: closer.guard(fd),
+            closer,
             peer_cred: PeerCred {
                 pid: match cred.pid() {
                     0 => None,
@@ -234,13 +251,21 @@ impl Connection {
     /// each end a full [`Connection`]. This is both the unit-test harness
     /// and the real core-to-shim channel primitive.
     pub fn pair() -> io::Result<(Self, Self)> {
+        let (a, b) = Self::pair_with_peer_fd()?;
+        Ok((a, Self::from_fd(b)?))
+    }
+
+    /// [`pair`](Self::pair) for a peer in another process: the far end stays
+    /// a plain descriptor to be inherited, and dropping this process's copy
+    /// of it does not end the connection.
+    pub fn pair_with_peer_fd() -> io::Result<(Self, OwnedFd)> {
         let (a, b) = net::socketpair(
             AddressFamily::UNIX,
             SocketType::STREAM,
             SocketFlags::CLOEXEC,
             None,
         )?;
-        Ok((Self::from_fd(a)?, Self::from_fd(b)?))
+        Ok((Self::from_fd(a)?, b))
     }
 
     /// Connect to a listening socket (client side: the SDK, or a test
@@ -652,7 +677,7 @@ impl Connection {
     /// count (0 = EOF).
     fn fill(&mut self) -> Result<usize, TransportError> {
         let mut space =
-            [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(MAX_UNCLAIMED_FDS))];
+            [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(KERNEL_MAX_FDS))];
         let mut cmsg = RecvAncillaryBuffer::new(&mut space);
 
         // Stream offset of the first byte this recvmsg will return: the
@@ -673,29 +698,33 @@ impl Connection {
             (msg.bytes, msg.flags)
         };
 
-        if flags.contains(ReturnFlags::CTRUNC) {
-            // More fds in one sendmsg than our ancillary buffer admits: the
-            // kernel closed the overflow, the drop of `cmsg` closes the
-            // delivered remainder, and the connection dies.
+        // Guard every fd before judging any: one dropped as a bare `OwnedFd`,
+        // or left in `cmsg`, would be closed on this thread.
+        let received: Vec<ReceivedFd> = cmsg
+            .drain()
+            .filter_map(|cm| match cm {
+                RecvAncillaryMessage::ScmRights(fds) => Some(fds),
+                _ => None,
+            })
+            .flatten()
+            .map(|fd| self.closer.guard(fd))
+            .collect();
+        if flags.contains(ReturnFlags::CTRUNC) || received.len() > MAX_UNCLAIMED_FDS {
             return Err(self.poison(PeerViolation::AncillaryTruncated));
         }
-        let span_end = span_start + bytes as u64;
-        for cm in cmsg.drain() {
-            if let RecvAncillaryMessage::ScmRights(fds) = cm {
-                for fd in fds {
-                    if self.pending_fds.len() >= MAX_UNCLAIMED_FDS {
-                        // `fd` and the rest of the iterator drop (close)
-                        // here; queued fds close when the connection does.
-                        return Err(self.poison(PeerViolation::UnclaimedFdOverflow));
-                    }
-                    self.pending_fds.push_back(PendingFd {
-                        span_start,
-                        span_end,
-                        fd,
-                    });
-                }
-            }
+        if !received.is_empty() && self.closer.outstanding() >= MAX_DEFERRED_CLOSES {
+            return Err(self.poison(PeerViolation::DeferredCloseOverflow));
         }
+        if self.pending_fds.len() + received.len() > MAX_UNCLAIMED_FDS {
+            return Err(self.poison(PeerViolation::UnclaimedFdOverflow));
+        }
+        let span_end = span_start + bytes as u64;
+        self.pending_fds
+            .extend(received.into_iter().map(|fd| PendingFd {
+                span_start,
+                span_end,
+                fd,
+            }));
         // Reclaim the consumed prefix. `recv_message` only gets here with
         // less than one whole frame unread, so this moves at most one partial
         // frame per `recvmsg` and the buffer stays bounded by two frames.
@@ -708,6 +737,15 @@ impl Connection {
     fn poison(&mut self, v: PeerViolation) -> TransportError {
         self.poisoned = Some(v);
         v.into()
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        // The close may come late, behind whatever this peer made slow to
+        // close. The peer must not have to wait for it to see the end. An
+        // error means the peer is already gone.
+        let _ = net::shutdown(&self.fd, net::Shutdown::Both);
     }
 }
 

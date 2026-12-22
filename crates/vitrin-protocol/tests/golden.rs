@@ -27,7 +27,9 @@ fn golden_sync_uint() {
     let frame = gen::vitrin_handshake::requests::Sync { cookie: 42 }.encode(1);
     assert_eq!(frame, [1, 0, 0, 0, 12, 0, 1, 0, 42, 0, 0, 0]);
 
-    let (object_id, decoded) = gen::vitrin_handshake::requests::Sync::decode(&frame, None).unwrap();
+    let (object_id, decoded) =
+        gen::vitrin_handshake::requests::Sync::decode(&frame, None::<std::os::fd::OwnedFd>)
+            .unwrap();
     assert_eq!(object_id, 1);
     assert_eq!(decoded.cookie, 42);
 }
@@ -47,7 +49,8 @@ fn golden_get_realm_new_id_and_string_padding() {
     );
 
     let (object_id, decoded) =
-        gen::vitrin_principal::requests::GetRealm::decode(&frame, None).unwrap();
+        gen::vitrin_principal::requests::GetRealm::decode(&frame, None::<std::os::fd::OwnedFd>)
+            .unwrap();
     assert_eq!(object_id, 7);
     assert_eq!(decoded.realm, 2);
     assert_eq!(decoded.name, "abc");
@@ -67,7 +70,8 @@ fn golden_attention_is_a_bare_header_with_no_payload() {
     assert_eq!(frame, [2, 0, 0, 0, 8, 0, 1, 0]);
 
     let (object_id, _decoded) =
-        gen::vitrin_principal::events::Attention::decode(&frame, None).unwrap();
+        gen::vitrin_principal::events::Attention::decode(&frame, None::<std::os::fd::OwnedFd>)
+            .unwrap();
     assert_eq!(object_id, 2);
     assert_eq!(gen::vitrin_principal::events::Attention::OPCODE, 1);
     assert_eq!(gen::vitrin_principal::events::Attention::SINCE, 2);
@@ -83,7 +87,8 @@ fn golden_pointer_move_negative_int() {
     );
 
     let (object_id, decoded) =
-        gen::vitrin_actuator_pointer::requests::Move::decode(&frame, None).unwrap();
+        gen::vitrin_actuator_pointer::requests::Move::decode(&frame, None::<std::os::fd::OwnedFd>)
+            .unwrap();
     assert_eq!(object_id, 3);
     assert_eq!((decoded.x, decoded.y), (-1, 2));
 }
@@ -103,7 +108,9 @@ fn golden_seat_motion_fixed_point() {
         [9, 0, 0, 0, 20, 0, 0, 0, 0x80, 1, 0, 0, 0, 0xff, 0xff, 0xff, 0, 0, 0, 0]
     );
 
-    let (object_id, decoded) = gen::vitrin_shim_seat::events::Motion::decode(&frame, None).unwrap();
+    let (object_id, decoded) =
+        gen::vitrin_shim_seat::events::Motion::decode(&frame, None::<std::os::fd::OwnedFd>)
+            .unwrap();
     assert_eq!(object_id, 9);
     assert_eq!(decoded.x.to_bits(), 384);
     assert_eq!(decoded.y.to_bits(), -256);
@@ -137,7 +144,7 @@ fn golden_frame_ready_fd_header_and_fourcc_enum() {
     );
 
     let (object_id, decoded) =
-        gen::vitrin_view::events::FrameReady::decode(&frame, Some(writer.into())).unwrap();
+        gen::vitrin_view::events::FrameReady::decode(&frame, Some(writer)).unwrap();
     assert_eq!(object_id, 5);
     assert_eq!(decoded.format, gen::vitrin_view::Format::Xrgb8888);
     assert_eq!((decoded.width, decoded.height, decoded.stride), (1, 2, 4));
@@ -167,7 +174,8 @@ fn golden_observe_tree_carries_its_reserved_options_word() {
         ]
     );
     let (object_id, decoded) =
-        gen::vitrin_view::requests::ObserveTree::decode(&frame, None).unwrap();
+        gen::vitrin_view::requests::ObserveTree::decode(&frame, None::<std::os::fd::OwnedFd>)
+            .unwrap();
     assert_eq!(object_id, 5);
     assert_eq!(decoded.since_version, 7);
     assert_eq!(decoded.options.bits(), 0);
@@ -193,7 +201,7 @@ fn golden_tree_ready_fd_header_and_epoch_version() {
         ]
     );
     let (object_id, decoded) =
-        gen::vitrin_view::events::TreeReady::decode(&frame, Some(writer.into())).unwrap();
+        gen::vitrin_view::events::TreeReady::decode(&frame, Some(writer)).unwrap();
     assert_eq!(object_id, 5);
     assert_eq!((decoded.size, decoded.version), (70, 3));
     assert_eq!(decoded.flags.bits(), 0);
@@ -220,7 +228,7 @@ fn golden_push_tree_fd_header_and_format() {
         ]
     );
     let (object_id, decoded) =
-        gen::vitrin_shim_surface::requests::PushTree::decode(&frame, Some(writer.into())).unwrap();
+        gen::vitrin_shim_surface::requests::PushTree::decode(&frame, Some(writer)).unwrap();
     assert_eq!(object_id, 9);
     assert_eq!((decoded.size, decoded.version), (70, 1));
     assert_eq!(decoded.format, gen::vitrin_view::TreeFormat::CanonicalV1);

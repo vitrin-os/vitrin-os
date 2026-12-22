@@ -78,9 +78,14 @@ pub mod requests {
         /// (or a header whose size field lies about the delivered byte count,
         /// fatal `oversized` per conventions 2.1) must surface as an error here,
         /// not as a silently mis-decoded message.
+        ///
+        /// `fd` may be any type that owns a descriptor. It is converted only
+        /// once the whole frame has been accepted, so on every error the
+        /// caller's own type is what gets dropped: a receiver that must not
+        /// close a peer's descriptor in place can say so with its type.
         pub fn decode(
             bytes: &[u8],
-            fd: Option<std::os::fd::OwnedFd>,
+            fd: Option<impl Into<std::os::fd::OwnedFd>>,
         ) -> Result<(u32, Self), crate::error::DecodeError> {
             if fd.is_some() != Self::HAS_FD {
                 return Err(crate::error::DecodeError::FdCountMismatch {
@@ -185,9 +190,14 @@ pub mod requests {
         /// (or a header whose size field lies about the delivered byte count,
         /// fatal `oversized` per conventions 2.1) must surface as an error here,
         /// not as a silently mis-decoded message.
+        ///
+        /// `fd` may be any type that owns a descriptor. It is converted only
+        /// once the whole frame has been accepted, so on every error the
+        /// caller's own type is what gets dropped: a receiver that must not
+        /// close a peer's descriptor in place can say so with its type.
         pub fn decode(
             bytes: &[u8],
-            fd: Option<std::os::fd::OwnedFd>,
+            fd: Option<impl Into<std::os::fd::OwnedFd>>,
         ) -> Result<(u32, Self), crate::error::DecodeError> {
             if fd.is_some() != Self::HAS_FD {
                 return Err(crate::error::DecodeError::FdCountMismatch {
@@ -288,9 +298,14 @@ pub mod events {
         /// (or a header whose size field lies about the delivered byte count,
         /// fatal `oversized` per conventions 2.1) must surface as an error here,
         /// not as a silently mis-decoded message.
+        ///
+        /// `fd` may be any type that owns a descriptor. It is converted only
+        /// once the whole frame has been accepted, so on every error the
+        /// caller's own type is what gets dropped: a receiver that must not
+        /// close a peer's descriptor in place can say so with its type.
         pub fn decode(
             bytes: &[u8],
-            fd: Option<std::os::fd::OwnedFd>,
+            fd: Option<impl Into<std::os::fd::OwnedFd>>,
         ) -> Result<(u32, Self), crate::error::DecodeError> {
             if fd.is_some() != Self::HAS_FD {
                 return Err(crate::error::DecodeError::FdCountMismatch {
@@ -393,9 +408,14 @@ pub mod events {
         /// (or a header whose size field lies about the delivered byte count,
         /// fatal `oversized` per conventions 2.1) must surface as an error here,
         /// not as a silently mis-decoded message.
+        ///
+        /// `fd` may be any type that owns a descriptor. It is converted only
+        /// once the whole frame has been accepted, so on every error the
+        /// caller's own type is what gets dropped: a receiver that must not
+        /// close a peer's descriptor in place can say so with its type.
         pub fn decode(
             bytes: &[u8],
-            fd: Option<std::os::fd::OwnedFd>,
+            fd: Option<impl Into<std::os::fd::OwnedFd>>,
         ) -> Result<(u32, Self), crate::error::DecodeError> {
             if fd.is_some() != Self::HAS_FD {
                 return Err(crate::error::DecodeError::FdCountMismatch {

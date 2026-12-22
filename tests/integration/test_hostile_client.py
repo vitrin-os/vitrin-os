@@ -38,6 +38,7 @@ import array
 import os
 import signal
 import socket
+import struct
 import threading
 import time
 import unittest
@@ -554,6 +555,113 @@ class FloodDoesNotStallTheCore(IntegrationTest):
                 writer.join()
         self._assert_a_newcomer_is_answered(core)
         _assert_core_survives(core)
+
+
+def _lingering_socket(seconds: int) -> tuple[socket.socket, socket.socket]:
+    """A TCP socket whose last `close` sleeps for `seconds`, and its peer.
+
+    `SO_LINGER` plus data the peer never reads. The peer has to stay open:
+    once it closes, the connection is reset and there is nothing to wait for.
+    """
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        sender = socket.create_connection(listener.getsockname())
+        peer, _ = listener.accept()
+    sender.setblocking(False)
+    try:
+        while True:
+            sender.send(b"x" * 65536)
+    except BlockingIOError:
+        pass
+    sender.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, seconds))
+    return sender, peer
+
+
+class SlowToCloseDescriptorDoesNotStallTheCore(IntegrationTest):
+    """GHSA-324v-j43p-g446: a descriptor that is slow to *close*.
+
+    The core refused such descriptors correctly, and refusing one closes it.
+    `close(2)` then slept on the core's only thread for as long as the sender
+    had asked for: no client, no realm, no input, no SIGTERM and no dead-man
+    switch.
+
+    Component tests, like the rest of this module; the hostile shim is
+    `vitrin-mock-shim --linger`, confined in a real realm.
+    """
+
+    #: What the descriptor asks for, and what the core is allowed to take. Far
+    #: apart, so a slow runner cannot be mistaken for a blocked core.
+    LINGER_S = 30
+    ANSWER_WITHIN_S = 5.0
+
+    def _assert_still_served(self, core) -> None:
+        with RawPeer(core.socket) as peer:
+            _send_hello(peer)
+            try:
+                frame = peer.recv_frame(self.ANSWER_WITHIN_S)
+            except socket.timeout:
+                self.fail(f"no answer in {self.ANSWER_WITHIN_S}s: the core is blocked in close(2)")
+            self.assertIsNotNone(frame, "the core closed an honest connection")
+            self.assertEqual(frame[:2], (2, BOUND_OPCODE))
+
+    def _assert_sigterm_ends_it(self, core) -> None:
+        started = time.monotonic()
+        core.terminate()
+        self.assertLess(time.monotonic() - started, self.ANSWER_WITHIN_S)
+
+    def _send_lingering(self, core, first: bytes, rest: bytes, fd_count: int = 1) -> RawPeer:
+        """Attach a lingering socket (after `fd_count - 1` ordinary ones) to
+        `first`, then send `rest`, leaving the core the last holder."""
+        sender, far_end = _lingering_socket(self.LINGER_S)
+        self.addCleanup(far_end.close)
+        padding = [os.open("/dev/null", os.O_RDONLY) for _ in range(fd_count - 1)]
+        peer = RawPeer(core.socket)
+        self.addCleanup(peer.close)
+        peer.send(first, fds=[*padding, sender.fileno()])
+        # The message in flight, or the core, holds it now: not a last close.
+        sender.close()
+        for fd in padding:
+            os.close(fd)
+        if rest:
+            time.sleep(0.2)
+            peer.send(rest)
+        return peer
+
+    def test_a_refused_descriptor(self):
+        """No hello, no credential: one frame that declares no descriptor and
+        carries one."""
+        core = self.core()
+        frame = _raw_frame(HANDSHAKE_ID, 0)
+        peer = self._send_lingering(core, frame[:4], frame[4:])
+        peer.expect_bare_close(self.ANSWER_WITHIN_S)
+        self._assert_still_served(core)
+        self._assert_sigterm_ends_it(core)
+
+    def test_a_descriptor_past_what_one_message_may_carry(self):
+        """The kernel closes what the receive buffer has no room for, inside
+        `recvmsg`, on the receiving thread. So there has to be room."""
+        core = self.core()
+        peer = self._send_lingering(core, b"\x00", b"", fd_count=16)
+        peer.expect_bare_close(self.ANSWER_WITHIN_S)
+        self._assert_still_served(core)
+        self._assert_sigterm_ends_it(core)
+
+    def test_a_legal_buffer_from_a_confined_realm(self):
+        """`attach(kind=dmabuf)` and `commit` break no rule, so the realm lives
+        on and could do this again and again."""
+        core = self.core(
+            shim=MOCK_SHIM, command=MOCK_SHIM, args=["--serve", "--linger", str(self.LINGER_S)]
+        )
+        time.sleep(1.5)  # let the shim paint its frame and commit the buffer
+        self._assert_still_served(core)
+        os.kill(core.pid, signal.SIGUSR1)
+        deadline = time.monotonic() + self.ANSWER_WITHIN_S
+        while "dead_man_triggered" not in core.kinds():
+            self.assertLess(time.monotonic(), deadline, "the dead-man switch did not fire")
+            time.sleep(0.02)
+        self.assertNotIn("realm_died", core.kinds())
+        self._assert_sigterm_ends_it(core)
 
 
 if __name__ == "__main__":

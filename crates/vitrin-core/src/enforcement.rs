@@ -4223,7 +4223,8 @@ mod tests {
             used.delivered
         );
         assert_eq!(used.sent.len(), 1, "exactly one event: the stale");
-        let (object, event) = grant::events::Stale::decode(&used.sent[0], None).unwrap();
+        let (object, event) =
+            grant::events::Stale::decode(&used.sent[0], None::<std::os::fd::OwnedFd>).unwrap();
         assert_eq!(object, 10, "stale addresses the grant handle");
         assert_eq!(event.node_id, node);
         assert_eq!(event.current_epoch, current_epoch);
@@ -4663,7 +4664,8 @@ mod tests {
             used.outcome
         );
         assert!(used.delivered.is_empty());
-        let (_, refused) = grant::events::Refused::decode(&used.sent[0], None).unwrap();
+        let (_, refused) =
+            grant::events::Refused::decode(&used.sent[0], None::<std::os::fd::OwnedFd>).unwrap();
         assert_eq!(refused.code, Refusal::Revoked);
         // Never granted: no row behind the handle.
         let mut fx = NodeFixture::new(None, whole_realm);

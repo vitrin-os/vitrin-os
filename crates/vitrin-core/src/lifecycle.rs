@@ -1478,6 +1478,7 @@ mod tests {
     /// [`fd_lock`], which every descriptor-opening test in this crate
     /// holds.
     fn open_fd_count() -> usize {
+        crate::capture::tests::await_pending_closes();
         std::fs::read_dir("/proc/self/fd")
             .expect("/proc/self/fd is readable on Linux")
             .count()

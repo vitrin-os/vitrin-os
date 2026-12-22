@@ -61,6 +61,9 @@
 //! - `--flood damage|commit` — with `--serve`, paint one frame and then write
 //!   that message without pause ([`MockShim::flood`]): the peer that never
 //!   stops sending.
+//! - `--linger SECS` — with `--serve`, paint one frame and then commit a
+//!   descriptor that takes `SECS` seconds to close
+//!   ([`MockShim::commit_lingering_dmabuf`]), then serve on.
 //! - `--seat` — with `--serve`, mint the input-delivery object
 //!   ([`MockShim::get_seat`]) during bring-up, so the core's `ShimServer`
 //!   has a seat to address. A real shim mints one; the fixture defaulted to
@@ -233,6 +236,17 @@ fn main() -> ExitCode {
         let _ = shim.flood(kind);
         return ExitCode::SUCCESS;
     }
+
+    // `--linger SECS` (GHSA-324v-j43p-g446): hand the core a descriptor that
+    // is slow to close. The far end is held until this process exits.
+    let _linger_peer = match value("--linger").map(|s| shim.commit_lingering_dmabuf(s.into())) {
+        None => None,
+        Some(Ok(peer)) => Some(peer),
+        Some(Err(err)) => {
+            eprintln!("vitrin-mock-shim: --linger failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     if let Some(frames) = value("--animate") {
         let _ = shim.run_paced_animation(frames);

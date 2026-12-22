@@ -2844,6 +2844,16 @@ the relay either: the same limit sits under the core's own `SCM_RIGHTS`
 delivery to the agent. It is named here because the relay is a new victim of
 it, not because the relay introduced it.
 
+**A descriptor that is slow to close holds a slot in the core's table until
+it has closed.** `close(2)` can sleep for as long as the sender chose, so the
+core never closes a peer's descriptor on its own thread, and it drops a
+connection that has 32 of them waiting. That count is per connection. A
+realm's shim has one connection and cannot start over; a process that reaches
+the core's socket can reconnect, and so can still use up the core's
+`RLIMIT_NOFILE`. A core with no slot left accepts nobody, and a descriptor the
+kernel then cannot deliver is closed by the kernel on the core's thread after
+all.
+
 <!-- limit: no-x11 -->
 **No X11 shim.** Wayland only. Per-app X11 with an embedded WM is Phase 3.
 There is no X server anywhere in this stack — not in the core, not among the

@@ -1869,6 +1869,18 @@ rate with nobody watching fifteen of them, plus roughly
 `2 x width x height x 4` bytes of core-side pixels per realm (~590 MiB
 resident at sixteen realms on a 2560x1600 panel, measured).
 
+<!-- limit: tree-reading-is-shared-cpu -->
+**A realm can keep part of one CPU core busy with semantic trees.** An app
+describes its interface to the core as a tree, and the core reads each one it
+shows, on a thread of that realm's own. The rate is bounded: 131,072 nodes a
+second for each realm, after a burst of one tree at the format's bound (65,536
+nodes), and never more than one tree per presented frame. An app over the rate
+is slowed and nobody else waits for it, but the work it can cause up to the
+rate is real, and with sixteen realms it is sixteen times that. An app whose
+interface is very large, tens of thousands of nodes, updates at most a few
+times a second: a commit that carries a tree waits for the tree, so its pixels
+wait too.
+
 <!-- limit: agent-cursor-visible-realm-only -->
 **The agent cursor is drawn only for the visible realm.** The core paints a
 small crosshair where an agent is pointing, so a human can see that an agent

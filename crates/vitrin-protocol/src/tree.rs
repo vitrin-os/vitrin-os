@@ -39,6 +39,10 @@ pub const MAX_NODES: usize = 65_536;
 pub const MAX_STATES: usize = 64;
 /// At most this many properties on one node.
 pub const MAX_PROPERTIES: usize = 64;
+/// Properties of a whole tree: an average of eight a node at [`MAX_NODES`].
+/// A property costs its reader far more than its bytes, and the size bound
+/// alone would admit millions of empty ones (GHSA-xw4h-mw8h-qx9r).
+pub const MAX_TREE_PROPERTIES: usize = 8 * MAX_NODES;
 /// A string property's bound, in bytes.
 pub const MAX_STRING_BYTES: usize = 4096;
 /// A `source_key`'s bound, in bytes; it is never empty.
@@ -211,6 +215,8 @@ pub enum TreeError {
     NodeBounds { id: u32 },
     /// More than [`MAX_NODES`] nodes.
     TooManyNodes,
+    /// More than [`MAX_TREE_PROPERTIES`] properties in the whole tree.
+    TooManyProperties,
     /// `root` is not a record, is a child, or is `0` beside records.
     Root { root: u32 },
     /// A child id that names no node.
@@ -504,6 +510,7 @@ impl Tree {
         let root = r.u32()?;
         let mut nodes = BTreeMap::new();
         let mut last = 0;
+        let mut properties = 0;
         for _ in 0..node_count {
             let record_len = r.u32()? as usize;
             let start = r.at;
@@ -515,6 +522,10 @@ impl Tree {
             let node = read_node_body(&mut r, id)?;
             if r.at - start != record_len {
                 return Err(TreeError::LengthMismatch { id });
+            }
+            properties += node.properties.len();
+            if properties > MAX_TREE_PROPERTIES {
+                return Err(TreeError::TooManyProperties);
             }
             nodes.insert(id, node);
         }
@@ -556,10 +567,14 @@ impl Tree {
         self.check_shape()
     }
 
-    /// Rules 3 and 4 of the page, and the node-count bound.
+    /// Rules 3 and 4 of the page, and the bounds on the whole tree.
     fn check_shape(&self) -> Result<(), TreeError> {
         if self.nodes.len() > MAX_NODES {
             return Err(TreeError::TooManyNodes);
+        }
+        let properties: usize = self.nodes.values().map(|n| n.properties.len()).sum();
+        if properties > MAX_TREE_PROPERTIES {
+            return Err(TreeError::TooManyProperties);
         }
         if self.nodes.is_empty() {
             return if self.root == 0 {

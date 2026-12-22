@@ -79,7 +79,9 @@ Takes no arguments. Atomically latches the pending `attach` and pending `damage`
 
 A `commit` with no new pending `attach` re-presents the current buffer with the new damage — a repaint. This is legal, not an error.
 
-**Failure modes.** `commit` against a surface that has never been attached is the log-and-close condition `bad_order`.
+Every `commit` is owed one [`frame_done`](#frame_done), so commits not yet answered cost the core memory it cannot reclaim on its own. A shim SHOULD wait for the `frame_done` of a surface's last `commit` before it commits that surface again; the reference shim does. The core bounds the unanswered commits of a connection (the reference core: 64).
+
+**Failure modes.** `commit` against a surface that has never been attached is the log-and-close condition `bad_order`. The `commit` past the bound on unanswered commits is the log-and-close condition `resource_exhausted`.
 
 Since version 2, `commit` also latches a pending [`push_tree`](#push_tree-since-2): the buffer, its damage and its semantic tree become current together, or not at all.
 
@@ -196,6 +198,7 @@ Because `vitrin_shim_surface` is a shim-connection interface, it has no fatal-er
 | `invalid_buffer` | `attach` with geometry inconsistent with the fd's actual size, a zero dimension, or a stride overflow |
 | `bad_order` | `damage` or `commit` against a never-attached surface; an unknown `buffer_id`; re-attaching a `dmabuf` `buffer_id` that has not yet received `buffer_done` |
 | `invalid_tree` *(since 2)* | `push_tree` with a payload over the size bound, a serial that does not increase strictly, an unsealed fd or one shorter than `size`, or (since P2.2.4) a payload that breaks a full-tree rule of [12 — semantic nodes](12-semantic-nodes.md#the-payload-canonical_v1) |
+| `resource_exhausted` | a `commit` past the core's bound on commits whose `frame_done` it has not sent yet |
 
 These are conditions a correct shim can always avoid, so they are treated like a client's own object-graph violation — not a recoverable refusal. The dmabuf-import path does have a recoverable outcome, but it is delivered as `buffer_done(status ≠ released)`, not as a connection death.
 

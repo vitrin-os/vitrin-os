@@ -4209,74 +4209,77 @@ mod tests {
         let source = ConnectionSource::new(core_conn).expect("connection source");
         event_loop
             .handle()
-            .insert_source(source, |event, conn, state: &mut LoopState| match event {
-                ConnectionEvent::Message(msg) => {
-                    let Some(server) = state.server.as_mut() else {
-                        return;
-                    };
-                    let mut send = |frame: &[u8]| vitrin_ipc::reply(conn, frame, None);
-                    // No dmabuf importer on the headless path (P1.3.5):
-                    // pixman has no GPU import, so every dmabuf commit
-                    // resolves as the designed shm-fallback event.
-                    match server.handle_message(
-                        msg,
-                        state.headless.scene_for_test(),
-                        None,
-                        &mut send,
-                    ) {
-                        Ok(false) => {}
-                        Ok(true) => {
-                            // Presentation, headless: the composite
-                            // completing IS the output cadence ("or,
-                            // headless, after it would have been").
-                            //
-                            // TEST-ONLY SHAPE — do not copy into the
-                            // runtime loop. The runtime coalescer now
-                            // exists and is the thing to copy instead:
-                            // `session::dispatch_shim` marks the scene
-                            // dirty here and `session::post_dispatch` does
-                            // the one redraw + `presented` per dispatch
-                            // round. Compositing
-                            // synchronously per commit is what this pacing
-                            // test needs (one readback per presented
-                            // frame), but at runtime it would let a
-                            // hostile shim buy a full-output composite per
-                            // 12-byte repaint commit. The runtime wiring
-                            // does coalesce (see the "Wiring" section of
-                            // `crate::shim`'s module docs;
-                            // `wants_presentation`/`presented` batch all
-                            // owed frame_dones).
-                            state.headless.redraw().expect("redraw on commit");
-                            let time_ms = state.start.elapsed().as_millis() as u32;
-                            server.presented(time_ms, &mut send).expect("frame_done");
-                            state
-                                .presented
-                                .push(state.headless.latest_frame_rgba().expect("readback"));
-                        }
-                        // A compliant shim never faults; a violation here
-                        // is a test failure. (The hostile paths are pinned
-                        // by the unit tests in `crate::shim`.)
-                        Err(fault) => panic!("compliant mock shim faulted: {fault}"),
-                    }
-                }
-                ConnectionEvent::Disconnected => {
-                    // Shim death: drop the surface — never a stale frame —
-                    // reset the realm's seat state, and stop the loop.
-                    if let Some(server) = state.server.take() {
-                        server.connection_closed(
-                            &crate::grants::RealmId::new(crate::realm::WELL_KNOWN_REALM_ID),
+            .insert_source(source, |event, conn, state: &mut LoopState| {
+                match event {
+                    ConnectionEvent::Message(msg) => {
+                        let Some(server) = state.server.as_mut() else {
+                            return std::ops::ControlFlow::Break(());
+                        };
+                        let mut send = |frame: &[u8]| vitrin_ipc::reply(conn, frame, None);
+                        // No dmabuf importer on the headless path (P1.3.5):
+                        // pixman has no GPU import, so every dmabuf commit
+                        // resolves as the designed shm-fallback event.
+                        match server.handle_message(
+                            msg,
                             state.headless.scene_for_test(),
                             None,
-                            &mut state.router,
-                        );
+                            &mut send,
+                        ) {
+                            Ok(false) => {}
+                            Ok(true) => {
+                                // Presentation, headless: the composite
+                                // completing IS the output cadence ("or,
+                                // headless, after it would have been").
+                                //
+                                // TEST-ONLY SHAPE — do not copy into the
+                                // runtime loop. The runtime coalescer now
+                                // exists and is the thing to copy instead:
+                                // `session::dispatch_shim` marks the scene
+                                // dirty here and `session::post_dispatch` does
+                                // the one redraw + `presented` per dispatch
+                                // round. Compositing
+                                // synchronously per commit is what this pacing
+                                // test needs (one readback per presented
+                                // frame), but at runtime it would let a
+                                // hostile shim buy a full-output composite per
+                                // 12-byte repaint commit. The runtime wiring
+                                // does coalesce (see the "Wiring" section of
+                                // `crate::shim`'s module docs;
+                                // `wants_presentation`/`presented` batch all
+                                // owed frame_dones).
+                                state.headless.redraw().expect("redraw on commit");
+                                let time_ms = state.start.elapsed().as_millis() as u32;
+                                server.presented(time_ms, &mut send).expect("frame_done");
+                                state
+                                    .presented
+                                    .push(state.headless.latest_frame_rgba().expect("readback"));
+                            }
+                            // A compliant shim never faults; a violation here
+                            // is a test failure. (The hostile paths are pinned
+                            // by the unit tests in `crate::shim`.)
+                            Err(fault) => panic!("compliant mock shim faulted: {fault}"),
+                        }
                     }
-                    state.headless.loop_signal.stop();
+                    ConnectionEvent::Disconnected => {
+                        // Shim death: drop the surface — never a stale frame —
+                        // reset the realm's seat state, and stop the loop.
+                        if let Some(server) = state.server.take() {
+                            server.connection_closed(
+                                &crate::grants::RealmId::new(crate::realm::WELL_KNOWN_REALM_ID),
+                                state.headless.scene_for_test(),
+                                None,
+                                &mut state.router,
+                            );
+                        }
+                        state.headless.loop_signal.stop();
+                    }
+                    // This harness asks for no turns, so one arriving would mean
+                    // the source invented it. Panicking rather than ignoring keeps
+                    // that from passing as a quiet no-op.
+                    ConnectionEvent::Woken => panic!("a turn nobody asked for"),
+                    ConnectionEvent::Fault(reason) => panic!("transport fault: {reason}"),
                 }
-                // This harness asks for no turns, so one arriving would mean
-                // the source invented it. Panicking rather than ignoring keeps
-                // that from passing as a quiet no-op.
-                ConnectionEvent::Woken => panic!("a turn nobody asked for"),
-                ConnectionEvent::Fault(reason) => panic!("transport fault: {reason}"),
+                std::ops::ControlFlow::Continue(())
             })
             .expect("insert connection source");
 

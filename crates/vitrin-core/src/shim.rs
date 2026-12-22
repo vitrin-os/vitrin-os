@@ -62,8 +62,9 @@
 //!   (`invalid_buffer`, `bad_order`, `already_initialized`) plus the generic
 //!   object-graph violations every class shares (unknown ids, watermark
 //!   breaches, unknown opcodes, malformed payloads), plus the documented
-//!   per-connection resource bounds (the conventions' live-object cap:
-//!   [`MAX_LIVE_SURFACES`], fatal `resource_exhausted`) — surface as
+//!   per-connection resource bounds (the conventions' live-object cap,
+//!   [`MAX_LIVE_SURFACES`], and the bound on unanswered commits,
+//!   [`MAX_OWED_FRAME_DONES`]; both fatal `resource_exhausted`) — surface as
 //!   [`ShimViolation`]. Shim connections carry **no fatal-error event** (the
 //!   IDL: "a shim that violates the protocol is logged and its connection
 //!   closed"), so the embedder logs the violation and closes the connection,
@@ -209,6 +210,21 @@ pub(crate) const MAX_SURFACE_BYTES: u128 = 128 * 1024 * 1024;
 /// 16 is generous headroom for any legitimate multi-surface shim.
 pub(crate) const MAX_LIVE_SURFACES: usize = 16;
 
+/// Cap on commits whose `frame_done` has not been sent yet — fatal
+/// `resource_exhausted`, like [`MAX_LIVE_SURFACES`].
+///
+/// The core owes one `frame_done` per commit and can only send them when an
+/// output frame completes, so a shim that commits without waiting grows this
+/// queue for as long as the output stays quiet (GHSA-m327-vrg8-qjjc). The
+/// transport's per-dispatch receive budget slows that growth and does not
+/// bound it.
+///
+/// The value is the depth of the outbox those events leave through: one
+/// presentation could not deliver more than that anyway. A compliant shim
+/// paces on `frame_done` and is owed one (the reference shim forwards nothing
+/// while a commit is unanswered), or one per live surface.
+pub(crate) const MAX_OWED_FRAME_DONES: usize = vitrin_ipc::MAX_OUTBOX_FRAMES;
+
 /// Cap on pending damage rectangles retained verbatim between commits.
 /// Damage is a hint the core may over-approximate, so rectangles past the
 /// cap are folded into a running bounding box instead of growing the Vec —
@@ -235,7 +251,8 @@ pub(crate) enum ShimViolation {
     /// `already_initialized`: a second `get_seat` on the session.
     AlreadyInitialized,
     /// `resource_exhausted`: a documented per-connection resource bound was
-    /// breached — the live-object cap ([`MAX_LIVE_SURFACES`]). A
+    /// breached — the live-object cap ([`MAX_LIVE_SURFACES`]) or the
+    /// unanswered-commit cap ([`MAX_OWED_FRAME_DONES`]). A
     /// denial-of-service confinement, not a semantic judgement
     /// (conventions error taxonomy).
     ResourceExhausted(&'static str),
@@ -428,7 +445,8 @@ pub(crate) struct ShimServer {
     /// are session protocol served here; the shim-side replay is P1.6.3.
     seat_id: Option<u32>,
     /// Surface ids of commits whose `frame_done` is still owed, in commit
-    /// order (FIFO-correlated per the IDL). Drained by [`presented`].
+    /// order (FIFO-correlated per the IDL). Drained by [`presented`], and at
+    /// most [`MAX_OWED_FRAME_DONES`] long.
     ///
     /// [`presented`]: Self::presented
     owed_frame_dones: VecDeque<u32>,
@@ -1211,6 +1229,11 @@ impl ShimServer {
             .expect("dispatch routed on a known surface id");
         if !state.ever_attached {
             return Err(ShimViolation::BadOrder("commit against a never-attached surface").into());
+        }
+        // Before anything latches: the commit past the cap is refused whole,
+        // so it costs neither a copy-in nor a queue entry.
+        if self.owed_frame_dones.len() >= MAX_OWED_FRAME_DONES {
+            return Err(ShimViolation::ResourceExhausted("unanswered-commit cap exceeded").into());
         }
 
         // Damage is latched (and logged — per-rectangle wire travel exists
@@ -2961,6 +2984,52 @@ pub(crate) mod tests {
             process_n(&mut server, &mut scene, &mut core, 1),
             "resource_exhausted",
         );
+    }
+
+    /// GHSA-m327-vrg8-qjjc: with no output frame completing, a shim that
+    /// commits without waiting for `frame_done` must hit a bound, not grow
+    /// the queue. Up to the bound every commit is legal and is answered.
+    #[test]
+    fn a_commit_flood_without_presentation_is_resource_exhausted() {
+        let _fd = crate::capture::tests::fd_lock();
+        let (mut server, mut scene, mut core, mut shim) = setup();
+        shim.recv_message().unwrap().unwrap(); // configure
+        let surface = 2u32;
+        shim.send_message(
+            &session::requests::CreateSurface { surface }.encode(SHIM_SESSION_ID),
+            None,
+        )
+        .unwrap();
+        process_n(&mut server, &mut scene, &mut core, 1).unwrap();
+        // The cap is on commits, not on buffers, so skip the attach.
+        server.surfaces.get_mut(&surface).unwrap().ever_attached = true;
+        let commit = shim_surface::requests::Commit {}.encode(surface);
+
+        for round in 0..2 {
+            for _ in 0..MAX_OWED_FRAME_DONES {
+                shim.send_message(&commit, None).unwrap();
+            }
+            process_n(&mut server, &mut scene, &mut core, MAX_OWED_FRAME_DONES).unwrap();
+            assert_eq!(server.owed_frame_dones.len(), MAX_OWED_FRAME_DONES);
+            if round == 0 {
+                // A presentation pays the debt and the shim may go on.
+                let mut answered = 0;
+                server
+                    .presented(7, &mut |_| {
+                        answered += 1;
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(answered, MAX_OWED_FRAME_DONES);
+            }
+        }
+
+        shim.send_message(&commit, None).unwrap();
+        assert_violation(
+            process_n(&mut server, &mut scene, &mut core, 1),
+            "resource_exhausted",
+        );
+        assert_eq!(server.owed_frame_dones.len(), MAX_OWED_FRAME_DONES);
     }
 
     #[test]

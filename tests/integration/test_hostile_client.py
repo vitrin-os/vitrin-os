@@ -36,13 +36,16 @@ from __future__ import annotations
 
 import array
 import os
+import signal
 import socket
+import threading
 import time
 import unittest
 
 from harness import (
     DEMO_IDENTITY,
     DEMO_TOKEN,
+    MOCK_SHIM,
     IntegrationTest,
     capture_when_ready,
     require_binaries,
@@ -437,6 +440,120 @@ class SlowLorisFramingDoesNotStallOtherClients(IntegrationTest):
             )
 
         conn.close()
+
+
+class FloodDoesNotStallTheCore(IntegrationTest):
+    """GHSA-m327-vrg8-qjjc: a peer that never stops *writing*.
+
+    The slow-loris above sends too little; this peer sends as fast as the
+    socket takes it. The core used to read one connection until it was empty,
+    so such a peer kept the whole single-threaded core inside its own receive
+    loop: no other client, no input, no timer, no signal, and so no dead-man
+    switch either.
+
+    Component tests, like the rest of this module: the flooding shim is
+    `vitrin-mock-shim --flood`, confined in a real realm by the shipped core.
+    No honest shim floods, so there is no real app to use in its place.
+    """
+
+    #: Unflooded this takes milliseconds; flooded it used to take as long as
+    #: the flood lasted, which here is until the core exits. Generous, because
+    #: CI runners are slow and the two cases are nowhere near each other.
+    ANSWER_WITHIN_S = 5.0
+
+    def _flooded_core(self, kind: str):
+        return self.core(
+            shim=MOCK_SHIM, command=MOCK_SHIM, args=["--serve", "--flood", kind]
+        )
+
+    def _assert_a_newcomer_is_answered(self, core) -> None:
+        with RawPeer(core.socket) as peer:
+            started = time.monotonic()
+            _send_hello(peer)
+            try:
+                frame = peer.recv_frame(self.ANSWER_WITHIN_S)
+            except socket.timeout:
+                self.fail(
+                    f"an honest client got no answer in {self.ANSWER_WITHIN_S}s while "
+                    "another peer was flooding the core"
+                )
+            self.assertIsNotNone(frame, "the core closed an honest connection")
+            self.assertEqual(frame[:2], (2, BOUND_OPCODE))
+            self.assertLess(time.monotonic() - started, self.ANSWER_WITHIN_S)
+
+    def _await_entry(self, core, kind: str) -> dict:
+        deadline = time.monotonic() + self.ANSWER_WITHIN_S
+        while time.monotonic() < deadline:
+            for entry in core.entries():
+                if entry["kind"] == kind:
+                    return entry
+            time.sleep(0.02)
+        self.fail(
+            f"no `{kind}` entry within {self.ANSWER_WITHIN_S}s; journal: {core.kinds()}"
+        )
+
+    def test_a_flooding_realm_starves_neither_clients_nor_the_dead_man_switch(self):
+        """`damage` without end breaks no rule, so this flood never stops and
+        the realm is never killed: only the receive budget protects the core.
+
+        SIGUSR1 stands in for the completed hold-Esc chord exactly as in
+        `test_real_deadman.py`, and is the right stand-in for *this* claim:
+        it is one more source on the loop the flood was starving.
+        """
+        core = self._flooded_core("damage")
+        time.sleep(1.0)  # let the shim paint its frame and start writing
+        for _ in range(3):
+            self._assert_a_newcomer_is_answered(core)
+
+        os.kill(core.pid, signal.SIGUSR1)
+        self._await_entry(core, "dead_man_triggered")
+
+        self._assert_a_newcomer_is_answered(core)
+        self.assertNotIn("realm_died", core.kinds(), "writing fast is not a violation")
+        self.assertIsNone(core.proc.poll(), "the core must stay up")
+
+    def test_commits_without_waiting_end_at_a_bound(self):
+        """Every `commit` obliges the core to a `frame_done`. A shim that
+        never waits is owed more and more, so it is closed by name."""
+        core = self._flooded_core("commit")
+        died = self._await_entry(core, "realm_died")
+        self.assertEqual(died["cause"], "connection_fault")
+        self._assert_a_newcomer_is_answered(core)
+        core.terminate()
+        self.assertIn("resource_exhausted: unanswered-commit cap", core.output())
+
+    def test_a_peer_the_core_threw_out_cannot_keep_writing(self):
+        """An unauthenticated peer's first frame is already fatal. What it
+        sends after that must not be read at all."""
+        core = self.core()
+        block = _raw_frame(99, 7) * 8192
+        cut_off = threading.Event()
+
+        def flood(peer: RawPeer) -> None:
+            give_up = time.monotonic() + 3 * self.ANSWER_WITHIN_S
+            try:
+                while time.monotonic() < give_up:
+                    peer.sock.sendall(block)
+            except OSError:
+                cut_off.set()
+
+        with RawPeer(core.socket) as hostile:
+            # Several writers, so that the socket does not run empty whenever
+            # one of them is descheduled. The frames are all the same 8 bytes,
+            # so it does not matter how the blocks interleave.
+            writers = [
+                threading.Thread(target=flood, args=(hostile,), daemon=True) for _ in range(4)
+            ]
+            for writer in writers:
+                writer.start()
+            self.assertTrue(
+                cut_off.wait(self.ANSWER_WITHIN_S),
+                "the core went on reading a connection it had already closed",
+            )
+            for writer in writers:
+                writer.join()
+        self._assert_a_newcomer_is_answered(core)
+        _assert_core_survives(core)
 
 
 if __name__ == "__main__":

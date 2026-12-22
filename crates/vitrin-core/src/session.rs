@@ -91,6 +91,7 @@
 
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::ops::ControlFlow;
 use std::os::fd::BorrowedFd;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -1671,7 +1672,15 @@ fn attach_spawned_realm<H: RuntimeHost>(
         // this `dispatch_shim` would have to guess which of N attached
         // shims it is servicing — which, with one realm, it never had to.
         let token = handle.insert_source(source, move |event, conn, host: &mut H| {
-            dispatch_shim(host, &dispatched_realm, event, conn)
+            dispatch_shim(host, &dispatched_realm, event, conn);
+            // Asked of the state rather than reported by each path above, so a
+            // new way to close a realm cannot forget to say so.
+            keep_reading(
+                host.runtime()
+                    .realms
+                    .get(&dispatched_realm)
+                    .is_some_and(|realm| realm.server.is_some()),
+            )
         })?;
         registered = Some(outbox);
         let releaser = handle.clone();
@@ -3608,6 +3617,18 @@ pub(crate) fn announce_prompt<H: PreemptionHook>(runtime: &mut Runtime<H>, route
     }
 }
 
+/// What a connection's dispatch callback answers its source: go on while the
+/// core still holds the connection, and stop at once when this very dispatch
+/// closed it. Without the second half a peer that is being thrown out keeps
+/// the loop for as long as it keeps writing (GHSA-m327-vrg8-qjjc).
+fn keep_reading(connection_is_held: bool) -> ControlFlow<()> {
+    if connection_is_held {
+        ControlFlow::Continue(())
+    } else {
+        ControlFlow::Break(())
+    }
+}
+
 /// Accept one principal connection and drive a [`PrincipalServer`] on it.
 fn accept_principal<H: RuntimeHost>(conn: Connection, host: &mut H) {
     let (source, outbox) = match ConnectionSource::with_outbox(conn) {
@@ -3626,7 +3647,10 @@ fn accept_principal<H: RuntimeHost>(conn: Connection, host: &mut H) {
 
     let handle = host.loop_handle();
     let token = match handle.insert_source(source, move |event, conn, host: &mut H| {
-        dispatch_principal(host, id, event, conn)
+        dispatch_principal(host, id, event, conn);
+        // As for a shim: whatever closed it, a closed connection is one the
+        // core no longer holds.
+        keep_reading(host.runtime().conns.contains_key(&id))
     }) {
         Ok(token) => token,
         Err(err) => {

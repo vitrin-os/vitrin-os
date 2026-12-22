@@ -111,8 +111,16 @@ struct QueuedFrame {
 pub struct Connection {
     fd: OwnedFd,
     peer_cred: PeerCred,
-    /// Reassembly buffer: bytes received but not yet returned as frames.
+    /// Reassembly buffer. `recv_buf[recv_pos..]` is received but not yet
+    /// returned as frames; everything before `recv_pos` is already consumed
+    /// and is reclaimed by [`fill`](Self::fill), once per `recvmsg` rather
+    /// than once per frame.
     recv_buf: Vec<u8>,
+    /// Read offset into `recv_buf`. Consuming a frame advances this instead
+    /// of draining the front of the buffer: a drain per frame moves up to
+    /// 64 KiB for every 8-byte frame, which made the core read a peer's
+    /// flood slower than the peer could write it (GHSA-m327-vrg8-qjjc).
+    recv_pos: usize,
     /// recvmsg scratch, one max-size frame long; heap-allocated once so
     /// per-connection memory stays visibly bounded.
     scratch: Box<[u8]>,
@@ -125,7 +133,7 @@ pub struct Connection {
     /// (conventions 2.4).
     pending_fds: VecDeque<PendingFd>,
     /// Total bytes already consumed from the stream as completed frames,
-    /// i.e. the stream offset of `recv_buf[0]`.
+    /// i.e. the stream offset of `recv_buf[recv_pos]`.
     consumed: u64,
     /// Set on the first peer violation; replayed on every later receive so
     /// a caller can never read desynchronized frames past a violation.
@@ -165,7 +173,7 @@ impl std::fmt::Debug for Connection {
         f.debug_struct("Connection")
             .field("fd", &self.fd)
             .field("peer_cred", &self.peer_cred)
-            .field("buffered", &self.recv_buf.len())
+            .field("buffered", &self.unread().len())
             .field("pending_fds", &self.pending_fds.len())
             .field("poisoned", &self.poisoned)
             .field("queued_send_bytes", &self.queued_send_bytes)
@@ -209,6 +217,7 @@ impl Connection {
                 gid: cred.gid(),
             },
             recv_buf: Vec::new(),
+            recv_pos: 0,
             scratch: vec![0u8; MAX_MESSAGE_SIZE].into_boxed_slice(),
             pending_fds: VecDeque::new(),
             consumed: 0,
@@ -528,8 +537,8 @@ impl Connection {
             return Err(v.into());
         }
         loop {
-            if self.recv_buf.len() >= HEADER_LEN {
-                let header = FrameHeader::decode(&self.recv_buf)
+            if self.unread().len() >= HEADER_LEN {
+                let header = FrameHeader::decode(self.unread())
                     .expect("buffer holds at least a full header");
                 let size = header.size as usize;
                 if size < HEADER_LEN {
@@ -542,9 +551,9 @@ impl Connection {
                         fd_count: header.fd_count,
                     }));
                 }
-                if self.recv_buf.len() >= size {
-                    let bytes = self.recv_buf[..size].to_vec();
-                    self.recv_buf.drain(..size);
+                if self.unread().len() >= size {
+                    let bytes = self.unread()[..size].to_vec();
+                    self.recv_pos += size;
                     // This frame occupied [frame_start, frame_end) of the
                     // byte stream. Matching is against each pending fd's
                     // recvmsg *span* (see [`PendingFd`]): the kernel can
@@ -599,17 +608,43 @@ impl Connection {
             }
             let n = self.fill()?;
             if n == 0 {
-                return if self.recv_buf.is_empty() {
+                return if self.unread().is_empty() {
                     // Clean EOF. Any fds still pending belonged to frames
                     // that never came; dropping the connection closes them.
                     Ok(None)
                 } else {
                     Err(TransportError::Eof {
-                        buffered: self.recv_buf.len(),
+                        buffered: self.unread().len(),
                     })
                 };
             }
         }
+    }
+
+    /// The received bytes no completed frame has consumed yet.
+    fn unread(&self) -> &[u8] {
+        &self.recv_buf[self.recv_pos..]
+    }
+
+    /// Whether [`recv_message`](Self::recv_message) would return something
+    /// other than "wait for more bytes" **without reading the socket**: a
+    /// complete frame is buffered, or a header that is already a violation.
+    ///
+    /// The event-loop source needs this because it stops receiving on a
+    /// budget. Frames left here have already been read off the socket, so
+    /// the poller will never report readiness for them.
+    #[cfg(feature = "server")]
+    pub(crate) fn has_buffered_message(&self) -> bool {
+        let unread = self.unread();
+        if self.poisoned.is_some() {
+            return true;
+        }
+        if unread.len() < HEADER_LEN {
+            return false;
+        }
+        let header = FrameHeader::decode(unread).expect("buffer holds at least a full header");
+        let size = header.size as usize;
+        size < HEADER_LEN || header.fd_count as usize > MAX_FDS_PER_MESSAGE || unread.len() >= size
     }
 
     /// One `recvmsg` round: harvest ancillary fds into the pending queue
@@ -626,7 +661,7 @@ impl Connection {
         // batch arrives here), but it may glue preceding fd-less bytes onto
         // the head, so the batch's true attach offset is only known to lie
         // within [span_start, span_end) -- see [`PendingFd`].
-        let span_start = self.consumed + self.recv_buf.len() as u64;
+        let span_start = self.consumed + self.unread().len() as u64;
 
         let (bytes, flags) = {
             let mut iov = [IoSliceMut::new(&mut self.scratch)];
@@ -661,6 +696,11 @@ impl Connection {
                 }
             }
         }
+        // Reclaim the consumed prefix. `recv_message` only gets here with
+        // less than one whole frame unread, so this moves at most one partial
+        // frame per `recvmsg` and the buffer stays bounded by two frames.
+        self.recv_buf.drain(..self.recv_pos);
+        self.recv_pos = 0;
         self.recv_buf.extend_from_slice(&self.scratch[..bytes]);
         Ok(bytes)
     }

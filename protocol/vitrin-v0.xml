@@ -3106,6 +3106,13 @@
         buffer with the new damage (a repaint) - legal, not an error.
         Damage or commit against a surface that has never been attached is
         the log-and-close condition bad_order.
+
+        Every commit is owed one frame_done, so commits not yet answered
+        cost the core memory it cannot reclaim on its own. A shim SHOULD
+        wait for the frame_done of a surface's last commit before it
+        commits that surface again. The core bounds the unanswered commits
+        of a connection (the reference core: 64); the commit past the bound
+        is the log-and-close condition resource_exhausted.
       </description>
     </request>
 

@@ -60,7 +60,7 @@ tracing = { version = "0.1", default-features = false, features = ["std"], optio
 
 [dev-dependencies]
 # Tests additionally need getpid/getuid/getgid to assert SO_PEERCRED values.
-rustix = { version = "1", features = ["net", "fs", "process"] }
+rustix = { version = "1", features = ["net", "fs", "process", "event"] }
 # The backpressure tests install a capturing subscriber to assert that a
 # terminated connection was actually *logged*, not just surfaced as an event.
 tracing = { version = "0.1", default-features = false, features = ["std"] }

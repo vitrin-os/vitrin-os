@@ -3557,17 +3557,19 @@ pub(crate) fn note_seat_presence(lock: &std::cell::RefCell<crate::lock::LockScre
 }
 
 /// **The human can see this session's trusted surfaces again as of `now`** —
-/// the one call three different returns make.
+/// the one call every return makes.
 ///
 /// [`ConsentGrab::restart_guard`] clears `armed` and restarts `GUARD_INTERVAL`
 /// without touching the petition's own deadline. It is owed whenever "raised"
 /// and "visible" came apart and have just come back together, and by WS-E.4.3
-/// there are three ways that happens:
+/// there were three ways that happens; a fourth followed:
 ///
 /// 1. the lock lowered ([`service_lock_round`]'s `Unlocked` arm);
 /// 2. the seat came back after a VT switch ([`resume_physical_seat`]);
 /// 3. the screen woke from an idle blank, or the machine resumed from a suspend
-///    (`crate::backend::drm`).
+///    (`crate::backend::drm`);
+/// 4. the nested window got the keyboard, or came out from under another window
+///    (`crate::backend::winit`, GHSA-q2hq-g3ff-m3ff).
 ///
 /// Three naked `restart_guard` calls were already a smell; five would mean "the
 /// human can see this card again" was asserted from five places, and the sixth
@@ -5233,7 +5235,7 @@ pub(crate) fn suspend_physical_seat<H: crate::input::PreemptionHook>(
 pub(crate) fn resume_physical_seat(grab: &std::cell::RefCell<ConsentGrab>, now: Instant) -> bool {
     // Delegated rather than open-coded (WS-E.4.3): "the human can see this card
     // again as of now" is one fact with one implementation, and a seat return is
-    // one of the three ways it becomes true. See [`screen_became_visible`].
+    // one of the ways it becomes true. See [`screen_became_visible`].
     screen_became_visible(grab, now)
 }
 
@@ -8372,7 +8374,7 @@ mod tests {
             .as_ref()
             .expect("a picker is up")
             .cursor();
-        assert_eq!(before, 0);
+        assert_eq!(before, None, "nothing is selected until the human moves");
         let stranger = DesignationId::from_u32_for_test(id.get() + 7);
         grab.borrow_mut().queue_step(
             stranger,
@@ -8421,7 +8423,7 @@ mod tests {
                 .as_ref()
                 .expect("still up")
                 .cursor(),
-            1,
+            Some(0),
             "control: a step addressed to the raised designation must move the selection, or \
              the assertion above proves only that the picker is inert"
         );
@@ -8487,13 +8489,16 @@ mod tests {
                 .as_fd(),
         )
         .expect("the fixture root lists");
-        // The human presses Down once, exactly as a key would.
-        assert_eq!(
-            session.apply(crate::picker::keys::PickerStep::Move(
-                crate::picker::keys::Motion::Down
-            )),
-            crate::picker::session::Applied::Changed
-        );
+        // The human presses Down twice, exactly as a key would: the first
+        // press selects the first row.
+        for _ in 0..2 {
+            assert_eq!(
+                session.apply(crate::picker::keys::PickerStep::Move(
+                    crate::picker::keys::Motion::Down
+                )),
+                crate::picker::session::Applied::Changed
+            );
+        }
         let chosen = session.chosen().expect("a row is selected");
         assert_eq!(chosen.name, b"second.txt".to_vec());
         // Resolved the way the funnel resolves it: one component, from the

@@ -1226,9 +1226,12 @@ const FILTER_EMPTY: &str = "(type to filter)";
 /// pressing it. So the hint says which keys do work *and* says what Escape is
 /// instead — a card that silently swallowed the key a human reaches for to
 /// stop something would be the worst possible place to be quiet.
+///
+/// The first sentence is the guard: keys do nothing until the keyboard has
+/// been quiet for [`super::grab::GUARD_INTERVAL`].
 const PICKER_HINT: &str =
-    "Arrows move, Tab reaches the buttons, typing filters. Escape does not close this card - it \
-     is the emergency chord.";
+    "Stop typing for a moment first. Arrows choose a row and Enter takes it, typing filters, Tab \
+     reaches the buttons. Escape does not close this card - it is the emergency chord.";
 
 /// The picker card's rows, top to bottom.
 fn picker_rows(content: &PickerContent, text: &mut Text) -> Vec<Row> {
@@ -1317,7 +1320,7 @@ fn picker_rows(content: &PickerContent, text: &mut Text) -> Vec<Row> {
         },
     });
     rows.push(Row::Space(10));
-    for wrapped in text.wrap(PICKER_HINT, LABEL_PX, CONTENT_W, 2) {
+    for wrapped in text.wrap(PICKER_HINT, LABEL_PX, CONTENT_W, 3) {
         line(&mut rows, &wrapped, LABEL_PX, MUTED_FG);
     }
     rows
@@ -2685,7 +2688,7 @@ mod tests {
         let mut text = Text::new();
         let lines = line_texts_of(picker_rows(&picker_fixture(), &mut text)).join(" ");
         assert!(
-            lines.to_lowercase().contains("escape"),
+            lines.contains(PICKER_HINT),
             "the hint must survive wrapping onto the card: {lines}"
         );
     }

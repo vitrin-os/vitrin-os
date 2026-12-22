@@ -245,7 +245,9 @@ PROPERTY_GATES=(
                                 # while a real client repaints 32x32 px, and
                                 # the file picker is drawn while it takes the
                                 # keys. The one gate that runs `try_redraw`.
-                                # Needs Xvfb and libXtst; about 30 s.
+                                # GHSA-q2hq-g3ff-m3ff: a typed line answers no
+                                # picker.
+                                # Needs Xvfb and libXtst; about a minute.
 )
 # The rest of the suite: modules that are neither a milestone gate nor a named
 # property gate, but that `unittest discover` collects and this run is cited

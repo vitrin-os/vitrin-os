@@ -17,7 +17,12 @@ so nothing vitrind says about itself is the evidence.
    it repaints a small area and nothing else.
 2. **The file picker is on screen while it takes the keys**, over that same
    repainting app: its card appears, its Cancel button ends it as `cancelled` and
-   the app is back; raised again, Enter hands over the file of the row it showed.
+   the app is back; raised again, Down and Enter hand over the file it showed.
+3. **A picker the human is not answering hands over nothing**
+   (GHSA-q2hq-g3ff-m3ff): not to a line being typed into the app when it
+   appears, Enter included, and not to the first keys after the window was
+   hidden. This is the only gate whose keys pass the guard interval: the
+   injector the headless gates use puts its steps in behind it.
 
 The defect needs a repaint and the lock in the same frame, so (1) arranges it by
 holding the app back for a moment (`type_beside_a_repaint`). Run 14 times against
@@ -128,6 +133,13 @@ class Screen:
         """Give the window the keyboard: there is no window manager to do it."""
         for window in self.windows():
             self._x.XSetInputFocus(self._dpy, ctypes.c_ulong(window), 1, ctypes.c_ulong(0))
+        self._x.XSync(self._dpy, 0)
+
+    def show_the_window(self, shown: bool) -> None:
+        for window in self.windows():
+            (self._x.XMapWindow if shown else self._x.XUnmapWindow)(
+                self._dpy, ctypes.c_ulong(window)
+            )
         self._x.XSync(self._dpy, 0)
 
     def key(self, name: str, down: bool) -> None:
@@ -328,12 +340,58 @@ class NestedWindow(IntegrationTest):
         self.assertIsInstance(cancelled, messages.PowerboxRefusedEvent)
         self.assertEqual(cancelled.code, protocol.PowerboxRefusal.CANCELLED)
 
-        given = self.answer(("Return",), self.ask(conn, grant))
+        self.assert_given(self.answer(("Down", "Return"), self.ask(conn, grant)))
+
+    def assert_given(self, given) -> None:
+        self.assertIsInstance(given, messages.DesignatedEvent)
         self.addCleanup(os.close, given.fd)
         self.assertTrue(
             os.path.samestat(os.fstat(given.fd), self.file.stat()),
             "Enter must hand over the file of the row the picker showed",
         )
+
+    def assert_unanswered(self, asked: tuple[threading.Thread, list], what: str) -> None:
+        asked[0].join(1.0)
+        self.assertEqual(asked[1], [], f"{what} answered the picker")
+        self.await_share(PICKER, 0.05, "the picker, still up")
+
+    def test_a_line_typed_into_the_app_answers_no_picker(self) -> None:
+        conn = self.session.connect()
+        self.addCleanup(conn.close)
+        grant = whole_realm_grant(conn, verbs=("designate.file",))
+
+        # A second file that any part of the line matches, so a picker that did
+        # listen has a row for the Return to take.
+        (self.root / ("e" * 200)).write_bytes(b"what was typed names this file\n")
+        asked, up = None, None
+        for n in range(150):
+            if n == 10:
+                asked = self.ask(conn, grant)
+            self.screen.chord("e")
+            time.sleep(0.12)
+            if asked and up is None and self.screen.shares()[PICKER] > 0.05:
+                up = n
+            if up is not None and n > up + 8:  # past the guard interval
+                break
+        self.assertIsNotNone(up, "the picker never reached the window")
+        self.screen.chord("Return")
+        self.assert_unanswered(asked, "a line typed into the app")
+        self.assert_given(self.answer(("Down", "Return"), asked))
+
+    def test_a_picker_raised_in_a_hidden_window_waits_for_the_human(self) -> None:
+        conn = self.session.connect()
+        self.addCleanup(conn.close)
+        grant = whole_realm_grant(conn, verbs=("designate.file",))
+
+        self.screen.show_the_window(False)
+        asked = self.ask(conn, grant)
+        time.sleep(1.0)  # twice the guard interval, with nothing to see
+        self.screen.show_the_window(True)
+        self.screen.focus_the_window()
+        self.screen.chord("Down")
+        self.screen.chord("Return")
+        self.assert_unanswered(asked, "a key pressed as the window came back")
+        self.assert_given(self.answer(("Down", "Return"), asked))
 
 
 if __name__ == "__main__":

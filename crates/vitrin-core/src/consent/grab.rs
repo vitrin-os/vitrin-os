@@ -93,6 +93,16 @@
 //! a future focus-ring design, applied now to the one surface that can
 //! actually grant.
 //!
+//! **A picker's keyboard needs more than a clock from the raise**
+//! (GHSA-q2hq-g3ff-m3ff). A click is one act; typing goes on, and an agent
+//! that asks for a file in the middle of a sentence would have the rest of it
+//! read as a filter and its Return as a confirm. So a picker listens only
+//! after [`GUARD_INTERVAL`] without a key press, counted from the raise and
+//! again from every key that comes before that. And no row is selected until
+//! the human moves to one ([`crate::picker::session`]), so a slow typist's
+//! letters and Return still hand over nothing. What is left is a human who
+//! pauses, then sends an arrow and a Return meant for the app.
+//!
 //! The rejected cheaper alternative is worth recording: clearing the
 //! remembered pointer position at raise, so the first hit test misses until
 //! a fresh motion event proves the human moved after the card appeared.
@@ -416,6 +426,10 @@ struct ArmedPrompt {
     /// When this prompt went up. A press before `raised_at + `
     /// [`GUARD_INTERVAL`] arms nothing (module docs: the guard interval).
     raised_at: Instant,
+    /// Since when no key has been pressed, while a picker is still waiting
+    /// for the keyboard to go quiet; `None` once it listens (module docs:
+    /// the guard interval). Read for a designation only.
+    waiting_for_quiet: Option<Instant>,
     /// The subject's own deadline, copied at raise: a petition's consent
     /// deadline from the registry, a designation's from its ledger ticket.
     /// Past it the grab stops consuming even if nobody lowered the prompt —
@@ -631,6 +645,9 @@ pub(crate) struct ConsentGrab {
     /// that is exactly why an activation is not something this queue may
     /// silently lose. See [`Self::push_navigation`].
     navigations: VecDeque<Navigation>,
+    /// How long the event being routed may already have waited for this
+    /// process ([`Self::set_input_age`]).
+    input_age: Duration,
 }
 
 /// How many undrained navigations the grab will hold.
@@ -670,7 +687,25 @@ impl ConsentGrab {
             decisions: VecDeque::new(),
             navigations: VecDeque::new(),
             steps: VecDeque::new(),
+            input_age: Duration::ZERO,
         }
+    }
+
+    /// Tell the grab how long ago the events of this turn may have happened,
+    /// at most.
+    ///
+    /// While the core is busy, the human's keys and clicks queue. The guard
+    /// asks what the human could have seen when they acted, so it judges an
+    /// event by when it happened: judged by when it was read, one long stall
+    /// would let everything typed during it through. An embedder that never
+    /// waits need not call this.
+    pub fn set_input_age(&mut self, age: Duration) {
+        self.input_age = age;
+    }
+
+    /// When the event being routed happened, at the earliest.
+    fn happened(&self, now: Instant) -> Instant {
+        now.checked_sub(self.input_age).unwrap_or(now)
     }
 
     /// Tell the grab the size of the view pointer events arrive in.
@@ -807,6 +842,7 @@ impl ConsentGrab {
             subject: Subject::Petition(petition),
             card: (card.width, card.height),
             raised_at: now,
+            waiting_for_quiet: Some(now),
             deadline,
             // Open, with whatever the renderer actually painted. `panel` is
             // `Some` exactly when `rasterize` drew one, so a card is
@@ -957,8 +993,10 @@ impl ConsentGrab {
     ///
     /// So the embedder calls this on **every** transition from not-visible to
     /// visible: the lock lowering with a prompt still up
-    /// ([`crate::session::service_lock_round`]), and the seat giving the
-    /// devices back ([`crate::session::resume_physical_seat`]).
+    /// ([`crate::session::service_lock_round`]), the seat giving the devices
+    /// back ([`crate::session::resume_physical_seat`]), and the nested window
+    /// getting the keyboard or coming out from under another one
+    /// (`crate::backend::winit`).
     ///
     /// **Only the guard restarts**, on both paths: the petition's own
     /// `deadline` is deliberately untouched, since that bounds how long the
@@ -972,6 +1010,7 @@ impl ConsentGrab {
         match self.prompt.as_mut() {
             Some(prompt) => {
                 prompt.raised_at = now;
+                prompt.waiting_for_quiet = Some(now);
                 // Anything armed under the stale guard is disarmed with it: a
                 // press that landed while the card was hidden must not survive
                 // into the visible round.
@@ -1103,6 +1142,7 @@ impl ConsentGrab {
             // fail-closed posture [`Self::new`]'s zero view takes.
             card: (0, 0),
             raised_at: now,
+            waiting_for_quiet: Some(now),
             deadline,
             answerable: Answerable::Open(Open {
                 buttons: Vec::new(),
@@ -1400,7 +1440,7 @@ impl ConsentGrab {
                 // The guard interval (module docs): a press that arrives
                 // before the human could have read the card arms nothing.
                 // Still consumed -- it does not reach the app either.
-                if now.saturating_duration_since(raised_at) < GUARD_INTERVAL {
+                if self.happened(now).saturating_duration_since(raised_at) < GUARD_INTERVAL {
                     tracing::debug!(
                         ?subject,
                         "press ignored inside the consent prompt's guard interval"
@@ -1471,11 +1511,11 @@ impl ConsentGrab {
             // queue a [`Decision`], and a *petition* subject takes no branch at
             // all.
             //
-            // The guard interval applies to a picker's confirm exactly as it
-            // applies to a panel press, and for the identical reason: a key
-            // already travelling toward the screen when a card appeared must
-            // not commit a choice the human never read. `Return` is a confirm,
-            // and a confirm mints a descriptor.
+            // A picker listens only once the keyboard has been quiet for the
+            // guard interval ([`Self::keyboard_went_quiet`]): a line being
+            // typed at the app when the card appeared must not become its
+            // filter and its confirm. `Return` is a confirm, and a confirm
+            // mints a descriptor.
             //
             // Escape decodes to nothing ([`crate::picker::keys`]) and that is
             // the decision, not an omission: it belongs to the dead-man chord,
@@ -1486,10 +1526,10 @@ impl ConsentGrab {
                 ..
             } => {
                 if let Subject::Designation(id) = subject {
-                    if now.saturating_duration_since(raised_at) < GUARD_INTERVAL {
+                    if !self.keyboard_went_quiet(now) {
                         tracing::debug!(
                             %id,
-                            "key ignored inside the picker's guard interval"
+                            "key ignored: the keyboard has not been quiet since the picker appeared"
                         );
                     } else if let Some(step) = decode_picker_key(*keysym) {
                         self.push_step(id, step);
@@ -1523,6 +1563,23 @@ impl ConsentGrab {
             | SeatInputKind::GestureSwipeUpdate { .. }
             | SeatInputKind::GesturePinchUpdate { .. } => Gate::Consume,
         }
+    }
+
+    /// Judge one key press against a picker's guard: whether the keyboard has
+    /// been quiet for [`GUARD_INTERVAL`] since the picker appeared.
+    ///
+    /// A press that comes too early starts the wait again. One that does not
+    /// ends it for this card, so the human then types at any speed.
+    fn keyboard_went_quiet(&mut self, now: Instant) -> bool {
+        let pressed = self.happened(now);
+        let Some(prompt) = self.prompt.as_mut() else {
+            return false;
+        };
+        let quiet = prompt
+            .waiting_for_quiet
+            .is_none_or(|since| pressed.saturating_duration_since(since) >= GUARD_INTERVAL);
+        prompt.waiting_for_quiet = (!quiet).then_some(now);
+        quiet
     }
 
     /// Arm a panel press against the slot under the pointer, stamped with the
@@ -3924,12 +3981,83 @@ mod tests {
         grab.judge_parts(
             Origin::Physical,
             &key(XK_RETURN, KeyState::Pressed),
-            awake(t0),
+            inside + GUARD_INTERVAL,
         );
         assert!(
             grab.take_step().is_some(),
             "and past the guard the same key works, or this test proves only that the key is \
              inert"
+        );
+    }
+
+    /// **A human who is typing when the picker appears tells it nothing**
+    /// (GHSA-q2hq-g3ff-m3ff).
+    ///
+    /// The agent picks the moment, so it picks the middle of a sentence. The
+    /// guard therefore waits for the keyboard to go quiet: 500 ms from the
+    /// raise *and* from the last key pressed.
+    #[test]
+    fn a_line_being_typed_when_the_picker_appears_drives_nothing() {
+        let (mut grab, id, t0) = picking(Duration::from_secs(90));
+        let mut now = t0;
+        // Eight keys a second for four seconds, then Return.
+        for i in 0..32u32 {
+            now += Duration::from_millis(125);
+            let letter = key(0x61 + i % 26, KeyState::Pressed);
+            assert_eq!(
+                grab.judge_parts(Origin::Physical, &letter, now),
+                Gate::Consume
+            );
+        }
+        now += Duration::from_millis(125);
+        grab.judge_parts(Origin::Physical, &key(XK_RETURN, KeyState::Pressed), now);
+        assert!(
+            grab.take_step().is_none(),
+            "a line typed at the app became the picker's filter, and its Return a confirm"
+        );
+
+        // After the pause the picker listens, and then at any speed.
+        now += GUARD_INTERVAL;
+        grab.judge_parts(Origin::Physical, &key(XK_DOWN, KeyState::Pressed), now);
+        now += Duration::from_millis(30);
+        grab.judge_parts(Origin::Physical, &key(XK_RETURN, KeyState::Pressed), now);
+        assert_eq!(
+            grab.take_step(),
+            Some((id, PickerStep::Move(crate::picker::keys::Motion::Down)))
+        );
+        assert_eq!(grab.take_step(), Some((id, PickerStep::Confirm)));
+
+        // A card that was hidden and is shown again starts over.
+        assert!(grab.restart_guard(now));
+        now += Duration::from_millis(30);
+        grab.judge_parts(Origin::Physical, &key(XK_RETURN, KeyState::Pressed), now);
+        assert!(grab.take_step().is_none());
+    }
+
+    /// **What was typed while the core was busy is judged by when it was
+    /// typed**: read late, it is no more an answer to the card than it was.
+    #[test]
+    fn keys_and_clicks_that_queued_behind_a_stall_answer_nothing() {
+        let late = GUARD_INTERVAL * 2;
+        let (mut grab, _id, t0) = picking(Duration::from_secs(90));
+        let press = key(XK_RETURN, KeyState::Pressed);
+        grab.set_input_age(late);
+        grab.judge_parts(Origin::Physical, &press, t0 + late);
+        assert!(grab.take_step().is_none());
+        grab.set_input_age(Duration::ZERO);
+        grab.judge_parts(Origin::Physical, &press, t0 + late + GUARD_INTERVAL);
+        assert!(grab.take_step().is_some(), "control: the same key, on time");
+
+        let (mut grab, _surface, _registry, _petition, t0) = armed();
+        let target = center_of(&grab, Choice::Deny);
+        grab.set_input_age(late);
+        click(&mut grab, target, t0 + late);
+        assert!(grab.take_decision().is_none());
+        grab.set_input_age(Duration::ZERO);
+        click(&mut grab, target, t0 + late);
+        assert!(
+            grab.take_decision().is_some(),
+            "control: the same click, on time"
         );
     }
 

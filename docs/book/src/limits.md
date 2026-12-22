@@ -2762,6 +2762,14 @@ encoder for every input. **No issue tracks this**, because it is a boundary
 rather than a gap — there is no version of this picker in which the global
 property holds.
 
+**A file picker can appear while you type, and what protects you is a pause and
+a choice.** The agent decides when to ask. So the picker ignores the keyboard
+until no key has been pressed for half a second, and Enter hands over nothing
+until you have moved to a row with an arrow key (GHSA-q2hq-g3ff-m3ff). A person
+who stops for half a second and then presses an arrow and Enter, meaning both
+for the app and not looking at the card, still hands over the first file. **No
+issue tracks this**: any card that a key can answer has some such sequence.
+
 **A designation reaches only a powerbox-aware app, and a legacy application
 that expects a path gets nothing.** What the picker delivers to a realm is a
 file descriptor over `SCM_RIGHTS`, and the realm's shim hands it on over one

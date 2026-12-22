@@ -1687,10 +1687,11 @@ where
     // every error path (fail closed).
     let guard = RuntimeDirGuard::create(&runtime_dir, &lock_path, realm_id)?;
 
-    // The identity pair. `Connection::pair` is the transport's own
-    // socketpair primitive: `SOCK_CLOEXEC` from birth, so neither end can
-    // leak into an unrelated concurrent spawn.
-    let (core_side, shim_side) = Connection::pair().map_err(SpawnError::Socketpair)?;
+    // The identity pair. `Connection::pair_with_peer_fd` is the transport's
+    // own socketpair primitive: `SOCK_CLOEXEC` from birth, so neither end can
+    // leak into an unrelated concurrent spawn. The shim's end stays a plain
+    // descriptor, because dropping a `Connection` ends it for every holder.
+    let (core_side, shim_side) = Connection::pair_with_peer_fd().map_err(SpawnError::Socketpair)?;
 
     // Materialize the child's end as a bare descriptor guaranteed to be
     // >= SHIM_CORE_FD. That guarantee is load-bearing: std places the
@@ -1698,7 +1699,7 @@ where
     // source descriptor below 3 could be silently clobbered between fork and
     // our `dup3`. `F_DUPFD_CLOEXEC` gives the lowest free descriptor at or
     // above the floor, still close-on-exec in this process.
-    let shim_fd: OwnedFd = rustix::io::fcntl_dupfd_cloexec(shim_side.as_fd(), SHIM_CORE_FD)
+    let shim_fd: OwnedFd = rustix::io::fcntl_dupfd_cloexec(&shim_side, SHIM_CORE_FD)
         .map_err(|e| SpawnError::Socketpair(e.into()))?;
     drop(shim_side);
     let shim_raw = shim_fd.as_raw_fd();
@@ -1995,8 +1996,8 @@ where
     );
 
     // P6. Unchanged from the unconfined path.
-    let (core_side, shim_side) = Connection::pair().map_err(SpawnError::Socketpair)?;
-    let shim_fd: OwnedFd = rustix::io::fcntl_dupfd_cloexec(shim_side.as_fd(), SHIM_CORE_FD)
+    let (core_side, shim_side) = Connection::pair_with_peer_fd().map_err(SpawnError::Socketpair)?;
+    let shim_fd: OwnedFd = rustix::io::fcntl_dupfd_cloexec(&shim_side, SHIM_CORE_FD)
         .map_err(|e| SpawnError::Socketpair(e.into()))?;
     drop(shim_side);
     let shim_raw = shim_fd.as_raw_fd();

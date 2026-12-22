@@ -144,8 +144,9 @@ pub enum DisconnectReason {
     /// An fd-passing violation -- more fds than the message schema allows
     /// (fatal `fd_violation`): a header declaring >1 fd, an fd attached to a
     /// frame that does not declare it, more unclaimed fds than
-    /// [`crate::MAX_UNCLAIMED_FDS`], or an ancillary payload the kernel had
-    /// to truncate.
+    /// [`crate::MAX_UNCLAIMED_FDS`], an ancillary payload the kernel had
+    /// to truncate, or more than [`crate::MAX_DEFERRED_CLOSES`] descriptors
+    /// still waiting to be closed.
     FdBomb(PeerViolation),
     /// The peer went away out from under the connection rather than
     /// violating anything: the stream ended inside a declared frame
@@ -174,7 +175,8 @@ impl From<TransportError> for DisconnectReason {
                 v @ (PeerViolation::FdCountExceeded { .. }
                 | PeerViolation::UnsolicitedFd
                 | PeerViolation::UnclaimedFdOverflow
-                | PeerViolation::AncillaryTruncated),
+                | PeerViolation::AncillaryTruncated
+                | PeerViolation::DeferredCloseOverflow),
             ) => DisconnectReason::FdBomb(v),
             other => DisconnectReason::ProtocolError(other),
         }

@@ -102,7 +102,7 @@ mod identity;
 use std::fmt;
 use std::fs::File;
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
 
 use rustix::fs::SealFlags;
@@ -292,9 +292,9 @@ impl PendingTree {
     /// payload is copied (P2.5.3). The payload is
     /// read last, from the core's own copy, so a writer that kept a mapping
     /// cannot change what was read. The serial moves only for a push that
-    /// passed every check. The fd is the caller's and closes when the
-    /// decoded request drops: the core "keeps nothing of the fd" (IDL).
-    pub fn stage(&mut self, fd: &OwnedFd, size: u32, version: u32) -> Result<(), InvalidTree> {
+    /// passed every check. The fd is the caller's to close: the core "keeps
+    /// nothing of the fd" (IDL).
+    pub fn stage(&mut self, fd: &impl AsFd, size: u32, version: u32) -> Result<(), InvalidTree> {
         if size > MAX_TREE_BYTES {
             return Err(InvalidTree::OverBound { size });
         }
@@ -307,6 +307,7 @@ impl PendingTree {
         // `fcntl_get_seals` fails on anything that is not a memfd, which is
         // what keeps the read below from reaching a FUSE file or a pipe; the
         // seals themselves are what keeps it from racing a writer.
+        let fd = fd.as_fd();
         let seals = rustix::fs::fcntl_get_seals(fd).map_err(|_| InvalidTree::Unsealed)?;
         if !seals.contains(REQUIRED_SEALS) {
             return Err(InvalidTree::Unsealed);
@@ -319,7 +320,7 @@ impl PendingTree {
             return Err(InvalidTree::Short { size, actual });
         }
         let file = File::from(
-            fd.try_clone()
+            fd.try_clone_to_owned()
                 .map_err(|err| InvalidTree::Unreadable(err.to_string()))?,
         );
         // The header first (P2.5.3): a payload its own header refuses -- a
@@ -449,7 +450,7 @@ pub(crate) fn render_tree(
 mod tests {
     use std::collections::BTreeMap;
     use std::io::Write;
-    use std::os::fd::AsFd;
+    use std::os::fd::OwnedFd;
 
     use rustix::fs::MemfdFlags;
     use vitrin_protocol::generated::vitrin_view::NodeRole;

@@ -49,6 +49,11 @@
 //! the path that touches the fd: a core with no importer never touches it
 //! (and so cannot observe a lie — it just answers the designed fallback).
 //!
+//! `close` is a blockable syscall too: a socket can make it sleep for as long
+//! as the sender likes (GHSA-324v-j43p-g446). So an fd that is refused, or
+//! never looked at, is dropped as a [`vitrin_ipc::ReceivedFd`], whose close
+//! happens on another thread; only one the probe has vouched for is unwrapped.
+//!
 //! Probe dispositions: a readable fdinfo without the dmabuf keys, or a
 //! `size:` below the declared geometry's footprint, is a lie about the fd —
 //! [`ImportDenied::FdLie`], which the shim server maps to the IDL's
@@ -155,6 +160,7 @@ use smithay::backend::renderer::gles::{GlesError, GlesRenderbuffer, GlesRenderer
 use smithay::backend::renderer::sync::SyncPoint;
 use smithay::backend::renderer::{Bind, ExportMem, Frame, ImportDma, Offscreen, Renderer, Texture};
 use smithay::utils::{Physical, Rectangle, Size, Transform};
+use vitrin_ipc::ReceivedFd;
 use vitrin_protocol::generated::vitrin_view::Format;
 
 use crate::consent::{TrustedIndicator, TRUST_BAND_HEIGHT};
@@ -277,8 +283,9 @@ pub(crate) trait DmabufImporter {
     /// Validate the fd, import it, and prove it renderable; on success the
     /// import becomes the retained current GPU content, replacing (and
     /// synchronously retiring, per the module docs' release semantics) any
-    /// previous one. Consumes the fd in every outcome.
-    fn import(&mut self, spec: &DmabufSpec, fd: OwnedFd) -> Result<(), ImportDenied>;
+    /// previous one. Consumes the fd in every outcome, and unwraps the
+    /// [`ReceivedFd`] only once the fd is known to be a dmabuf.
+    fn import(&mut self, spec: &DmabufSpec, fd: ReceivedFd) -> Result<(), ImportDenied>;
 
     /// Drop the retained GPU content because CPU (shm) content replaced it
     /// or the surface is gone, syncing the GPU first so the underlying
@@ -449,7 +456,7 @@ impl DmabufImporter for GlesDmabufImporter<'_> {
         })
     }
 
-    fn import(&mut self, spec: &DmabufSpec, fd: OwnedFd) -> Result<(), ImportDenied> {
+    fn import(&mut self, spec: &DmabufSpec, fd: ReceivedFd) -> Result<(), ImportDenied> {
         // 1. Authenticity + size, via the only safe probe (module docs) —
         //    before the driver can lseek/ioctl a hostile fd.
         let actual = match probe_dmabuf_fd(fd.as_fd()) {
@@ -501,7 +508,9 @@ impl DmabufImporter for GlesDmabufImporter<'_> {
             Modifier::Linear,
             DmabufFlags::empty(), // top-down, like every wire buffer; no Y_INVERT
         );
-        builder.add_plane(fd, 0, 0, spec.stride);
+        // The probe above proved this is a dmabuf, whose release is its
+        // in-kernel exporter's, so from here it may close in place.
+        builder.add_plane(OwnedFd::from(fd), 0, 0, spec.stride);
         // `build` fails only with zero planes — unreachable after
         // `add_plane` — but the TCB does not panic on a library's word:
         // fail closed as a recoverable refusal instead.
@@ -2124,7 +2133,7 @@ mod gpu_tests {
                     height: SH,
                     stride,
                 },
-                fd,
+                fd.into(),
             )
             .expect("an oversized linear buffer must import");
 

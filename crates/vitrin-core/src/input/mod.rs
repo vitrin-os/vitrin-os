@@ -4783,17 +4783,20 @@ pub(crate) mod tests {
             };
 
             let bytes = deliver(&mut router, over(view, 7.0, 9.0)).encode(SEAT_ID);
-            let (oid, ev) = seat::events::Motion::decode(&bytes, None).unwrap();
+            let (oid, ev) =
+                seat::events::Motion::decode(&bytes, None::<std::os::fd::OwnedFd>).unwrap();
             assert_eq!((oid, ev.origin), (SEAT_ID, origin));
             assert_eq!((ev.x, ev.y), (Fixed::from_f64(7.0), Fixed::from_f64(9.0)));
 
             let bytes = deliver(&mut router, press()).encode(SEAT_ID);
-            let (_, ev) = seat::events::Button::decode(&bytes, None).unwrap();
+            let (_, ev) =
+                seat::events::Button::decode(&bytes, None::<std::os::fd::OwnedFd>).unwrap();
             assert_eq!(ev.origin, origin);
             assert_eq!((ev.button, ev.state), (0x110, ButtonState::Pressed));
 
             let bytes = deliver(&mut router, scroll()).encode(SEAT_ID);
-            let (_, ev) = seat::events::Scroll::decode(&bytes, None).unwrap();
+            let (_, ev) =
+                seat::events::Scroll::decode(&bytes, None::<std::os::fd::OwnedFd>).unwrap();
             assert_eq!(ev.origin, origin);
             assert_eq!((ev.axis, ev.value120), (Axis::Vertical, -120));
 
@@ -4806,7 +4809,7 @@ pub(crate) mod tests {
                 },
             )
             .encode(SEAT_ID);
-            let (_, ev) = seat::events::Key::decode(&bytes, None).unwrap();
+            let (_, ev) = seat::events::Key::decode(&bytes, None::<std::os::fd::OwnedFd>).unwrap();
             assert_eq!(ev.origin, origin);
             assert_eq!((ev.keysym, ev.state), (0xff0d, KeyState::Pressed));
 
@@ -4817,7 +4820,7 @@ pub(crate) mod tests {
                 },
             )
             .encode(SEAT_ID);
-            let (_, ev) = seat::events::Text::decode(&bytes, None).unwrap();
+            let (_, ev) = seat::events::Text::decode(&bytes, None::<std::os::fd::OwnedFd>).unwrap();
             assert_eq!(ev.origin, origin);
             assert_eq!(ev.text, "héllo→世界");
         }
@@ -7327,7 +7330,8 @@ pub(crate) mod tests {
         )
         .expect("relative motion is deliverable while the pointer is on the app");
         let (obj, ev) =
-            seat::events::RelativeMotion::decode(&d.encode(SEAT_ID), None).expect("decodes");
+            seat::events::RelativeMotion::decode(&d.encode(SEAT_ID), None::<std::os::fd::OwnedFd>)
+                .expect("decodes");
         assert_eq!(obj, SEAT_ID);
         assert_eq!(ev.dx, Fixed::from_f64(3.5));
         assert_eq!(ev.dy, Fixed::from_f64(-2.25));
@@ -7343,15 +7347,19 @@ pub(crate) mod tests {
         // -- a whole swipe ---------------------------------------------
         let d = route_host(&mut router, &swipe_begin_ev(3), view, surface).expect("swipe begins");
         let (_, ev) =
-            seat::events::GestureBegin::decode(&d.encode(SEAT_ID), None).expect("decodes");
+            seat::events::GestureBegin::decode(&d.encode(SEAT_ID), None::<std::os::fd::OwnedFd>)
+                .expect("decodes");
         assert_eq!(ev.kind, GestureKind::Swipe);
         assert_eq!(ev.fingers, 3);
         assert_eq!(ev.origin, Origin::Physical);
 
         let d = route_host(&mut router, &swipe_update_ev(12.0, -3.0), view, surface)
             .expect("an update after a delivered begin is delivered");
-        let (_, ev) =
-            seat::events::GestureSwipeUpdate::decode(&d.encode(SEAT_ID), None).expect("decodes");
+        let (_, ev) = seat::events::GestureSwipeUpdate::decode(
+            &d.encode(SEAT_ID),
+            None::<std::os::fd::OwnedFd>,
+        )
+        .expect("decodes");
         assert_eq!(
             (ev.dx, ev.dy),
             (Fixed::from_f64(12.0), Fixed::from_f64(-3.0))
@@ -7359,7 +7367,9 @@ pub(crate) mod tests {
         assert_eq!(ev.origin, Origin::Physical);
 
         let d = route_host(&mut router, &swipe_end_ev(false), view, surface).expect("swipe ends");
-        let (_, ev) = seat::events::GestureEnd::decode(&d.encode(SEAT_ID), None).expect("decodes");
+        let (_, ev) =
+            seat::events::GestureEnd::decode(&d.encode(SEAT_ID), None::<std::os::fd::OwnedFd>)
+                .expect("decodes");
         assert_eq!(ev.kind, GestureKind::Swipe);
         assert_eq!(
             ev.state,
@@ -7372,7 +7382,8 @@ pub(crate) mod tests {
         // -- a whole pinch ---------------------------------------------
         let d = route_host(&mut router, &pinch_begin_ev(2), view, surface).expect("pinch begins");
         let (_, ev) =
-            seat::events::GestureBegin::decode(&d.encode(SEAT_ID), None).expect("decodes");
+            seat::events::GestureBegin::decode(&d.encode(SEAT_ID), None::<std::os::fd::OwnedFd>)
+                .expect("decodes");
         assert_eq!(ev.kind, GestureKind::Pinch);
         assert_eq!(ev.fingers, 2);
 
@@ -7383,8 +7394,11 @@ pub(crate) mod tests {
             surface,
         )
         .expect("pinch update");
-        let (_, ev) =
-            seat::events::GesturePinchUpdate::decode(&d.encode(SEAT_ID), None).expect("decodes");
+        let (_, ev) = seat::events::GesturePinchUpdate::decode(
+            &d.encode(SEAT_ID),
+            None::<std::os::fd::OwnedFd>,
+        )
+        .expect("decodes");
         assert_eq!((ev.dx, ev.dy), (Fixed::from_f64(1.0), Fixed::from_f64(2.0)));
         assert_eq!(
             ev.scale,
@@ -7396,7 +7410,9 @@ pub(crate) mod tests {
         assert_eq!(ev.origin, Origin::Physical);
 
         let d = route_host(&mut router, &pinch_end_ev(true), view, surface).expect("pinch ends");
-        let (_, ev) = seat::events::GestureEnd::decode(&d.encode(SEAT_ID), None).expect("decodes");
+        let (_, ev) =
+            seat::events::GestureEnd::decode(&d.encode(SEAT_ID), None::<std::os::fd::OwnedFd>)
+                .expect("decodes");
         assert_eq!(ev.kind, GestureKind::Pinch);
         assert_eq!(ev.state, GestureState::Cancelled);
 

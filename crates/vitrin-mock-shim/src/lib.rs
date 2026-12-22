@@ -331,6 +331,33 @@ pub fn sealed_memfd_with_bytes(bytes: &[u8]) -> io::Result<OwnedFd> {
     Ok(OwnedFd::from(file))
 }
 
+/// A descriptor whose last `close(2)` sleeps for `seconds`, whoever performs
+/// it (GHSA-324v-j43p-g446): one end of a loopback TCP connection with
+/// `SO_LINGER` set and data its peer never reads. `O_NONBLOCK` does not
+/// shorten the wait.
+///
+/// The second descriptor is the peer. Keep it: once it closes, the
+/// connection is reset and the first one closes at once.
+pub fn lingering_socket(seconds: u64) -> io::Result<(OwnedFd, OwnedFd)> {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let mut sender = std::net::TcpStream::connect(listener.local_addr()?)?;
+    let (peer, _) = listener.accept()?;
+    sender.set_nonblocking(true)?;
+    let block = [0u8; 64 * 1024];
+    loop {
+        match sender.write(&block) {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+            Err(err) => return Err(err),
+        }
+    }
+    rustix::net::sockopt::set_socket_linger(
+        &sender,
+        Some(std::time::Duration::from_secs(seconds)),
+    )?;
+    Ok((sender.into(), peer.into()))
+}
+
 /// A compliant mock shim bound to one core connection.
 ///
 /// Construct with [`MockShim::start`], which performs the session bring-up
@@ -656,6 +683,23 @@ impl MockShim {
             }
         });
         Ok(())
+    }
+
+    /// Turn hostile (GHSA-324v-j43p-g446): paint one frame like any shim,
+    /// then commit a `kind=dmabuf` attach whose descriptor takes `seconds`
+    /// to close. Both messages are legal, and a core without a GPU importer
+    /// answers `import_failed` and drops the descriptor.
+    ///
+    /// Returns the far end of the connection; the wait lasts only while the
+    /// caller keeps it.
+    pub fn commit_lingering_dmabuf(&mut self, seconds: u64) -> Result<OwnedFd, MockShimError> {
+        self.run_paced_animation(1)?;
+        let (fd, peer) = lingering_socket(seconds)?;
+        // The message in flight holds the socket open from here on, so our
+        // own copy closing is not the last close and does not wait.
+        self.attach_dmabuf(fd, Format::Xrgb8888, 16, 16, 64)?;
+        self.commit()?;
+        Ok(peer)
     }
 
     /// The underlying transport connection, for harness-side wire probes

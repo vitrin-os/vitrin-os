@@ -411,9 +411,14 @@ fn gen_decode(buf: &mut Buf, protocol: &Protocol, msg: &Message, struct_name: &s
     buf.line("    /// (or a header whose size field lies about the delivered byte count,");
     buf.line("    /// fatal `oversized` per conventions 2.1) must surface as an error here,");
     buf.line("    /// not as a silently mis-decoded message.");
+    buf.line("    ///");
+    buf.line("    /// `fd` may be any type that owns a descriptor. It is converted only");
+    buf.line("    /// once the whole frame has been accepted, so on every error the");
+    buf.line("    /// caller's own type is what gets dropped: a receiver that must not");
+    buf.line("    /// close a peer's descriptor in place can say so with its type.");
     buf.line("    pub fn decode(");
     buf.line("        bytes: &[u8],");
-    buf.line("        fd: Option<std::os::fd::OwnedFd>,");
+    buf.line("        fd: Option<impl Into<std::os::fd::OwnedFd>>,");
     buf.line("    ) -> Result<(u32, Self), crate::error::DecodeError> {");
     buf.line("        if fd.is_some() != Self::HAS_FD {");
     buf.line("            return Err(crate::error::DecodeError::FdCountMismatch {");
@@ -453,7 +458,10 @@ fn gen_decode(buf: &mut Buf, protocol: &Protocol, msg: &Message, struct_name: &s
     buf.line("        }");
     buf.line(format!("        Ok((header.object_id, {struct_name} {{"));
     for arg in &msg.args {
-        buf.line(format!("            {},", arg.name));
+        match arg.ty {
+            ArgType::Fd => buf.line(format!("            {0}: {0}.into(),", arg.name)),
+            _ => buf.line(format!("            {},", arg.name)),
+        }
     }
     buf.line("        }))");
     buf.line("    }");

@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
 
 use rustix::io::{fcntl_getfd, FdFlags};
@@ -111,7 +111,7 @@ fn fd_round_trip_across_socketpair() {
     // The received fd is live: write through it, read from the local end.
     let received = msg.fd.expect("fd must accompany an fd_count=1 frame");
     assert_cloexec(received.as_fd(), "fd received via SCM_RIGHTS");
-    let mut through: fs::File = received.into();
+    let mut through = fs::File::from(OwnedFd::from(received));
     through.write_all(b"ping").unwrap();
     drop(through);
     let mut got = String::new();
@@ -355,7 +355,7 @@ fn fd_frame_coalesced_with_trailing_plain_frame_still_matches() {
 
     let first = b.recv_message().unwrap().unwrap();
     assert_eq!(first.header.object_id, 1);
-    let mut through: fs::File = first.fd.expect("declared fd delivered").into();
+    let mut through = fs::File::from(OwnedFd::from(first.fd.expect("declared fd delivered")));
     through.write_all(b"ok").unwrap();
     drop(through);
     let mut got = String::new();

@@ -6,7 +6,7 @@
 //! only test in this process, so `/proc/self/fd` accounting cannot race
 //! other tests opening and closing descriptors on parallel threads.
 
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 
 use vitrin_ipc::Connection;
 use vitrin_protocol::wire::{patch_size, FrameHeader};
@@ -45,7 +45,9 @@ fn open_fd_count_flat_over_10k_messages() {
         a.send_message(&with_fd, Some(w.as_fd())).unwrap();
         drop(w);
         let msg = b.recv_message().unwrap().unwrap();
-        assert!(msg.fd.is_some());
+        drop(OwnedFd::from(
+            msg.fd.expect("the message must carry its fd"),
+        ));
     }
 
     let baseline = open_fd_count();
@@ -53,13 +55,16 @@ fn open_fd_count_flat_over_10k_messages() {
     for i in 0..10_000u32 {
         if i % 2 == 0 {
             // An fd-bearing message: a fresh pipe write-end crosses the
-            // socket, is received CLOEXEC, and is dropped with the Message.
+            // socket, is received CLOEXEC, and is closed.
             let (r, w) = std::io::pipe().unwrap();
             a.send_message(&with_fd, Some(w.as_fd())).unwrap();
             drop(w);
             drop(r);
             let msg = b.recv_message().unwrap().unwrap();
-            assert!(msg.fd.is_some(), "message {i} must carry its fd");
+            let fd = msg.fd.expect("the message must carry its fd");
+            // Closed here and not by the connection's closing thread, which
+            // would still be at it when the fds are counted.
+            drop(OwnedFd::from(fd));
         } else {
             a.send_message(&without_fd, None).unwrap();
             let msg = b.recv_message().unwrap().unwrap();

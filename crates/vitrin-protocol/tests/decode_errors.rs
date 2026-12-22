@@ -47,7 +47,8 @@ fn invalid_enum_value_is_rejected() {
     let bytes = craft_frame(gen::vitrin_consent::events::State::OPCODE, 0, |out| {
         vitrin_protocol::wire::write_uint(out, 99);
     });
-    let err = gen::vitrin_consent::events::State::decode(&bytes, None).unwrap_err();
+    let err = gen::vitrin_consent::events::State::decode(&bytes, None::<std::os::fd::OwnedFd>)
+        .unwrap_err();
     assert_eq!(
         err,
         DecodeError::InvalidEnumValue {
@@ -139,7 +140,8 @@ fn invalid_bitfield_value_is_rejected() {
         vitrin_protocol::wire::write_uint(out, gen::vitrin_grant::Persistence::ALL[0].to_wire());
         vitrin_protocol::wire::write_uint(out, 0); // expiry_ms
     });
-    let err = gen::vitrin_grant::events::Resolved::decode(&bytes, None).unwrap_err();
+    let err = gen::vitrin_grant::events::Resolved::decode(&bytes, None::<std::os::fd::OwnedFd>)
+        .unwrap_err();
     assert_eq!(
         err,
         DecodeError::InvalidBitfieldValue {
@@ -181,7 +183,9 @@ fn designated_fd_count_mismatch_is_rejected_in_both_directions() {
     assert_eq!(bytes[7], 1, "fd_count byte for a one-fd message must be 1");
 
     // (a) the header is honest, but no fd accompanies the frame.
-    let err = gen::vitrin_powerbox::events::Designated::decode(&bytes, None).unwrap_err();
+    let err =
+        gen::vitrin_powerbox::events::Designated::decode(&bytes, None::<std::os::fd::OwnedFd>)
+            .unwrap_err();
     assert_eq!(
         err,
         DecodeError::FdCountMismatch {
@@ -198,8 +202,7 @@ fn designated_fd_count_mismatch_is_rejected_in_both_directions() {
     // (b) the header lies low: it declares 0 fds while the fd is really
     // there. `fd.is_some() == HAS_FD` alone would wave this through.
     bytes[7] = 0;
-    let err =
-        gen::vitrin_powerbox::events::Designated::decode(&bytes, Some(writer.into())).unwrap_err();
+    let err = gen::vitrin_powerbox::events::Designated::decode(&bytes, Some(writer)).unwrap_err();
     assert_eq!(
         err,
         DecodeError::FdCountMismatch {
@@ -222,7 +225,7 @@ fn request_dir_rejects_an_unsolicited_fd() {
     let bytes = gen::vitrin_powerbox::requests::RequestDir {}.encode(3);
     assert_eq!(bytes[7], 0, "fd_count byte for a zero-fd message must be 0");
     let fd = std::io::pipe().unwrap().0;
-    let err = gen::vitrin_powerbox::requests::RequestDir::decode(&bytes, Some(fd.into()))
+    let err = gen::vitrin_powerbox::requests::RequestDir::decode(&bytes, Some(fd))
         .expect_err("an unsolicited fd must be fatal");
     assert_eq!(
         err,
@@ -367,7 +370,9 @@ fn invalid_utf8_is_rejected_through_a_generated_message() {
             out.extend_from_slice(&[0xff, 0xfe, 0, 0]); // bad UTF-8 + padding
         },
     );
-    let err = gen::vitrin_principal::requests::GetRealm::decode(&bytes, None).unwrap_err();
+    let err =
+        gen::vitrin_principal::requests::GetRealm::decode(&bytes, None::<std::os::fd::OwnedFd>)
+            .unwrap_err();
     assert_eq!(err, DecodeError::InvalidUtf8);
 }
 
@@ -382,7 +387,9 @@ fn embedded_nul_is_rejected_through_a_generated_message() {
             out.extend_from_slice(b"a\0b\0"); // embedded NUL + 1 padding byte
         },
     );
-    let err = gen::vitrin_principal::requests::GetRealm::decode(&bytes, None).unwrap_err();
+    let err =
+        gen::vitrin_principal::requests::GetRealm::decode(&bytes, None::<std::os::fd::OwnedFd>)
+            .unwrap_err();
     assert_eq!(err, DecodeError::EmbeddedNul);
 }
 
@@ -400,7 +407,9 @@ fn malformed_padding_is_rejected_through_a_generated_message() {
             out.extend_from_slice(&[b'a', 0xff, 0, 0]); // nonzero padding byte
         },
     );
-    let err = gen::vitrin_principal::requests::GetRealm::decode(&bytes, None).unwrap_err();
+    let err =
+        gen::vitrin_principal::requests::GetRealm::decode(&bytes, None::<std::os::fd::OwnedFd>)
+            .unwrap_err();
     assert_eq!(err, DecodeError::MalformedPadding);
 }
 
@@ -414,7 +423,8 @@ fn header_size_field_lying_is_rejected() {
     let mut bytes = value.encode(1);
     assert_eq!(bytes[4], 12, "sanity: sync frame is 12 bytes");
     bytes[4] = 8;
-    let err = gen::vitrin_handshake::requests::Sync::decode(&bytes, None).unwrap_err();
+    let err = gen::vitrin_handshake::requests::Sync::decode(&bytes, None::<std::os::fd::OwnedFd>)
+        .unwrap_err();
     assert_eq!(
         err,
         DecodeError::SizeMismatch {
@@ -434,7 +444,8 @@ fn header_opcode_byte_lying_is_rejected() {
     let mut bytes = value.encode(1);
     assert_eq!(bytes[6], 1, "sanity: sync's opcode is 1");
     bytes[6] = 0;
-    let err = gen::vitrin_handshake::requests::Sync::decode(&bytes, None).unwrap_err();
+    let err = gen::vitrin_handshake::requests::Sync::decode(&bytes, None::<std::os::fd::OwnedFd>)
+        .unwrap_err();
     assert_eq!(
         err,
         DecodeError::OpcodeMismatch {
@@ -457,7 +468,8 @@ fn fd_count_mismatch_missing_fd_is_rejected() {
         flags: gen::vitrin_view::FrameFlags::default(),
     };
     let bytes = value.encode(1);
-    let err = gen::vitrin_view::events::FrameReady::decode(&bytes, None).unwrap_err();
+    let err = gen::vitrin_view::events::FrameReady::decode(&bytes, None::<std::os::fd::OwnedFd>)
+        .unwrap_err();
     assert_eq!(
         err,
         DecodeError::FdCountMismatch {
@@ -474,8 +486,7 @@ fn fd_count_mismatch_unsolicited_fd_is_rejected() {
     let value = gen::vitrin_handshake::requests::Sync { cookie: 7 };
     let bytes = value.encode(1);
     let (reader, _writer) = std::io::pipe().unwrap();
-    let err =
-        gen::vitrin_handshake::requests::Sync::decode(&bytes, Some(reader.into())).unwrap_err();
+    let err = gen::vitrin_handshake::requests::Sync::decode(&bytes, Some(reader)).unwrap_err();
     assert_eq!(
         err,
         DecodeError::FdCountMismatch {
@@ -499,7 +510,8 @@ fn fd_count_header_byte_lying_high_is_rejected() {
     let mut bytes = value.encode(1);
     assert_eq!(bytes[7], 0, "fd_count byte for a zero-fd message must be 0");
     bytes[7] = 1;
-    let err = gen::vitrin_handshake::requests::Sync::decode(&bytes, None).unwrap_err();
+    let err = gen::vitrin_handshake::requests::Sync::decode(&bytes, None::<std::os::fd::OwnedFd>)
+        .unwrap_err();
     assert_eq!(
         err,
         DecodeError::FdCountMismatch {
@@ -531,8 +543,8 @@ fn fd_count_header_byte_lying_low_is_rejected() {
     let mut bytes = value.encode(1);
     assert_eq!(bytes[7], 1, "fd_count byte for a one-fd message must be 1");
     bytes[7] = 0;
-    let err = gen::vitrin_view::events::FrameReady::decode(&bytes, Some(fd_for_decode.into()))
-        .unwrap_err();
+    let err =
+        gen::vitrin_view::events::FrameReady::decode(&bytes, Some(fd_for_decode)).unwrap_err();
     assert_eq!(
         err,
         DecodeError::FdCountMismatch {
@@ -552,7 +564,8 @@ fn trailing_bytes_after_a_complete_message_are_rejected() {
         vitrin_protocol::wire::write_uint(out, 42); // cookie
         out.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]); // junk
     });
-    let err = gen::vitrin_handshake::requests::Sync::decode(&bytes, None).unwrap_err();
+    let err = gen::vitrin_handshake::requests::Sync::decode(&bytes, None::<std::os::fd::OwnedFd>)
+        .unwrap_err();
     assert_eq!(
         err,
         DecodeError::TrailingBytes {
@@ -572,7 +585,8 @@ fn truncated_buffer_is_rejected() {
     let bytes = value.encode(1);
     let mut short = bytes[..bytes.len() - 1].to_vec();
     short[4] = short.len() as u8;
-    let err = gen::vitrin_handshake::requests::Sync::decode(&short, None).unwrap_err();
+    let err = gen::vitrin_handshake::requests::Sync::decode(&short, None::<std::os::fd::OwnedFd>)
+        .unwrap_err();
     assert_eq!(
         err,
         DecodeError::Truncated {
@@ -584,7 +598,9 @@ fn truncated_buffer_is_rejected() {
 
 #[test]
 fn truncated_header_is_rejected() {
-    let err = gen::vitrin_handshake::requests::Sync::decode(&[1, 2, 3], None).unwrap_err();
+    let err =
+        gen::vitrin_handshake::requests::Sync::decode(&[1, 2, 3], None::<std::os::fd::OwnedFd>)
+            .unwrap_err();
     assert_eq!(
         err,
         DecodeError::Truncated {
@@ -612,7 +628,9 @@ fn string_over_bound_is_rejected_through_a_generated_message() {
     bytes.extend(std::iter::repeat_n(b'a', 68)); // 65 padded to 68
     vitrin_protocol::wire::patch_size(&mut bytes);
 
-    let err = gen::vitrin_principal::requests::GetRealm::decode(&bytes, None).unwrap_err();
+    let err =
+        gen::vitrin_principal::requests::GetRealm::decode(&bytes, None::<std::os::fd::OwnedFd>)
+            .unwrap_err();
     assert_eq!(
         err,
         DecodeError::StringTooLong {
@@ -690,7 +708,9 @@ fn tree_messages_reject_an_fd_count_mismatch_in_both_directions() {
         format: gen::vitrin_view::TreeFormat::CanonicalV1,
     }
     .encode(4);
-    let err = gen::vitrin_shim_surface::requests::PushTree::decode(&push, None).unwrap_err();
+    let err =
+        gen::vitrin_shim_surface::requests::PushTree::decode(&push, None::<std::os::fd::OwnedFd>)
+            .unwrap_err();
     assert_eq!(
         err,
         DecodeError::FdCountMismatch {
@@ -703,8 +723,7 @@ fn tree_messages_reject_an_fd_count_mismatch_in_both_directions() {
         gen::vitrin_handshake::Error::FdViolation
     );
     push[7] = 0;
-    let err =
-        gen::vitrin_shim_surface::requests::PushTree::decode(&push, Some(w1.into())).unwrap_err();
+    let err = gen::vitrin_shim_surface::requests::PushTree::decode(&push, Some(w1)).unwrap_err();
     assert_eq!(
         err,
         DecodeError::FdCountMismatch {
@@ -725,7 +744,8 @@ fn tree_messages_reject_an_fd_count_mismatch_in_both_directions() {
         flags: gen::vitrin_view::TreeFlags::default(),
     }
     .encode(4);
-    let err = gen::vitrin_view::events::TreeReady::decode(&ready, None).unwrap_err();
+    let err = gen::vitrin_view::events::TreeReady::decode(&ready, None::<std::os::fd::OwnedFd>)
+        .unwrap_err();
     assert_eq!(
         err,
         DecodeError::FdCountMismatch {
@@ -738,7 +758,7 @@ fn tree_messages_reject_an_fd_count_mismatch_in_both_directions() {
         gen::vitrin_handshake::Error::FdViolation
     );
     ready[7] = 0;
-    let err = gen::vitrin_view::events::TreeReady::decode(&ready, Some(w2.into())).unwrap_err();
+    let err = gen::vitrin_view::events::TreeReady::decode(&ready, Some(w2)).unwrap_err();
     assert_eq!(
         err,
         DecodeError::FdCountMismatch {
@@ -760,8 +780,7 @@ fn observe_tree_rejects_an_unsolicited_fd() {
         b.extend_from_slice(&0u32.to_le_bytes());
         b.extend_from_slice(&0u32.to_le_bytes());
     });
-    let err =
-        gen::vitrin_view::requests::ObserveTree::decode(&bytes, Some(reader.into())).unwrap_err();
+    let err = gen::vitrin_view::requests::ObserveTree::decode(&bytes, Some(reader)).unwrap_err();
     assert_eq!(
         err.to_wire_error(),
         gen::vitrin_handshake::Error::FdViolation
@@ -777,7 +796,8 @@ fn observe_tree_rejects_an_undefined_options_bit() {
         b.extend_from_slice(&0u32.to_le_bytes());
         b.extend_from_slice(&2u32.to_le_bytes()); // bit 1: not an observe_options entry
     });
-    let err = gen::vitrin_view::requests::ObserveTree::decode(&bytes, None).unwrap_err();
+    let err = gen::vitrin_view::requests::ObserveTree::decode(&bytes, None::<std::os::fd::OwnedFd>)
+        .unwrap_err();
     assert!(
         matches!(err, DecodeError::InvalidBitfieldValue { .. }),
         "{err:?}"
@@ -797,8 +817,8 @@ fn push_tree_rejects_format_zero() {
         b.extend_from_slice(&1u32.to_le_bytes());
         b.extend_from_slice(&0u32.to_le_bytes());
     });
-    let err = gen::vitrin_shim_surface::requests::PushTree::decode(&bytes, Some(reader.into()))
-        .unwrap_err();
+    let err =
+        gen::vitrin_shim_surface::requests::PushTree::decode(&bytes, Some(reader)).unwrap_err();
     assert!(
         matches!(err, DecodeError::InvalidEnumValue { .. }),
         "{err:?}"

@@ -79,7 +79,7 @@ pub enum LocalMisuse {
 /// Wire-error taxonomy mapping (`docs/protocol/00-conventions.md` section
 /// 5), for the layer that turns these into terminal protocol errors:
 /// [`UndersizedSizeField`](PeerViolation::UndersizedSizeField) is
-/// `oversized`; the four fd variants are `fd_violation`.
+/// `oversized`; the fd variants are `fd_violation`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerViolation {
     /// A frame header declared a total size below the 8-byte header length
@@ -102,10 +102,15 @@ pub enum PeerViolation {
     /// More received fds are queued than [`crate::MAX_UNCLAIMED_FDS`];
     /// the peer is shipping fds no frame claims (fd-bomb).
     UnclaimedFdOverflow,
-    /// The kernel truncated the ancillary payload (`MSG_CTRUNC`): a single
-    /// `sendmsg` carried more fds than the receive buffer admits. The
-    /// kernel closes the undelivered fds; we kill the connection.
+    /// A single `sendmsg` carried more fds than [`crate::MAX_UNCLAIMED_FDS`],
+    /// or the kernel truncated the ancillary payload (`MSG_CTRUNC`). The
+    /// receive buffer holds the most fds one `sendmsg` can carry, so the
+    /// second happens only when this process is out of descriptors.
     AncillaryTruncated,
+    /// More than [`crate::MAX_DEFERRED_CLOSES`] of the descriptors this peer
+    /// sent are still being closed. Something it sends is slow to close, and
+    /// it keeps sending more.
+    DeferredCloseOverflow,
 }
 
 impl fmt::Display for TransportError {
@@ -182,9 +187,14 @@ impl fmt::Display for PeerViolation {
             PeerViolation::AncillaryTruncated => {
                 write!(
                     f,
-                    "ancillary payload truncated (MSG_CTRUNC): too many fds in one sendmsg"
+                    "ancillary payload truncated: too many fds in one sendmsg"
                 )
             }
+            PeerViolation::DeferredCloseOverflow => write!(
+                f,
+                "{} descriptors from this peer are still being closed",
+                crate::MAX_DEFERRED_CLOSES
+            ),
         }
     }
 }

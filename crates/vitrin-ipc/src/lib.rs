@@ -99,10 +99,15 @@
 //!   fd-bearing frame.
 //! - A peer that ships fds attached to bytes that never complete a frame
 //!   hits [`MAX_UNCLAIMED_FDS`] and dies with
-//!   [`error::PeerViolation::UnclaimedFdOverflow`]; more fds in a single
-//!   `sendmsg` than the receiver's ancillary buffer holds is
-//!   [`error::PeerViolation::AncillaryTruncated`] (`MSG_CTRUNC`). Both are
-//!   transport-level fd-bomb backstops; the graduated policy is P1.2.3.
+//!   [`error::PeerViolation::UnclaimedFdOverflow`]; more than that in a
+//!   single `sendmsg` is [`error::PeerViolation::AncillaryTruncated`]. Both
+//!   are transport-level fd-bomb backstops; the graduated policy is P1.2.3.
+//! - **A peer's descriptor is never closed on the receiving thread** unless
+//!   it is plain memory, because `close(2)` can sleep for as long as the
+//!   sender likes. [`ReceivedFd`] owns every received fd and hands its close
+//!   to another thread; the same goes for the connection's own socket, whose
+//!   queue may still hold fds nobody read. [`MAX_DEFERRED_CLOSES`] bounds
+//!   what one peer can pile up. See [`received_fd`].
 //!
 //! # CLOEXEC discipline
 //!
@@ -152,6 +157,8 @@ pub mod event_loop;
 pub mod listener;
 #[cfg(feature = "client")]
 pub mod paths;
+#[cfg(feature = "client")]
+pub mod received_fd;
 
 #[cfg(feature = "client")]
 pub use connection::{Connection, Message, PeerCred};
@@ -166,6 +173,8 @@ pub use event_loop::{
 pub use listener::Listener;
 #[cfg(feature = "client")]
 pub use paths::PathError;
+#[cfg(feature = "client")]
+pub use received_fd::{Closer, ReceivedFd};
 
 // Re-exported so transport consumers can name the frame-header type that
 // [`Message`] exposes without also depending on `vitrin-protocol` directly.
@@ -187,7 +196,7 @@ pub const MAX_MESSAGE_SIZE: usize = u16::MAX as usize;
 pub const MAX_FDS_PER_MESSAGE: usize = 1;
 
 /// Cap on received-but-not-yet-claimed fds queued on one [`Connection`],
-/// and the per-`recvmsg` ancillary capacity. A compliant peer attaches
+/// and on the fds one `recvmsg` may deliver. A compliant peer attaches
 /// each fd to its declaring frame's own bytes, so its unclaimed queue
 /// depth stays at 1 except for transient fragmentation; 8 is a generous
 /// margin that still stops fd-bombs at the transport before the P1.2.3
@@ -200,6 +209,21 @@ pub const MAX_FDS_PER_MESSAGE: usize = 1;
 /// flagged to the protocol track rather than legislated here.
 #[cfg(feature = "client")]
 pub const MAX_UNCLAIMED_FDS: usize = 8;
+
+/// Cap on one connection's received fds that are waiting to be closed:
+/// **32**. A connection that receives another fd while this many are waiting
+/// is dropped with [`error::PeerViolation::DeferredCloseOverflow`].
+///
+/// Only fds that are not plain memory wait at all (see [`received_fd`]), and
+/// an ordinary one waits for microseconds. What an honest shim can have
+/// waiting is the dmabufs of a core that cannot import them, one per
+/// `frame_done`, so 32 is out of its reach even on a machine that is slow to
+/// run the closing thread.
+///
+/// The bound is per connection. A peer that is dropped and may connect again
+/// starts a new count while its old fds are still closing.
+#[cfg(feature = "client")]
+pub const MAX_DEFERRED_CLOSES: usize = 32;
 
 /// Cap on the bytes a [`Connection`]'s non-blocking send path will park for
 /// a peer that is not reading ([`Connection::send_or_queue`]): **256 KiB**,

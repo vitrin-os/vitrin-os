@@ -125,6 +125,23 @@
  * frames come). The core, not this file, says what an actuation aimed at a
  * node in transition gets.
  *
+ * DESCRIBED (GHSA-mfwp-6fhv-hw52). The core cuts a node: grant's capture from
+ * the tree's bounds, so it has to know whether they fit the pixels it holds,
+ * and by MOVED WITHOUT A WORD they do not between a frame that moved a node
+ * and the sweep that finds it. The tree is taken to describe the last frame
+ * only once a relayout sweep has said so: one that began at least
+ * VITRIN_A11Y_RELAYOUT_MS after that frame, was not overtaken by another, and
+ * found every node where the mirror has it, with none in transition. The shim
+ * then sends `mark_described` (upstream.h), on a commit of its own if the app
+ * draws nothing. Every frame that changes a pixel ends it, and so does a
+ * pushed tree whose nodes are not the same ones in the same places; such a
+ * push starts a sweep's clock itself, because no frame need follow it. A push
+ * that changes only words or states does not end it. So a frame is described about
+ * VITRIN_A11Y_RELAYOUT_MS plus one sweep after it was drawn, a jump
+ * VITRIN_A11Y_SETTLE_READS sweeps later still, and an app that never stops
+ * drawing is never described. What it cannot see: an app that has laid a move
+ * out, answers for it, and draws it later than those still sweeps take.
+ *
  * LATE RE-READ. Every adopted node also owes one more re-read of its states,
  * extents and text VITRIN_A11Y_LATE_MS after the app first answered for it,
  * on a timer: bounded (one per new node), started by the adoption the app
@@ -313,6 +330,13 @@ struct vitrin_a11y {
 	bool relayout_again; /* a frame came while a sweep was on the bus */
 	unsigned sweeping;   /* the sweep's reads not yet freed: one sweep at a time */
 	uint64_t settle_at;  /* CLOCK_MONOTONIC ms a node in transition is re-read by; 0: none */
+	/* DESCRIBED, above. */
+	uint64_t drawn_at;   /* CLOCK_MONOTONIC ms of the last frame drawn; 0: none */
+	uint64_t swept_at;   /* ... of the last sweep's start */
+	bool sweep_clean;    /* nothing moved, or was drawn, since then */
+	uint64_t layout;     /* digest of the last pushed tree's nodes and places */
+	bool described;      /* the last pushed tree describes the last frame */
+	bool described_said; /* ... and upstream.c has been told, since the last push */
 	uint64_t transitions; /* nodes a sweep marked in transition (IN TRANSITION) */
 	uint64_t settled;    /* ... and nodes a sweep found settled again */
 	uint64_t walks;     /* root walks started: one per root per embed */
@@ -350,8 +374,11 @@ void vitrin_a11y_frame_committed(struct vitrin_shim *s);
 /* The shim composed a frame with new pixels from the app (output.c), from
  * any of its surfaces: (re)start the relayout sweep's clock (MOVED WITHOUT A
  * WORD). Not the toplevel's commit: Firefox draws its content in a
- * subsurface, and its toplevel committed twice in a whole corpus session. */
-void vitrin_a11y_frame_drawn(struct vitrin_shim *s);
+ * subsurface, and its toplevel committed twice in a whole corpus session.
+ * `changed` is false for a frame composed again with no pixel changed (an app
+ * that only asked for a frame callback): what described the last frame
+ * describes it too (DESCRIBED). */
+void vitrin_a11y_frame_drawn(struct vitrin_shim *s, bool changed);
 
 /* The end of one dispatch round of the bus (vitrin_a11y_bus_pump): the
  * coalescing point. */

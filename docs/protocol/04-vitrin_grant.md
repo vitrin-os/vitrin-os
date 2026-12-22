@@ -761,7 +761,7 @@ realm's surface.
 
 | use | under a `node:` grant |
 |---|---|
-| `capture_frame` | the whole realm view at its full size, with **every pixel outside those rectangles redacted** to opaque black (frame bytes `00 00 00 ff`); a frame the tree does not yet describe is redacted whole |
+| `capture_frame` | the whole realm view at its full size, with **every pixel outside those rectangles redacted** to opaque black (frame bytes `00 00 00 ff`); a frame the tree does not yet describe is redacted whole, and the core takes every new frame for one until the realm's shim has said otherwise ([`mark_described`](10-vitrin_shim_surface.md#mark_described-since-2)) |
 | `observe_tree` | the subtree rooted at the node; nothing outside it is served, whole or as a delta, and a delta is the difference between two subtrees |
 | pointer `move` | delivered if the point (after clamping) is in those rectangles; otherwise refused `not_granted` and nothing is delivered |
 | pointer `button`, `scroll` | delivered at **this grant's own last admitted move**, re-asserted first, if that point is in those rectangles now; otherwise (or before any move) refused `not_granted` and nothing is delivered |
@@ -793,6 +793,13 @@ page re-renders asks for a new grant.
 
 Consequences worth stating rather than deriving:
 
+- **A capture is black while the app is drawing.** For an app read through its
+  accessibility stack, the shim can say that the tree fits a frame only after
+  it has read every node again, at least 100 ms after that frame, and an app
+  that moved something is read twice more. So a capture right after a scroll is
+  redacted whole, and an app that never stops drawing, even outside the granted
+  element, is never served to a `node:` grant. An agent that gets a black frame
+  captures again. An app that sets its own tree has no such wait.
 - **Whole-realm authority covers every node; a node covers no wider.** A
   null-or-empty `resource` covers any `node:`; a `node:` covers itself and its
   descendants, never the whole realm, never a `net:` endpoint, never a sibling.

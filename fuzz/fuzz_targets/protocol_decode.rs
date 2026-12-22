@@ -109,6 +109,7 @@ type Damage = gen::vitrin_shim_surface::requests::Damage;
 type Commit = gen::vitrin_shim_surface::requests::Commit;
 type PushTree = gen::vitrin_shim_surface::requests::PushTree;
 type SetTreeSource = gen::vitrin_shim_surface::requests::SetTreeSource;
+type MarkDescribed = gen::vitrin_shim_surface::requests::MarkDescribed;
 type FrameDone = gen::vitrin_shim_surface::events::FrameDone;
 type BufferDone = gen::vitrin_shim_surface::events::BufferDone;
 type SeatMotion = gen::vitrin_shim_seat::events::Motion;
@@ -262,6 +263,7 @@ impl_decode_msg_no_fd!(
     Damage,
     Commit,
     SetTreeSource,
+    MarkDescribed,
     FrameDone,
     BufferDone,
     SeatMotion,
@@ -406,6 +408,7 @@ static DECODERS: &[Decoder] = decoder_table!(
     Commit,
     PushTree,
     SetTreeSource,
+    MarkDescribed,
     FrameDone,
     BufferDone,
     SeatMotion,

@@ -655,6 +655,16 @@ impl MockShim {
         Ok(self.tree_serial)
     }
 
+    /// Say the tree describes the next commit's content (`mark_described`,
+    /// since version 2). This fixture draws and describes in one step, so it
+    /// can say so beside the push; a real shim's bridge learns it later.
+    pub fn mark_described(&mut self) -> Result<(), MockShimError> {
+        let mark = shim_surface::requests::MarkDescribed {};
+        self.conn
+            .send_message(&mark.encode(self.surface_id), None)?;
+        Ok(())
+    }
+
     /// Send `commit`, atomically latching the pending attach + damage.
     pub fn commit(&mut self) -> Result<(), MockShimError> {
         let commit = shim_surface::requests::Commit {};
@@ -667,6 +677,7 @@ impl MockShim {
     pub fn commit_wide_tree(&mut self, count: u32) -> Result<(), MockShimError> {
         self.attach_frame(0)?;
         self.push_tree(&wide_tree(count, self.width, self.height))?;
+        self.mark_described()?;
         self.commit()
     }
 
@@ -828,6 +839,7 @@ impl MockShim {
                     synthetic_tree(n)
                 };
                 self.push_tree(&tree)?;
+                self.mark_described()?;
             }
             self.commit()?;
             let mut frame_done = false;

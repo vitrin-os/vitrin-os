@@ -121,12 +121,13 @@ pub(crate) struct RealmViewFrame<'a> {
     /// `node:` grant maps the tree's buffer-coordinate bounds through
     /// (P2.2.6, [`crate::semantic::NodeScope`]).
     pub surface: Option<crate::semantic::PlacedSurface>,
-    /// Whether `rgba` is a composition of the surface content the scene
-    /// holds now. The view is refreshed at redraw, so inside one dispatch
-    /// round it can still show the previous commit while the tree (latched
-    /// at that commit) is already the next one. A `node:` grant's capture of
-    /// a frame that is not current is redacted whole, never redacted by a
-    /// tree that does not describe it.
+    /// Whether the scene's tree describes `rgba`. Two things can part them:
+    /// the view is refreshed at redraw, so inside one dispatch round it can
+    /// still show the previous commit while the tree is already the next
+    /// one; and the pixels can be newer than the tree, which the core learns
+    /// only from the shim ([`crate::scene::Scene::described`]). A `node:`
+    /// grant's capture of a frame that is not current is redacted whole,
+    /// never redacted by a tree that does not describe it.
     pub current: bool,
 }
 

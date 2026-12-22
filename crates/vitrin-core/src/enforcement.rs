@@ -249,7 +249,8 @@
 //!   copy, so the frame keeps its size and coordinates and what is outside
 //!   never reaches the memfd. A frame the tree does not yet describe
 //!   ([`RealmViewFrame::current`] false: the view not recomposed since the
-//!   commit the tree latched at) is redacted whole.
+//!   commit the tree latched at, or pixels the shim has not said its tree
+//!   describes) is redacted whole.
 //! - **observe_tree**: [`semantic::render_tree`] answers over the subtree
 //!   ([`crate::semantic::TreeSlot::answer_scoped`]), whole or as a delta.
 //! - **pointer**: a move is admitted at the point it is delivered to (after
@@ -1760,8 +1761,7 @@ impl Chokepoint {
                 let rendered = match live_view(env.realm_view) {
                     // A `node:` grant keeps its subtree's rectangles and
                     // nothing else; of a frame the tree does not describe
-                    // (the view not yet recomposed since the commit the tree
-                    // latched at) it keeps nothing.
+                    // (`RealmViewFrame::current`) it keeps nothing.
                     Some(view) => {
                         let keep = scope.as_ref().map(|scope| {
                             if view.current {

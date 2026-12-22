@@ -725,6 +725,8 @@ static int on_relayout_timer(void *data) {
 	}
 	a->relayout_first = 0;
 	a->settle_at = 0;
+	a->swept_at = now_ms();
+	a->sweep_clean = true;
 	a->relayouts++;
 	for (size_t i = 0; i < a->cap; i++) {
 		struct vitrin_a11y_node *n = a->slots[i];
@@ -761,6 +763,23 @@ static void sweep_ended(struct vitrin_shim *s) {
 			return;
 		}
 	}
+	/* DESCRIBED: nothing is moving. If this sweep began long enough after the
+	 * last frame and found nothing, the tree describes that frame; the round's
+	 * end says so. If not, one more, unless something has started its clock. */
+	if (a->sweep_clean && a->swept_at >= a->drawn_at + VITRIN_A11Y_RELAYOUT_MS) {
+		a->described = true;
+	} else if (!a->described && a->relayout_first == 0) {
+		a->relayout_first = now_ms();
+		wl_event_source_timer_update(a->relayout_timer, VITRIN_A11Y_RELAYOUT_MS);
+	}
+}
+
+/* DESCRIBED: the last pushed tree may not fit the last frame any more. */
+static void undescribe(struct vitrin_shim *s) {
+	s->a11y.described = false;
+	s->a11y.described_said = false;
+	s->a11y.sweep_clean = false;
+	vitrin_upstream_set_described(s, false);
 }
 
 static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_message *m) {
@@ -806,6 +825,7 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 			if (n->extents_ok) {
 				n->extents_ok = false;
 				a->gen++;
+				a->sweep_clean = false;
 			}
 			n->have |= HAVE_EXTENTS;
 			break;
@@ -915,6 +935,7 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 			memcpy(n->ext, e, sizeof(e));
 			n->extents_ok = true;
 			a->gen++;
+			a->sweep_clean = false;
 			if (c->sweep) {
 				a->moved++;
 			}
@@ -1671,6 +1692,28 @@ static uint32_t snap_visit(struct snap *sn, struct vitrin_a11y_node *m, int dept
 	return idx;
 }
 
+/* DESCRIBED (a11y.h): which nodes the tree holds, how they nest and where
+ * they are, and nothing else, so that a push that changes only words or
+ * states does not end what a sweep established. */
+static uint64_t layout_digest(const struct snap *sn) {
+	uint64_t h = 14695981039346656037ull;
+	for (size_t i = 0; i < sn->n; i++) {
+		const struct vitrin_atspi_node *n = &sn->nodes[i];
+		h ^= n->bus != NULL ? key_hash(n->bus, n->path) : 0;
+		h *= 1099511628211ull;
+		const uint32_t v[6] = {
+			(uint32_t)n->n_kids, n->has_extents,
+			(uint32_t)n->extents[0], (uint32_t)n->extents[1],
+			(uint32_t)n->extents[2], (uint32_t)n->extents[3],
+		};
+		for (size_t j = 0; j < 6; j++) {
+			h ^= v[j];
+			h *= 1099511628211ull;
+		}
+	}
+	return h;
+}
+
 /* Normalize the mirror and stage it for the next commit (upstream.c). */
 static void push_tree(struct vitrin_shim *s) {
 	struct vitrin_a11y *a = &s->a11y;
@@ -1716,12 +1759,14 @@ static void push_tree(struct vitrin_shim *s) {
 	} else if (ok && n_roots == 1) {
 		snap_visit(&sn, lookup(a, roots[0].bus_name, roots[0].path), 0);
 	}
+	uint64_t layout = ok ? layout_digest(&sn) : 0;
 	ok = ok && vitrin_a11y_serialize(sn.nodes, sn.n, &payload, &len, &kept);
 	free(sn.nodes);
 	free(sn.kids);
 	if (!ok) {
 		a->errors++;
 		wlr_log(WLR_ERROR, "a11y: out of memory normalizing the tree; not pushed");
+		undescribe(s); /* the core keeps an older tree than the mirror */
 		return;
 	}
 	if (kept < sn.n && !a->tree_cut_logged) {
@@ -1735,23 +1780,38 @@ static void push_tree(struct vitrin_shim *s) {
 	if (fd < 0) {
 		a->errors++;
 		wlr_log(WLR_ERROR, "a11y: cannot put the tree in a sealed memfd: %s", strerror(errno));
+		undescribe(s);
 		return;
 	}
 	a->trees++;
+	a->described_said = false;
+	if (layout != a->layout) {
+		a->layout = layout;
+		undescribe(s);
+		relayout_arm(s);
+	}
 	vitrin_upstream_stage_tree(s, fd, (uint32_t)len, VITRIN_TREE_SOURCE_A11Y);
 }
 
 
 void vitrin_a11y_round_end(struct vitrin_shim *s) {
 	struct vitrin_a11y *a = &s->a11y;
-	if (!a->dirty || a->pending > 0) {
+	if (a->pending > 0) {
 		return;
 	}
-	a->dirty = false;
-	a->pushes++;
-	push_tree(s);
-	if (a->dump_path != NULL) {
-		write_dump(s);
+	if (a->dirty) {
+		a->dirty = false;
+		a->pushes++;
+		push_tree(s);
+		if (a->dump_path != NULL) {
+			write_dump(s);
+		}
+	}
+	/* Every pushed tree needs the mark again: the core drops it with each
+	 * tree it latches. */
+	if (a->described && !a->described_said) {
+		a->described_said = true;
+		vitrin_upstream_set_described(s, true);
 	}
 }
 
@@ -1791,7 +1851,14 @@ void vitrin_a11y_finish(struct vitrin_shim *s) {
 	a->settling = 0;
 }
 
-void vitrin_a11y_frame_drawn(struct vitrin_shim *s) {
+void vitrin_a11y_frame_drawn(struct vitrin_shim *s, bool changed) {
+	if (changed) {
+		undescribe(s);
+		s->a11y.drawn_at = now_ms();
+	} else if (s->a11y.described) {
+		/* A new buffer all the same, so the core needs the mark with it. */
+		vitrin_upstream_set_described(s, true);
+	}
 	relayout_arm(s);
 }
 

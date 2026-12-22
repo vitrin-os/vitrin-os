@@ -191,6 +191,13 @@ mapfile -t sources < <(grep '^EV push_tree ' "$CORE_LOG" | sed 's/.* source=\([a
 $(grep -E '^EV (set_tree_source|push_tree) ' "$CORE_LOG")"
 ok "set_tree_source named every push native, right before it"
 
+# GHSA-mfwp-6fhv-hw52: an app that sets its own tree sets it with the commit it
+# describes, so every commit that carried one is marked described. The destroy's
+# empty tree is the shim's word that there is none, and covers nothing.
+unmarked="$(awk '/^EV push_tree /{t=!/ size=16 /} /^EV commit /{if (t && !/ described=1$/) print; t=0}' "$CORE_LOG")"
+[[ -z "$unmarked" ]] || fail "commits with a native tree and no mark_described: $unmarked"
+ok "every commit that carried a native tree was marked described"
+
 # t0 and t1 were committed with a buffer, so their trees must ride a frame
 # that attaches one. t2, deep and the destroy were not: their frame may be a
 # tree-only commit or a re-presentation of unchanged pixels -- which of the two

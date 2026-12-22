@@ -308,6 +308,13 @@ With the payload page's one-button example ("OK" at (10, 20), 80 × 30), the
 70 bytes the app writes are the 70 bytes the core reads. The next frame, if
 its tree is the same, is the same flow without `push_tree` on the second leg.
 
+Every `commit` the shim sends while the app sets its own tree also carries
+[`mark_described`](10-vitrin_shim_surface.md#mark_described-since-2) (left out
+above): the app has said with its own `wl_surface.commit` that this tree
+describes this frame. A capture under a `node:` grant depends on it, so an app
+that moves an element and keeps its old tree shows that grant whatever is now
+at the old place.
+
 ## What the tree confers, and what it does not
 
 **Nothing on the app.** The tree is the app's statement about its own window.

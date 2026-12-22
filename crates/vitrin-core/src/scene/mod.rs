@@ -267,6 +267,9 @@ pub(crate) struct Scene {
     /// [`realms::RealmScenes`] makes. Not part of [`Self::generation`]: a
     /// tree changes no composed pixel, and a bind is not a repaint.
     tree: crate::semantic::TreeSlot,
+    /// Whether the shim has said that `tree` describes the pixels committed
+    /// here ([`Self::mark_described`]).
+    described: bool,
 }
 
 impl Scene {
@@ -277,13 +280,29 @@ impl Scene {
             generation: 0,
             pending_damage: PendingDamage::Clean,
             tree: crate::semantic::TreeSlot::default(),
+            described: false,
         }
+    }
+
+    /// Whether the committed tree describes the committed pixels, as far as
+    /// the shim has said (`vitrin_shim_surface.mark_described`). New pixels
+    /// and a new tree each end it, because either can arrive without the
+    /// other: an app that scrolls draws first and is re-read later, and until
+    /// then the tree's bounds lie over other elements (GHSA-mfwp-6fhv-hw52).
+    pub fn described(&self) -> bool {
+        self.described
+    }
+
+    /// The commit just latched carried the shim's `mark_described`.
+    pub fn mark_described(&mut self) {
+        self.described = true;
     }
 
     /// Latch a committed semantic tree (the shim server's `commit`, when a
     /// `push_tree` was staged). Returns the version it is served at; `None`
     /// only when the view's clock is spent ([`crate::semantic::TreeSlot::finish`]).
     pub fn commit_tree(&mut self, tree: crate::semantic::Prepared) -> Option<u32> {
+        self.described = false;
         self.tree.finish(tree)
     }
 
@@ -309,8 +328,12 @@ impl Scene {
     }
 
     /// Move this view's epoch for a change made outside the scene: its
-    /// geometry or its stacking, which [`realms::RealmScenes`] owns.
+    /// geometry or its stacking, which [`realms::RealmScenes`] owns, or new
+    /// frame content held outside it (a retained dmabuf).
     pub fn bump_epoch(&mut self, cause: crate::semantic::EpochCause) {
+        if matches!(cause, crate::semantic::EpochCause::Frame) {
+            self.described = false;
+        }
         self.tree.bump(cause);
     }
 
@@ -347,7 +370,7 @@ impl Scene {
             .is_some_and(|prev| prev.width == content.width && prev.height == content.height);
         self.surface = Some(content);
         self.generation = self.generation.wrapping_add(1);
-        self.tree.bump(crate::semantic::EpochCause::Frame);
+        self.bump_epoch(crate::semantic::EpochCause::Frame);
         self.pending_damage = if same_geometry {
             self.pending_damage.fold(damage)
         } else {
@@ -365,7 +388,7 @@ impl Scene {
         // would be serving a stale view. The epoch is kept, and moves: the
         // view now shows the background.
         self.tree.clear();
-        self.tree.bump(crate::semantic::EpochCause::Frame);
+        self.bump_epoch(crate::semantic::EpochCause::Frame);
         self.generation = self.generation.wrapping_add(1);
         // The whole view changes (background replaces whatever was there),
         // which no surface-local rectangle from before this call could name.

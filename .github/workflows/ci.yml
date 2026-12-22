@@ -433,6 +433,9 @@ jobs:
         #   * `integration`'s node-stability gate (★P2.2.8), which filters
         #     `unittest discover` to `test_real_node_stability.py` and
         #     asserts `Ran N` with N >= 1 the same way, for the same reason.
+        #   * `integration`'s node-capture gate (GHSA-mfwp-6fhv-hw52), which
+        #     filters `unittest discover` to `test_real_node_capture.py` and
+        #     asserts `Ran N` with N >= 1 the same way, for the same reason.
         #   * `integration`'s in-transition gate (P2.3.4), which filters
         #     `unittest discover` to `test_real_in_transition.py` and
         #     asserts `Ran N` with N >= 1 the same way, for the same reason.
@@ -1863,7 +1866,7 @@ jobs:
           # check on a file no one had claimed to write. The extraction below
           # is anchored to array ENTRIES (two-space indent, then the name) so
           # a comment can never nominate a gate.
-          for gate in test_real_trust_band.py test_two_realms.py test_layout.py test_input_switch.py test_attention.py test_real_clipboard.py test_screenshot.py test_real_gestures.py test_real_confinement.py test_launch.py test_shell.py test_real_seccomp.py test_real_powerbox.py test_real_node_text.py test_real_in_transition.py test_nested_window.py; do
+          for gate in test_real_trust_band.py test_two_realms.py test_layout.py test_input_switch.py test_attention.py test_real_clipboard.py test_screenshot.py test_real_gestures.py test_real_confinement.py test_launch.py test_shell.py test_real_seccomp.py test_real_powerbox.py test_real_node_text.py test_real_node_capture.py test_real_in_transition.py test_nested_window.py; do
             if [ ! -f "tests/integration/$gate" ]; then
               echo "::error::named property gate tests/integration/$gate is missing -- unittest discover would not collect it and this job would stay green with that property's evidence contributing nothing. Restore it, or retire it from run.sh's PROPERTY_GATES, this list, and tests/integration/README.md's gate table together."
               missing=1
@@ -1884,7 +1887,7 @@ jobs:
             test_real_clipboard.py test_screenshot.py test_real_gestures.py \
             test_real_confinement.py test_launch.py test_shell.py \
             test_real_seccomp.py test_real_powerbox.py \
-            test_real_node_text.py test_real_in_transition.py test_nested_window.py \
+            test_real_node_text.py test_real_node_capture.py test_real_in_transition.py test_nested_window.py \
             | sort -u)
           if [ "$runsh_gates" != "$ci_gates" ]; then
             echo "::error::this job's copy of run.sh's PROPERTY_GATES has drifted. It has drifted three times before, each time leaving named gates unguarded while this job stayed green. Diff follows; edit run.sh, this list and tests/integration/README.md's gate table together."
@@ -2371,6 +2374,30 @@ jobs:
             exit 1
           fi
           echo "In-transition gate: ${ran} test(s) actually ran"
+
+      - name: "Node-scoped capture, GHSA-mfwp-6fhv-hw52 (real vitrind -> real vitrin-shim -> Firefox -> SDK observe)"
+        # tests/integration/test_real_node_capture.py: a page scrolls another
+        # element to where the granted one was, and no capture under the
+        # `node:` grant holds a pixel of it. Prints the share of captures
+        # redacted whole. Same browser, same FAIL-not-skip rule and same
+        # `Ran N >= 1` bound as the steps above.
+        if: hashFiles('tests/integration/run.sh') != ''
+        env:
+          VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
+        run: |
+          log="${RUNNER_TEMP}/node-capture.log"
+          PYTHONPATH="$PWD/sdk/python/src" VITRIN_REPO="$PWD" \
+            python3 -m unittest discover -s tests/integration -p 'test_real_node_capture.py' -v \
+            2>&1 | tee "$log"
+          status="${PIPESTATUS[0]}"
+          { echo "## Node-scoped capture"; echo ""; grep '^\[node-capture\]' "$log" || true; } >> "$GITHUB_STEP_SUMMARY"
+          [ "$status" -eq 0 ] || exit "$status"
+          ran="$(sed -n 's/^Ran \([0-9][0-9]*\) test.*/\1/p' "$log" | tail -1)"
+          if [ -z "$ran" ] || [ "$ran" -lt 1 ]; then
+            echo "::error::the node-capture gate collected ${ran:-no} test(s): the name filter matched nothing, so this step held nothing. Restore tests/integration/test_real_node_capture.py under that name, or retire this step in the same commit."
+            exit 1
+          fi
+          echo "Node-capture gate: ${ran} test(s) actually ran"
 
       - name: Keep the transition measurement
         if: always() && hashFiles('tests/integration/run.sh') != ''

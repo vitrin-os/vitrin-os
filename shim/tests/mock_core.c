@@ -316,6 +316,8 @@ struct core {
 	/* push_tree (P2.1.5): the envelope the real core checks, checked here
 	 * the same way so a shim that sends a bad one is a named FAIL. */
 	uint32_t tree_version;
+	/* mark_described arrived since the last commit. */
+	bool next_described;
 	/* The producer set_tree_source named for the next push_tree (P2.5.5):
 	 * 0 for none, else a vitrin_shim_surface.tree_source value. */
 	uint32_t next_tree_source;
@@ -1339,13 +1341,14 @@ static void handle_commit(struct core *c, const uint8_t *f, size_t len) {
 		c->max_inflight = c->inflight;
 	}
 	trace("EV commit n=%llu buffer_id=%u rects=%d damage_area=%llu surface_area=%llu "
-		"bytes=%llu digest=%016llx dominant=%06x dominant_pct=%u inflight=%d",
+		"bytes=%llu digest=%016llx dominant=%06x dominant_pct=%u inflight=%d described=%d",
 		(unsigned long long)c->commits, committed_id, c->damage_len,
 		(unsigned long long)area, (unsigned long long)surface_area,
 		(unsigned long long)bytes, (unsigned long long)digest,
-		dominant, dominant_pct, c->inflight);
+		dominant, dominant_pct, c->inflight, c->next_described);
 
 	c->damage_len = 0;
+	c->next_described = false;
 
 	/* Exactly one frame_done owed per commit, sent after `frame_delay_ms`
 	 * so a deliberately slow core is expressible. */
@@ -1451,6 +1454,21 @@ static void handle_set_tree_source(struct core *c, const uint8_t *f, size_t len)
 	trace("EV set_tree_source source=%u", (unsigned)req.source);
 }
 
+/* mark_described (GHSA-mfwp-6fhv-hw52): traced here and on the commit it is
+ * latched by, so a test can say which commits the shim vouched for. */
+static void handle_mark_described(struct core *c, const uint8_t *f, size_t len) {
+	uint32_t oid = 0;
+	vitrin_shim_surface_req_mark_described_t req;
+	vitrin_decode_status_t st =
+		vitrin_shim_surface_req_mark_described_decode(f, len, -1, &oid, &req);
+	if (st != VITRIN_DECODE_OK) {
+		fail(c, "mark_described decode: %s", vitrin_decode_status_string(st));
+		return;
+	}
+	c->next_described = true;
+	trace("EV mark_described");
+}
+
 static void dispatch(struct core *c, const uint8_t *f, size_t len, int fd) {
 	vitrin_frame_header_t hdr;
 	if (vitrin_frame_header_decode(f, len, &hdr) != VITRIN_DECODE_OK) {
@@ -1493,6 +1511,8 @@ static void dispatch(struct core *c, const uint8_t *f, size_t len, int fd) {
 			handle_commit(c, f, len);
 		} else if (hdr.opcode == VITRIN_SHIM_SURFACE_REQ_SET_TREE_SOURCE_OPCODE) {
 			handle_set_tree_source(c, f, len);
+		} else if (hdr.opcode == VITRIN_SHIM_SURFACE_REQ_MARK_DESCRIBED_OPCODE) {
+			handle_mark_described(c, f, len);
 		} else {
 			fail(c, "unknown surface opcode %u", hdr.opcode);
 		}

@@ -82,6 +82,11 @@
  * may set its tree every frame -- egui rebuilds its AccessKit tree every frame
  * -- and costs the core nothing when it did not change.
  *
+ * DESCRIBED WITH EVERY COMMIT. While this file owns the upstream tree, every
+ * commit the shim sends carries `mark_described` (upstream.c): the app sets
+ * its tree with the commit that draws what it describes, and a commit with no
+ * new tree is the app saying the current one still holds (page 15).
+ *
  * DOUBLE-BUFFERED BY wlroots, NOT BY HAND. The pending and current trees are
  * a `wlr_surface_synced`, so a tree set on a surface whose commit is cached
  * (a synchronized subsurface, a commit held by a lock) becomes current with

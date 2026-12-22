@@ -1892,6 +1892,17 @@ and would leave the button refused for as long as it runs. And a `node:` grant
 stays on the button through such a change: a grant given for one row of a list
 that recycles its rows covers whichever row is drawn there next.
 
+**An agent that may see one element sees nothing while the app draws.** Most
+apps do not say when an element moves, so after every frame the sandbox
+reads each element's place again before it shows a `node:` grant any of it.
+That takes at least a tenth of a second after the last frame, and longer
+after a scroll. Until then the capture is black throughout, and an app that
+never stops drawing, a video or a spinner anywhere in its window, stays
+black for such a grant. A blinking text cursor is a frame too, so while one
+blinks most captures are black. An app that lays a move out and draws it
+late, later than those readings take, can still show the neighbouring
+element for that moment.
+
 <!-- limit: agent-cursor-visible-realm-only -->
 **The agent cursor is drawn only for the visible realm.** The core paints a
 small crosshair where an agent is pointing, so a human can see that an agent

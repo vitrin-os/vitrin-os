@@ -3927,10 +3927,10 @@ fn dispatch_principal<H: RuntimeHost>(
                 // (P2.2.6), both read from the realm's own scene on the same
                 // line: where its surface sits in the view now (the
                 // placement the compositor and the router share), and
-                // whether the cached bytes are a composition of the content
-                // the scene holds now. The tree a node grant is judged
-                // against latched at the commit the scene holds, so a frame
-                // from an earlier commit is one the tree does not describe.
+                // whether the tree a node grant is judged against describes
+                // the cached bytes. It does when they are a composition of
+                // the content the scene holds now, and the shim has said its
+                // tree describes that content.
                 let geom = view.view_geometry();
                 let realm_view = |realm_id: &RealmId| {
                     view_cache.get(realm_id).map(|cached| {
@@ -3949,11 +3949,12 @@ fn dispatch_principal<H: RuntimeHost>(
                                 }
                             }),
                             current: scene.is_some_and(|scene| {
-                                cached.key
-                                    == ViewKey {
-                                        generation: scene.generation(),
-                                        size: (width, height),
-                                    }
+                                scene.described()
+                                    && cached.key
+                                        == ViewKey {
+                                            generation: scene.generation(),
+                                            size: (width, height),
+                                        }
                             }),
                         }
                     })
@@ -13169,9 +13170,14 @@ mod tests {
         // connection class no principal can address. It names the producer
         // of the next `push_tree` for the core's accounting and arranges,
         // stacks and routes nothing, so invariant 2 is not at stake.
+        //
+        // Re-pinned 65 -> 66 for GHSA-mfwp-6fhv-hw52, decision taken: the one
+        // message is `vitrin_shim_surface.mark_described`, on the shim
+        // connection class too. It says whether a tree describes a commit's
+        // pixels and arranges nothing, so invariant 2 is not at stake.
         assert_eq!(
             vitrin_protocol::generated::MESSAGE_COUNT,
-            65,
+            66,
             "a message was added to the IDL. If it is a request on \
              vitrin_layout_arrange or vitrin_layout_focus, D-018(2) invariant 2 is at \
              stake: this scene shows one realm, unstacked and unoverlapped, so it cannot \

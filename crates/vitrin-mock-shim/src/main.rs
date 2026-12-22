@@ -64,6 +64,10 @@
 //! - `--linger SECS` — with `--serve`, paint one frame and then commit a
 //!   descriptor that takes `SECS` seconds to close
 //!   ([`MockShim::commit_lingering_dmabuf`]), then serve on.
+//! - `--hang-up-and-stay` — with `--serve`, close the core connection after
+//!   bring-up and live on: the hostile shim that is over but does not leave.
+//!   It installs no signal handling, so it withstands `SIGTERM` only where
+//!   that is blocked for it, which is inside a confined realm.
 //! - `--seat` — with `--serve`, mint the input-delivery object
 //!   ([`MockShim::get_seat`]) during bring-up, so the core's `ShimServer`
 //!   has a seat to address. A real shim mints one; the fixture defaulted to
@@ -156,6 +160,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if flag("--hang-up-and-stay") {
+        drop(shim);
+        loop {
+            std::thread::park();
+        }
+    }
 
     // `--seat`: mint the input-delivery object so the core has a seat to
     // address. Without it every routed seat event drops undelivered, and the

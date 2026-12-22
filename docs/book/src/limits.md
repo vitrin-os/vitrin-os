@@ -2024,7 +2024,10 @@ as those fifteen apps keep running, and revocation will not get one back.
 it.** The cap counts *live* realms, not launches: `Realm::occupies_capacity`
 excludes the terminal state and `capacity_used` — not `len` — is what a launch
 is refused against, so when a realm's app exits its slot returns and the
-session can launch again. Sixteen *simultaneously live* realms is the limit,
+session can launch again. The slot returns when the core has **reaped** the
+realm's process, not when the realm stops answering: a shim that closes its
+core connection and stays is asked to leave with `SIGTERM`, killed with
+`SIGKILL` two to three seconds later, and counted until then. Sixteen *simultaneously live* realms is the limit,
 not sixteen launches per session. Both halves have to be published together or
 each becomes a lie: **no principal and no wire request can end a realm** —
 revocation, disconnect and the dead-man switch all leave the process running
@@ -2038,10 +2041,18 @@ whether to approve one.
 **Launched realms accumulate for the life of a session.** An exited realm
 keeps its row so `unavailable` keeps meaning *not ever*, so a session that
 launches continuously grows a table of dead names it never frees. It costs no
-process, no descriptor and no pixels — a name and a spawn config — and it is
-bounded only by the grant's rate ceiling and expiry, not by a count. A
+process, no descriptor and no pixels — a name, a spawn config, and the realm's
+runtime directory, which is kept as evidence and removed when the session
+ends — and it is bounded only by the grant's rate ceiling and expiry, not by a count. A
 long-lived session driven by an agent launching on a timer will grow that
 table without limit.
+
+**With `--isolation=off`, what the core kills is the shim and nothing under
+it.** There is no pid namespace to die with it, so a killed shim's app lives on
+under init, uncounted; and if the core itself is killed, a shim that ignores
+its closed connection lives on too. At the default isolation neither happens:
+the app dies with its shim, and a realm whose core has died is ended within
+about two seconds.
 
 <!-- limit: clipboard-is-a-bounded-channel -->
 **A human can now move text between two realms, and that is a channel with a

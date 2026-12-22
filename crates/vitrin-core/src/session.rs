@@ -285,9 +285,10 @@ pub(crate) struct Runtime<H: PreemptionHook> {
     /// questions: the *registry* answers "does this realm exist, and does it
     /// admit petitions" and holds every configured realm from load to the
     /// end of the session; this map answers "is there a shim session for it
-    /// right now" and holds only realms that were forked and have not been
-    /// torn down. An `Exited` realm is in the registry and, after
-    /// [`shutdown_realm`], not here.
+    /// right now" and holds only realms that were forked and whose process
+    /// has not been reaped. An `Exited` realm is in the registry and not
+    /// here: [`with_realm_teardown`] drops its entry, and its descriptors
+    /// with it, as soon as the process is collected.
     ///
     /// Empty until the fork, and the ordering behind that is the module's
     /// central invariant rather than an initialization detail: [`install`]
@@ -295,6 +296,10 @@ pub(crate) struct Runtime<H: PreemptionHook> {
     /// because a shim whose connection nothing services blocks on `configure`
     /// forever. Spawning first and wiring after is a permanent, silent hang.
     pub realms: BTreeMap<RealmId, RealmRuntime>,
+    /// The runtime trees of realms that ended while the session went on,
+    /// kept as evidence until [`shutdown_realm`] removes them. Paths only: an
+    /// ended realm costs the core no descriptor.
+    remains: Vec<crate::lifecycle::RealmRemains>,
     /// The session's input router: chokepoint-admitted agent actuations and
     /// (nested) physical input converge here before delivery to the shim,
     /// each addressed by its own rule and each landing in its own realm's
@@ -1184,6 +1189,7 @@ impl<H: PreemptionHook> Runtime<H> {
             listener: Some(listener),
             conns: BTreeMap::new(),
             realms: BTreeMap::new(),
+            remains: Vec::new(),
             router,
             shim,
             confinement,
@@ -1767,6 +1773,29 @@ fn attach_spawned_realm<H: RuntimeHost>(
     Ok(())
 }
 
+/// Follow up on every realm that is over but whose process is not
+/// ([`RealmLifecycle::chase`]): reap it, or `SIGKILL` it once its grace
+/// period has run out.
+///
+/// Driven by the one-second sweep rather than by a timer per hang-up. The
+/// sweep already runs in every session, and the cost of its granularity is
+/// that a stubborn shim gets up to a second more than
+/// [`ShutdownTiming::term_grace`].
+fn chase_ending_realms<H: RuntimeHost>(host: &mut H, now: Instant) {
+    let ending: Vec<RealmId> = host
+        .runtime()
+        .realms
+        .iter()
+        .filter(|(_, realm)| realm.life.is_ending())
+        .map(|(realm_id, _)| realm_id.clone())
+        .collect();
+    for realm_id in ending {
+        with_realm_teardown(host, &realm_id, |life, teardown| {
+            life.chase(now, ShutdownTiming::default().term_grace, teardown);
+        });
+    }
+}
+
 /// A `SIGCHLD` arrived: poll **every** live realm for an exit.
 ///
 /// Speculative and cheap by design — `SIGCHLD` says only that *some* child
@@ -1818,6 +1847,10 @@ pub(crate) fn shutdown_realm<H: RuntimeHost>(host: &mut H) {
     // releasing one before its runtime tree is gone would let a second core
     // call that tree stale while this one is still taking it apart.
     host.runtime().realms.clear();
+    // ...and the trees of the realms that ended before the session did.
+    for remains in std::mem::take(&mut host.runtime().remains) {
+        remains.remove();
+    }
 }
 
 /// Every realm with a live shim session, in id order.
@@ -1900,6 +1933,20 @@ fn with_realm_teardown<H: RuntimeHost, T>(
             Some(f(&mut realm.life, &mut teardown))
         })
     };
+    // **A reaped realm gives its descriptors back now, not at shutdown**
+    // (GHSA-63xq-4gp9-v9rw): the entry holds the realm's `flock` and its
+    // outbox's eventfd, and a session that kept them for every realm it ever
+    // launched ran out of descriptors. Its process is collected, so the only
+    // thing left to do for it is to delete its tree at the end.
+    let runtime = host.runtime();
+    if let Some(remains) = runtime
+        .realms
+        .get(realm_id)
+        .and_then(|realm| realm.life.remains())
+    {
+        runtime.realms.remove(realm_id);
+        runtime.remains.push(remains);
+    }
     // Here rather than in `close_realm` because this is the funnel every death
     // path shares -- `close_realm`, `reap_realm` and `shutdown_realm` all
     // arrive through it, and a rebind wired to one of the three would leave a
@@ -2060,6 +2107,9 @@ fn sweep_at<H: RuntimeHost>(host: &mut H, now: Instant) {
     for (entry, why) in runtime.kernel.deliveries.expire_due(now) {
         journal_abandoned(runtime, entry, why);
     }
+
+    // Last, because it needs the whole host rather than the runtime alone.
+    chase_ending_realms(host, now);
 }
 
 /// Route one deferred [`Resolution`] to the connection that petitioned.
@@ -6591,10 +6641,10 @@ pub(crate) fn post_dispatch<H: RuntimeHost>(host: &mut H) {
 ///
 /// # "Live" is `server.is_some()`, not "has a map entry"
 ///
-/// **No production path ever removes a key from [`Runtime::realms`]** — the
-/// entry outlives the process by design, so a `waitpid` and a shutdown ladder
-/// can still find it, and [`close_realm`] leaves it in place with
-/// `server: None`. Deriving the live set from `realms.keys()` therefore made
+/// **An entry in [`Runtime::realms`] can outlive the session it served.** It
+/// stays until the process is reaped, so a `waitpid`, the sweep and a shutdown
+/// ladder can still find it, and [`close_realm`] leaves it in place with
+/// `server: None` while the shim is still leaving. Deriving the live set from `realms.keys()` therefore made
 /// the prune a no-op that could never fire, with the defence-in-depth claim
 /// above stated anyway and a test that only passed because it removed the key
 /// by hand — a state the runtime does not produce.
@@ -9520,6 +9570,226 @@ mod tests {
         );
     }
 
+    /// A rig whose every realm runs `shim_argv` as its shim, with `realm-0`
+    /// started and a `kiosk` template to launch from.
+    fn rig_with_shim(label: &str, shim_argv: &[&str]) -> (Rig, SpawnPaths) {
+        let mut rig = Rig::new(
+            label,
+            ConsentPolicyArg {
+                policy: crate::petitions::ConsentPolicy::Interactive,
+                config: PetitionConfig::default(),
+            },
+        );
+        let app = crate::spawn::tests::mock_shim_bin();
+        rig.host.runtime.kernel.realms = crate::realm::tests::registry_of(vec![
+            crate::realm::tests::realm_with_spawn(
+                crate::realm::WELL_KNOWN_REALM_ID,
+                &app,
+                &["--serve".to_string()],
+                &[],
+            ),
+            crate::realm::tests::template_with_spawn("kiosk", &app, &["--serve".to_string()]),
+        ]);
+        let paths = SpawnPaths::under_with_shim_argv(
+            &rig.dir,
+            shim_argv.iter().map(std::ffi::OsString::from).collect(),
+        );
+        (rig, paths)
+    }
+
+    /// Launch one instance of `kiosk` through the production path.
+    fn launch_kiosk(rig: &mut Rig, paths: &SpawnPaths) -> RealmId {
+        let who = crate::identity::PrincipalIdentity::parse("vitrin://local/agent/demo")
+            .expect("fixture identity");
+        let mut queued = Vec::new();
+        let minted = launch_realm(
+            &rig.host.runtime.kernel.realms,
+            paths,
+            &mut queued,
+            LaunchAsk {
+                template: &RealmId::new("kiosk"),
+                principal: &who,
+                grant: crate::grants::GrantId::from_u64_for_test(9),
+            },
+        )
+        .expect("the launch must be served");
+        apply_launches(&mut rig.host, queued);
+        minted.as_realm_id().clone()
+    }
+
+    fn state_of(host: &TestHost, realm: &RealmId) -> crate::realm::RealmState {
+        host.runtime
+            .kernel
+            .realms
+            .get(realm.as_str())
+            .expect("the realm keeps its row")
+            .state()
+    }
+
+    /// **A launched realm that has exited keeps no descriptor in the core**
+    /// (GHSA-63xq-4gp9-v9rw). Its `flock` and its outbox's eventfd used to
+    /// stay open until shutdown, two per launch, so about 500 launches of an
+    /// app that exits at once left the core unable to open anything.
+    ///
+    /// The runtime tree is the part that is meant to stay, until the session
+    /// ends.
+    #[test]
+    fn a_launched_realm_that_exited_keeps_no_descriptor() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mock = crate::spawn::tests::mock_shim_bin();
+        let (mut rig, paths) = rig_with_shim("exited-fds", &[mock.to_str().unwrap()]);
+        rig.spawn_configured().expect("startup must succeed");
+        // Only descriptors into this rig's own tree: other tests open and
+        // close theirs in this process meanwhile. That leaves the eventfd,
+        // which has no path, to `tests/integration/test_launch.py`, where the
+        // core is a process of its own and every descriptor counts.
+        let root = rig.dir.canonicalize().unwrap();
+        let open_fds = || {
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+                .filter(|target| target.starts_with(&root))
+                .count()
+        };
+
+        let before = open_fds();
+        let mut trees = Vec::new();
+        for _ in 0..4 {
+            let realm = launch_kiosk(&mut rig, &paths);
+            assert!(open_fds() > before, "a live realm holds its lock");
+            let life = &rig.realm(realm.as_str()).life;
+            trees.push(life.runtime_dir().to_path_buf());
+            let pid = life.pid();
+            // SAFETY: a plain signal to the shim this rig just spawned.
+            assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !matches!(
+                state_of(&rig.host, &realm),
+                crate::realm::RealmState::Exited { .. }
+            ) {
+                assert!(Instant::now() < deadline, "{realm} was never reaped");
+                rig.pump(Duration::from_millis(20));
+                reap_realm(&mut rig.host);
+            }
+        }
+        assert_eq!(
+            open_fds(),
+            before,
+            "every realm that exited must have given its descriptors back"
+        );
+
+        assert!(
+            trees.iter().all(|tree| tree.is_dir()),
+            "an ended realm's tree is evidence until the session ends"
+        );
+        shutdown_realm(&mut rig.host);
+        assert!(
+            trees.iter().all(|tree| !tree.exists()),
+            "the session's end removes the trees of realms that ended before it"
+        );
+    }
+
+    /// The other half of the lock's early release: a tree another core has
+    /// claimed since is that core's, and this one's shutdown leaves it alone.
+    #[test]
+    fn an_ended_realms_tree_is_left_alone_once_somebody_else_holds_its_lock() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mock = crate::spawn::tests::mock_shim_bin();
+        let (mut rig, paths) = rig_with_shim("ended-lock", &[mock.to_str().unwrap()]);
+        let realm = launch_kiosk(&mut rig, &paths);
+        let life = &rig.realm(realm.as_str()).life;
+        let (tree, pid) = (life.runtime_dir().to_path_buf(), life.pid());
+        // SAFETY: a plain signal to the shim this rig just spawned.
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while rig.host.runtime.realms.contains_key(&realm) {
+            assert!(Instant::now() < deadline, "the realm was never reaped");
+            rig.pump(Duration::from_millis(20));
+            reap_realm(&mut rig.host);
+        }
+
+        let lock = std::fs::File::open(
+            vitrin_ipc::paths::realm_lock_path_in(&rig.dir, realm.as_str()).unwrap(),
+        )
+        .expect("the lock file is never unlinked");
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .expect("an ended realm's lock is free");
+        shutdown_realm(&mut rig.host);
+        assert!(tree.is_dir(), "a tree under somebody else's lock is theirs");
+    }
+
+    /// **A shim that hangs up and ignores `SIGTERM` is counted until it is
+    /// gone, and is made to go** (GHSA-63xq-4gp9-v9rw). It used to leave the
+    /// cap's arithmetic the moment it closed its connection and then live for
+    /// the rest of the session, so one launch grant could hold any number of
+    /// processes.
+    ///
+    /// The instant is injected, so what is measured is which side of the
+    /// grace period the kill falls on, not the clock.
+    #[test]
+    fn a_shim_that_hangs_up_and_ignores_sigterm_is_counted_and_then_killed() {
+        let _fd = crate::capture::tests::fd_lock();
+        let (mut rig, paths) = rig_with_shim(
+            "stubborn-shim",
+            &[
+                "/bin/sh",
+                "-c",
+                // Ignore SIGTERM first, read some of `configure`, hang up.
+                r#"trap "" TERM; head -c 1 <&3 >/dev/null; exec 3<&-; while :; do sleep 0.05; done"#,
+            ],
+        );
+        let idle = rig.host.runtime.kernel.realms.capacity_used();
+        let realm = launch_kiosk(&mut rig, &paths);
+        let pid = rig.realm(realm.as_str()).life.pid();
+        rig.pump_until(Duration::from_secs(10), |host| {
+            matches!(
+                state_of(host, &realm),
+                crate::realm::RealmState::Ending { .. }
+            )
+        });
+        assert!(
+            rig.host
+                .runtime
+                .kernel
+                .realms
+                .resolve_for_petition(realm.as_str())
+                .is_none(),
+            "a realm whose shim hung up is vacant at once"
+        );
+        assert_eq!(
+            rig.host.runtime.kernel.realms.capacity_used(),
+            idle + 1,
+            "its process is still there, so it still costs a slot"
+        );
+
+        let now = Instant::now();
+        chase_ending_realms(&mut rig.host, now);
+        assert!(
+            process_is_alive(pid),
+            "the shim gets its whole grace period before it is killed"
+        );
+        // Through the sweep, which is what calls this in a session.
+        sweep_at(&mut rig.host, now + ShutdownTiming::default().term_grace);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while rig.host.runtime.realms.contains_key(&realm) {
+            assert!(Instant::now() < deadline, "the shim outlived its SIGKILL");
+            std::thread::sleep(Duration::from_millis(5));
+            reap_realm(&mut rig.host);
+        }
+        assert!(!process_is_alive(pid));
+        assert!(matches!(
+            state_of(&rig.host, &realm),
+            crate::realm::RealmState::Exited { .. }
+        ));
+        assert_eq!(rig.host.runtime.kernel.realms.capacity_used(), idle);
+
+        let entries = rig.entries();
+        let exited = crate::recorder::tests::of_kind(&entries, "realm_exited");
+        assert_eq!(exited.len(), 1, "the end is journaled, once");
+        assert_eq!(exited[0].u64("signal"), libc::SIGKILL as u64);
+        assert!(exited[0].bool("core_initiated"));
+    }
+
     // ------------------------------------------------------------------
     // Multi-realm (WS-E.1.2, issue #208)
     // ------------------------------------------------------------------
@@ -12158,9 +12428,8 @@ mod tests {
     ///
     /// **Driven entirely by the production death path**, which is what makes
     /// it evidence at all. It used to reach in and `realms.remove(&doomed)`
-    /// afterwards, manufacturing a state no production path produces —
-    /// [`close_realm`] leaves the entry with `server: None`, and nothing in the
-    /// runtime ever removes a key from [`Runtime::realms`] before shutdown. The
+    /// afterwards, manufacturing a state [`close_realm`] does not produce: it
+    /// leaves the entry with `server: None` until the shim is reaped. The
     /// prune it was checking was keyed on `realms.keys()` and so could never
     /// fire; the test passed by fabricating its own precondition.
     #[test]
@@ -12185,11 +12454,11 @@ mod tests {
         );
 
         // The realm's shim session ends. Nothing else: the runtime entry
-        // stays, exactly as it does in production.
+        // stays until the process is reaped, exactly as it does in production.
         close_realm(&mut rig.host, &doomed, DeathCause::ConnectionClosed);
         assert!(
             rig.host.runtime.realms.contains_key(&doomed),
-            "fixture check: the death path leaves the runtime entry in place -- if this ever \
+            "fixture check: the entry outlives the session until the reap -- if this ever \
              stops being true, `refresh_view_cache`'s live set is keyed on the wrong fact"
         );
         rig.host.runtime.dirty = true;

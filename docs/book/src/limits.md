@@ -2767,6 +2767,29 @@ lifetime, because there is no signal a designation is coming** — no
 environment variable, no Wayland event, no wakeup; the socket is announced by
 nothing and found by the same convention that finds `wayland-0`.
 
+**A directory you pick reaches the asking agent only; the app in the realm gets
+nothing.** A descriptor of a host directory is a way out of the realm: its holder
+can `fchdir` to it and follow `..` up to the host's `/`, where Landlock gates
+neither `chmod` nor, on most kernels, `connect` to a socket by its path. The core
+delivered one until GHSA-v3r7-86c8-7868, and an app at the default isolation used
+it to change host files' modes and to reach host sockets. So "open this project
+folder in the app" does not exist in v0. It needs the subtree mounted inside the
+realm, where `..` stops at the realm's own root (PRD Doc 2 §12, "subtree
+grants"), and no Phase-2 document schedules that. The agent's own copy is
+unchanged, and it does not confine the agent to the folder: an agent runs
+outside every realm with your own reach.
+
+**The file picker offers regular files, directories and symlinks, and opens only
+the first two; a filesystem that stops answering can still stop the core.**
+FIFOs, sockets and devices are not listed, a symlink row is refused, and a row
+that stopped being a regular file after it was listed is refused without waiting
+(GHSA-grfj-f3c7-9mwr: a FIFO used to hold the whole display server until
+somebody wrote to it). What is not bounded is the filesystem itself. The core
+lists, looks up and opens on its event loop, so a picker root on a FUSE or
+network mount that stops answering stops the core with it. Keep `[[picker]]`
+roots on local storage; closing this needs a worker thread, which v0 does not
+have.
+
 **A designation with no connected app is closed, not queued; a connected app
 that does not read is dropped after the kernel's own queue fills.** The shim
 holds nothing: a `designation` that arrives while no app is connected is
@@ -2792,8 +2815,7 @@ realm is one trust domain, so no rule about *which* connection receives
 changes any authority; first-holds is the rule under which the loser finds
 out. The descriptor the app receives **shares its file offset with the asking
 agent's copy** — one open file description, delivered twice — so a `read` by
-either advances the other's cursor; the remedies (positional I/O, or a fresh
-`openat` from a directory descriptor) are on the
+either advances the other's cursor; the remedy (positional I/O) is on the
 [protocol page](https://github.com/vitrin-os/vitrin-os/blob/main/docs/protocol/13-vitrin_powerbox.md#the-two-halves-share-one-file-offset).
 
 **At `--isolation=off`, any process of your uid can connect first and receive

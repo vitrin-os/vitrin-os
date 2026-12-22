@@ -240,9 +240,7 @@ def test_request_dir_takes_no_mode_and_answers_one_directory_descriptor(
 ) -> None:
     """A subtree arrives as ONE directory fd, and the ask carries no arguments.
 
-    The receiver walks it with the kernel's own `openat` from that descriptor,
-    which is what makes "subtree" a containment boundary the kernel enforces
-    rather than a prefix match on strings this protocol never carries.
+    The agent walks it with the kernel's own `openat` from that descriptor.
     """
     subtree = tmp_path / "project"
     subtree.mkdir()

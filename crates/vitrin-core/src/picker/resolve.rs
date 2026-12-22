@@ -29,6 +29,22 @@
 //! — so a too-old kernel's `ENOSYS` arrives here verbatim and is answerable.
 //! That was verified against the vendored source rather than assumed.
 //!
+//! # A file is a regular file, and the open never waits
+//!
+//! This runs on the event loop, so an open that waits stops every client, the
+//! human's input and `SIGTERM` (GHSA-grfj-f3c7-9mwr). A FIFO waits for a
+//! writer. A file somebody holds a lease on waits for the lease to break. And a
+//! row that was a file when it was listed can be anything by the time it is
+//! confirmed. So a file ask looks first (`O_PATH`, which opens nothing), opens
+//! with `O_NONBLOCK`, looks again at what it actually opened, and only then
+//! clears the flag. Both looks are needed: the first keeps the core from
+//! opening a device, whose `open` can have effects of its own; the second is
+//! the one a rename in between cannot get past.
+//!
+//! What this does not bound is a filesystem that does not answer. A FUSE or
+//! network mount can hold the `O_PATH` lookup itself, and only a worker thread
+//! would keep that off the loop. `docs/book/src/limits.md` says so.
+//!
 //! # Measured errno map (kernel 7.2.4, this repository's dev machine)
 //!
 //! | condition | errno |
@@ -44,7 +60,7 @@
 
 #![allow(dead_code)]
 
-use rustix::fs::{Mode, OFlags, ResolveFlags};
+use rustix::fs::{FileType, Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
@@ -76,6 +92,8 @@ pub(crate) enum ResolveError {
     Contained,
     /// The entry is gone, or was never there.
     Missing,
+    /// A file ask named something that is not a regular file.
+    NotAFile,
     /// Permission, I/O, or anything else the kernel reported.
     Denied,
 }
@@ -121,7 +139,17 @@ pub(crate) fn probe(root: BorrowedFd<'_>) -> Result<(), ResolveError> {
     }
 }
 
-/// Open the entry named by `components`, relative to `root`.
+/// Refuse anything but a regular file.
+fn require_regular(fd: &OwnedFd) -> Result<(), ResolveError> {
+    let st = rustix::fs::fstat(fd).map_err(ResolveError::from_errno)?;
+    match FileType::from_raw_mode(st.st_mode) {
+        FileType::RegularFile => Ok(()),
+        _ => Err(ResolveError::NotAFile),
+    }
+}
+
+/// Open the entry named by `components`, relative to `root`: a directory if
+/// `directory`, a regular file otherwise, and never by waiting for one.
 ///
 /// `components` is the path the human's navigation actually walked — never a
 /// string parsed here. Each element must be a single path component; a caller
@@ -162,14 +190,26 @@ pub(crate) fn resolve(
     }
 
     let at = here.as_ref().map_or(root, |fd| fd.as_fd());
-    let mut flags = mode.oflags() | OFlags::CLOEXEC;
+    let open = |flags: OFlags| {
+        rustix::fs::openat2(at, *last, flags | OFlags::CLOEXEC, Mode::empty(), RESOLVE)
+            .map_err(ResolveError::from_errno)
+    };
     if directory {
-        // A subtree designation is a directory descriptor: the app's own
-        // `openat` walks it and the kernel enforces containment, so the core
-        // never re-checks a path after the designation. That is the point.
-        flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        // A subtree designation is a directory descriptor. `RESOLVE_BENEATH`
+        // binds this open and not what the holder does with the result:
+        // `fchdir` and `..` leave the subtree. So it goes to the agent only,
+        // never into a realm (`super::delivery::Half::for_realm`).
+        return open(OFlags::RDONLY | OFlags::DIRECTORY);
     }
-    rustix::fs::openat2(at, *last, flags, Mode::empty(), RESOLVE).map_err(ResolveError::from_errno)
+    // Module docs, "A file is a regular file, and the open never waits".
+    let seen = open(OFlags::PATH)?;
+    // `O_PATH` with `RESOLVE_NO_SYMLINKS` still refuses a symlink: `ELOOP`.
+    require_regular(&seen)?;
+    let fd = open(mode.oflags() | OFlags::NONBLOCK | OFlags::NOCTTY)?;
+    require_regular(&fd)?;
+    let status = rustix::fs::fcntl_getfl(&fd).map_err(ResolveError::from_errno)?;
+    rustix::fs::fcntl_setfl(&fd, status - OFlags::NONBLOCK).map_err(ResolveError::from_errno)?;
+    Ok(fd)
 }
 
 /// The identity of what a descriptor actually opened.
@@ -263,6 +303,57 @@ mod tests {
             Some(ResolveError::Contained),
             "a symlink is refused, not followed: following one is the whole race"
         );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// Run one file resolve on a thread and fail, rather than hang the suite,
+    /// if it waits.
+    fn resolve_file_promptly(root: &std::path::Path, name: &'static str) -> Option<ResolveError> {
+        let fd = open_dir(root);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let got = resolve(fd.as_fd(), &[os(name)], EffectiveMode::ReadOnly, false);
+            tx.send(got.err()).ok();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap_or_else(|_| {
+                panic!("opening {name:?} waited: on the event loop, that is a hang")
+            })
+    }
+
+    /// **A file ask opens a regular file or nothing, and never waits.** The
+    /// FIFO is the one that used to stop the core; the directory is the one
+    /// that would hand a `file` receiver a way into the host's tree.
+    #[test]
+    fn a_file_ask_refuses_everything_but_a_regular_file() {
+        let root = scratch("types");
+        fs::write(root.join("file"), b"x").unwrap();
+        rustix::fs::mkfifoat(open_dir(&root), "fifo", Mode::RUSR | Mode::WUSR).unwrap();
+        fs::create_dir(root.join("dir")).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(root.join("sock")).unwrap();
+
+        assert_eq!(resolve_file_promptly(&root, "file"), None, "the control");
+        for name in ["fifo", "dir", "sock"] {
+            assert_eq!(
+                resolve_file_promptly(&root, name),
+                Some(ResolveError::NotAFile),
+                "{name}"
+            );
+        }
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// `O_NONBLOCK` is the core's own precaution, not something to hand on.
+    #[test]
+    fn a_delivered_file_is_an_ordinary_blocking_descriptor() {
+        let root = scratch("flags");
+        fs::write(root.join("file"), b"x").unwrap();
+        for mode in [EffectiveMode::ReadOnly, EffectiveMode::ReadWrite] {
+            let fd = resolve(open_dir(&root).as_fd(), &[os("file")], mode, false).unwrap();
+            let status = rustix::fs::fcntl_getfl(&fd).unwrap();
+            assert!(!status.contains(OFlags::NONBLOCK), "{mode:?}: {status:?}");
+            assert_eq!(status & OFlags::ACCMODE, mode.oflags(), "{mode:?}");
+        }
         fs::remove_dir_all(&root).ok();
     }
 

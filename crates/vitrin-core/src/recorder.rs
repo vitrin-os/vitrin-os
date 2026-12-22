@@ -960,7 +960,8 @@ pub(crate) enum Event<'a> {
         /// connection, because "who now holds this file" is what this entry
         /// exists to answer.
         principal: &'a PrincipalIdentity,
-        /// The realm the descriptor was delivered into.
+        /// The realm the ask was for. A file was delivered into it; a
+        /// directory was not (`delivered_agent_only`).
         realm: &'a RealmId,
         /// The grant row the ask was admitted under, and re-judged against at
         /// the instant of delivery.
@@ -982,8 +983,9 @@ pub(crate) enum Event<'a> {
         dev_ino: Option<(u64, u64)>,
         /// Whether the agent received it. See the second section above.
         delivered: bool,
-        /// The one-word outcome: `delivered`, or the refusal that stood in
-        /// for it (`cancelled`, `timed_out`, `unresolvable`,
+        /// The one-word outcome: `delivered`, `delivered_agent_only` for a
+        /// directory (the realm is never sent one), or the refusal that stood
+        /// in for it (`cancelled`, `timed_out`, `unresolvable`,
         /// `authority_died`, `realm_died`, `connection_gone`, `no_turn`,
         /// `send_failed`).
         ///

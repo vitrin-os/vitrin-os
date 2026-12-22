@@ -69,6 +69,8 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
+use rustix::fs::{AtFlags, FileType};
+
 use crate::consent::render::PANEL_ROWS;
 use crate::consent::{PanelContent, PanelRow, PickerContent};
 use crate::designation::{AskedFor, DesignationId};
@@ -717,29 +719,40 @@ fn read_entries(dir: BorrowedFd<'_>) -> Result<Vec<Entry>, PickerError> {
     let mut reader = rustix::fs::Dir::read_from(dir)
         .map_err(|err| PickerError::Unreadable(resolve_error_of(err)))?;
     let mut out: Vec<Entry> = Vec::new();
+    let mut read = 0usize;
     while let Some(entry) = reader.read() {
         let entry = entry.map_err(|err| PickerError::Unreadable(resolve_error_of(err)))?;
         let name = entry.file_name().to_bytes();
         if name == b"." || name == b".." {
             continue;
         }
-        if out.len() >= MAX_ENTRIES {
+        // Counted as read and not as listed, so entries left out below still
+        // spend the bound on this loop.
+        if read >= MAX_ENTRIES {
             return Err(PickerError::TooManyEntries(MAX_ENTRIES + 1));
         }
-        let dir_flag = match entry.file_type() {
-            rustix::fs::FileType::Directory => true,
-            // `d_type` is unknown on some filesystems. Probing with an
-            // `O_DIRECTORY` open through the same guarded path a descent
-            // would take is the only honest answer; a name-based guess is
-            // not an answer at all.
-            rustix::fs::FileType::Unknown => resolve::resolve(
-                dir,
-                &[OsStr::from_bytes(name)],
-                EffectiveMode::ReadOnly,
-                true,
-            )
-            .is_ok(),
-            _ => false,
+        read += 1;
+        let kind = match entry.file_type() {
+            // `d_type` is unknown on some filesystems. A `stat` of the entry
+            // itself (no symlink followed, nothing opened) is the only honest
+            // answer; a name-based guess is not an answer at all.
+            FileType::Unknown => {
+                rustix::fs::statat(dir, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW)
+                    .map_or(FileType::Unknown, |st| FileType::from_raw_mode(st.st_mode))
+            }
+            known => known,
+        };
+        let dir_flag = match kind {
+            FileType::Directory => true,
+            // Never designatable, whatever the human does with the row
+            // (`resolve` refuses them), so not offered. A symlink is not
+            // designatable either and stays: it looks like a file to the human,
+            // who would otherwise see one missing.
+            FileType::Fifo
+            | FileType::Socket
+            | FileType::CharacterDevice
+            | FileType::BlockDevice => continue,
+            FileType::RegularFile | FileType::Symlink | FileType::Unknown => false,
         };
         out.push(Entry {
             name: name.to_vec(),
@@ -953,6 +966,25 @@ mod tests {
             Applied::Unchanged,
             "and still nothing above it after coming back"
         );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// A FIFO or a socket is never a row; a symlink still is.
+    #[test]
+    fn what_can_never_be_designated_is_not_listed() {
+        let root = scratch("special");
+        fs::write(root.join("file"), b"x").unwrap();
+        fs::create_dir(root.join("dir")).unwrap();
+        std::os::unix::fs::symlink("file", root.join("link")).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(root.join("sock")).unwrap();
+        rustix::fs::mkfifoat(
+            fs::File::open(&root).unwrap(),
+            "fifo",
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        let (_hold, s) = session(&root, AskedFor::File { write: false });
+        assert_eq!(names_shown(&s), vec!["dir", "file", "link"]);
         fs::remove_dir_all(&root).ok();
     }
 

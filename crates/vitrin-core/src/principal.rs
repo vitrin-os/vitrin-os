@@ -1658,8 +1658,8 @@ impl PrincipalServer {
                                         })?;
                                 // No mode argument exists on `request_dir`, by
                                 // decision: a subtree is delivered as a
-                                // directory fd and the app's own `openat`
-                                // walks it under the kernel's containment.
+                                // directory fd, to this agent only, opened
+                                // read-only whatever was asked.
                                 self.serve_facet_use(
                                     object_id,
                                     grant,

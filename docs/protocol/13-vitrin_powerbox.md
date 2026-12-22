@@ -13,7 +13,9 @@
 `vitrin_powerbox` is the capability object through which the
 [`designate_file`](./04-vitrin_grant.md#verb) verb is exercised: it asks the
 human to choose one file or one directory subtree, and has the resulting **file
-descriptor** delivered to the granted realm. It is minted by
+descriptor** delivered — a **file** to the asking agent and to the granted
+realm, a **directory** [to the asking agent
+alone](#a-directory-reaches-the-asking-agent-only). It is minted by
 [`vitrin_grant.get_powerbox`](./04-vitrin_grant.md#get_powerbox) and is born
 **inert** — it confers nothing until its grant resolves `granted` with
 `designate_file` in the *effective* verb set, every ask passes the single
@@ -184,9 +186,10 @@ gone. An agent that folds the first into the second stops asking when it should
 have waited, and one that folds the second into the first retries against a
 wall. That distinction, not which prompt is up, is the one the code carries.
 
-## Two parties receive the same designation
+## Two parties receive the same file designation
 
-One designation, two connections:
+One **file** designation, two connections (a directory has
+[one receiver](#a-directory-reaches-the-asking-agent-only)):
 
 | receiver | message | connection |
 |---|---|---|
@@ -200,6 +203,31 @@ An agent that only wanted the *app* to have the file may close its own
 descriptor immediately; holding it is not required for the realm's copy to
 work, and closing it does not revoke the realm's.
 
+### A directory reaches the asking agent only
+
+**A server MUST NOT deliver a descriptor of a directory outside the realm's own
+mount tree into the realm.** [`request_dir`](#request_dir) is answered on the
+agent's connection; the realm's shim receives no event and the app is told
+nothing.
+
+A directory descriptor is an **anchor, not a boundary**. Its holder can
+`fchdir` to it and follow `..` to the root of the tree it was opened in, and for
+a directory of the host's tree that is the host's `/`. None of the realm's
+layers stops the walk: the mount namespace governs which names resolve, not
+which descriptors may be held; Landlock does not gate `chdir`, `stat` or
+`chmod`, nor `connect` to a pathname socket on most kernels; and the network
+namespace does not scope pathname sockets. Until GHSA-v3r7-86c8-7868 the
+reference core sent the realm its copy, and an app at the default isolation used
+it to change the mode of host files and to connect to host sockets, the core's
+own among them.
+
+The realm loses nothing it could use: under the default ruleset, opening a file
+through that descriptor was already refused `EACCES`. Handing a subtree to a
+realm needs a form whose `..` stops inside the realm — a mount in the realm's
+own tree — and no version defines one yet. The agent's copy is unchanged,
+because an agent is outside every realm and already runs with the operator's
+own reach.
+
 ### The two halves share one file offset
 
 The core resolves the human's choice **once** and sends that one descriptor
@@ -210,18 +238,12 @@ independent handles. They share the file position:
 
 - a `read` by either **advances the other's cursor**, and an `lseek` by either
   moves the other;
-- for a **directory** designation the shared position is the `getdents` cursor,
-  so an agent and an app that both walk the subtree each see part of it and
-  neither sees all of it — the failure most likely to be misread as a corrupt
-  filesystem;
 - `O_APPEND` and a truncation seen through one are seen through both.
 
 A receiver that must not be disturbed by the other uses **positional I/O**
-(`pread`, `pwrite`, which never touch the shared offset) or, for a directory,
-opens a fresh description from the descriptor it already holds
-(`openat(dirfd, ".", O_RDONLY|O_DIRECTORY)`), which stays inside the designated
-subtree. **`dup` and `dup2` do not help**: they make another descriptor onto the
-very description being shared.
+(`pread`, `pwrite`, which never touch the shared offset). **`dup` and `dup2` do
+not help**: they make another descriptor onto the very description being shared.
+A directory designation has one receiver, so nothing is shared.
 
 **This is inherent to the one-resolution rule rather than a defect to be fixed
 by opening twice.** Two opens would resolve the human's choice twice, and
@@ -304,9 +326,9 @@ reducing it, which is why it is exported as a limitation of artifact C5
 (`docs/plan/02-phase-2-semantic-epochs.md` §1, risk R2.10) rather than left for
 that epic to discover.
 
-Two things this does *not* say. It does not say a designation is unbounded: the
-descriptor names one file or one subtree, chosen by a human, and the realm's
-confinement still bounds everything else it can reach. And it does not say
+Two things this does *not* say. It does not say a designation is unbounded: what
+reaches the realm is a descriptor of one file, chosen by a human, and the
+realm's confinement still bounds everything else it can reach. And it does not say
 revocation is useless: an agent that has been revoked cannot ask again, which
 is the half revocation *can* deliver.
 
@@ -317,9 +339,11 @@ no request that lists what a previous designation covered, no request that
 re-opens one, and no request that revokes one — the last because there would be
 nothing for it to do (see above).
 
-A subtree arrives as **one directory fd** and the receiver walks it with the
-kernel's own `openat`, which is what makes "subtree" a real containment
-boundary rather than a prefix match on strings this protocol never sees.
+A subtree arrives as **one directory fd** that the asking agent walks with the
+kernel's own `openat`. That descriptor **names** a subtree and does not confine
+its holder to it: the containment of the core's own resolution (no symlink,
+nothing above the root the deployment chose) is a property of that one open and
+is not carried by the descriptor it returned.
 
 ## Lifecycle
 
@@ -428,13 +452,17 @@ than found through a client that pairs positionally.
 `request_dir()` — **since version 2**
 
 No arguments. Raises the core-drawn picker for a single directory and, on the
-human's confirmation, delivers **one directory fd** covering that subtree.
-Identical to [`request_file`](#request_file) in delivery class, terminals,
+human's confirmation, delivers **one directory fd** naming that subtree **to the asking
+agent**; [the realm receives nothing](#a-directory-reaches-the-asking-agent-only).
+Otherwise identical to [`request_file`](#request_file) in delivery class, terminals,
 ordering, rate limiting, and the absence of any steering argument.
 
 **A subtree is one descriptor, not a batch.** That is the
 [one-fd-per-message](./00-conventions.md) framing invariant doing real work
-rather than being worked around. It is also why there is no request that
+rather than being worked around. The descriptor does not contain the agent's
+walk — `..` and an absolute path leave the subtree as they leave any directory —
+so an agent that wants to stay inside resolves with `openat2` and
+`RESOLVE_BENEATH`. It is also why there is no request that
 designates several files at once: a picker that let a human multi-select emits
 one [`designated`](#designated) per file.
 
@@ -466,8 +494,8 @@ Exactly one per successful ask, in request order, never coalesced, carrying
 after use; the core closes its own copy after sending.
 
 **This fd outlives the grant** — see [revocation cannot recall a delivered
-descriptor](#revocation-cannot-recall-a-delivered-descriptor) — and **it shares
-its file offset with the realm's copy**, so a read by either party moves the
+descriptor](#revocation-cannot-recall-a-delivered-descriptor) — and, for a
+file, **it shares its file offset with the realm's copy**, so a read by either party moves the
 other's cursor; see [the two halves share one file
 offset](#the-two-halves-share-one-file-offset).
 
@@ -550,7 +578,7 @@ that designated nothing says why.
 | `cancelled` | 0 | the human dismissed the picker without choosing — the ordinary answer; asking again later is legal |
 | `timed_out` | 1 | the picker was raised and expired unanswered, on the deployment's own deadline; distinct from `cancelled` because **nobody decided anything** |
 | `busy` | 2 | **no card could be raised for this principal right now**, so nothing reached the human and asking again later is legal — either one is already up for it (at most one at a time, the consent-fatigue shape [`busy`](./04-vitrin_grant.md#outcome) already names at petition time), or the deployment's designation ledger is at its own resource bound |
-| `unresolvable` | 3 | the human chose, and the core **would not** designate it: the entry could not be resolved without following a symlink, or the path lost a race between the confirmation and the open. The core refuses rather than delivering a descriptor that may not name what the human saw. It says **nothing** about whether the entry exists |
+| `unresolvable` | 3 | the human chose, and the core **would not** designate it: the entry could not be resolved without following a symlink, the path lost a race between the confirmation and the open, or what a `file` ask named is not a regular file (a FIFO, a socket, a device, a directory). The core refuses rather than delivering a descriptor that may not name what the human saw. It says **nothing** about whether the entry exists |
 
 The set is deliberately small, and each entry is distinguished only because it
 means something different to a client deciding whether to ask again — which is

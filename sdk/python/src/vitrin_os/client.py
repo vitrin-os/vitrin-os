@@ -1400,19 +1400,19 @@ class Connection:
         Identical to :meth:`request_file` in every respect its docstring
         describes — terminals, ordering, the typed chokepoint refusal, the
         absence of a client-side timeout, and the three things the answer's
-        descriptor obliges you to know — with two differences.
+        descriptor obliges you to know — with three differences.
+
+        **Only this agent receives it.** A file reaches the realm's app as
+        well; a directory never does, because an app holding a descriptor of a
+        host directory could follow ``..`` out of its realm. So there is no
+        second holder and no shared offset either.
 
         **A subtree is ONE descriptor, not a batch.** What arrives is a single
-        directory fd covering the whole subtree, and the receiver walks it with
-        the kernel's own ``openat`` (``os.open(name, …, dir_fd=fd)``), so
-        containment is the kernel's rather than a prefix match on strings this
-        protocol never carries. The shared-offset warning bites hardest here:
-        for a directory the shared file position is the ``getdents`` cursor, so
-        if the realm's app and this agent both walk the subtree, each sees part
-        of it and neither sees all of it — the failure most likely to be
-        misread as a corrupt filesystem. Open a fresh description first
-        (``os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=event.fd)``) if
-        you intend to walk it; ``os.dup`` does not help.
+        directory fd, and you walk it with the kernel's own ``openat``
+        (``os.open(name, …, dir_fd=fd)``). The descriptor names the subtree and
+        does not confine you to it: a name containing ``..``, an absolute name
+        or a symlink inside it leads out, so do not pass it names you did not
+        choose.
 
         **There is no ``write`` argument, deliberately.** A subtree picker has
         one chrome, so a mode here would steer nothing while putting the widest

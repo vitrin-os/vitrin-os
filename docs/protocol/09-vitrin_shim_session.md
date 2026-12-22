@@ -606,6 +606,15 @@ realm. The shim relays it to its app over the realm's own designation socket
 (`designation.sock`, P2.6.7 — [what the app connects to](#what-the-app-connects-to)
 is below); it is the app, not the shim, that the descriptor is for.
 
+**Only a file is ever delivered here.** A server MUST NOT send this event for a
+directory of a tree the realm is not confined to: the app could `fchdir` to the
+descriptor and follow `..` out of its realm. A directory designation is answered
+to the asking agent and this connection is not told of it; the argument is on
+[the powerbox page](./13-vitrin_powerbox.md#a-directory-reaches-the-asking-agent-only).
+`kind` stays in the signature, which is immutable, and keeps its `directory`
+value for a delivery whose `..` stops inside the realm; no version defines one
+yet.
+
 **The shipped shim receives this event and relays it, as of P2.6.7
 (#191).** The receive side landed at P2.6.6: `designation` was the first
 fd-bearing core→shim event this protocol ever defined, and until it landed the
@@ -772,7 +781,6 @@ The v0 audience is a powerbox-aware app that connects here at startup.
 
 **Exactly one fd per event**, which is the framing invariant rather than a
 property of this signature ([conventions § 2.4](./00-conventions.md)). A
-subtree designation is therefore **one directory fd**, never a batch, and a
 multi-select picker emits N of these events. Ownership transfers to the shim,
 which MUST close the descriptor once relayed — or immediately, on any path that
 does not relay it. There is no message by which the shim declines one, and
@@ -787,12 +795,9 @@ and sends that one descriptor twice — to the agent as
 realm here — and `SCM_RIGHTS` installs in each receiver a descriptor onto the
 **same open file description**, which is what `dup(2)` produces rather than what
 a second `open` would. So the app's reads advance the agent's cursor and the
-agent's advance the app's; for a **directory** designation the shared position is
-the `getdents` cursor, so an agent and an app that both walk the subtree each
-see part of it and neither sees all of it. A shim relaying this fd cannot repair
-that and must not try — the app's remedies are positional I/O (`pread`,
-`pwrite`) or a fresh description opened from the descriptor it was handed
-(`openat(dirfd, ".", …)`), and `dup` is not one, since it makes another
+agent's advance the app's. A shim relaying this fd cannot repair
+that and must not try — the app's remedy is positional I/O (`pread`,
+`pwrite`), and `dup` is not one, since it makes another
 descriptor onto the very description being shared. Resolving the choice twice
 instead would let the two halves name two different files, which is what a
 core-drawn picker exists to prevent, so the shared cursor is the deliberate half

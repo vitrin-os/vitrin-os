@@ -2855,7 +2855,7 @@ fn settle_designation<H: PreemptionHook>(
         facet_id: ticket.facet_id(),
         grant_wire_id: ticket.grant_wire_id(),
         agent: crate::picker::delivery::Half::Owed,
-        shim: crate::picker::delivery::Half::Owed,
+        shim: crate::picker::delivery::Half::for_realm(ticket.ask()),
         deadline: now + crate::picker::delivery::DELIVERY_DEADLINE,
         connection: ticket.connection(),
         name: chosen.name,
@@ -3005,7 +3005,9 @@ fn journal_abandoned<H: PreemptionHook>(
         });
 }
 
-/// Journal one fully delivered designation.
+/// Journal one fully delivered designation, and say when "fully" means the
+/// agent alone: a reader asking what a realm holds must not count a directory
+/// it was never sent.
 fn journal_delivered<H: PreemptionHook>(
     runtime: &mut Runtime<H>,
     entry: &crate::picker::delivery::InFlight,
@@ -3023,7 +3025,10 @@ fn journal_delivered<H: PreemptionHook>(
             mode: designation_mode(entry.ask),
             dev_ino: Some(entry.dev_ino),
             delivered: true,
-            outcome: "delivered",
+            outcome: match entry.shim {
+                crate::picker::delivery::Half::Withheld => "delivered_agent_only",
+                _ => "delivered",
+            },
         });
 }
 
@@ -4181,7 +4186,8 @@ fn dispatch_principal<H: RuntimeHost>(
 }
 
 /// Write the agent's `vitrin_powerbox.designated`, then wake the realm's shim
-/// for its copy.
+/// for its copy -- of a file. A directory ends here: the realm is owed none
+/// ([`crate::picker::delivery::Half::for_realm`]).
 ///
 /// Runs inside the turn [`settle_designation`] asked for, and does nothing
 /// unless this connection is actually owed one — a turn with no delivery
@@ -4242,9 +4248,13 @@ fn deliver_agent_copy<H: RuntimeHost>(
         );
         return;
     }
-    // Ask the realm's shim for its own turn.
     let realm = entry.realm.clone();
     let runtime = host.runtime();
+    if let Some(entry) = runtime.kernel.deliveries.take_settled(designation) {
+        journal_delivered(runtime, &entry);
+        return;
+    }
+    // Ask the realm's shim for its own turn.
     let Some(shim) = runtime.realms.get(&realm) else {
         release_delivery(
             runtime,

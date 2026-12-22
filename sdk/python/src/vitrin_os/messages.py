@@ -309,10 +309,9 @@ def encode_request_dir(facet_oid: int) -> bytes:
     whole subtree — in the least visible place. The human's tick in the picker
     decides it and `designated.mode` carries the answer.
 
-    A subtree arrives as ONE directory descriptor, never a batch: the receiver
-    walks it with the kernel's own `openat`, which is what makes "subtree" a
-    containment boundary the kernel enforces rather than a prefix match on
-    strings this protocol never sees.
+    A subtree arrives as ONE directory descriptor, never a batch, and at the
+    asking agent only: the realm's app is sent nothing. The descriptor names
+    the subtree and does not confine its holder to it.
     """
     return MessageEncoder().finish(facet_oid, OP_REQUEST_DIR)
 
@@ -524,20 +523,17 @@ class DesignatedEvent:
     would be a server contract violation this SDK does not detect — one more
     reason to render ``name`` and never resolve it.
 
-    **Both copies share a file offset.** The same descriptor is delivered to
+    **Both copies of a file share a file offset.** A directory reaches the
+    asking agent only and shares nothing. A file's descriptor is delivered to
     the asking agent here and to the realm's shim as
     ``vitrin_shim_session.designation``; the core resolves the human's choice
     ONCE and sends that one descriptor twice, and ``SCM_RIGHTS`` installs in
     each receiver a descriptor referring to the **same open file description**
     — what ``dup(2)`` produces, not what a second ``open`` would. So a ``read``
-    by either side advances the other's cursor, an ``lseek`` by either moves
-    the other, and for a directory designation the shared position is the
-    ``getdents`` cursor, so two receivers that both walk the subtree each see
-    part of it and neither sees all of it. A receiver that must not be
-    disturbed uses positional I/O (``os.pread``/``os.pwrite``, which never
-    touch the shared offset) or, for a directory, opens a fresh description
-    from the descriptor it holds (``os.open(".", O_RDONLY | O_DIRECTORY,
-    dir_fd=fd)``), which stays inside the designated subtree. ``os.dup`` does
+    by either side advances the other's cursor and an ``lseek`` by either moves
+    the other. A receiver that must not be disturbed uses positional I/O
+    (``os.pread``/``os.pwrite``, which never touch the shared offset).
+    ``os.dup`` does
     **not** help — it makes another descriptor onto the very description being
     shared. This is inherent to resolving the human's choice once, not a defect
     to be fixed by opening twice: two opens are two resolutions, and between

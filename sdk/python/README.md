@@ -343,15 +343,13 @@ Four things a caller has to know rather than discover:
   your open, the name can come to mean a different file. (The path is not
   secret: whoever holds the descriptor can read it out of `/proc/self/fd`. It
   is withheld so no path is ever part of the interface's contract.)
-- **Both copies share one file offset.** The same descriptor goes to the agent
+- **Both copies of a file share one file offset.** The same descriptor goes to the agent
   and to the realm's shim; the core resolves the human's choice once and sends
   it twice, and `SCM_RIGHTS` installs descriptors onto the **same open file
-  description**. A `read` by one moves the other's cursor; for a directory the
-  shared position is the `getdents` cursor, so two walkers each see part of the
-  subtree and neither sees all of it. Use `os.pread`/`os.pwrite`, or for a
-  directory open a fresh description (`os.open(".", O_RDONLY | O_DIRECTORY,
-  dir_fd=fd)`). `os.dup` does not help — it is another descriptor onto the very
-  description being shared.
+  description**. A `read` by one moves the other's cursor. Use
+  `os.pread`/`os.pwrite`. `os.dup` does not help — it is another descriptor onto
+  the very description being shared. A **directory** goes to the agent only: the
+  realm's app is never sent one, because it could follow `..` out of its realm.
 - **A narrowed `mode` is an approval.** `write=True` is what the ask is *for*
   and which picker chrome the human sees; the answer's `mode` is the
   **effective** access they approved. A `request_file(write=True)` answered

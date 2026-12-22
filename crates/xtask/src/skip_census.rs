@@ -196,6 +196,11 @@ const INVENTORY: &[Sanctioned] = &[
         test: "vitrind::spawn::tests::a_leaked_directory_descriptor_does_not_survive_the_second_execve",
         why: "the kernel refuses the six namespaces a confined realm needs (ns.all=false)",
     },
+    Sanctioned {
+        class: "confinement",
+        test: "vitrind::spawn::tests::a_home_bound_at_its_resolved_path_is_a_reachable_canary",
+        why: "the kernel refuses the six namespaces a confined realm needs (ns.all=false)",
+    },
     // ---- host-tooling: three host-layout preconditions --------------------
     //
     // All three are required in CI (`VITRIN_REQUIRE_HOST_TOOLING=1`), because
@@ -213,6 +218,29 @@ const INVENTORY: &[Sanctioned] = &[
         test: "vitrind::spawn::tests::a_stub_the_mount_table_had_to_create_is_not_a_reachable_canary",
         why: "the build directory has no bindable ancestor outside /usr and /etc, so the mount \
               table has no stub to create",
+    },
+    Sanctioned {
+        class: "host-tooling",
+        test: "vitrind::spawn::tests::a_home_bound_at_its_resolved_path_is_a_reachable_canary",
+        why: "this host has no /usr/bin/env, so there is no canary the realm really can reach",
+    },
+    Sanctioned {
+        class: "host-tooling",
+        test: "vitrind::spawn::tests::a_stale_directory_the_app_locked_with_chmod_is_still_purged",
+        why: "this process reads a mode-000 directory -- it is root, or holds CAP_DAC_OVERRIDE -- so \
+              no chmod can lock it out and the repair has nothing to repair",
+    },
+    Sanctioned {
+        class: "host-tooling",
+        test: "vitrind::spawn::tests::a_stale_directory_that_cannot_be_purged_is_set_aside",
+        why: "this process reads a mode-000 directory -- it is root, or holds CAP_DAC_OVERRIDE -- so \
+              no chmod can lock it out and the repair has nothing to repair",
+    },
+    Sanctioned {
+        class: "host-tooling",
+        test: "vitrind::spawn::tests::realm_storage_the_app_locked_with_chmod_is_repaired",
+        why: "this process reads a mode-000 directory -- it is root, or holds CAP_DAC_OVERRIDE -- so \
+              no chmod can lock it out and the repair has nothing to repair",
     },
     Sanctioned {
         class: "host-tooling",

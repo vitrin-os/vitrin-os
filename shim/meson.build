@@ -1174,6 +1174,17 @@ else
   message('GTK not found: the R5 text-field gate will report SKIP, not PASS')
 endif
 
+# The app of the node-scoped text gate (tests/integration/
+# test_real_node_text.py): three GTK 3 entries, so a Tab has somewhere to go.
+# Optional like the probe above; the gate skips, loudly, where it is not built.
+if gtk3.found()
+  executable(
+    'gtk-form-probe',
+    files('tests/gtk_form_probe.c'),
+    dependencies: [gtk3],
+  )
+endif
+
 # The accessibility collector's convergence test (P2.1.4, #326). Its fixture
 # is GTK 3 on purpose: what it exercises is the real atk-bridge's signals,
 # and GTK 3 is the toolkit whose bridge the collector meets in most legacy

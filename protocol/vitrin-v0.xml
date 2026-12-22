@@ -635,7 +635,9 @@
         rectangles, a button or scroll unless the grant's own last
         admitted move is inside them now, and a type unless the tree's one
         focused node is in the subtree each refuse "not_granted" and
-        deliver nothing. An admitted button or scroll is delivered at that
+        deliver nothing. So does a type or type_into whose text could move
+        focus and go on: one holding a tab, or a newline with anything
+        after it (vitrin_actuator_text.type). An admitted button or scroll is delivered at that
         last admitted move. A node the view's tree no longer holds covers
         nothing, and because a view never reissues a node id it never
         covers anything again: every capture is wholly redacted, every
@@ -2363,6 +2365,19 @@
         C0 (U+0000-U+001F), DEL (U+007F), and C1 (U+0080-U+009F), i.e.
         the whole Unicode Cc category - is fatal "invalid_argument": a
         correct client never emits them.
+
+        UNDER A node: GRANT A TEXT MAY NOT MOVE FOCUS AND GO ON. Focus is
+        judged once, for the whole string, so a text holding a tab
+        anywhere, or a newline anywhere but as its last character, is
+        refused "not_granted" and none of it is delivered: a Tab leaves the
+        element, a Return may, and what followed would land in an element
+        the grant does not reach. Such an agent sends one line per request,
+        and each is judged against the focus of its own moment. A newline
+        that ends the text is delivered, and RETURN ACTS ON THE FOCUSED
+        ELEMENT: it may submit the form around it, which is wider than the
+        node, so a node: grant with actuate_text over a field is authority
+        to submit what that field submits. A whole-realm grant's text is
+        not restricted by any of this.
       </description>
       <arg name="text" type="string" summary="UTF-8 text to deliver (max 4096 bytes)"/>
     </request>
@@ -2374,7 +2389,8 @@
         on expected_epoch. The text rules are type's, unchanged: at most
         4096 bytes of UTF-8, newline rendered as Return and tab as Tab,
         and every other Unicode Cc control character fatal
-        invalid_argument. Fire-and-forget: an admitted type_into produces
+        invalid_argument, and under a node: grant a tab, or a newline
+        before the end, refused not_granted. Fire-and-forget: an admitted type_into produces
         no wire acknowledgement.
 
         node_id and expected_epoch mean what they mean on

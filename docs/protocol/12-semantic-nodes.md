@@ -245,9 +245,14 @@ It is not an id, and nothing on the wire names a node by it.
 
 **Bounds that hold the core's memory, not just a reader's.** A payload is at
 most **16 MiB** (16 777 216 bytes), at most **65 536** nodes, at most **64**
-states and **64** properties per node. The core checks the size first, before
-it reads a byte, and since P2.2.4 it reads every pushed payload with the rules
-above, because it serves deltas between the trees it stores. A shim that
+states and **64** properties per node, and at most **524 288** properties in
+the whole tree, unknown ones included: eight a node at the node bound. (An
+empty property is 8 bytes on the wire and many times that in a reader, so the
+size bound alone does not bound a reader's memory.) The core checks the size
+first, before it reads a byte, and since P2.2.4 it reads every payload it
+latches with the rules above, because it serves deltas between the trees it
+stores. How often it reads one is bounded too
+([`push_tree`](10-vitrin_shim_surface.md#push_tree-since-2)). A shim that
 exceeds a bound or breaks a rule is closed with `invalid_tree`. Readers still
 check everything: the core is one reader, not a guarantee to the others.
 

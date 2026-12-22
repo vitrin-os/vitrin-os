@@ -1686,4 +1686,16 @@ The limit set follows.
   `MOZ_CRASHREPORTER_DISABLE=1` — so that gate's green tick is not evidence for
   that row, and the limits page says so.
 
+- <!-- limit: tree-reading-is-shared-cpu -->
+  **A realm can keep part of one CPU core busy with semantic trees.** The core
+  reads every tree it latches, because P2.2.4 serves deltas between them, and
+  reading costs in proportion to the tree. Since GHSA-xw4h-mw8h-qx9r that work
+  is off the event loop, on one thread per shim connection, at most one tree
+  per presented frame and 131,072 nodes a second (`NODES_PER_SECOND` in
+  `crates/vitrin-core/src/semantic/worker.rs`). What is left is the work under
+  that rate, times the realms, and that a commit waits for its own tree, so an
+  app with tens of thousands of nodes updates at most a few times a second.
+  Reading only what changed would need a delta from the shim, which no
+  document schedules.
+
 <!-- limit-set: end -->

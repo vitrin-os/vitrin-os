@@ -336,7 +336,7 @@ static void send_damage(struct vitrin_shim *s, const pixman_region32_t *damage,
 
 /* `push_tree` for the staged tree, if there is one, then close our copy:
  * what crosses is an SCM_RIGHTS duplicate, the payload is sealed, and the
- * core copies it in and keeps nothing of the fd (IDL). */
+ * core copies it in at the commit and closes its duplicate (IDL). */
 static bool send_tree(struct vitrin_shim *s) {
 	struct vitrin_upstream *up = &s->up;
 	if (up->tree_fd < 0) {

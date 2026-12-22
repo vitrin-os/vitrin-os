@@ -38,6 +38,8 @@
 
 /* At most 64 properties a node (docs/protocol/12-semantic-nodes.md); the
  * other bounds come from a11y_norm.h, which the bridge's encoder obeys. */
+/* The page's bound on a whole tree's properties, eight a node, needs no check
+ * here: check_body lets a node have only the four an app may set. */
 #define VITRIN_TREE_MAX_PROPERTIES 64u
 #define TREE_HAS_BOUNDS 1u
 

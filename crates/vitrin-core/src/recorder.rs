@@ -195,22 +195,38 @@
 //! `capture_frame`. Either way an ungranted principal could grow the disk
 //! and stall the compositor for free, at whatever rate it could send.
 //!
-//! So the recorder keeps a **refusal run** per `(connection, grant)`: the
-//! key `(verb, refusal code)` currently repeating, and how many repeats
-//! have been swallowed. The first refusal of a run is written in full;
-//! repeats are counted, not written; and the count surfaces as a
-//! [`Event::UseRefusalSummary`] when the run ends (a different verb/code
-//! on that grant, an admitted use, teardown, or shutdown) or every
-//! [`REFUSAL_SUMMARY_INTERVAL`] while it persists, so a *sustained* flood
-//! is visible while it happens rather than only in the postmortem. The
-//! condition is therefore never silent -- which is the actual requirement
-//! -- while a flood costs ~1 line per second per grant instead of one per
-//! request. Run state is capped at [`MAX_REFUSAL_RUNS`]; at the cap the
-//! open runs are flushed and cleared, which bounds memory and still
-//! amortizes to at most one extra line per refusal.
+//! So the recorder keeps a **refusal run** per `(connection, grant, verb,
+//! answer)`, and how many repeats of it have been swallowed. The first
+//! refusal of a run is written in full; repeats are counted, not written;
+//! and the count surfaces as a [`Event::UseRefusalSummary`] when the run
+//! ends (an admitted use of that verb on that grant, teardown, shutdown, or
+//! its slot being needed after [`REFUSAL_SUMMARY_INTERVAL`] of quiet) or
+//! every [`REFUSAL_SUMMARY_INTERVAL`] while it persists, so a *sustained*
+//! flood is visible while it happens rather than only in the postmortem.
+//!
+//! **A different refusal does not end a run** (GHSA-3fgp-rjxf-j6v6). It
+//! used to: one run per grant, ended by any change of verb or code, so
+//! alternating two verbs wrote one line per request.
+//!
+//! **Stale answers are folded too.** They are not refusals, but nothing
+//! rate-limits them either. The IDL's "never coalesced" is about the wire
+//! event, which every one of them still gets; it says nothing about this
+//! file. A stale run is the *same* act judged the same way (node, expected
+//! epoch, current epoch, cause), so two different stale answers are still
+//! two lines.
+//!
+//! **Neither can be beaten by never repeating.** Node ids, epochs and
+//! grants are the agent's to choose, so distinct runs are bounded as well:
+//! a connection has [`MAX_RUNS_PER_CONNECTION`] of them. With all of them
+//! in use, a refusal that fits none is only counted, in one
+//! [`Event::UseRefusalOverflow`] per interval. A run therefore costs at
+//! most two lines per second (its first refusal and a summary), and one
+//! connection's refusals at most `2 * MAX_RUNS_PER_CONNECTION + 1`,
+//! whatever it sends, plus what its own admitted (hence rate-limited) uses
+//! end. The condition is never silent, and every refusal is counted.
 //!
 //! **B1 is untouched by any of this.** The bounding is reachable only from
-//! the [`UseOutcome::Refused`] arm; an `Admitted` entry is never
+//! the [`UseOutcome::Refused`] and [`UseOutcome::Stale`] arms; an `Admitted` entry is never
 //! suppressed, never sampled, never aggregated, and always carries its own
 //! frame digest. That is asserted directly, not left to inspection
 //! (`admitted_captures_are_never_suppressed_by_refusal_bounding`).
@@ -260,10 +276,13 @@
 //! cannot occur is not a signal. So a degraded recorder retries, on a
 //! budget a full disk cannot turn into a storm:
 //!
-//! - at most [`RECOVERY_ATTEMPTS`] reopen attempts per run, and never two
-//!   within [`RECOVERY_BACKOFF`] -- so the worst case for a disk that
-//!   stays full is a handful of extra failed `write(2)`s across the whole
-//!   run, not one per capture;
+//! - at most [`RECOVERY_ATTEMPTS`] reopen attempts in a burst, never two
+//!   within [`RECOVERY_BACKOFF`], and one more earned every
+//!   [`RECOVERY_REFILL`] -- so a disk that stays full costs a failed
+//!   `write(2)` every [`RECOVERY_REFILL`], not one per capture, and a disk
+//!   that is freed is noticed however long it was full. The budget used to
+//!   be for the whole run, so a filesystem kept full for 40 seconds
+//!   switched the recorder off until shutdown (GHSA-3fgp-rjxf-j6v6);
 //! - a successful reopen writes a [`Event::RecordingResumed`] entry
 //!   **first**, naming how many entries the gap swallowed, so the hole is
 //!   self-describing rather than something a reader must infer;
@@ -279,6 +298,21 @@
 //! genuinely indistinguishable from `SIGKILL` from inside the file alone,
 //! and the two `tracing::error!` lines are then the only evidence. The
 //! recorder does not pretend otherwise.
+//!
+//! **Space is reserved ahead of the log, because a realm can fill the disk
+//! under it.** The default log is on the filesystem that also holds every
+//! realm's writable runtime directory, and moving it would not help: the
+//! other candidate, the operator's data partition, holds every realm's
+//! `HOME`. So the recorder keeps [`RESERVE_BYTES`] allocated past the end of
+//! its file (`fallocate`, `KEEP_SIZE`: the file's length and contents do not
+//! change). When an app takes the last free block, the log goes on writing
+//! into blocks it already owns, and tops the reserve up again once there is
+//! room. A filesystem that cannot do this is said once and the log runs
+//! without. What is left at the end of the run is given back.
+//!
+//! This buys time, not immunity: a realm that keeps the filesystem full for
+//! longer than the reserve lasts does degrade the recorder, for as long as
+//! it does so. Nothing here caps what a realm may write.
 //!
 //! **Creation failure at startup is fatal.** A different moment with a
 //! different answer: an operator who asked for a flight recorder and cannot
@@ -418,30 +452,41 @@ pub(crate) const REVOKE_CAUSE_DEAD_MAN: &str = "dead_man_chord";
 /// is closed from the start rather than growing a default.
 pub(crate) const REVOKE_CAUSE_OPERATOR: &str = "operator";
 
-/// How many times one run may try to reopen its log after a write failure
-/// latched it degraded. Small and fixed: enough that a *transient* failure
-/// (a full filesystem the operator cleared, an `EIO` blip) resumes
-/// recording and leaves the interior gap the module docs promise, few
-/// enough that a filesystem which stays full costs a handful of failed
-/// `write(2)`s across the whole run rather than one per capture.
+/// How many reopen attempts a degraded recorder may make in a burst. Small:
+/// enough that a *transient* failure (a full filesystem the operator
+/// cleared, an `EIO` blip) resumes recording promptly and leaves the
+/// interior gap the module docs promise.
 const RECOVERY_ATTEMPTS: u32 = 8;
 
-/// Minimum monotonic spacing between two recovery attempts. With
-/// [`RECOVERY_ATTEMPTS`] this bounds recovery cost twice over -- by count
-/// and by rate -- so neither a fast capture loop nor a long session can
-/// turn retrying into the error storm the latch exists to prevent.
+/// Minimum monotonic spacing between two recovery attempts, so a fast
+/// capture loop cannot spend the burst at once.
 const RECOVERY_BACKOFF: Duration = Duration::from_secs(5);
+
+/// How long it takes to earn one recovery attempt back, up to
+/// [`RECOVERY_ATTEMPTS`]. This is the long-run cost of a filesystem that
+/// stays full, and the longest the recorder stays off after it is freed.
+const RECOVERY_REFILL: Duration = Duration::from_secs(30);
+
+/// How much disk the log keeps allocated past its own end (module docs).
+/// At roughly 600 bytes an entry this is about 28,000 entries: several
+/// minutes of an agent capturing at 60 Hz, hours of an ordinary one.
+const RESERVE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The step the reserve is taken in. Allocating zeroes memory on a tmpfs and
+/// happens on the event loop, so it is done in pieces of well under a
+/// millisecond.
+const RESERVE_STEP: u64 = 1024 * 1024;
 
 /// How often a *persisting* refusal run surfaces its repeat count while it
 /// is still running (module docs: a sustained flood must be visible while
-/// it happens, not only in the postmortem). One line per second per grant
-/// is the ceiling a flood can impose on the log.
+/// it happens, not only in the postmortem). One line per interval is what a
+/// repeating refusal costs.
 const REFUSAL_SUMMARY_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Cap on concurrently tracked refusal runs. Reaching it flushes and
-/// clears every open run, which bounds the recorder's memory and still
-/// amortizes to at most one extra line per refusal.
-const MAX_REFUSAL_RUNS: usize = 64;
+/// How many refusal runs one connection may have open. More distinct
+/// refusals than this at once are only counted (module docs); per
+/// connection, so one agent's flood cannot cost another its entries.
+const MAX_RUNS_PER_CONNECTION: usize = 16;
 
 // ---------------------------------------------------------------------------
 // Observation digest
@@ -883,10 +928,20 @@ pub(crate) enum Event<'a> {
         /// grant never resolved `granted` -- the `not_granted` flood.
         grant_row: Option<GrantId>,
         verb: Verb,
-        code: Refusal,
+        answer: RunAnswer,
         /// Refusals swallowed since the last line written for this run.
         repeats: u64,
         /// Refusals in the run so far, including the one written in full.
+        total: u64,
+    },
+    /// Refused or stale uses that fit none of their connection's
+    /// [`MAX_RUNS_PER_CONNECTION`] open runs, and were therefore counted
+    /// without saying which grant, verb or answer they were (module docs).
+    UseRefusalOverflow {
+        connection: ConnectionId,
+        /// Counted since the last line of this kind for the connection.
+        repeats: u64,
+        /// Counted over the connection's life.
         total: u64,
     },
     /// One routed seat event the core delivered to the realm's shim, tagged
@@ -1613,6 +1668,7 @@ impl Event<'_> {
             Event::PetitionUndelivered { .. } => "petition_undelivered",
             Event::UseDecision { .. } => "use_decision",
             Event::UseRefusalSummary { .. } => "use_refusal_summary",
+            Event::UseRefusalOverflow { .. } => "use_refusal_overflow",
             Event::SeatDelivered { .. } => "seat_delivered",
             Event::DesignationSettled { .. } => "designation_settled",
             Event::GrantSpent { .. } => "grant_spent",
@@ -1942,7 +1998,7 @@ impl Event<'_> {
                 grant_wire_id,
                 grant_row,
                 verb,
-                code,
+                answer,
                 repeats,
                 total,
             } => {
@@ -1953,10 +2009,41 @@ impl Event<'_> {
                     None => field_null(out, "grant_id"),
                 }
                 field_str(out, "verb", verb_label(verb));
-                field_str(out, "decision", "refused");
-                field_str(out, "refusal", refusal_label(code));
+                match answer {
+                    RunAnswer::Denied(code) => {
+                        field_str(out, "decision", "refused");
+                        field_str(out, "refusal", refusal_label(code));
+                    }
+                    // The same members, in the same places, as the entry
+                    // that opened the run.
+                    RunAnswer::Stale {
+                        node,
+                        expected_epoch,
+                        current_epoch,
+                        cause,
+                    } => {
+                        field_str(out, "decision", "stale");
+                        field_null(out, "refusal");
+                        field_u64(out, "current_epoch", u64::from(current_epoch));
+                        write_cause(out, cause);
+                        open_object(out, "epoch");
+                        field_null(out, "observed");
+                        field_u64(out, "expected", u64::from(expected_epoch));
+                        field_u64(out, "target", u64::from(node));
+                        close_object(out);
+                    }
+                }
                 field_u64(out, "repeats", repeats);
                 field_u64(out, "total_in_run", total);
+            }
+            Event::UseRefusalOverflow {
+                connection,
+                repeats,
+                total,
+            } => {
+                field_display(out, "connection", connection);
+                field_u64(out, "repeats", repeats);
+                field_u64(out, "total", total);
             }
             Event::SeatDelivered {
                 realm,
@@ -3101,14 +3188,28 @@ impl std::error::Error for RecorderError {
     }
 }
 
-/// One refusal run: the `(verb, code)` currently repeating on one
-/// `(connection, grant)` and how many repeats have been swallowed since
-/// the last line written for it. See the module docs for why refusals are
-/// bounded this way and why admissions never are.
+/// What a refusal run repeats, beside its grant and verb.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunAnswer {
+    Denied(Refusal),
+    /// The same act, judged stale the same way.
+    Stale {
+        node: u32,
+        expected_epoch: u32,
+        current_epoch: u32,
+        cause: crate::semantic::Moved,
+    },
+}
+
+/// One refusal run: what is repeating on one connection, and how many
+/// repeats have been swallowed since the last line written for it. See the
+/// module docs for why refusals are bounded this way and why admissions
+/// never are.
 #[derive(Debug)]
 struct RefusalRun {
+    grant_wire_id: u32,
     verb: Verb,
-    code: Refusal,
+    answer: RunAnswer,
     grant_row: Option<GrantId>,
     /// Swallowed since the last line written for this run.
     suppressed: u64,
@@ -3116,6 +3217,129 @@ struct RefusalRun {
     total: u64,
     /// Monotonic offset at which the current accumulation window opened.
     window_opened: Duration,
+    /// Monotonic offset of the run's latest refusal. A run quiet for
+    /// [`REFUSAL_SUMMARY_INTERVAL`] gives its slot to a new one.
+    last_seen: Duration,
+}
+
+/// One connection's open refusal runs.
+#[derive(Debug, Default)]
+struct ConnectionRuns {
+    /// At most [`MAX_RUNS_PER_CONNECTION`].
+    runs: Vec<RefusalRun>,
+    /// Refusals that fit no run: since the last overflow line, and ever.
+    overflow_suppressed: u64,
+    overflow_total: u64,
+    /// When the last overflow line was written; `None` before the first.
+    overflow_written: Option<Duration>,
+}
+
+/// The allowance of recovery attempts: [`RECOVERY_ATTEMPTS`] in a burst,
+/// [`RECOVERY_BACKOFF`] apart, one earned back every [`RECOVERY_REFILL`].
+/// Takes the time as an argument so that its arithmetic is testable.
+#[derive(Debug)]
+struct RecoveryBudget {
+    left: u32,
+    /// Refill is counted from here.
+    refilled_at: Duration,
+    not_before: Duration,
+}
+
+impl RecoveryBudget {
+    fn new() -> Self {
+        Self {
+            left: RECOVERY_ATTEMPTS,
+            refilled_at: Duration::ZERO,
+            not_before: Duration::ZERO,
+        }
+    }
+
+    /// Spend one attempt at `now`, if there is one to spend.
+    fn take(&mut self, now: Duration) -> bool {
+        while self.left < RECOVERY_ATTEMPTS
+            && now.saturating_sub(self.refilled_at) >= RECOVERY_REFILL
+        {
+            self.left += 1;
+            self.refilled_at += RECOVERY_REFILL;
+        }
+        if self.left == 0 || now < self.not_before {
+            return false;
+        }
+        if self.left == RECOVERY_ATTEMPTS {
+            // A full allowance earns nothing, so the clock starts here.
+            self.refilled_at = now;
+        }
+        self.left -= 1;
+        self.not_before = now.saturating_add(RECOVERY_BACKOFF);
+        true
+    }
+}
+
+/// The blocks the log owns past its own end (module docs).
+#[derive(Debug)]
+struct Reserve {
+    /// The file's length, as far as this recorder's own writes explain it.
+    end: u64,
+    /// Allocated up to here.
+    until: u64,
+    /// After a refusal, no further attempt before this offset.
+    not_before: Duration,
+    /// The filesystem cannot do it; said once, never asked again.
+    unsupported: bool,
+}
+
+impl Reserve {
+    fn new(file: &File) -> Self {
+        let end = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Self {
+            end,
+            until: end,
+            not_before: Duration::ZERO,
+            unsupported: false,
+        }
+    }
+
+    /// Allocate until [`RESERVE_BYTES`] lie past the end. Each step is a
+    /// range not asked for before: a tmpfs that runs out half-way through a
+    /// range drops what that call allocated, and must not drop more.
+    fn top_up(&mut self, file: &File, now: Duration) {
+        if self.unsupported || now < self.not_before {
+            return;
+        }
+        self.until = self.until.max(self.end);
+        while self.until + RESERVE_STEP <= self.end + RESERVE_BYTES {
+            match rustix::fs::fallocate(
+                file,
+                rustix::fs::FallocateFlags::KEEP_SIZE,
+                self.until,
+                RESERVE_STEP,
+            ) {
+                Ok(()) => self.until += RESERVE_STEP,
+                Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS) => {
+                    self.unsupported = true;
+                    tracing::warn!(
+                        "the flight recorder's filesystem cannot reserve space ahead of the \
+                         log, so anything that fills that filesystem stops the recorder at once"
+                    );
+                    return;
+                }
+                Err(_) => {
+                    self.not_before = now.saturating_add(RECOVERY_BACKOFF);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Give back what was not used. Only when the file is exactly as long as
+    /// this recorder's own writes made it: two runs may share a file, and
+    /// cutting it at a length that is out of date would lose the other's
+    /// lines.
+    fn release(&self, file: &File) {
+        if self.until > self.end && file.metadata().is_ok_and(|m| m.len() == self.end) {
+            let _ = file.set_len(self.end);
+        }
+    }
 }
 
 /// The one flight-recorder handle of a core process (module docs: there are
@@ -3135,17 +3359,15 @@ pub(crate) struct Recorder {
     seq: u64,
     started: Instant,
     dropped: u64,
-    /// Recovery attempts spent this run, against [`RECOVERY_ATTEMPTS`].
+    /// Recovery attempts made this run, for the entry that reports one.
     recovery_attempts: u32,
-    /// Monotonic offset before which no further recovery may be attempted
-    /// ([`RECOVERY_BACKOFF`] after the last one).
-    recovery_not_before: Duration,
+    recovery: RecoveryBudget,
+    reserve: Reserve,
     /// Whether the next line must be prefixed with `\n` because a write
     /// failed part-way and may have left an unterminated fragment.
     fragment_pending: bool,
-    /// Open refusal runs, keyed by `(connection, wire grant id)`. Bounded
-    /// by [`MAX_REFUSAL_RUNS`].
-    refusal_runs: BTreeMap<(ConnectionId, u32), RefusalRun>,
+    /// Open refusal runs. An entry lives until its connection's teardown.
+    refusal_runs: BTreeMap<ConnectionId, ConnectionRuns>,
 }
 
 /// Open `path` for append with the file's privacy enforced on the
@@ -3211,6 +3433,8 @@ impl Recorder {
     /// two runs apart inside one file without pulling a randomness
     /// dependency into the TCB.
     fn with_file(file: File, path: PathBuf) -> Self {
+        let mut reserve = Reserve::new(&file);
+        reserve.top_up(&file, Duration::ZERO);
         Self {
             file: Some(file),
             path,
@@ -3219,7 +3443,8 @@ impl Recorder {
             started: Instant::now(),
             dropped: 0,
             recovery_attempts: 0,
-            recovery_not_before: Duration::ZERO,
+            recovery: RecoveryBudget::new(),
+            reserve,
             fragment_pending: false,
             refusal_runs: BTreeMap::new(),
         }
@@ -3324,6 +3549,9 @@ impl Recorder {
         self.record(Event::RunEnded {
             dropped_entries: dropped,
         });
+        if let Some(file) = self.file.as_ref() {
+            self.reserve.release(file);
+        }
     }
 
     /// Assemble one complete line: the envelope, then the kind-specific
@@ -3353,10 +3581,9 @@ impl Recorder {
         line
     }
 
-    /// Try to lift a degraded latch, on the budget the module docs state:
-    /// at most [`RECOVERY_ATTEMPTS`] per run and never two within
-    /// [`RECOVERY_BACKOFF`] -- unless `forced`, which [`Recorder::finish`]
-    /// uses for its single shutdown attempt.
+    /// Try to lift a degraded latch, on the [`RecoveryBudget`] the module
+    /// docs state -- unless `forced`, which [`Recorder::finish`] uses for its
+    /// single shutdown attempt.
     ///
     /// A successful reopen writes [`Event::RecordingResumed`] first, so
     /// the gap in `seq` immediately before it is self-describing.
@@ -3364,16 +3591,17 @@ impl Recorder {
         if self.file.is_some() {
             return;
         }
-        let elapsed = self.started.elapsed();
-        if !forced
-            && (self.recovery_attempts >= RECOVERY_ATTEMPTS || elapsed < self.recovery_not_before)
-        {
+        if !forced && !self.recovery.take(self.started.elapsed()) {
             return;
         }
         self.recovery_attempts += 1;
-        self.recovery_not_before = elapsed.saturating_add(RECOVERY_BACKOFF);
         let Ok(file) = open_append(&self.path) else {
             return;
+        };
+        // The length may be anything by now; `write_line` tops up.
+        self.reserve = Reserve {
+            unsupported: self.reserve.unsupported,
+            ..Reserve::new(&file)
         };
         self.file = Some(file);
         let resumed = Event::RecordingResumed {
@@ -3408,10 +3636,11 @@ impl Recorder {
             Event::UseDecision {
                 connection,
                 grant_wire_id,
+                verb,
                 outcome: &UseOutcome::Admitted { .. } | &UseOutcome::Owed { .. },
                 ..
             } => {
-                // A success ends the run, exactly as it clears the
+                // A success ends its own verb's runs, exactly as it clears the
                 // chokepoint's wire-side coalescing marks.
                 //
                 // **`Owed` belongs in this arm and not the other** (issue
@@ -3421,7 +3650,13 @@ impl Recorder {
                 // answered. Folding it in with the refusals would let a
                 // successful ask be suppressed as a repeat, which is the one
                 // thing B1 says this function may never do.
-                self.flush_refusal_run(&(connection, grant_wire_id));
+                //
+                // Only its own verb's: another verb is still being refused,
+                // and ending those runs too would let one cheap admission buy
+                // a line for each of them.
+                self.end_runs(connection, |run| {
+                    run.grant_wire_id == grant_wire_id && run.verb == verb
+                });
                 true
             }
             Event::UseDecision {
@@ -3431,115 +3666,152 @@ impl Recorder {
                 grant_row,
                 outcome: &UseOutcome::Refused { code, .. },
                 ..
-            } => self.note_refusal(connection, grant_wire_id, grant_row, verb, code),
+            } => {
+                let answer = RunAnswer::Denied(code);
+                self.note_refusal(connection, grant_wire_id, grant_row, verb, answer)
+            }
+            Event::UseDecision {
+                connection,
+                grant_wire_id,
+                verb,
+                outcome:
+                    &UseOutcome::Stale {
+                        grant,
+                        node,
+                        expected_epoch,
+                        current_epoch,
+                        cause,
+                        ..
+                    },
+                ..
+            } => {
+                let answer = RunAnswer::Stale {
+                    node,
+                    expected_epoch,
+                    current_epoch,
+                    cause,
+                };
+                self.note_refusal(connection, grant_wire_id, Some(grant), verb, answer)
+            }
             // A closing connection's runs are summarized before its
             // teardown line, so the story ends with nothing outstanding.
             Event::ConnectionTeardown { connection, .. } => {
-                let keys: Vec<(ConnectionId, u32)> = self
-                    .refusal_runs
-                    .range((connection, 0)..=(connection, u32::MAX))
-                    .map(|(k, _)| *k)
-                    .collect();
-                for key in keys {
-                    self.flush_refusal_run(&key);
-                }
+                self.end_connection_runs(connection);
                 true
             }
             _ => true,
         }
     }
 
-    /// Fold one refusal into its run. Returns whether it earns its own
-    /// line: `true` for the first refusal of a run (and for the first
-    /// after a run's key changes), `false` for a repeat, whose count
-    /// surfaces in a [`Event::UseRefusalSummary`] instead.
+    /// Fold one refused or stale use into its run. Returns whether it earns
+    /// its own line: `true` for the first of a run, `false` for a repeat,
+    /// whose count surfaces in a [`Event::UseRefusalSummary`] instead, and
+    /// `false` for one that fits no run, which only the
+    /// [`Event::UseRefusalOverflow`] count shows.
     fn note_refusal(
         &mut self,
         connection: ConnectionId,
         grant_wire_id: u32,
         grant_row: Option<GrantId>,
         verb: Verb,
-        code: Refusal,
+        answer: RunAnswer,
     ) -> bool {
-        let key = (connection, grant_wire_id);
         let now = self.started.elapsed();
-        if let Some(run) = self.refusal_runs.get_mut(&key) {
-            if run.verb == verb && run.code == code {
-                run.total += 1;
-                run.suppressed += 1;
-                // A *sustained* flood must stay visible while it is
-                // happening, so a long run reports periodically instead of
-                // only when it ends.
-                if now.saturating_sub(run.window_opened) >= REFUSAL_SUMMARY_INTERVAL {
-                    self.emit_refusal_summary(key, now);
+        let open = self.refusal_runs.entry(connection).or_default();
+        if let Some(run) = open.runs.iter_mut().find(|run| {
+            run.grant_wire_id == grant_wire_id && run.verb == verb && run.answer == answer
+        }) {
+            run.total += 1;
+            run.suppressed += 1;
+            run.last_seen = now;
+            // A *sustained* flood must stay visible while it is happening,
+            // so a long run reports periodically instead of only when it
+            // ends.
+            if now.saturating_sub(run.window_opened) >= REFUSAL_SUMMARY_INTERVAL {
+                let summary = take_summary(connection, run, now);
+                self.write_summary(summary);
+            }
+            return false;
+        }
+        let mut ended = None;
+        if open.runs.len() >= MAX_RUNS_PER_CONNECTION {
+            let quietest = (0..open.runs.len())
+                .min_by_key(|&i| open.runs[i].last_seen)
+                .filter(|&i| {
+                    now.saturating_sub(open.runs[i].last_seen) >= REFUSAL_SUMMARY_INTERVAL
+                });
+            let Some(quietest) = quietest else {
+                // Every slot is busy: count it, and say so at most once per
+                // interval. The first one is said at once.
+                open.overflow_suppressed += 1;
+                open.overflow_total += 1;
+                if open
+                    .overflow_written
+                    .is_none_or(|at| now.saturating_sub(at) >= REFUSAL_SUMMARY_INTERVAL)
+                {
+                    let summary = take_overflow(connection, open, now);
+                    self.write_summary(summary);
                 }
                 return false;
-            }
-            // The key changed: the old run ends here, and this refusal
-            // begins a new one and is written in full.
-            self.flush_refusal_run(&key);
+            };
+            ended = take_summary(connection, &mut open.runs.swap_remove(quietest), now);
         }
-        if self.refusal_runs.len() >= MAX_REFUSAL_RUNS {
-            // Bounded memory. Flushing everything costs at most
-            // MAX_REFUSAL_RUNS lines and can only recur after that many
-            // new keys, so it amortizes to <= 1 extra line per refusal.
-            self.flush_all_refusal_runs();
-        }
-        self.refusal_runs.insert(
-            key,
-            RefusalRun {
-                verb,
-                code,
-                grant_row,
-                suppressed: 0,
-                total: 1,
-                window_opened: now,
-            },
-        );
+        open.runs.push(RefusalRun {
+            grant_wire_id,
+            verb,
+            answer,
+            grant_row,
+            suppressed: 0,
+            total: 1,
+            window_opened: now,
+            last_seen: now,
+        });
+        self.write_summary(ended);
         true
     }
 
-    /// Write the pending summary for one run (if it swallowed anything)
-    /// and open a fresh accumulation window, keeping the run itself.
-    fn emit_refusal_summary(&mut self, key: (ConnectionId, u32), now: Duration) {
-        let Some(run) = self.refusal_runs.get_mut(&key) else {
-            return;
-        };
-        if run.suppressed == 0 {
-            // The individual line already told the whole story; a summary
-            // of nothing would be noise.
-            run.window_opened = now;
-            return;
+    /// Write a count that was taken, if there was one.
+    fn write_summary(&mut self, summary: Option<Event<'static>>) {
+        if let Some(summary) = summary {
+            let line = self.render(&summary);
+            self.write_line(&line);
         }
-        let summary = Event::UseRefusalSummary {
-            connection: key.0,
-            grant_wire_id: key.1,
-            grant_row: run.grant_row,
-            verb: run.verb,
-            code: run.code,
-            repeats: run.suppressed,
-            total: run.total,
-        };
-        run.suppressed = 0;
-        run.window_opened = now;
-        let line = self.render(&summary);
-        self.write_line(&line);
     }
 
-    /// End one run: emit its outstanding count, then forget it.
-    fn flush_refusal_run(&mut self, key: &(ConnectionId, u32)) {
-        if !self.refusal_runs.contains_key(key) {
+    /// End the runs of `connection` that `ends` picks, writing what each of
+    /// them still had outstanding.
+    fn end_runs(&mut self, connection: ConnectionId, ends: impl Fn(&RefusalRun) -> bool) {
+        let now = self.started.elapsed();
+        let Some(open) = self.refusal_runs.get_mut(&connection) else {
             return;
+        };
+        let mut summaries = Vec::new();
+        open.runs.retain_mut(|run| {
+            let ending = ends(run);
+            if ending {
+                summaries.extend(take_summary(connection, run, now));
+            }
+            !ending
+        });
+        for summary in summaries {
+            self.write_summary(Some(summary));
         }
-        self.emit_refusal_summary(*key, self.started.elapsed());
-        self.refusal_runs.remove(key);
     }
 
-    /// End every open run (the cap, and shutdown).
+    /// End everything `connection` has open, its overflow count included.
+    fn end_connection_runs(&mut self, connection: ConnectionId) {
+        self.end_runs(connection, |_| true);
+        if let Some(mut open) = self.refusal_runs.remove(&connection) {
+            let summary = take_overflow(connection, &mut open, self.started.elapsed());
+            self.write_summary(summary);
+        }
+    }
+
+    /// End every open run (shutdown).
     fn flush_all_refusal_runs(&mut self) {
-        let keys: Vec<(ConnectionId, u32)> = self.refusal_runs.keys().copied().collect();
-        for key in keys {
-            self.flush_refusal_run(&key);
+        let connections: Vec<ConnectionId> = self.refusal_runs.keys().copied().collect();
+        for connection in connections {
+            self.end_connection_runs(connection);
         }
     }
 
@@ -3579,8 +3851,50 @@ impl Recorder {
             );
             self.file = None;
             self.dropped += 1;
+            return;
+        }
+        self.reserve.end += line.len() as u64 + u64::from(fragment_pending);
+        // The clock is only read when a step is due.
+        if self.reserve.end + RESERVE_BYTES >= self.reserve.until + RESERVE_STEP {
+            self.reserve.top_up(file, self.started.elapsed());
         }
     }
+}
+
+/// What a run has swallowed since its last line, as the entry that says so,
+/// opening a fresh window. `None` if it swallowed nothing: the line written
+/// in full already told the whole story.
+fn take_summary(
+    connection: ConnectionId,
+    run: &mut RefusalRun,
+    now: Duration,
+) -> Option<Event<'static>> {
+    run.window_opened = now;
+    let repeats = std::mem::take(&mut run.suppressed);
+    (repeats > 0).then_some(Event::UseRefusalSummary {
+        connection,
+        grant_wire_id: run.grant_wire_id,
+        grant_row: run.grant_row,
+        verb: run.verb,
+        answer: run.answer,
+        repeats,
+        total: run.total,
+    })
+}
+
+/// [`take_summary`] for the refusals that fit no run.
+fn take_overflow(
+    connection: ConnectionId,
+    open: &mut ConnectionRuns,
+    now: Duration,
+) -> Option<Event<'static>> {
+    open.overflow_written = Some(now);
+    let repeats = std::mem::take(&mut open.overflow_suppressed);
+    (repeats > 0).then_some(Event::UseRefusalOverflow {
+        connection,
+        repeats,
+        total: open.overflow_total,
+    })
 }
 
 /// Unix-epoch milliseconds, or `0` if the system clock is before the epoch
@@ -5109,8 +5423,80 @@ pub(crate) mod tests {
         // shutdown happens once.
         rec.finish();
         assert_eq!(rec.recovery_attempts(), 2);
-        assert!(rec.recovery_attempts() <= RECOVERY_ATTEMPTS + 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_long_outage_is_retried_slowly_and_never_given_up_on() {
+        // Every tenth of a second for an hour, as an agent at work would.
+        let mut budget = RecoveryBudget::new();
+        let hour = Duration::from_secs(3600);
+        let mut taken = Vec::new();
+        let mut now = Duration::ZERO;
+        while now < hour {
+            if budget.take(now) {
+                taken.push(now);
+            }
+            now += Duration::from_millis(100);
+        }
+        // Bounded: a burst, then no faster than the refill.
+        let most =
+            RECOVERY_ATTEMPTS as usize + (hour.as_secs() / RECOVERY_REFILL.as_secs()) as usize;
+        assert!(taken.len() <= most, "{} attempts in an hour", taken.len());
+        // Never off for good (GHSA-3fgp-rjxf-j6v6): whenever the disk is
+        // freed, an attempt follows within one refill.
+        for pair in taken.windows(2) {
+            let gap = pair[1] - pair[0];
+            assert!(gap >= RECOVERY_BACKOFF, "two attempts {gap:?} apart");
+            assert!(gap <= RECOVERY_REFILL, "no attempt for {gap:?}");
+        }
+        assert!(hour - *taken.last().unwrap() <= RECOVERY_REFILL);
+    }
+
+    #[test]
+    fn the_log_owns_space_past_its_end_and_gives_it_back() {
+        use std::os::unix::fs::MetadataExt as _;
+        let _fd = crate::capture::tests::fd_lock();
+        let (mut rec, path) = scratch_recorder("reserve");
+        let allocated = |path: &Path| std::fs::metadata(path).unwrap().blocks() * 512;
+        let length = |path: &Path| std::fs::metadata(path).unwrap().len();
+
+        assert!(!rec.reserve.unsupported, "this filesystem cannot fallocate");
+        assert_eq!(length(&path), 0, "reserving does not change the file");
+        assert!(allocated(&path) >= RESERVE_BYTES);
+        // Write past one step, so the reserve has to move with the log.
+        while length(&path) <= RESERVE_STEP {
+            rec.record(Event::GrantExpired {
+                grant_id: GrantId::from_u64_for_test(1),
+            });
+        }
+        assert!(allocated(&path) >= length(&path) + RESERVE_BYTES - RESERVE_STEP);
+        let before = length(&path);
+        rec.finish();
+        assert!(length(&path) > before, "the footer is there");
+        assert!(
+            allocated(&path) < length(&path) + RESERVE_STEP,
+            "and the rest is not"
+        );
+        read_log(&path);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn giving_the_reserve_back_never_cuts_another_runs_lines() {
+        let _fd = crate::capture::tests::fd_lock();
+        let (mut first, path) = scratch_recorder("reserve-shared");
+        let mut second = Recorder::create(&path).unwrap();
+        for id in 1..=3 {
+            let grant_id = GrantId::from_u64_for_test(id);
+            first.record(Event::GrantExpired { grant_id });
+            second.record(Event::GrantExpired { grant_id });
+        }
+        first.finish();
+        second.finish();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 8, "three entries and a footer each");
+        cleanup(&path);
     }
 
     #[test]
@@ -5572,33 +5958,135 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_refusal_run_ends_when_its_verb_or_code_changes() {
+    fn different_refusals_are_separate_runs_and_neither_ends_the_other() {
         let _fd = crate::capture::tests::fd_lock();
         // Aggregation must never merge distinct conditions: a different
-        // verb or a different refusal code is a different fact and earns
-        // its own full line, with the previous run's count flushed first.
+        // verb is a different fact and earns its own full line. It must not
+        // end the other's run either, or alternating the two would buy a
+        // line per request (GHSA-3fgp-rjxf-j6v6).
         let (mut rec, path) = scratch_recorder("refusal-run-boundary");
-        for _ in 0..3 {
+        const EACH: u64 = 2_000;
+        for _ in 0..EACH {
             record_not_granted(&mut rec, Verb::ACTUATE_POINTER);
+            record_not_granted(&mut rec, Verb::ACTUATE_TEXT);
         }
-        record_not_granted(&mut rec, Verb::ACTUATE_TEXT);
         rec.finish();
 
         let entries = read_log(&path);
-        let kinds: Vec<&str> = entries.iter().map(|e| e.str("kind")).collect();
-        assert_eq!(
-            kinds,
-            vec![
-                "use_decision",        // first pointer refusal, in full
-                "use_refusal_summary", // its 2 repeats, flushed by the change
-                "use_decision",        // the text refusal, a new condition
-                "run_ended",
-            ]
+        assert!(
+            entries.len() < EACH as usize / 10,
+            "{} alternating refusals wrote {} lines",
+            2 * EACH,
+            entries.len()
         );
-        assert_eq!(entries[0].str("verb"), "actuate_pointer");
-        assert_eq!(entries[1].u64("repeats"), 2);
-        assert_eq!(entries[1].str("verb"), "actuate_pointer");
-        assert_eq!(entries[2].str("verb"), "actuate_text");
+        for verb in ["actuate_pointer", "actuate_text"] {
+            let full = of_kind(&entries, "use_decision")
+                .iter()
+                .filter(|e| e.str("verb") == verb)
+                .count();
+            let repeats: u64 = of_kind(&entries, "use_refusal_summary")
+                .iter()
+                .filter(|e| e.str("verb") == verb)
+                .map(|e| e.u64("repeats"))
+                .sum();
+            assert_eq!(full, 1, "{verb} is written in full once");
+            assert_eq!(repeats, EACH - 1, "and the rest of {verb} is counted");
+        }
+        cleanup(&path);
+    }
+
+    /// One stale click on `node`, as [`crate::enforcement`] reports it.
+    fn record_stale(rec: &mut Recorder, node: u32) {
+        let stale = UseOutcome::Stale {
+            grant: GrantId::from_u64_for_test(1),
+            node,
+            expected_epoch: 3,
+            current_epoch: 7,
+            retry_after_epoch: 0,
+            cause: crate::semantic::Moved::gone(),
+            counts: crate::semantic::InvalidationCounts::default(),
+        };
+        rec.record(Event::UseDecision {
+            connection: ConnectionId::from_u64_for_test(1),
+            facet_wire_id: 20,
+            grant_wire_id: 10,
+            verb: Verb::ACTUATE_POINTER,
+            grant_row: Some(GrantId::from_u64_for_test(1)),
+            detail: Some(ActuationDetail::ClickNode {
+                node,
+                expected_epoch: 3,
+            }),
+            outcome: &stale,
+        });
+    }
+
+    #[test]
+    fn repeats_of_one_stale_answer_fold_and_the_fold_says_which() {
+        let _fd = crate::capture::tests::fd_lock();
+        let (mut rec, path) = scratch_recorder("stale-flood");
+        const FLOOD: u64 = 5_000;
+        for _ in 0..FLOOD {
+            record_stale(&mut rec, 42);
+        }
+        // A different node is a different answer, and says so.
+        record_stale(&mut rec, 43);
+        rec.finish();
+
+        let entries = read_log(&path);
+        let full = of_kind(&entries, "use_decision");
+        assert_eq!(full.len(), 2, "one line per distinct stale answer");
+        let summaries = of_kind(&entries, "use_refusal_summary");
+        let repeats: u64 = summaries.iter().map(|e| e.u64("repeats")).sum();
+        assert_eq!(repeats, FLOOD - 1, "every repeat is counted");
+        assert!(entries.len() < FLOOD as usize / 10);
+        for entry in [full[0], summaries[0]] {
+            assert_eq!(entry.str("decision"), "stale");
+            assert!(entry.is_null("refusal"));
+            assert_eq!(entry.u64("current_epoch"), 7);
+            assert_eq!(entry.u64("epoch.expected"), 3);
+            assert_eq!(entry.u64("epoch.target"), 42);
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn answers_that_never_repeat_are_bounded_per_connection_and_still_counted() {
+        let _fd = crate::capture::tests::fd_lock();
+        // The agent picks the node id, so it can make every answer a new
+        // run. Folding alone would then write every one of them.
+        let (mut rec, path) = scratch_recorder("distinct-flood");
+        const FLOOD: u32 = 5_000;
+        for node in 0..FLOOD {
+            record_stale(&mut rec, node);
+        }
+        // Another connection's first refusal is not the flood's to swallow.
+        rec.record(Event::UseDecision {
+            connection: ConnectionId::from_u64_for_test(2),
+            facet_wire_id: 20,
+            grant_wire_id: 10,
+            verb: Verb::OBSERVE,
+            grant_row: None,
+            detail: None,
+            outcome: &UseOutcome::Refused {
+                code: Refusal::NotGranted,
+                voiced: true,
+            },
+        });
+        rec.finish();
+
+        let entries = read_log(&path);
+        let full = of_kind(&entries, "use_decision");
+        let overflow = of_kind(&entries, "use_refusal_overflow");
+        assert!(
+            entries.len() < FLOOD as usize / 10,
+            "{FLOOD} distinct answers wrote {} lines",
+            entries.len()
+        );
+        assert_eq!(full.last().unwrap().str("refusal"), "not_granted");
+        let of_the_flood = full.len() as u64 - 1;
+        let uncounted: u64 = overflow.iter().map(|e| e.u64("repeats")).sum();
+        assert_eq!(of_the_flood + uncounted, u64::from(FLOOD));
+        assert_eq!(overflow.last().unwrap().u64("total"), uncounted);
         cleanup(&path);
     }
 
@@ -5633,8 +6121,8 @@ pub(crate) mod tests {
             rec.record(Event::UseDecision {
                 connection: ConnectionId::from_u64_for_test(1),
                 facet_wire_id: 20,
-                // The SAME grant the flood is on: the admission must end
-                // the run rather than be swallowed by it.
+                // The SAME grant the flood is on: the admission must not
+                // be swallowed by its run.
                 grant_wire_id: 10,
                 verb: Verb::OBSERVE,
                 grant_row: Some(GrantId::from_u64_for_test(1)),

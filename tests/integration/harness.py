@@ -24,6 +24,7 @@ import tempfile
 import time
 import tomllib
 import unittest
+from collections.abc import Callable
 
 REPO = pathlib.Path(os.environ.get("VITRIN_REPO", pathlib.Path(__file__).resolve().parents[2]))
 
@@ -929,6 +930,7 @@ class Core:
         realm_init: str | os.PathLike[str] | None = None,
         picker_root: str | os.PathLike[str] | None = None,
         nested: bool = False,
+        preexec: "Callable[[], None] | None" = None,
     ) -> None:
         self.runtime = pathlib.Path(runtime_dir or tempfile.mkdtemp(prefix="vitrin-it-"))
         self._owns_runtime = runtime_dir is None
@@ -1229,6 +1231,9 @@ class Core:
             stderr=subprocess.STDOUT,
             text=True,
             pass_fds=pass_fds,
+            # What a caller needs done in the child before `vitrind` is
+            # exec'd; `test_recorder_bounds.py` is the one that does.
+            preexec_fn=preexec,
         )
         # Our copy of the core's end goes away immediately: with it open, a
         # core that died would leave the channel readable-but-never-EOF and a

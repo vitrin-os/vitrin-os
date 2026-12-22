@@ -578,7 +578,7 @@ that designated nothing says why.
 | `cancelled` | 0 | the human dismissed the picker without choosing — the ordinary answer; asking again later is legal |
 | `timed_out` | 1 | the picker was raised and expired unanswered, on the deployment's own deadline; distinct from `cancelled` because **nobody decided anything** |
 | `busy` | 2 | **no card could be raised for this principal right now**, so nothing reached the human and asking again later is legal — either one is already up for it (at most one at a time, the consent-fatigue shape [`busy`](./04-vitrin_grant.md#outcome) already names at petition time), or the deployment's designation ledger is at its own resource bound |
-| `unresolvable` | 3 | the human chose, and the core **would not** designate it: the entry could not be resolved without following a symlink, or the path lost a race between the confirmation and the open. The core refuses rather than delivering a descriptor that may not name what the human saw. It says **nothing** about whether the entry exists |
+| `unresolvable` | 3 | the human chose, and the core **would not** designate it: the entry could not be resolved without following a symlink, the path lost a race between the confirmation and the open, or what a `file` ask named is not a regular file (a FIFO, a socket, a device, a directory). The core refuses rather than delivering a descriptor that may not name what the human saw. It says **nothing** about whether the entry exists |
 
 The set is deliberately small, and each entry is distinguished only because it
 means something different to a client deciding whether to ask again — which is

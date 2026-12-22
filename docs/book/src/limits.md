@@ -2779,6 +2779,17 @@ grants"), and no Phase-2 document schedules that. The agent's own copy is
 unchanged, and it does not confine the agent to the folder: an agent runs
 outside every realm with your own reach.
 
+**The file picker offers regular files, directories and symlinks, and opens only
+the first two; a filesystem that stops answering can still stop the core.**
+FIFOs, sockets and devices are not listed, a symlink row is refused, and a row
+that stopped being a regular file after it was listed is refused without waiting
+(GHSA-grfj-f3c7-9mwr: a FIFO used to hold the whole display server until
+somebody wrote to it). What is not bounded is the filesystem itself. The core
+lists, looks up and opens on its event loop, so a picker root on a FUSE or
+network mount that stops answering stops the core with it. Keep `[[picker]]`
+roots on local storage; closing this needs a worker thread, which v0 does not
+have.
+
 **A designation with no connected app is closed, not queued; a connected app
 that does not read is dropped after the kernel's own queue fills.** The shim
 holds nothing: a `designation` that arrives while no app is connected is

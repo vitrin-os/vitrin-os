@@ -687,7 +687,8 @@ class RealRansomwareContainment(IntegrationTest):
         )
 
     # ======================================================================
-    # Rung 3b: a designation is not a way out of the realm (GHSA-v3r7).
+    # Rung 3b: a designation is not a way out of the realm (GHSA-v3r7), and a
+    # row that is not a regular file never stops the core (GHSA-grfj).
     # ======================================================================
 
     def _escape_fixtures(self) -> tuple[pathlib.Path, pathlib.Path]:
@@ -802,6 +803,84 @@ class RealRansomwareContainment(IntegrationTest):
             text,
         )
         self.assertEqual(victim.stat().st_mode & 0o777, 0o400)
+
+    def _assert_still_serving(self, core, row: str) -> None:
+        """A fresh client completes a handshake. A core stuck in `openat2`
+        accepts nothing, so the attempt runs on a thread with a deadline."""
+        served = threading.Event()
+
+        def handshake() -> None:
+            core.connect().close()
+            served.set()
+
+        threading.Thread(target=handshake, daemon=True).start()
+        if not served.wait(10.0):
+            wchan = pathlib.Path(f"/proc/{core.pid}/wchan").read_text()
+            core.proc.kill()
+            self.fail(
+                f"{row}: the core stopped serving after the confirm; its main thread waits in "
+                f"{wchan!r}"
+            )
+
+    def test_a_fifo_is_not_a_row(self):
+        """Something that can never be designated is not offered."""
+        os.mkfifo(self.root / "a-pipe.pdf")  # would sort first
+        core = self._core(["--out", REPORT_NAME])
+        injector = self._assert_instrumented(core)
+        self._spine(core)
+        actor = core.connect()
+        grant = self._drive_grant(core, injector, actor)
+        ask = _Ask(actor, grant, write=False)
+        self.assertEqual(injector.await_picker(timeout=20.0)["selected"], self.link_name)
+        self.assertEqual(injector.cancel(), "queued")
+        ask.result(self)
+        core.terminate()
+
+    def test_a_row_that_is_no_longer_a_file_never_stops_the_core(self):
+        """A FIFO, a socket and a directory, each put in place of a listed file
+        between the listing and the confirm. An open of a FIFO waits for a
+        writer, and on the core's event loop that stops every client, the human
+        and SIGTERM; a directory descriptor for a `file` ask is the escape
+        above by another door."""
+        row = self.root / os.fsdecode(self.rw_name)
+        core = self._core(["--out", REPORT_NAME])
+        injector = self._assert_instrumented(core)
+        self._spine(core)
+        actor = core.connect()
+        grant = self._drive_grant(core, injector, actor)
+
+        def as_socket() -> None:
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(listener.close)
+            listener.bind(str(row))
+
+        for name, replace in (
+            ("fifo", lambda: os.mkfifo(row)),
+            ("socket", as_socket),
+            ("directory", row.mkdir),
+        ):
+            row.write_bytes(b"A FILE WHEN LISTED\n")
+            ask = _Ask(actor, grant, write=False)
+            injector.await_picker(timeout=20.0)
+            injector.navigate("last")
+            deadline = time.monotonic() + 10.0
+            while injector.picker()["selected"] != self.rw_name:
+                self.assertLess(time.monotonic(), deadline, "the last row was never selected")
+                time.sleep(0.03)
+            row.unlink()
+            replace()
+            self.assertEqual(injector.confirm(), "queued")
+            self._assert_still_serving(core, name)
+            result = ask.result(self)
+            self.assertIsInstance(
+                result, vitrin_os.messages.PowerboxRefusedEvent, f"{name}: {result!r}"
+            )
+            self.assertEqual(result.code, vitrin_os.protocol.PowerboxRefusal.UNRESOLVABLE, name)
+            if name == "directory":
+                row.rmdir()
+            else:
+                row.unlink()
+        core.terminate()
 
     # ======================================================================
     # Rung 4: kernel and measured isolation tier, printed.

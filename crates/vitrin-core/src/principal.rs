@@ -1079,6 +1079,12 @@ pub(crate) struct ServerCtx<'a> {
             crate::enforcement::LaunchAsk<'_>,
         )
             -> Result<crate::realm::MintedRealmId, crate::enforcement::LaunchRefusal>,
+    /// Whether this connection's principal has a designation still waiting
+    /// on the human, on any of its connections, as this message is
+    /// dispatched ([`crate::enforcement::UseEnv::own_designation_pending`]).
+    /// Resolved per message, so a use sent right behind the ask already
+    /// meets it.
+    pub own_designation_pending: bool,
     /// **Where an admitted designation raises the picker** (issue #343), or
     /// `None` in a deployment that has none -- which is every deployment
     /// until P2.6.6 ships one.
@@ -1882,6 +1888,7 @@ impl PrincipalServer {
             None
         };
         let env = UseEnv {
+            own_designation_pending: ctx.own_designation_pending,
             realm_view: realm_view.as_ref(),
             realm_tree,
             tree_observer,
@@ -3243,6 +3250,7 @@ pub(crate) mod tests {
                 petitions,
                 realms,
                 grants,
+                own_designation_pending: false,
                 attention,
                 now: *now,
                 // Resolved by realm id, exactly as `session::dispatch_principal`

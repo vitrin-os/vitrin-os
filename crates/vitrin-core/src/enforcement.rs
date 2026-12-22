@@ -146,8 +146,11 @@
 //!       token.
 //!    b. `consent_held` (attention-contending -- actuation *and* layout, see
 //!       [`UseKind::contends_for_attention`]): the principal's own prompt is
-//!       up ([`PetitionRegistry::prompt_up_for`] -- the mapping is
-//!       documented in [`crate::petitions`]). Layout joined at WS-E.1.4
+//!       up. Two prompts count: its pending petition
+//!       ([`PetitionRegistry::prompt_up_for`] -- the mapping is
+//!       documented in [`crate::petitions`]) and a designation of its own
+//!       still waiting on the human ([`UseEnv::own_designation_pending`]).
+//!       Layout joined at WS-E.1.4
 //!       because a principal that could fullscreen over its own pending
 //!       card would be arranging the decision it is waiting on.
 //!    c. `preempted` (attention-contending, same set): physical human input
@@ -317,10 +320,12 @@
 //! **`consent_held` mapping**: decided and documented in
 //! [`crate::petitions`] (prompt *shown* holds, `queued` does not; keyed by
 //! verified identity across its connections; the hold ends when the
-//! petition leaves the pending table). This module only consults
-//! [`PetitionRegistry::prompt_up_for`], so P1.7.2's renderer inherits the
-//! enforcement semantics by calling `mark_prompt_shown` -- no chokepoint
-//! change.
+//! petition leaves the pending table). For petitions this module only
+//! consults [`PetitionRegistry::prompt_up_for`], so P1.7.2's renderer
+//! inherits the enforcement semantics by calling `mark_prompt_shown` -- no
+//! chokepoint change. The second prompt, a file picker, holds from the ask's
+//! admission to its terminal (IDL `vitrin_powerbox`), drawn yet or not: the
+//! designation ledger answers it, through [`UseEnv::own_designation_pending`].
 //!
 //! # One natural emission site (the P1.4.5 seam, now consumed)
 //!
@@ -759,6 +764,12 @@ impl UseKind {
 /// message: everything the chokepoint's use-context judgements and the
 /// admitted operation need, borrowed for the call.
 pub(crate) struct UseEnv<'a> {
+    /// Whether the asking principal has a designation of its own still
+    /// waiting on the human: the second prompt behind `consent_held` (step
+    /// 5b). Answered by [`crate::designation::Ledger::owes`], which keys on
+    /// the principal, so an ask on one of its connections holds its uses on
+    /// all of them.
+    pub own_designation_pending: bool,
     /// The realm's latest completed view, `None` while the realm has no
     /// surface (shim never attached, crashed, or exited): the
     /// `no_surface` judgement (capture and actuation alike) and the
@@ -1586,8 +1597,10 @@ impl Chokepoint {
                 // it -- would be arranging the very decision it is waiting
                 // on. (Invariant 3 makes the card itself untouchable
                 // whatever this gate does; this gate is the layer above,
-                // and both exist.)
-                if petitions.prompt_up_for(req.principal) {
+                // and both exist.) Its own file picker is such a prompt too:
+                // the human's keyboard is in it, and nobody would see what
+                // the agent did behind it.
+                if petitions.prompt_up_for(req.principal) || env.own_designation_pending {
                     break 'decide Err(Denial::Refuse(Refuse::code(Refusal::ConsentHeld)));
                 }
                 // 5c, preempted (attention-contending uses only): physical
@@ -3515,6 +3528,7 @@ mod tests {
                     &mut self.grants,
                     &self.registry,
                     UseEnv {
+                        own_designation_pending: false,
                         realm_view: Some(&view),
                         realm_tree: Some(&self.slot),
                         tree_observer: Some(&mut observer),
@@ -3991,6 +4005,7 @@ mod tests {
                 &mut grants,
                 &registry,
                 UseEnv {
+                    own_designation_pending: false,
                     // No view: a designation is not refused by a vacant realm
                     // (`refused_by_a_vacant_realm` is false for it), and a
                     // test that supplied one could not tell the difference.

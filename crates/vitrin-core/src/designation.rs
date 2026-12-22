@@ -100,12 +100,14 @@
 //! is why this ledger deliberately holds **no descriptor**: nothing here can
 //! pin a file open while it waits for a queue.
 //!
-//! **2. Whether a deferred use holds `consent_held` for its whole life.** No,
-//! and the code says so by omission that is checked:
+//! **2. Whether a deferred use holds `consent_held` for its whole life.** Yes
+//! for the asking principal's actuation and layout uses: the chokepoint is
+//! handed [`Ledger::owes`] with every use and refuses them until the ticket
+//! leaves the ledger (GHSA-pxmp-cjfm-w3pm: the IDL said so and nothing asked).
+//! No for a further *ask*:
 //! `UseKind::Designate` stays outside `contends_for_attention`, which is what
 //! `each_use_kind_answers_every_classification_predicate_as_documented` pins.
-//! A raised picker holds the human's *input* through the consent grab, which
-//! is a different mechanism from the chokepoint's `consent_held` gate. The
+//! The
 //! IDL left `preempted` and `consent_held` open for designation until P2.6.6
 //! closed the set: a designation ask is never refused either, and a second
 //! card for one human is answered by `busy` on the facet, after admission.
@@ -512,7 +514,9 @@ impl Ledger {
         self.open.keys().next().copied()
     }
 
-    /// Whether this principal already owes a terminal.
+    /// Whether this principal is already owed a terminal: what refuses it a
+    /// second ask, and what holds its actuation and layout uses
+    /// `consent_held` (`enforcement`, step 5b).
     pub(crate) fn owes(&self, principal: &PrincipalIdentity) -> bool {
         self.open.values().any(|t| &t.principal == principal)
     }

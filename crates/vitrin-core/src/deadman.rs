@@ -2637,6 +2637,7 @@ mod tests {
                     grants,
                     registry,
                     UseEnv {
+                        own_designation_pending: false,
                         realm_view: Some(&frame),
                         realm_tree: None,
                         tree_observer: None,

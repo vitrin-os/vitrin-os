@@ -7016,7 +7016,7 @@ mod tests {
         /// rig has no compositor to derive.
         fn output_gates(&self) -> crate::input::OutputGates {
             crate::input::OutputGates {
-                overlay_up: self.consent.prompt().is_some() || self.lock_raised,
+                overlay_up: self.consent.card_is_up() || self.lock_raised,
                 active: self.output_active,
                 // Read off the real cover this rig composites through, so a
                 // constraint test and the blank's own composite test cannot
@@ -8137,6 +8137,75 @@ mod tests {
             "moving the selection must change what is drawn; a picker that did \
              not redraw would let a human navigate against a stale picture and \
              confirm a row they were not looking at"
+        );
+    }
+
+    /// **A raised picker takes the window from a realm that presents a dmabuf**
+    /// (GHSA-45q9-f9p4-7gmm).
+    ///
+    /// The picker holds the human's keyboard, so the frame on screen must be
+    /// the one it is drawn in. Raised here by the production round over a real
+    /// designation, then put to the two functions that decide what
+    /// `NestedState::try_redraw` and `DrmView::compose_and_queue` present.
+    #[test]
+    fn a_raised_picker_takes_the_window_from_a_dmabuf_realm() {
+        use crate::backend::winit::{overlay_needs_the_window, zero_copy_source};
+        use crate::session::Presenter as _;
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = Rig::new(
+            "designate-dmabuf",
+            ConsentPolicyArg {
+                policy: crate::petitions::ConsentPolicy::AutoApprove,
+                config: PetitionConfig::default(),
+            },
+        );
+        let (_dir, root) = picker_fixture("dmabuf");
+        rig.host.runtime.kernel.picker_root = Some(root);
+        let grab = rig.attach_grab();
+        let now = Instant::now();
+        let who = PrincipalIdentity::parse(DEMO_IDENTITY).unwrap();
+        let grant = designation_grant(&mut rig, &who, now);
+        let id = open_designation(&mut rig, &who, grant, now + Duration::from_secs(90));
+
+        let realm = RealmId::new(crate::realm::WELL_KNOWN_REALM_ID);
+        let mut scenes = crate::scene::RealmScenes::new(VIEW);
+        scenes.bind(&realm);
+        let mut content = crate::dmabuf::RealmGpuContent::new();
+        *content.slot_mut(&realm) = Some("the realm's own texture");
+        let presented = |consent: &crate::consent::ConsentSurface| {
+            let overlay_up = overlay_needs_the_window(
+                None,
+                consent,
+                &no_lock(),
+                &crate::backend::blank::BlankSurface::for_test(),
+                None,
+            );
+            zero_copy_source(&scenes, &content, overlay_up).copied()
+        };
+
+        // The control: with nothing up, the realm's texture is what is shown.
+        assert_eq!(
+            presented(&rig.host.view.consent),
+            Some("the realm's own texture")
+        );
+        assert!(!rig.host.view.output_gates().overlay_up);
+
+        assert!(service_picker_round(
+            &mut grab.borrow_mut(),
+            &mut rig.host.runtime,
+            &mut rig.host.view.consent,
+            now,
+            PromptVisibility::Reachable,
+        ));
+        assert_eq!(grab.borrow().raised_designation(), Some(id));
+        assert_eq!(
+            presented(&rig.host.view.consent),
+            None,
+            "the picker holds the human's keyboard while the frame on screen is the realm's"
+        );
+        assert!(
+            rig.host.view.output_gates().overlay_up,
+            "and a pointer constraint must let go for it, as it does for a consent card"
         );
     }
 

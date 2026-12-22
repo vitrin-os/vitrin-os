@@ -115,6 +115,14 @@ the journal:
     app one directory down: that realm starts, and its app cannot read a file in
     the home.
 
+`RealConfinementRestart` -- what an app leaves behind does not decide whether
+the next session starts (GHSA-9294-g328-r87w):
+
+6e. The app runs `chmod 000` on its `HOME`, on its `$XDG_RUNTIME_DIR`, or on a
+    directory inside that. The next `vitrind` over the same directories starts
+    each time, its realm's app runs, and the file the first app kept in `HOME`
+    is still there. The control is the same two sessions with no `chmod`.
+
 `RealConfinementJournal` -- the flight recorder carries what the **parent**
 observed, not what the child claimed:
 
@@ -229,6 +237,7 @@ import os
 import pathlib
 import shutil
 import socket
+import stat
 import tempfile
 import threading
 import time
@@ -1972,6 +1981,80 @@ class RealConfinementSymlinkedHome(_RealChain):
                 with self.assertRaises(CoreFailed) as refused:
                     self.boot(home, None, binds=(str(self.real),))
                 self.assertIn("is REACHABLE from inside the realm", str(refused.exception))
+
+
+class RealConfinementRestart(_RealChain):
+    """A realm's app cannot stop the next session with a `chmod`."""
+
+    def session(self, runtime: pathlib.Path, script: str):
+        # The harness waits on the recorder, which is append-only: the last
+        # session's `realm_spawned` would satisfy the wait for this one's.
+        (runtime / "flight.jsonl").unlink(missing_ok=True)
+        return self.core(
+            size=REALM_SIZE,
+            shim=str(self.shim_bin),
+            command=str(pathlib.Path(shutil.which("sh") or "/bin/sh").resolve()),
+            args=["-c", f"{script}; exec sleep 60"],
+            env_allow=tuple(WLR_ENV),
+            extra_env=WLR_ENV,
+            isolation="default",
+            runtime_dir=str(runtime),
+        )
+
+    def await_true(self, what: str, core, check) -> None:
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if check():
+                return
+            time.sleep(0.05)
+        self.fail(f"{what} within 20 s:\n{core.output()[-2000:]}")
+
+    def restart_after(self, chmod: str, locked) -> None:
+        runtime = pathlib.Path(tempfile.mkdtemp(prefix="vitrin-it-restart-"))
+        self.addCleanup(shutil.rmtree, runtime, ignore_errors=True)
+
+        first = self.session(
+            runtime, f'echo mine > "$HOME/kept"; mkdir -p "$XDG_RUNTIME_DIR/d/e"; {chmod or ":"}'
+        )
+        target = locked(first)
+        if chmod:
+            self.addCleanup(lambda: target.exists() and target.chmod(0o700))
+            self.await_true(
+                "the app never changed the mode",
+                first,
+                lambda: target.exists() and stat.S_IMODE(target.stat().st_mode) == 0,
+            )
+            # Root walks past any mode, and the restart would prove nothing.
+            with self.assertRaises(PermissionError):
+                os.listdir(target)
+        else:
+            self.await_true("the app never ran", first, target.exists)
+        self.assertEqual(first.terminate(), 0)
+
+        second = self.session(runtime, 'cat "$HOME/kept" > "$XDG_RUNTIME_DIR/second"')
+        report = second.realm_dir() / "second"
+        self.await_true(
+            "the second session's app never ran",
+            second,
+            lambda: report.exists() and report.read_text() == "mine\n",
+        )
+        self.assertEqual(
+            sorted(p.name for p in second.realm_dir().parent.glob("realm-0*")),
+            ["realm-0", "realm-0.lock"],
+            "the first session's tree was set aside instead of purged",
+        )
+
+    def test_the_control_restart(self):
+        self.restart_after("", lambda core: core.realm_dir() / "d" / "e")
+
+    def test_a_locked_home_does_not_stop_the_next_session(self):
+        self.restart_after('chmod 000 "$HOME"', lambda core: core.storage_dir())
+
+    def test_a_locked_runtime_directory_does_not_stop_the_next_session(self):
+        self.restart_after('chmod 000 "$XDG_RUNTIME_DIR"', lambda core: core.realm_dir())
+
+    def test_a_locked_subdirectory_does_not_stop_the_next_session(self):
+        self.restart_after('chmod 000 "$XDG_RUNTIME_DIR/d"', lambda core: core.realm_dir() / "d")
 
 
 class RealConfinementRefusesTheUnverifiable(_RealChain):

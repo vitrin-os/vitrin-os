@@ -36,9 +36,11 @@ from __future__ import annotations
 
 import array
 import os
+import resource
 import signal
 import socket
 import struct
+import tempfile
 import threading
 import time
 import unittest
@@ -126,8 +128,15 @@ class RawPeer:
         """No frame, no event: just gone. See the module docstring for why
         this is the *correct* outcome for a transport-level violation, not
         a missing courtesy.
+
+        A reset is the same close. The kernel reports one when the core hung
+        up with bytes of ours still unread, which is how it refuses a
+        descriptor without ever taking it.
         """
-        frame = self.recv_frame(timeout)
+        try:
+            frame = self.recv_frame(timeout)
+        except ConnectionResetError:
+            return
         if frame is not None:
             raise AssertionError(f"expected a bare close, got a frame instead: {frame!r}")
 
@@ -625,7 +634,10 @@ class SlowToCloseDescriptorDoesNotStallTheCore(IntegrationTest):
             os.close(fd)
         if rest:
             time.sleep(0.2)
-            peer.send(rest)
+            try:
+                peer.send(rest)
+            except BrokenPipeError:
+                pass  # refused on the first half already
         return peer
 
     def test_a_refused_descriptor(self):
@@ -662,6 +674,129 @@ class SlowToCloseDescriptorDoesNotStallTheCore(IntegrationTest):
             time.sleep(0.02)
         self.assertNotIn("realm_died", core.kinds())
         self._assert_sigterm_ends_it(core)
+
+
+class IdleConnectionsDoNotExhaustTheCore(IntegrationTest):
+    """GHSA-xc7x-6cpc-v8rx: descriptors spent on peers that never said who
+    they are.
+
+    Each connection cost the core two descriptors, plus up to eight attached
+    to a frame that never completes, and nothing limited how many there were.
+    With the table full, the next buffer of an innocent realm could not be
+    received. The core took that for an fd bomb and killed the realm. The
+    listener meanwhile spun on the connections it could not accept.
+
+    Component tests, like the rest of this module: the innocent realms run
+    `vitrin-mock-shim`. What is under attack is the core's own table, and the
+    shim's part is only to send one descriptor per frame, as any shim does.
+    """
+
+    #: The usual soft limit, set here so the result does not depend on the
+    #: machine: containers often start with a million.
+    CORE_NOFILE = 1024
+
+    def _core(self, **kwargs: object):
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (self.CORE_NOFILE, hard))
+        core = self.core(**kwargs)
+        # The core has its limit. This process plays the attacker and needs
+        # more descriptors than its victim.
+        resource.setrlimit(resource.RLIMIT_NOFILE, (min(8192, hard), hard))
+        return core
+
+    def _log_path(self) -> str:
+        fd, path = tempfile.mkstemp(prefix="vitrin-exhaustion-")
+        os.close(fd)
+        self.addCleanup(os.unlink, path)
+        return path
+
+    @staticmethod
+    def _open_fds(core) -> int:
+        return len(os.listdir(f"/proc/{core.pid}/fd"))
+
+    def _connect(self, core, fds: list[int] | None = None) -> socket.socket | None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.setblocking(False)
+        try:
+            sock.connect(os.fspath(core.socket))
+            if fds:
+                socket.send_fds(sock, [b"\0\0\0\0"], fds)  # half a header
+        except OSError:
+            sock.close()
+            return None
+        self.addCleanup(sock.close)
+        return sock
+
+    def test_innocent_realms_outlive_a_full_house(self):
+        core = self._core(
+            animate=1_000_000, realms=("realm-1", "realm-2"), log_file=self._log_path()
+        )
+        time.sleep(1.0)
+        devnull = [os.open("/dev/null", os.O_RDONLY) for _ in range(8)]
+        for fd in devnull:
+            self.addCleanup(os.close, fd)
+        held: list[socket.socket] = []
+        peak = 0
+        answered = 0
+        deadline = time.monotonic() + 6.0
+        next_honest = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            # Fill fast, then top up exactly, which is what makes the next
+            # buffer of a realm the one that does not fit.
+            used = self._open_fds(core)
+            peak = max(peak, used)
+            if used < self.CORE_NOFILE:
+                room = self.CORE_NOFILE - used
+                sock = self._connect(core, devnull if room > 32 else devnull[: room % 2])
+                if sock is not None:
+                    held.append(sock)
+            for sock in held[:-900]:
+                sock.close()
+            held = held[-900:]
+            if time.monotonic() >= next_honest:
+                next_honest += 1.0
+                with RawPeer(core.socket) as peer:
+                    _send_hello(peer)
+                    try:
+                        answered += peer.recv_frame(1.0) is not None
+                    except (socket.timeout, ConnectionError):
+                        pass
+            time.sleep(0.001)
+        self.assertNotIn(
+            "realm_died",
+            core.kinds(),
+            f"a realm paid for somebody else's connections (core peaked at {peak} descriptors)",
+        )
+        self.assertLess(peak, self.CORE_NOFILE // 2, "the realms' share of the table was taken")
+        self.assertGreaterEqual(answered, 4, "honest principals were shut out by silent ones")
+        _assert_core_survives(core)
+
+    def test_a_backlog_nobody_can_accept_does_not_spin_the_core(self):
+        """The limit is set below what the core already has open, so every
+        `accept` fails while connections wait: the state the listener used to
+        spin in."""
+        log = self._log_path()
+        core = self._core(animate=1, log_file=log)  # one frame, painted before the squeeze
+        time.sleep(1.0)
+        original = resource.prlimit(core.pid, resource.RLIMIT_NOFILE)
+        resource.prlimit(core.pid, resource.RLIMIT_NOFILE, (3, original[1]))
+        for _ in range(8):
+            self._connect(core)
+
+        def cpu_seconds() -> float:
+            with open(f"/proc/{core.pid}/stat") as stat:
+                fields = stat.read().rsplit(")", 1)[1].split()
+            return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+        cpu, size = cpu_seconds(), os.path.getsize(log)
+        time.sleep(2.0)
+        cpu, size = cpu_seconds() - cpu, os.path.getsize(log) - size
+        resource.prlimit(core.pid, resource.RLIMIT_NOFILE, original)
+        self.assertLess(cpu, 0.5, "the core spun on a connection it could not accept")
+        self.assertLess(size, 64 * 1024, "the core flooded its log")
+        # Nobody has to poke it: once there is room it listens again.
+        _assert_core_survives(core)
 
 
 if __name__ == "__main__":

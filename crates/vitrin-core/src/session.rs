@@ -92,7 +92,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::ops::ControlFlow;
-use std::os::fd::BorrowedFd;
+use std::os::fd::{BorrowedFd, RawFd};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -102,6 +102,9 @@ use vitrin_ipc::{
     Connection, ConnectionEvent, ConnectionSource, Listener, ListenerEvent, ListenerSource, Outbox,
 };
 
+use crate::admission::{
+    principal_fd_ceiling, LogThrottle, MAX_PRINCIPAL_CONNECTIONS, MAX_UNAUTHENTICATED,
+};
 use crate::capture::RealmViewFrame;
 use crate::consent::grab::ConsentGrab;
 use crate::consent::ConsentSurface;
@@ -143,10 +146,10 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 /// closes it (protocol conventions 7.1, and the seam
 /// [`crate::principal`]'s module docs names for this wiring).
 ///
-/// Without it, an unauthenticated peer costs a file descriptor, a
+/// Without it, an unauthenticated peer costs two file descriptors, a
 /// `PrincipalServer`, and a `ConnectionId` for as long as it cares to hold
-/// them, and a peer that merely connects in a loop is a resource-exhaustion
-/// primitive that needs no protocol knowledge at all. Ten seconds is far
+/// them. It bounds how *long* one lives, not how *many* there are, which is
+/// [`crate::admission`]'s job. Ten seconds is far
 /// longer than a `hello` round trip on a local socket and far shorter than
 /// any interactive timeout, so it can only ever fire on a peer that is not
 /// trying to authenticate.
@@ -276,6 +279,10 @@ pub(crate) struct Runtime<H: PreemptionHook> {
     /// minted at accept — which is also how a deferred [`Resolution`] finds
     /// its way back to the connection that petitioned.
     conns: BTreeMap<ConnectionId, PrincipalConn>,
+    /// Where the principals' share of the descriptor table ends.
+    principal_fd_ceiling: RawFd,
+    /// Throttles the one log line a peer can cause by merely connecting.
+    refusal_log: LogThrottle,
     /// **The live shim sessions**, keyed by the realm id the wire names —
     /// one entry per realm [`start_realm_in`] has forked (WS-E.1.2, issue
     /// #208; this was a bare `Option<RealmRuntime>` while a session held
@@ -1183,6 +1190,8 @@ impl<H: PreemptionHook> Runtime<H> {
             },
             listener: Some(listener),
             conns: BTreeMap::new(),
+            principal_fd_ceiling: principal_fd_ceiling(),
+            refusal_log: LogThrottle::default(),
             realms: BTreeMap::new(),
             router,
             shim,
@@ -1366,11 +1375,11 @@ where
         ListenerSource::new(listener)?,
         |event, (), host: &mut H| match event {
             ListenerEvent::Incoming(conn) => accept_principal(conn, host),
-            // Never fatal: a transient `accept(2)` failure (EMFILE and
-            // friends) costs one connection, and a core that tore its loop
-            // down over it would convert a load spike into an outage.
+            // Never fatal: an `accept(2)` failure (EMFILE and friends)
+            // delays whoever is waiting, and a core that tore its loop down
+            // over it would convert a load spike into an outage.
             ListenerEvent::AcceptError(err) => {
-                tracing::warn!(%err, "accept failed; still listening");
+                tracing::warn!(%err, "accept failed; listening again shortly");
             }
         },
     )?;
@@ -3629,8 +3638,58 @@ fn keep_reading(connection_is_held: bool) -> ControlFlow<()> {
     }
 }
 
+/// Make room for one more principal connection, or say there is none.
+///
+/// See [`crate::admission`] for the two bounds and for why the oldest
+/// unauthenticated connection goes rather than the newcomer.
+fn make_room<H: RuntimeHost>(host: &mut H) -> bool {
+    let runtime = host.runtime();
+    // Ids are minted in accept order, so the first is the oldest.
+    let mut unauthenticated = runtime
+        .conns
+        .iter()
+        .filter(|(_, conn)| !conn.server.is_bound())
+        .map(|(id, _)| *id);
+    let oldest = unauthenticated.next();
+    let waiting = oldest.iter().count() + unauthenticated.count();
+    if waiting < MAX_UNAUTHENTICATED && runtime.conns.len() < MAX_PRINCIPAL_CONNECTIONS {
+        return true;
+    }
+    if let Some(unlogged) = runtime.refusal_log.admit(Instant::now()) {
+        tracing::warn!(
+            unauthenticated = waiting,
+            connections = runtime.conns.len(),
+            unlogged,
+            "too many principal connections; closing the oldest unauthenticated one, or the new one"
+        );
+    }
+    let Some(oldest) = oldest else {
+        return false;
+    };
+    close_principal(host, oldest, CloseCause::CoreInitiated);
+    true
+}
+
 /// Accept one principal connection and drive a [`PrincipalServer`] on it.
-fn accept_principal<H: RuntimeHost>(conn: Connection, host: &mut H) {
+fn accept_principal<H: RuntimeHost>(mut conn: Connection, host: &mut H) {
+    if !make_room(host) {
+        return;
+    }
+    let ceiling = host.runtime().principal_fd_ceiling;
+    // No request on a principal connection carries a descriptor, in any
+    // version of the protocol, so none is let into the table.
+    conn.refuse_fds();
+    conn.set_fd_ceiling(ceiling);
+    // The connection needs one more descriptor, for its outbox.
+    if !conn.next_fd_is_below(ceiling) {
+        if let Some(unlogged) = host.runtime().refusal_log.admit(Instant::now()) {
+            tracing::warn!(
+                unlogged,
+                "principals have used their share of the descriptor table; refusing a connection"
+            );
+        }
+        return;
+    }
     let (source, outbox) = match ConnectionSource::with_outbox(conn) {
         Ok(pair) => pair,
         Err(err) => {
@@ -9221,6 +9280,69 @@ mod tests {
                 .all(|c| c.deadline.is_some()),
             "every accepted connection must carry an armed unauthenticated-phase deadline"
         );
+    }
+
+    /// Silent connections make room for each other, oldest first, and never
+    /// at the expense of one that has authenticated (GHSA-xc7x-6cpc-v8rx).
+    #[test]
+    fn silent_connections_are_bounded_and_displace_only_each_other() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = Rig::new(
+            "crowd",
+            ConsentPolicyArg {
+                policy: crate::petitions::ConsentPolicy::Interactive,
+                config: PetitionConfig::default(),
+            },
+        );
+        let mut honest = agent(&rig.socket);
+        send_preamble(&mut honest);
+        rig.pump(Duration::from_millis(100));
+
+        let mut crowd = Vec::new();
+        for _ in 0..3 {
+            crowd.extend((0..MAX_UNAUTHENTICATED).map(|_| agent(&rig.socket)));
+            rig.pump(Duration::from_millis(100));
+        }
+        let runtime = &rig.host.runtime;
+        assert_eq!(runtime.connection_count(), MAX_UNAUTHENTICATED + 1);
+        let bound: Vec<_> = runtime
+            .conns
+            .iter()
+            .filter(|(_, conn)| conn.server.is_bound())
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(bound.len(), 1, "the authenticated connection was displaced");
+        assert_eq!(bound.first(), runtime.conns.keys().next());
+
+        // The newest arrival is served although the house is full.
+        let mut late = agent(&rig.socket);
+        send_preamble(&mut late);
+        rig.pump(Duration::from_millis(100));
+        let bound = rig.host.runtime.conns.values();
+        assert_eq!(bound.filter(|conn| conn.server.is_bound()).count(), 2);
+    }
+
+    /// With the principals' share of the table spent, a newcomer is refused
+    /// and the descriptors above it stay free.
+    #[test]
+    fn no_principal_is_accepted_past_its_share_of_the_table() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = Rig::new(
+            "share",
+            ConsentPolicyArg {
+                policy: crate::petitions::ConsentPolicy::Interactive,
+                config: PetitionConfig::default(),
+            },
+        );
+        rig.host.runtime.principal_fd_ceiling = 3;
+        let _refused = agent(&rig.socket);
+        rig.pump(Duration::from_millis(100));
+        assert_eq!(rig.host.runtime.connection_count(), 0);
+
+        rig.host.runtime.principal_fd_ceiling = RawFd::MAX;
+        let _accepted = agent(&rig.socket);
+        rig.pump(Duration::from_millis(100));
+        assert_eq!(rig.host.runtime.connection_count(), 1);
     }
 
     /// The shim socketpair is really serviced by the loop: a **forked**

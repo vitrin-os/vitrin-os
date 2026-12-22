@@ -50,6 +50,10 @@ pub enum TransportError {
     /// The peer violated a framing or fd-passing invariant; the connection
     /// is dead. See [`PeerViolation`].
     PeerViolation(PeerViolation),
+    /// The peer sent an fd and this process had no free descriptor to receive
+    /// it into. The kernel has dropped the fd, so the connection cannot go on,
+    /// but the peer did nothing wrong. Sticky.
+    OutOfDescriptors,
     /// A non-blocking send could not be parked because the connection's
     /// send queue already holds `queued` bytes and accepting the frame
     /// would push it past [`crate::MAX_SEND_QUEUE_BYTES`] bytes or
@@ -102,10 +106,9 @@ pub enum PeerViolation {
     /// More received fds are queued than [`crate::MAX_UNCLAIMED_FDS`];
     /// the peer is shipping fds no frame claims (fd-bomb).
     UnclaimedFdOverflow,
-    /// A single `sendmsg` carried more fds than [`crate::MAX_UNCLAIMED_FDS`],
-    /// or the kernel truncated the ancillary payload (`MSG_CTRUNC`). The
-    /// receive buffer holds the most fds one `sendmsg` can carry, so the
-    /// second happens only when this process is out of descriptors.
+    /// A single `sendmsg` carried more fds than [`crate::MAX_UNCLAIMED_FDS`].
+    /// A payload the kernel cut short (`MSG_CTRUNC`) is not this: see
+    /// [`TransportError::OutOfDescriptors`].
     AncillaryTruncated,
     /// More than [`crate::MAX_DEFERRED_CLOSES`] of the descriptors this peer
     /// sent are still being closed. Something it sends is slow to close, and
@@ -123,6 +126,10 @@ impl fmt::Display for TransportError {
             ),
             TransportError::LocalMisuse(m) => write!(f, "local send_message misuse: {m}"),
             TransportError::PeerViolation(v) => write!(f, "peer violation: {v}"),
+            TransportError::OutOfDescriptors => write!(
+                f,
+                "no free descriptor in this process for the one the peer sent"
+            ),
             TransportError::SendQueueFull { queued } => write!(
                 f,
                 "send queue full: {queued} bytes already parked for a peer that is not reading (caps: {} bytes, {} fds)",

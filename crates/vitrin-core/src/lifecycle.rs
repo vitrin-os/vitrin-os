@@ -386,6 +386,9 @@ pub(crate) enum DeathCause {
     /// because "the shim misbehaved" and "the shim finished" are different
     /// facts about the same realm.
     ConnectionFault,
+    /// The core had no free descriptor for one the shim sent, and lost it.
+    /// The core failed the realm here, not the other way round.
+    CoreOutOfDescriptors,
     /// `waitpid` reaped the shim: the process is gone.
     ProcessExit,
     /// The core is exiting and tore the realm down deliberately.
@@ -400,9 +403,9 @@ impl From<&vitrin_ipc::DisconnectReason> for DeathCause {
     /// [`DisconnectReason`](vitrin_ipc::DisconnectReason), and logs
     /// `PeerAborted` at a lower level than the rest precisely because it is
     /// *crash-shaped rather than hostile*. This preserves that one
-    /// distinction and collapses the rest, because that is the only
-    /// distinction a realm's death has to make: "the shim went away" versus
-    /// "the shim misbehaved".
+    /// distinction, and the one other a realm's death has to make: whether
+    /// the core itself was at fault. The rest collapse into "the shim
+    /// misbehaved".
     ///
     /// A `kill -9` mid-message lands in the first bucket, which is worth
     /// stating because it is not obvious: the kernel delivers the shim's
@@ -412,6 +415,7 @@ impl From<&vitrin_ipc::DisconnectReason> for DeathCause {
     fn from(reason: &vitrin_ipc::DisconnectReason) -> Self {
         match reason {
             vitrin_ipc::DisconnectReason::PeerAborted(_) => DeathCause::ConnectionClosed,
+            vitrin_ipc::DisconnectReason::LocalExhaustion(_) => DeathCause::CoreOutOfDescriptors,
             _ => DeathCause::ConnectionFault,
         }
     }
@@ -442,6 +446,7 @@ impl DeathCause {
         match self {
             DeathCause::ConnectionClosed => "connection_closed",
             DeathCause::ConnectionFault => "connection_fault",
+            DeathCause::CoreOutOfDescriptors => "core_out_of_descriptors",
             DeathCause::ProcessExit => "process_exit",
             DeathCause::Shutdown => "shutdown",
         }
@@ -916,7 +921,9 @@ impl RealmLifecycle {
         debug_assert!(
             matches!(
                 cause,
-                DeathCause::ConnectionClosed | DeathCause::ConnectionFault
+                DeathCause::ConnectionClosed
+                    | DeathCause::ConnectionFault
+                    | DeathCause::CoreOutOfDescriptors
             ),
             "note_connection_closed describes the connection ending, not {cause:?}"
         );
@@ -2605,6 +2612,7 @@ mod tests {
         for (cause, label) in [
             (DeathCause::ConnectionClosed, "connection_closed"),
             (DeathCause::ConnectionFault, "connection_fault"),
+            (DeathCause::CoreOutOfDescriptors, "core_out_of_descriptors"),
             (DeathCause::ProcessExit, "process_exit"),
             (DeathCause::Shutdown, "shutdown"),
         ] {

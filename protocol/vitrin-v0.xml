@@ -297,10 +297,15 @@
       connection that exhausts the deadline (nothing sent, or a partial
       frame dribbled) is closed
       administratively - no error event, because nothing was violated; the
-      close is indistinguishable from an ordinary disconnect. Every
+      close is indistinguishable from an ordinary disconnect. It is
+      bounded in number too: the server SHOULD cap how many connections it
+      holds, and MAY close any that has not reached BOUND to make room,
+      administratively as above. A client sends its hello as soon as it is
+      connected, and one closed before bound MAY connect again. Every
       pre-BOUND death - pre_handshake traffic, refused verification,
       deadline expiry, unframeable garbage, backpressure - has its reason
-      logged server-side.
+      logged server-side; closes made for want of room may be logged
+      together.
 
       The human principal has no wire presence in version 1: host input in
       nested mode is the implicit human, and only agents handshake.

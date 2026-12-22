@@ -77,9 +77,11 @@
 //! - **A misbehaving peer kills only its own connection.** Every terminal
 //!   condition arrives as [`ConnectionEvent::Fault`] /
 //!   [`ConnectionEvent::Disconnected`] and the source removes itself; the
-//!   loop and every other connection are untouched. A transient `accept(2)`
-//!   failure arrives as [`ListenerEvent::AcceptError`] and the listener
-//!   keeps listening. Neither is ever the source's own `Error` type, which
+//!   loop and every other connection are untouched. A failed `accept(2)`
+//!   arrives as [`ListenerEvent::AcceptError`], and the listener rests for
+//!   [`ACCEPT_RETRY_DELAY`] before it tries again: the connection it could
+//!   not take is still waiting, so the socket stays readable and would wake
+//!   the loop without end. Neither is ever the source's own `Error` type, which
 //!   calloop would propagate out of `dispatch` and tear the loop down.
 //! - **No goodbye on the wire.** A connection killed for misbehavior is
 //!   closed without a best-effort terminal protocol error: protocol v0
@@ -98,6 +100,7 @@ use std::time::{Duration, Instant};
 
 use calloop::generic::{Generic, NoIoDrop};
 use calloop::ping::{make_ping, Ping, PingSource};
+use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventSource, Interest, Mode, Poll, PostAction, Readiness, Token, TokenFactory};
 
 use crate::error::PeerViolation;
@@ -118,6 +121,17 @@ pub const MAX_FRAMES_PER_DISPATCH: usize = 128;
 /// frame leaves room for several busy peers inside one. Checked after each
 /// frame, so a dispatch overruns it by at most the last frame's own handling.
 pub const MAX_RECEIVE_TIME_PER_DISPATCH: Duration = Duration::from_millis(4);
+
+/// How many connections one dispatch of a [`ListenerSource`] accepts. The rest
+/// of the backlog keeps the socket readable, so the next iteration goes on
+/// with it, after everything already connected has had its turn.
+pub const MAX_ACCEPTS_PER_DISPATCH: usize = 16;
+
+/// How long a [`ListenerSource`] stops listening after a failed `accept(2)`.
+/// The usual failure is a full fd table, which only somebody else's close can
+/// end. Short enough that a client waiting in the backlog hardly notices, long
+/// enough that failing costs nothing.
+pub const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// Why the event-loop glue terminated a connection -- the single
 /// classification `vitrind` logs and cleans up on. Every variant is
@@ -144,9 +158,8 @@ pub enum DisconnectReason {
     /// An fd-passing violation -- more fds than the message schema allows
     /// (fatal `fd_violation`): a header declaring >1 fd, an fd attached to a
     /// frame that does not declare it, more unclaimed fds than
-    /// [`crate::MAX_UNCLAIMED_FDS`], an ancillary payload the kernel had
-    /// to truncate, or more than [`crate::MAX_DEFERRED_CLOSES`] descriptors
-    /// still waiting to be closed.
+    /// [`crate::MAX_UNCLAIMED_FDS`], or more than
+    /// [`crate::MAX_DEFERRED_CLOSES`] descriptors still waiting to be closed.
     FdBomb(PeerViolation),
     /// The peer went away out from under the connection rather than
     /// violating anything: the stream ended inside a declared frame
@@ -157,6 +170,10 @@ pub enum DisconnectReason {
     /// the connection, but *not* misbehavior -- policy consumers must not
     /// count it toward graduated sanctions.
     PeerAborted(TransportError),
+    /// This process was out of descriptors and lost one the peer had every
+    /// right to send ([`TransportError::OutOfDescriptors`]). Fatal to the
+    /// connection, and *not* misbehavior.
+    LocalExhaustion(TransportError),
     /// Any other terminal transport condition, e.g. a frame that declared an
     /// fd but carried none ([`PeerViolation::MissingFd`]).
     ProtocolError(TransportError),
@@ -168,6 +185,7 @@ impl From<TransportError> for DisconnectReason {
         match e {
             TransportError::SendQueueFull { queued } => DisconnectReason::SlowReader { queued },
             TransportError::Eof { .. } | TransportError::Io(_) => DisconnectReason::PeerAborted(e),
+            TransportError::OutOfDescriptors => DisconnectReason::LocalExhaustion(e),
             TransportError::PeerViolation(PeerViolation::UndersizedSizeField { .. }) => {
                 DisconnectReason::Oversized(e)
             }
@@ -194,6 +212,7 @@ impl fmt::Display for DisconnectReason {
             DisconnectReason::Oversized(e) => write!(f, "oversized: {e}"),
             DisconnectReason::FdBomb(v) => write!(f, "fd bomb: {v}"),
             DisconnectReason::PeerAborted(e) => write!(f, "peer aborted: {e}"),
+            DisconnectReason::LocalExhaustion(e) => write!(f, "local exhaustion: {e}"),
             DisconnectReason::ProtocolError(e) => write!(f, "protocol error: {e}"),
         }
     }
@@ -204,7 +223,8 @@ impl fmt::Display for DisconnectReason {
 /// overflow) funnels through here before the [`ConnectionEvent::Fault`]
 /// callback. Misbehavior classes log at WARN; a peer that merely went away
 /// ([`DisconnectReason::PeerAborted`] -- crash-shaped, not hostile) logs at
-/// INFO so it never reads as actionable misbehavior noise.
+/// INFO so it never reads as actionable misbehavior noise. Running out of
+/// descriptors is this process's own failure and logs at ERROR.
 fn log_disconnect(conn: &Connection, reason: &DisconnectReason) {
     let cred = conn.peer_cred();
     match reason {
@@ -213,6 +233,12 @@ fn log_disconnect(conn: &Connection, reason: &DisconnectReason) {
             peer_pid = ?cred.pid,
             %reason,
             "terminating connection: peer went away"
+        ),
+        DisconnectReason::LocalExhaustion(_) => tracing::error!(
+            peer_uid = cred.uid,
+            peer_pid = ?cred.pid,
+            %reason,
+            "terminating connection: this process is out of descriptors"
         ),
         _ => tracing::warn!(
             peer_uid = cred.uid,
@@ -900,9 +926,9 @@ pub enum ListenerEvent {
     /// the same loop. The fd is still blocking; [`ConnectionSource::new`]
     /// switches it to non-blocking.
     Incoming(Connection),
-    /// A transient `accept(2)` failure (e.g. `EMFILE`). The listener stays
-    /// valid and keeps listening; this is surfaced so the core can log or
-    /// shed load. Graduated handling is P1.2.3.
+    /// `accept(2)` failed (e.g. `EMFILE`). The listener stays valid and tries
+    /// again after [`ACCEPT_RETRY_DELAY`]; this is surfaced so the core can
+    /// log it, at most once per delay.
     AcceptError(io::Error),
 }
 
@@ -912,6 +938,8 @@ pub enum ListenerEvent {
 /// core registers a [`ConnectionSource`] for the new connection.
 pub struct ListenerSource {
     inner: Generic<Listener>,
+    /// Present while the listener rests after a failed accept.
+    retry: Option<Timer>,
 }
 
 impl ListenerSource {
@@ -921,6 +949,7 @@ impl ListenerSource {
         set_nonblocking(listener.as_fd())?;
         Ok(Self {
             inner: Generic::new(listener, Interest::READ, Mode::Level),
+            retry: None,
         })
     }
 }
@@ -940,12 +969,27 @@ impl EventSource for ListenerSource {
     where
         F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
     {
-        self.inner
+        if let Some(retry) = self.retry.as_mut() {
+            let mut rested = false;
+            retry.process_events(readiness, token, |_, &mut ()| {
+                rested = true;
+                TimeoutAction::Drop
+            })?;
+            if !rested {
+                return Ok(PostAction::Continue);
+            }
+            self.retry = None;
+            self.inner.interest = Interest::READ;
+            return Ok(PostAction::Reregister);
+        }
+        let mut failed = false;
+        let post = self
+            .inner
             .process_events(readiness, token, |_readiness, listener| {
                 // `Listener::accept` reads only the listening socket (a new fd
                 // per call) and mutates no per-connection state, so the shared
                 // `&Listener` NoIoDrop derefs to is enough -- no unsafe here.
-                loop {
+                for _ in 0..MAX_ACCEPTS_PER_DISPATCH {
                     match listener.accept() {
                         Ok(conn) => callback(ListenerEvent::Incoming(conn), &mut ()),
                         // Backlog drained: wait for the next readiness.
@@ -953,19 +997,23 @@ impl EventSource for ListenerSource {
                         Err(e) => {
                             // Surface as an event, never the source's Error
                             // (which calloop propagates out of dispatch,
-                            // tearing down the loop). Break this drain round
-                            // rather than looping on a repeating error within
-                            // one readiness -- but note a persistent failure
-                            // (e.g. EMFILE that keeps the socket readable)
-                            // still re-fires across dispatches; graduated
-                            // handling (disable/backoff) is P1.2.3.
+                            // tearing down the loop).
                             callback(ListenerEvent::AcceptError(e), &mut ());
+                            failed = true;
                             break;
                         }
                     }
                 }
                 Ok(PostAction::Continue)
-            })
+            })?;
+        if failed {
+            // Registered with no interest rather than removed: the slot and
+            // the token stay, and only the timer can wake this source.
+            self.inner.interest = Interest::EMPTY;
+            self.retry = Some(Timer::from_duration(ACCEPT_RETRY_DELAY));
+            return Ok(PostAction::Reregister);
+        }
+        Ok(post)
     }
 
     fn register(
@@ -973,7 +1021,11 @@ impl EventSource for ListenerSource {
         poll: &mut Poll,
         token_factory: &mut TokenFactory,
     ) -> calloop::Result<()> {
-        self.inner.register(poll, token_factory)
+        self.inner.register(poll, token_factory)?;
+        if let Some(retry) = self.retry.as_mut() {
+            retry.register(poll, token_factory)?;
+        }
+        Ok(())
     }
 
     fn reregister(
@@ -981,10 +1033,18 @@ impl EventSource for ListenerSource {
         poll: &mut Poll,
         token_factory: &mut TokenFactory,
     ) -> calloop::Result<()> {
-        self.inner.reregister(poll, token_factory)
+        self.inner.reregister(poll, token_factory)?;
+        if let Some(retry) = self.retry.as_mut() {
+            retry.reregister(poll, token_factory)?;
+        }
+        Ok(())
     }
 
     fn unregister(&mut self, poll: &mut Poll) -> calloop::Result<()> {
-        self.inner.unregister(poll)
+        self.inner.unregister(poll)?;
+        if let Some(retry) = self.retry.as_mut() {
+            retry.unregister(poll)?;
+        }
+        Ok(())
     }
 }

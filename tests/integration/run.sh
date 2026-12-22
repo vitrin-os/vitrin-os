@@ -242,6 +242,14 @@ PROPERTY_GATES=(
                                 # ★P2.3.7. Needs the pinned Firefox, so it runs
                                 # in CI's own step (skips here with
                                 # VITRIN_SKIP_FIREFOX_GATE=1).
+  test_nested_window.py         # GHSA-f7q5-r4r3-36xq: the shipped `--nested`
+                                # binary in a real X11 window (Xvfb, software
+                                # EGL), judged by the X screen's own pixels: a
+                                # lock and an unlock reach the WHOLE window
+                                # while a real client repaints 32x32 px, and
+                                # the file picker is drawn while it takes the
+                                # keys. The one gate that runs `try_redraw`.
+                                # Needs Xvfb and libXtst; about 30 s.
 )
 # The rest of the suite: modules that are neither a milestone gate nor a named
 # property gate, but that `unittest discover` collects and this run is cited

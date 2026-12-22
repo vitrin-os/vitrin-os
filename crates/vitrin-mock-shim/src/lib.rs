@@ -314,6 +314,31 @@ pub fn list_tree(n: u32) -> Vec<u8> {
     Tree { root: 1, nodes }.encode()
 }
 
+/// One of the costliest trees a shim may push (GHSA-xw4h-mw8h-qx9r): the
+/// most nodes a payload may hold and the most properties a tree may, all of
+/// them children of the root. Every property has an id no reader knows and an
+/// empty value, so nearly all of the cost is in counts and little in bytes.
+pub fn heavy_tree() -> Vec<u8> {
+    use vitrin_protocol::generated::vitrin_view::NodeRole;
+    use vitrin_protocol::tree::{Node, Tree, MAX_NODES};
+    let node = Node {
+        role: NodeRole::ListItem.to_wire(),
+        properties: (0..HEAVY_PROPERTIES_PER_NODE)
+            .map(|k| (100_000 + k, Vec::new()))
+            .collect(),
+        ..Node::default()
+    };
+    let mut nodes: std::collections::BTreeMap<u32, Node> = (1..=MAX_NODES as u32)
+        .map(|id| (id, node.clone()))
+        .collect();
+    nodes.get_mut(&1).expect("the root").children = (2..=MAX_NODES as u32).collect();
+    Tree { root: 1, nodes }.encode()
+}
+
+/// Times [`MAX_NODES`](vitrin_protocol::tree::MAX_NODES), this is the bound
+/// on a whole tree's properties.
+const HEAVY_PROPERTIES_PER_NODE: u32 = 8;
+
 /// A memfd holding exactly `bytes`, **sealed** against shrinking, growing
 /// and writing (and against further sealing): what `push_tree` requires,
 /// unlike an attach's buffer.
@@ -702,6 +727,50 @@ impl MockShim {
         Ok(peer)
     }
 
+    /// Turn hostile (GHSA-xw4h-mw8h-qx9r): paint one frame like any shim,
+    /// then send [`heavy_tree`]s in one of three ways, all of them legal.
+    /// Only [`HeavyTrees::Commits`] ends with the connection; the others
+    /// return with everything sent.
+    pub fn send_heavy_trees(&mut self, how: HeavyTrees) -> Result<(), MockShimError> {
+        self.run_paced_animation(1)?;
+        let payload = heavy_tree();
+        // One memfd for all of them: what a push costs its sender is a few
+        // bytes, and the payload is written once.
+        let fd = sealed_memfd_with_bytes(&payload)?;
+        let push = |conn: &mut Connection, surface: u32, version: u32| {
+            let push = shim_surface::requests::PushTree {
+                fd: fd.try_clone()?,
+                size: payload.len() as u32,
+                version,
+                format: TreeFormat::CanonicalV1,
+            };
+            conn.send_message(&push.encode(surface), Some(fd.as_fd()))?;
+            Ok::<(), MockShimError>(())
+        };
+        match how {
+            HeavyTrees::Staged(count) => {
+                for version in 1..=count {
+                    push(&mut self.conn, self.surface_id, version)?;
+                }
+            }
+            HeavyTrees::Surfaces(count) => {
+                for surface in (self.surface_id + 1..).take(count as usize) {
+                    let create = session::requests::CreateSurface { surface };
+                    self.conn
+                        .send_message(&create.encode(SHIM_SESSION_ID), None)?;
+                    push(&mut self.conn, surface, 1)?;
+                }
+            }
+            HeavyTrees::Commits => {
+                for version in 1.. {
+                    push(&mut self.conn, self.surface_id, version)?;
+                    self.commit()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The underlying transport connection, for harness-side wire probes
     /// (e.g. asserting that no event is pending before a presentation
     /// tick). The frame-loop methods above are the normal interface.
@@ -756,6 +825,18 @@ impl MockShim {
         }
         Ok(stats)
     }
+}
+
+/// What [`MockShim::send_heavy_trees`] does with its trees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeavyTrees {
+    /// Push this many on one surface, each replacing the one before, and
+    /// commit none.
+    Staged(u32),
+    /// Create this many surfaces and push one tree on each, never committed.
+    Surfaces(u32),
+    /// Push and commit, over and over, waiting for nothing.
+    Commits,
 }
 
 /// How many threads [`MockShim::flood`] writes from.

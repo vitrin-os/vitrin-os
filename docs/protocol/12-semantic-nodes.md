@@ -221,7 +221,12 @@ It is not an id, and nothing on the wire names a node by it.
   same element: a toolkit that reuses an object for another element, or an
   object path for another object, makes an equal key lie. So the core
   carries an id forward on an equal key only when the role is equal too,
-  and never on the key alone.
+  and never on the key alone. An object that shows another element of the
+  same role keeps its id, and its epoch moves when the text that names it
+  changes, so an act aimed at the element observed before is `stale`
+  ([`click_node`](07-vitrin_actuator_pointer.md#click_node-since-2)).
+  Two different keys say two different objects: the core never carries an id
+  from one to the other, however alike the two nodes are.
 - **Observers.** The core serves a tree as the shim committed it (P2.1.6),
   so an observer can see this property. It carries nothing an observer can
   use: an observer MUST skip it like any id it does not know, and MUST NOT
@@ -245,9 +250,14 @@ It is not an id, and nothing on the wire names a node by it.
 
 **Bounds that hold the core's memory, not just a reader's.** A payload is at
 most **16 MiB** (16 777 216 bytes), at most **65 536** nodes, at most **64**
-states and **64** properties per node. The core checks the size first, before
-it reads a byte, and since P2.2.4 it reads every pushed payload with the rules
-above, because it serves deltas between the trees it stores. A shim that
+states and **64** properties per node, and at most **524 288** properties in
+the whole tree, unknown ones included: eight a node at the node bound. (An
+empty property is 8 bytes on the wire and many times that in a reader, so the
+size bound alone does not bound a reader's memory.) The core checks the size
+first, before it reads a byte, and since P2.2.4 it reads every payload it
+latches with the rules above, because it serves deltas between the trees it
+stores. How often it reads one is bounded too
+([`push_tree`](10-vitrin_shim_surface.md#push_tree-since-2)). A shim that
 exceeds a bound or breaks a rule is closed with `invalid_tree`. Readers still
 check everything: the core is one reader, not a guarantee to the others.
 

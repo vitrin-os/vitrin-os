@@ -282,9 +282,9 @@ impl Scene {
 
     /// Latch a committed semantic tree (the shim server's `commit`, when a
     /// `push_tree` was staged). Returns the version it is served at; `None`
-    /// only when the view's clock is spent ([`crate::semantic::TreeSlot::latch`]).
-    pub fn commit_tree(&mut self, tree: crate::semantic::ReadTree) -> Option<u32> {
-        self.tree.latch(tree)
+    /// only when the view's clock is spent ([`crate::semantic::TreeSlot::finish`]).
+    pub fn commit_tree(&mut self, tree: crate::semantic::Prepared) -> Option<u32> {
+        self.tree.finish(tree)
     }
 
     /// The view's tree slot, which answers an `observe_tree` (P2.2.4): the

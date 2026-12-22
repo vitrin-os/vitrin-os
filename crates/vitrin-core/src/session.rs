@@ -100,6 +100,7 @@ use calloop::timer::{TimeoutAction, Timer};
 use calloop::{LoopHandle, RegistrationToken};
 use vitrin_ipc::{
     Connection, ConnectionEvent, ConnectionSource, Listener, ListenerEvent, ListenerSource, Outbox,
+    TransportError,
 };
 
 use crate::capture::RealmViewFrame;
@@ -1662,7 +1663,7 @@ fn attach_spawned_realm<H: RuntimeHost>(
     let pid = spawned.pid();
 
     // Step 2: `configure` on the still-blocking fd, before calloop owns it.
-    let server = spawned.start_shim_session(geom)?;
+    let mut server = spawned.start_shim_session(geom)?;
 
     let parts = spawned.into_parts();
     let handle = host.loop_handle();
@@ -1693,6 +1694,7 @@ fn attach_spawned_realm<H: RuntimeHost>(
         Ok::<_, Box<dyn Error>>(Hangup::registered(move || releaser.remove(token)))
     })?;
     let outbox = registered.expect("adopt runs `place` exactly once on the success path");
+    server.read_trees_on_a_thread(outbox.waker());
 
     // **The output's first binding**, and a placeholder in exactly the sense
     // [`seat_target`]'s fallback is one: the first realm to attach gets the
@@ -6096,70 +6098,24 @@ fn dispatch_shim<H: RuntimeHost>(
         // referring to the same open file description in each receiver, which
         // is what `dup` produces, so the two share a file offset. Two opens
         // would be two race windows and could name two different inodes.
+        //
+        // The other reason for a turn is a commit whose tree has been read
+        // (`crate::semantic::worker`). The flag does not say which, so both
+        // are looked at.
         ConnectionEvent::Woken => {
-            deliver_realm_copy(host, realm_id, conn);
+            let live = serve_shim(host, realm_id, conn, |server, scene, importer, mut send| {
+                server.finish_commit(scene, importer, &mut send)
+            });
+            if live {
+                deliver_realm_copy(host, realm_id, conn);
+            }
         }
         ConnectionEvent::Message(msg) => {
-            let (runtime, view) = host.split();
-            let Runtime { realms, dirty, .. } = runtime;
-            let Some(realm) = realms.get_mut(realm_id) else {
-                return;
-            };
-            let Some(server) = realm.server.as_mut() else {
-                return;
-            };
-            let mut send = |frame: &[u8]| vitrin_ipc::reply(conn, frame, None);
-            // The nested backend hands back a real importer bound to its
-            // live GLES renderer here (issue #117/P1.3.5); headless has no
-            // GPU renderer at all and inherits the trait's `None` default.
-            // Either way a `kind=dmabuf` commit with no import capability
-            // resolves as the designed `import_failed` shm fallback.
-            //
-            // Scoped to this inner block, and dispatched before it ends:
-            // `importer` owns a `Box<dyn DmabufImporter + '_>`, whose drop
-            // glue is opaque to dropck (the concrete embedder type is
-            // erased), so the borrow of `view` it carries must end at an
-            // explicit point rather than at its last syntactic use — and
-            // `view.request_present()`/`close_realm(host, ..)` below both
-            // need `view`/`host` free again.
-            // **This realm's** scene, named by the id the source's callback
-            // carried (WS-E.1.3): a commit lands in the committing realm's
-            // own scene, so the last committer no longer owns the only
-            // surface in the session.
-            let outcome = view.scene_and_importer(realm_id, |scene, importer| {
+            let live = serve_shim(host, realm_id, conn, |server, scene, importer, mut send| {
                 server.handle_message(msg, scene, importer, &mut send)
             });
-            match outcome {
-                // THE anti-amplification line. Not a redraw, not a
-                // `presented` — a flag. See the module docs.
-                Ok(true) => {
-                    *dirty = true;
-                    view.request_present();
-                }
-                Ok(false) => {}
-                Err(fault) => {
-                    tracing::warn!(%fault, "shim connection fatal");
-                    // A refused tree is journaled by name before the death
-                    // it causes (P2.5.3): `realm_died` says the shim
-                    // misbehaved, this says how.
-                    if let crate::shim::ShimFault::Violation(
-                        crate::shim::ShimViolation::InvalidTree(why),
-                    ) = &fault
-                    {
-                        host.split().0.kernel.recorder.record(
-                            crate::recorder::Event::TreeRefused {
-                                realm: realm_id,
-                                rule: why.label(),
-                                reader_rule: why.reader_rule(),
-                            },
-                        );
-                    }
-                    // The core is closing, not the transport: the source is
-                    // still registered, and the `Hangup` the lifecycle holds
-                    // is what retires it.
-                    close_realm(host, realm_id, DeathCause::of_shim_fault(fault));
-                    return;
-                }
+            if !live {
+                return;
             }
             // Only on a live connection, and only after the message was
             // accepted: a `selection` answer parked by a shim the core is about
@@ -6184,6 +6140,93 @@ fn dispatch_shim<H: RuntimeHost>(
             close_realm(host, realm_id, DeathCause::from(&reason));
         }
     }
+}
+
+/// Run one step of this realm's shim server and act on what came of it: a
+/// latched commit asks for a frame, a fault closes the realm. Returns whether
+/// the connection is still served.
+fn serve_shim<H: RuntimeHost>(
+    host: &mut H,
+    realm_id: &RealmId,
+    conn: &mut calloop::generic::NoIoDrop<Connection>,
+    step: impl FnOnce(
+        &mut ShimServer,
+        &mut Scene,
+        Option<&mut dyn DmabufImporter>,
+        &mut dyn FnMut(&[u8]) -> Result<(), TransportError>,
+    ) -> Result<bool, crate::shim::ShimFault>,
+) -> bool {
+    let (runtime, view) = host.split();
+    let Runtime { realms, dirty, .. } = runtime;
+    let Some(realm) = realms.get_mut(realm_id) else {
+        return false;
+    };
+    let Some(server) = realm.server.as_mut() else {
+        return false;
+    };
+    let mut send = |frame: &[u8]| vitrin_ipc::reply(conn, frame, None);
+    // The nested backend hands back a real importer bound to its
+    // live GLES renderer here (issue #117/P1.3.5); headless has no
+    // GPU renderer at all and inherits the trait's `None` default.
+    // Either way a `kind=dmabuf` commit with no import capability
+    // resolves as the designed `import_failed` shm fallback.
+    //
+    // Scoped to this inner block, and dispatched before it ends:
+    // `importer` owns a `Box<dyn DmabufImporter + '_>`, whose drop
+    // glue is opaque to dropck (the concrete embedder type is
+    // erased), so the borrow of `view` it carries must end at an
+    // explicit point rather than at its last syntactic use — and
+    // `view.request_present()`/`close_realm(host, ..)` below both
+    // need `view`/`host` free again.
+    // **This realm's** scene, named by the id the source's callback
+    // carried (WS-E.1.3): a commit lands in the committing realm's
+    // own scene, so the last committer no longer owns the only
+    // surface in the session.
+    let outcome = view.scene_and_importer(realm_id, |scene, importer| {
+        step(server, scene, importer, &mut send)
+    });
+    // One message at a time while a commit waits for its tree: what
+    // the shim sent after it stays in the socket, and the shim, alone,
+    // waits with it.
+    if server.commit_in_hand() {
+        realm.outbox.pause_reading();
+    } else {
+        realm.outbox.resume_reading();
+    }
+    match outcome {
+        // THE anti-amplification line. Not a redraw, not a
+        // `presented` — a flag. See the module docs.
+        Ok(true) => {
+            *dirty = true;
+            view.request_present();
+        }
+        Ok(false) => {}
+        Err(fault) => {
+            tracing::warn!(%fault, "shim connection fatal");
+            // A refused tree is journaled by name before the death
+            // it causes (P2.5.3): `realm_died` says the shim
+            // misbehaved, this says how.
+            if let crate::shim::ShimFault::Violation(crate::shim::ShimViolation::InvalidTree(why)) =
+                &fault
+            {
+                host.split()
+                    .0
+                    .kernel
+                    .recorder
+                    .record(crate::recorder::Event::TreeRefused {
+                        realm: realm_id,
+                        rule: why.label(),
+                        reader_rule: why.reader_rule(),
+                    });
+            }
+            // The core is closing, not the transport: the source is
+            // still registered, and the `Hangup` the lifecycle holds
+            // is what retires it.
+            close_realm(host, realm_id, DeathCause::of_shim_fault(fault));
+            return false;
+        }
+    }
+    true
 }
 
 /// Write the realm's `vitrin_shim_session.designation`.
@@ -7023,7 +7066,7 @@ mod tests {
         /// rig has no compositor to derive.
         fn output_gates(&self) -> crate::input::OutputGates {
             crate::input::OutputGates {
-                overlay_up: self.consent.prompt().is_some() || self.lock_raised,
+                overlay_up: self.consent.card_is_up() || self.lock_raised,
                 active: self.output_active,
                 // Read off the real cover this rig composites through, so a
                 // constraint test and the blank's own composite test cannot
@@ -8144,6 +8187,75 @@ mod tests {
             "moving the selection must change what is drawn; a picker that did \
              not redraw would let a human navigate against a stale picture and \
              confirm a row they were not looking at"
+        );
+    }
+
+    /// **A raised picker takes the window from a realm that presents a dmabuf**
+    /// (GHSA-45q9-f9p4-7gmm).
+    ///
+    /// The picker holds the human's keyboard, so the frame on screen must be
+    /// the one it is drawn in. Raised here by the production round over a real
+    /// designation, then put to the two functions that decide what
+    /// `NestedState::try_redraw` and `DrmView::compose_and_queue` present.
+    #[test]
+    fn a_raised_picker_takes_the_window_from_a_dmabuf_realm() {
+        use crate::backend::winit::{overlay_needs_the_window, zero_copy_source};
+        use crate::session::Presenter as _;
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = Rig::new(
+            "designate-dmabuf",
+            ConsentPolicyArg {
+                policy: crate::petitions::ConsentPolicy::AutoApprove,
+                config: PetitionConfig::default(),
+            },
+        );
+        let (_dir, root) = picker_fixture("dmabuf");
+        rig.host.runtime.kernel.picker_root = Some(root);
+        let grab = rig.attach_grab();
+        let now = Instant::now();
+        let who = PrincipalIdentity::parse(DEMO_IDENTITY).unwrap();
+        let grant = designation_grant(&mut rig, &who, now);
+        let id = open_designation(&mut rig, &who, grant, now + Duration::from_secs(90));
+
+        let realm = RealmId::new(crate::realm::WELL_KNOWN_REALM_ID);
+        let mut scenes = crate::scene::RealmScenes::new(VIEW);
+        scenes.bind(&realm);
+        let mut content = crate::dmabuf::RealmGpuContent::new();
+        *content.slot_mut(&realm) = Some("the realm's own texture");
+        let presented = |consent: &crate::consent::ConsentSurface| {
+            let overlay_up = overlay_needs_the_window(
+                None,
+                consent,
+                &no_lock(),
+                &crate::backend::blank::BlankSurface::for_test(),
+                None,
+            );
+            zero_copy_source(&scenes, &content, overlay_up).copied()
+        };
+
+        // The control: with nothing up, the realm's texture is what is shown.
+        assert_eq!(
+            presented(&rig.host.view.consent),
+            Some("the realm's own texture")
+        );
+        assert!(!rig.host.view.output_gates().overlay_up);
+
+        assert!(service_picker_round(
+            &mut grab.borrow_mut(),
+            &mut rig.host.runtime,
+            &mut rig.host.view.consent,
+            now,
+            PromptVisibility::Reachable,
+        ));
+        assert_eq!(grab.borrow().raised_designation(), Some(id));
+        assert_eq!(
+            presented(&rig.host.view.consent),
+            None,
+            "the picker holds the human's keyboard while the frame on screen is the realm's"
+        );
+        assert!(
+            rig.host.view.output_gates().overlay_up,
+            "and a pointer constraint must let go for it, as it does for a consent card"
         );
     }
 
@@ -14865,11 +14977,10 @@ mod tests {
         let tree =
             crate::semantic::ReadTree::read(vitrin_mock_shim::button_tree("ok").into_boxed_slice())
                 .expect("the mock shim's button tree reads");
-        rig.host
-            .view
-            .scenes
-            .scene_mut(realm)
-            .commit_tree(tree)
+        let scene = rig.host.view.scenes.scene_mut(realm);
+        let prepared = scene.tree_slot().latch_base().prepare(tree);
+        scene
+            .commit_tree(prepared)
             .expect("the view's clock is not spent");
     }
 

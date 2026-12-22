@@ -68,6 +68,22 @@ aeb5c70), in the realm on 2026-12-19, the tree placed the followed link at
 (52, 82), and all 2166 pixels of its old place were black in the node
 grant's capture.
 
+# The third and fourth tests: another element where the held one was
+
+GHSA-xrf2-jw24-f5hh, on `identity-traps.html`. An agent observes a button and
+acts on it at the epoch it observed, after the page has put another button
+there. In the first the page replaces a dialog by one of the same layout, so
+every element is new and the held node must be gone, for the reference, for
+the act and for a `node:` grant on it. In the second the page draws other
+rows into the same elements, so the node is the same toolkit object and its
+id carries, and the act must be `stale`. In both the page's receipt says
+that nothing was pressed, and then, as the control, that an act at a fresh
+observation is performed on the element it names.
+
+Watched failing, on 2026-12-22 with the core of 967ac72: both stopped at the
+act at the observed epoch, which that core performed instead of answering
+`stale`.
+
 # Skip-or-fail policy
 
 `firefox_realm.py`'s: skip with `VITRIN_SKIP_FIREFOX_GATE=1` or with no
@@ -85,24 +101,27 @@ from harness import require_binaries, whole_realm_grant
 
 require_binaries()
 
-from vitrin_os import Axis, errors  # noqa: E402  (needs PYTHONPATH, which run.sh sets)
+from vitrin_os import Axis, StaleEpoch, click, errors  # noqa: E402  (needs PYTHONPATH, which run.sh sets)
 
 CORPUS = PAGES / "identity-corpus.html"
 ARTICLE = PAGES / "browse-article.html"
+TRAPS = PAGES / "identity-traps.html"
 #: How far the scroll test turns the wheel, in notches.
 SCROLL_NOTCHES = 3
 
 #: P2.2.1's offline re-identification rates, per class, in percent
 #: (crates/vitrin-core/tests/fixtures/identity/README.md, "Results").
-OFFLINE = {"text": 100.0, "sibling": 100.0, "rerender": 60.4}
+OFFLINE = {"text": 100.0, "sibling": 100.0, "rerender": 12.3}
 #: How far the live rate may be from the offline one, in percentage points.
 #: The live session is not the recording: the page has a button and a
 #: receipt band the recording lacked, a press moves focus, and the trees are
 #: read when the step has settled rather than at a 3 s tick. None of these
 #: is read by identity's tiers, so the rates should agree closely; 10
 #: points is wide enough for a collector that misses a node in one run and
-#: not the other, and narrow enough that a tier which stopped carrying
-#: (rerender's fingerprint tier is 129 of its 162) is caught.
+#: not the other. In rerender only `#app` survives a step (33 of its 268
+#: opportunities): every other element is rebuilt under a new source key,
+#: which the fingerprint tier never binds (GHSA-xrf2-jw24-f5hh), so a rate
+#: well above the offline one is that tier guessing again.
 TOLERANCE_PP = 10.0
 
 QUIET_S = 1.0
@@ -161,7 +180,7 @@ class RealNodeStability(FirefoxRealm):
     ALARM_S = 1200
 
     def _receipt(self, driver, after: int, deadline_s: float):
-        """The receipt band once it counts more than `after` presses."""
+        """The receipt line once it counts more than `after` presses."""
         deadline = time.monotonic() + deadline_s
         while True:
             obs = self.observe(driver, deadline)
@@ -305,7 +324,10 @@ class RealNodeStability(FirefoxRealm):
         )
         for cls, t in tally.items():
             self.assertGreater(t["opportunities"], 0, f"{cls}: no opportunity was judged")
-            self.assertGreater(t["receipts"], 0, f"{cls}: no press was read back")
+            # A re-render leaves no held element to press: only `#app`, which
+            # holds the others, resolves after one.
+            if cls != "rerender":
+                self.assertGreater(t["receipts"], 0, f"{cls}: no press was read back")
             self.assertLessEqual(
                 abs(t["rate"] - OFFLINE[cls]),
                 TOLERANCE_PP,
@@ -313,6 +335,101 @@ class RealNodeStability(FirefoxRealm):
                 f"{TOLERANCE_PP} points from P2.2.1's offline {OFFLINE[cls]}%: the recorded "
                 "corpus does not represent the live chain, which is a finding in itself",
             )
+
+    # -- another element where the held one was ----------------------------------
+
+    @staticmethod
+    def _says(tree, text: str) -> bool:
+        return any(text in (n.name or "") + (n.value or "") for n in tree)
+
+    def _traps(self):
+        """The traps page at rest: a connection, a grant, an observation."""
+        core = self.boot(TRAPS)
+        conn = core.connect()
+        grant = whole_realm_grant(conn)
+
+        def booted(t):
+            return (text_of(t, "receipt:0") is not None and self._says(t, "draft.txt")
+                    and self._says(t, "Row 3")
+                    and all(b.bounds is not None for b in t.find_all("button")))
+
+        return core, conn, grant, self.settle(grant, booted, QUIET_S, 120.0, "the traps page")
+
+    def _press_fresh(self, grant, find, what: str, expected: str) -> None:
+        """The control: the same act at a fresh observation is performed, and
+        the page says on what."""
+        deadline = time.monotonic() + STEP_S
+        while True:
+            obs = self.settle(grant, lambda t: find(t) is not None, QUIET_S, STEP_S, what)
+            try:
+                grant.actuate(click(find(obs.tree).id), expected_epoch=obs.version)
+                break
+            except StaleEpoch as stale:
+                self.assertLess(time.monotonic(), deadline, f"{what}: always {stale}")
+        self.assertEqual(self._receipt(grant, 0, RECEIPT_S), (1, expected))
+
+    def test_a_replaced_dialogs_button_is_not_the_held_one(self):
+        import vitrin_os
+
+        core, conn, grant, obs = self._traps()
+        held = obs.tree.find("button", "Delete")
+        ref = obs.ref(held)
+        scoped = conn.request_grant(
+            realm="realm-0", resource=f"node:{held.id}", verbs=("observe", "actuate.pointer"),
+            persistence=vitrin_os.Persistence.WHILE_RUNNING,
+        ).await_consent()
+        self.assertIsNotNone(scoped.observe_tree().tree.find("button", "Delete"))
+
+        self.click(grant, obs.tree, obs.tree.find("button", "Swap dialog"))
+        now = self.settle(grant, lambda t: self._says(t, "thesis.txt"), QUIET_S, STEP_S,
+                          "the replaced dialog")
+        print(f"\n[identity-traps] dialog: Delete was node {held.id} at {obs.version}, is node "
+              f"{now.tree.find('button', 'Delete').id} at {now.version}", flush=True)
+        with self.assertRaises(StaleEpoch):
+            grant.actuate(click(held.id), expected_epoch=obs.version)
+        with self.assertRaises(errors.NodeInvalidated):
+            ref.resolve()
+        with self.assertRaises(errors.NotGranted):
+            scoped.actuate(click(held.id), expected_epoch=now.version)
+        self.assertEqual(len(scoped.observe_tree().tree), 0, "the grant followed to a look-alike")
+        time.sleep(QUIET_S)
+        self.assertIsNotNone(text_of(grant.observe_tree().tree, "receipt:0:"),
+                             "an act aimed at draft.txt's Delete reached the page")
+        self._press_fresh(grant, lambda t: t.find("button", "Delete"), "the new dialog",
+                          "deleted thesis.txt")
+        conn.close()
+        core.terminate()
+
+    def test_a_redrawn_rows_button_is_stale_at_the_observed_epoch(self):
+        core, conn, grant, obs = self._traps()
+
+        def remove_of(row):
+            def find(tree):
+                for b in tree.find_all("button", "Remove"):
+                    if any((k.value or k.name) == row for k in tree.children(tree.parent(b))):
+                        return b
+                return None
+            return find
+
+        held = remove_of("Row 2")(obs.tree)
+        self.assertIsNotNone(held, "no Remove beside Row 2")
+        self.click(grant, obs.tree, obs.tree.find("button", "Redraw rows"))
+        now = self.settle(grant, lambda t: remove_of("New mail")(t) is not None, QUIET_S, STEP_S,
+                          "the redrawn rows")
+        after = remove_of("Row 1")(now.tree)
+        # The trap is set only if the toolkit kept the object and its place.
+        self.assertEqual((after.id, after.bounds), (held.id, held.bounds),
+                         "Firefox did not keep the row's elements: this test proves nothing")
+        print(f"\n[identity-traps] rows: node {held.id} was Remove of Row 2 at {obs.version}, is "
+              f"Remove of Row 1 at {now.version}", flush=True)
+        with self.assertRaises(StaleEpoch):
+            grant.actuate(click(held.id), expected_epoch=obs.version)
+        time.sleep(QUIET_S)
+        self.assertIsNotNone(text_of(grant.observe_tree().tree, "receipt:0:"),
+                             "an act aimed at Row 2's Remove reached the page")
+        self._press_fresh(grant, remove_of("Row 2"), "Row 2 where it is now", "removed Row 2")
+        conn.close()
+        core.terminate()
 
     def _capture(self, grant, deadline_s: float = 30.0):
         """One capture, waiting out the startup and rate-limit answers."""

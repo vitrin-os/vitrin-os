@@ -1869,6 +1869,29 @@ rate with nobody watching fifteen of them, plus roughly
 `2 x width x height x 4` bytes of core-side pixels per realm (~590 MiB
 resident at sixteen realms on a 2560x1600 panel, measured).
 
+<!-- limit: tree-reading-is-shared-cpu -->
+**A realm can keep part of one CPU core busy with semantic trees.** An app
+describes its interface to the core as a tree, and the core reads each one it
+shows, on a thread of that realm's own. The rate is bounded: 131,072 nodes a
+second for each realm, after a burst of one tree at the format's bound (65,536
+nodes), and never more than one tree per presented frame. An app over the rate
+is slowed and nobody else waits for it, but the work it can cause up to the
+rate is real, and with sixteen realms it is sixteen times that. An app whose
+interface is very large, tens of thousands of nodes, updates at most a few
+times a second: a commit that carries a tree waits for the tree, so its pixels
+wait too.
+
+**An agent can be sure of a button only by what names it.** An app may keep a
+button and change what it is for: a list that draws another row into the same
+elements, a dialog that changes its question in place. The core refuses an act
+aimed at the button as it was observed, when the change is in the button's own
+name, in the name or a heading of something it is inside, or anywhere in the
+row, list item or dialog it is in. It does not see a change in plain text
+beside the button anywhere else, because a clock beside a button looks the same
+and would leave the button refused for as long as it runs. And a `node:` grant
+stays on the button through such a change: a grant given for one row of a list
+that recycles its rows covers whichever row is drawn there next.
+
 <!-- limit: agent-cursor-visible-realm-only -->
 **The agent cursor is drawn only for the visible realm.** The core paints a
 small crosshair where an agent is pointing, so a human can see that an agent

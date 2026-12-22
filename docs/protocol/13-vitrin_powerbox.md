@@ -415,7 +415,9 @@ Pipelining is legal and terminals pair in request order, exactly as
 grant's `max_event_rate` like every other use of a grant, which is what stops
 an agent raising pickers faster than a human can dismiss them; the
 per-principal single-card rule ([`busy`](#refusal)) is the other half of the
-same protection.
+same protection. An ask that ended before any card was up is paced too: the
+server MAY answer `busy` for a moment after it (one second in the reference
+core).
 
 **Request-order pairing is normative, and it is a named open gap here.** The
 rule above binds every implementation, and **the reference core's designation
@@ -577,8 +579,8 @@ that designated nothing says why.
 |---|---|---|
 | `cancelled` | 0 | the human dismissed the picker without choosing — the ordinary answer; asking again later is legal |
 | `timed_out` | 1 | the picker was raised and expired unanswered, on the deployment's own deadline; distinct from `cancelled` because **nobody decided anything** |
-| `busy` | 2 | **no card could be raised for this principal right now**, so nothing reached the human and asking again later is legal — either one is already up for it (at most one at a time, the consent-fatigue shape [`busy`](./04-vitrin_grant.md#outcome) already names at petition time), or the deployment's designation ledger is at its own resource bound |
-| `unresolvable` | 3 | the human chose, and the core **would not** designate it: the entry could not be resolved without following a symlink, the path lost a race between the confirmation and the open, or what a `file` ask named is not a regular file (a FIFO, a socket, a device, a directory). The core refuses rather than delivering a descriptor that may not name what the human saw. It says **nothing** about whether the entry exists |
+| `busy` | 2 | **no card could be raised for this principal right now**, so nothing reached the human and asking again later is legal — either one is already up for it (at most one at a time, the consent-fatigue shape [`busy`](./04-vitrin_grant.md#outcome) already names at petition time), or its previous ask ended a moment ago without any card, or the deployment's designation ledger is at its own resource bound |
+| `unresolvable` | 3 | the core **would not** designate anything: its picker folder could not be listed, so no card went up, or the human chose and the entry could not be resolved without following a symlink, the path lost a race between the confirmation and the open, or what a `file` ask named is not a regular file (a FIFO, a socket, a device, a directory). The core refuses rather than delivering a descriptor that may not name what the human saw. It says **nothing** about whether the entry exists |
 
 The set is deliberately small, and each entry is distinguished only because it
 means something different to a client deciding whether to ask again — which is
@@ -593,7 +595,7 @@ belongs here rather than in
 and because that enum's `capacity` means the deployment is at its **realm**
 limit, an answer about a different mechanism.
 
-**`busy`'s two conditions are deliberately not distinguished.** The retry advice
+**`busy`'s three conditions are deliberately not distinguished.** The retry advice
 is identical, and merging them refuses to widen a cross-principal observation.
 It does not *remove* one, and saying so is the honest version: an agent with no
 ask of its own outstanding that hears `busy` learns that the deployment's

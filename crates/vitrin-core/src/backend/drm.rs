@@ -119,7 +119,7 @@ use smithay::backend::allocator::Fourcc;
 use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, GbmBufferedSurface};
 use smithay::backend::egl::{EGLContext, EGLDisplay};
 use smithay::backend::input::{
-    AbsolutePositionEvent, InputEvent, KeyState as HostKeyState, KeyboardKeyEvent,
+    AbsolutePositionEvent, Event as _, InputEvent, KeyState as HostKeyState, KeyboardKeyEvent,
     PointerMotionEvent,
 };
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
@@ -134,7 +134,7 @@ use smithay::reexports::drm::control::{
 };
 use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
-use smithay::utils::{Buffer, DeviceFd, Physical, Rectangle, Size, Transform};
+use smithay::utils::{Buffer, Clock, DeviceFd, Monotonic, Physical, Rectangle, Size, Transform};
 use tracing::{debug, error, info, trace, warn};
 use vitrin_protocol::generated::vitrin_shim_seat::KeyState as SeatKeyState;
 
@@ -1561,6 +1561,22 @@ impl DrmState {
     ///   gesture translation and the drop policy live.
     fn handle_libinput(&mut self, event: &InputEvent<LibinputInputBackend>) {
         let view = self.view.view_size();
+        // libinput stamps an event with the clock `Clock<Monotonic>` reads.
+        let happened = match event {
+            InputEvent::Keyboard { event } => Some(event.time()),
+            InputEvent::PointerButton { event } => Some(event.time()),
+            _ => None,
+        };
+        self.grab
+            .borrow_mut()
+            .set_input_age(happened.map_or(Duration::ZERO, |at| {
+                Duration::from_micros(
+                    Clock::<Monotonic>::new()
+                        .now()
+                        .as_micros()
+                        .saturating_sub(at),
+                )
+            }));
         let inputs = match event {
             // The inner event is bound under a second name so `event` still
             // names the whole `InputEvent` below: the delta half is minted by

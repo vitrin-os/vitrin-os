@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-//! One directory listing, in which no two rows may look alike.
+//! One directory listing, and the marks that keep two rows on screen from
+//! looking alike.
 //!
-//! # Why a per-listing rule and not a global one
+//! # Why a rule about the screen and not a global one
 //!
 //! Global pixel-injectivity is impossible and it is worth saying so plainly
 //! rather than implying it. A row is a bounded raster — finitely many possible
@@ -9,15 +10,26 @@
 //! Some pair must collide.
 //!
 //! What is achievable is the property that actually protects the human: **no
-//! two rows of the listing in front of them render alike.** Two files in
-//! different directories rendering alike is not a confusion reachable inside
-//! one designation, because the human never sees them side by side and the
-//! descriptor is minted from the row they touched. That boundary is published
-//! rather than left implicit.
+//! two rows on the card at the same time render alike.** The descriptor is
+//! minted from the row they touched, and they touched it on that card.
 //!
 //! [`crate::paint::transcript`] holds the other half — that distinct bytes produce
 //! distinct *text* — and that one is global and proven. This module handles
 //! what survives it: two distinct transcripts that happen to rasterize alike.
+//!
+//! # Only the drawn rows are compared
+//!
+//! Until GHSA-qjrr-fvr4-g8hc every row of the directory was drawn and digested
+//! when the picker opened, on the event loop: a second for a full directory,
+//! while every other client waited, and a refusal with no card when too many
+//! rows were alike. [`marks`] is handed the rows of the window instead, plus
+//! one on each side, so the cost is the card's and not the directory's.
+//!
+//! The one on each side is what keeps a mark from flickering. Rows that elide
+//! alike share a long prefix and so sort together; a row alike with the one
+//! just outside the window is marked now, not when the human scrolls. What
+//! this gives up: two look-alikes that are far apart in the listing, and never
+//! on screen together, are not marked.
 //!
 //! # The gutter, and why a suffix would not work
 //!
@@ -32,39 +44,27 @@
 //! field can never grow into, laid out beside the name rather than inside it.
 //! Elision shortens the name; it cannot reach the gutter.
 //!
+//! The mark is the row's **place in the whole listing** (`#1`, `#2`, …), so it
+//! names the same file however the human scrolls or filters, two rows never
+//! share one, and there is no group too large to label.
+//!
 //! # Why the rasterizer is injected
 //!
-//! [`build`] takes the thing that turns a row into pixels rather than calling
+//! [`marks`] takes the thing that turns a row into pixels rather than calling
 //! it directly. That is not indirection for its own sake: real collisions
 //! between real filenames in one real directory are rare and font-dependent,
 //! so a test that waited for one would be testing almost nothing. With the
 //! rasterizer injected, a test **constructs** the collision it wants to see
-//! the repair handle, including the pathological cases — a whole directory of
-//! rows that render alike, and a group larger than the gutter can label.
+//! the repair handle.
 
 #![allow(dead_code)]
 
+use std::cell::OnceCell;
+
 use crate::paint::transcript::{encode, Transcript};
-use std::collections::HashMap;
-
-/// How many characters the gutter reserves for a disambiguating mark.
-///
-/// Four is `#` plus up to three digits, so a collision group of up to 999 rows
-/// can be labelled. A group larger than that refuses the listing rather than
-/// wrapping, which is a condition no real directory reaches and which must not
-/// silently produce two identical marks if one ever does.
-pub(crate) const GUTTER_CHARS: usize = 4;
-
-/// The largest collision group the gutter can label.
-const MAX_TAG: usize = 999;
 
 /// A row's rendered identity: the digest of exactly the pixels the human sees
 /// in the name field, after elision.
-///
-/// A digest rather than the pixels themselves because a listing can be large —
-/// a directory of a thousand entries would otherwise hold tens of megabytes of
-/// raster — and blake3 is already in this crate's graph for the golden
-/// harness, so nothing new enters the trusted core for this.
 pub(crate) type RowDigest = [u8; 32];
 
 /// One prepared row.
@@ -74,84 +74,69 @@ pub(crate) struct Row {
     /// drawn text — what the human touched is a row, and the row remembers
     /// which name it stands for.
     pub(crate) name: Vec<u8>,
-    /// What is drawn in the name field.
-    pub(crate) transcript: Transcript,
-    /// The mark drawn in the gutter, when this row shares its pixels with
-    /// another. `None` on the overwhelming majority of rows.
-    pub(crate) tag: Option<String>,
+    /// [`Self::transcript`], once something has asked for it.
+    transcript: OnceCell<Transcript>,
 }
 
-/// A listing whose rows are pairwise distinguishable.
+impl Row {
+    /// What is drawn in the name field.
+    ///
+    /// Encoded on first use. An agent decides when a folder is opened, and
+    /// encoding thousands of long names at once would hold up the event loop
+    /// for every other client. Only a human's typing asks for them all.
+    pub(crate) fn transcript(&self) -> &Transcript {
+        self.transcript.get_or_init(|| encode(&self.name))
+    }
+}
+
+/// The rows of one directory, in order.
 #[derive(Clone, Debug)]
 pub(crate) struct Listing {
     pub(crate) rows: Vec<Row>,
 }
 
-/// Why a listing could not be made distinguishable.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ListingError {
-    /// More rows render alike than the gutter can label. Refusing is the only
-    /// honest answer: drawing them would show the human two rows it claims are
-    /// different and cannot tell apart.
-    Unseparable { alike: usize },
-}
-
-/// Build a listing, repairing collisions in the gutter.
+/// The gutter mark of each row of `window`, given as indices into
+/// [`Listing::rows`]: its place in the listing when another row of the window
+/// renders the same, `None` otherwise.
 ///
 /// `rasterize` is handed the text that will actually be drawn in the name
 /// field — already elided by the caller's own layout — and returns the digest
-/// of the pixels it produces. It must be a pure function of that text: a
-/// rasterizer that varied with row position would make the digests
-/// meaningless.
-pub(crate) fn build(
-    names: &[Vec<u8>],
+/// of the pixels it produces. It must be a pure function of that text.
+pub(crate) fn marks(
+    listing: &Listing,
+    window: &[usize],
     mut rasterize: impl FnMut(&Transcript) -> RowDigest,
-) -> Result<Listing, ListingError> {
-    let mut rows: Vec<Row> = names
+) -> Vec<Option<String>> {
+    let digests: Vec<RowDigest> = window
         .iter()
-        .map(|name| Row {
-            name: name.clone(),
-            transcript: encode(name),
-            tag: None,
-        })
+        .map(|&row| rasterize(listing.rows[row].transcript()))
         .collect();
-
-    // Group by what the human will actually see.
-    let mut groups: HashMap<RowDigest, Vec<usize>> = HashMap::new();
-    for (i, row) in rows.iter().enumerate() {
-        groups
-            .entry(rasterize(&row.transcript))
-            .or_default()
-            .push(i);
-    }
-
-    // Deterministic order: a listing must not depend on hash iteration order,
-    // or the same directory would label its rows differently between runs and
-    // a human comparing two sessions would see marks move.
-    let mut collided: Vec<Vec<usize>> = groups.into_values().filter(|g| g.len() > 1).collect();
-    collided.sort_by_key(|g| g[0]);
-
-    for group in collided {
-        if group.len() > MAX_TAG {
-            return Err(ListingError::Unseparable { alike: group.len() });
-        }
-        for (n, &i) in group.iter().enumerate() {
-            rows[i].tag = Some(format!("#{}", n + 1));
-        }
-    }
-
-    Ok(Listing { rows })
+    window
+        .iter()
+        .zip(&digests)
+        .map(|(row, digest)| {
+            let alike = digests.iter().filter(|other| *other == digest).count();
+            (alike > 1).then(|| format!("#{}", row + 1))
+        })
+        .collect()
 }
 
 impl Listing {
+    pub(crate) fn new(names: impl IntoIterator<Item = Vec<u8>>) -> Self {
+        let rows = names
+            .into_iter()
+            .map(|name| Row {
+                transcript: OnceCell::new(),
+                name,
+            })
+            .collect();
+        Self { rows }
+    }
+
     /// Rows matching `query`, as indices into [`Listing::rows`].
     ///
-    /// **No collision re-check happens here, and that is a theorem rather than
-    /// an optimization.** Filtering only removes rows, and pairwise
-    /// distinctness is inherited by every subset — so a filtered view of a
-    /// distinguishable listing is distinguishable. Re-checking on each
-    /// keystroke would cost a full re-rasterization of the directory per
-    /// character typed, to prove something already proven.
+    /// Nothing is compared here: [`marks`] judges the rows that are drawn,
+    /// whatever filter chose them.
     pub(crate) fn filter(&self, query: &str) -> Vec<usize> {
         if query.is_empty() {
             return (0..self.rows.len()).collect();
@@ -160,7 +145,7 @@ impl Listing {
         self.rows
             .iter()
             .enumerate()
-            .filter(|(_, row)| row.transcript.text.to_lowercase().contains(&needle))
+            .filter(|(_, row)| row.transcript().text.to_lowercase().contains(&needle))
             .map(|(i, _)| i)
             .collect()
     }
@@ -185,15 +170,16 @@ mod tests {
         }
     }
 
+    fn listing(names: &[&str]) -> Listing {
+        Listing::new(names.iter().map(|name| name.as_bytes().to_vec()))
+    }
+
     #[test]
     fn an_ordinary_listing_needs_no_marks() {
-        let names: Vec<Vec<u8>> = ["notes.txt", "report.pdf", "photo.jpg"]
-            .iter()
-            .map(|s| s.as_bytes().to_vec())
-            .collect();
-        let listing = build(&names, by_text).expect("nothing collides");
-        assert!(
-            listing.rows.iter().all(|r| r.tag.is_none()),
+        let listing = listing(&["notes.txt", "report.pdf", "photo.jpg"]);
+        assert_eq!(
+            marks(&listing, &[0, 1, 2], by_text),
+            [None, None, None],
             "a listing with no collisions must draw no marks: the gutter is \
              empty on the overwhelming majority of real directories"
         );
@@ -205,76 +191,62 @@ mod tests {
     /// difference it exists to restore.
     #[test]
     fn rows_that_elide_alike_are_marked_in_the_gutter() {
-        let names: Vec<Vec<u8>> = vec![
-            b"IMG_20260909_120001.jpg".to_vec(),
-            b"IMG_20260909_120002.jpg".to_vec(),
-            b"unrelated.txt".to_vec(),
-        ];
+        let listing = listing(&[
+            "IMG_20260909_120001.jpg",
+            "IMG_20260909_120002.jpg",
+            "unrelated.txt",
+        ]);
         // Elide to a width that cuts before the digits diverge.
-        let listing = build(&names, by_prefix(12)).expect("two rows, one gutter");
-        assert_eq!(listing.rows[0].tag.as_deref(), Some("#1"));
-        assert_eq!(listing.rows[1].tag.as_deref(), Some("#2"));
         assert_eq!(
-            listing.rows[2].tag, None,
+            marks(&listing, &[0, 1, 2], by_prefix(12)),
+            [Some("#1".into()), Some("#2".into()), None],
             "a row that collides with nothing is not marked just because \
              another pair did"
         );
     }
 
-    /// The marks are stable: the same directory labels the same rows the same
-    /// way every time, so a human is not shown marks that move between runs.
+    /// A mark names the same file wherever the window stands and whatever the
+    /// filter left out, so a human who scrolls does not see marks move.
     #[test]
-    fn marks_do_not_depend_on_iteration_order() {
-        let names: Vec<Vec<u8>> = (0..40)
-            .map(|i| format!("shared_prefix_{i:03}.txt").into_bytes())
-            .collect();
-        let first = build(&names, by_prefix(10)).expect("marked");
-        for _ in 0..8 {
-            let again = build(&names, by_prefix(10)).expect("marked");
-            let a: Vec<_> = first.rows.iter().map(|r| r.tag.clone()).collect();
-            let b: Vec<_> = again.rows.iter().map(|r| r.tag.clone()).collect();
-            assert_eq!(a, b, "the same listing must label the same rows alike");
+    fn a_mark_does_not_depend_on_the_window() {
+        let names: Vec<String> = (0..40).map(|i| format!("shared_prefix_{i:03}")).collect();
+        let listing = Listing::new(names.iter().map(|name| name.as_bytes().to_vec()));
+        for window in [vec![4, 5, 6], vec![5, 6, 7], vec![0, 5, 39]] {
+            let at = window.iter().position(|&row| row == 5).unwrap();
+            assert_eq!(
+                marks(&listing, &window, by_prefix(10))[at].as_deref(),
+                Some("#6")
+            );
         }
     }
 
-    /// A group the gutter cannot label refuses the listing rather than drawing
-    /// two rows it cannot tell apart.
+    /// Only the rows of the window are drawn, whatever the directory holds.
     #[test]
-    fn a_group_larger_than_the_gutter_refuses_the_listing() {
-        let names: Vec<Vec<u8>> = (0..MAX_TAG + 1)
-            .map(|i| format!("x{i}").into_bytes())
-            .collect();
-        // Everything renders alike.
-        let err = build(&names, |_| [0u8; 32]).expect_err("must refuse");
-        assert_eq!(err, ListingError::Unseparable { alike: MAX_TAG + 1 });
+    fn only_the_window_is_rasterized() {
+        let names = (0..5000).map(|i| format!("alike-{i}").into_bytes());
+        let listing = Listing::new(names);
+        let mut drawn = 0;
+        let marked = marks(&listing, &[4000, 4001, 4002], |_| {
+            drawn += 1;
+            [0; 32]
+        });
+        assert_eq!(drawn, 3);
+        assert_eq!(
+            marked,
+            [
+                Some("#4001".into()),
+                Some("#4002".into()),
+                Some("#4003".into())
+            ],
+            "and no group is too large to label"
+        );
     }
 
-    /// Filtering cannot reintroduce a collision, because a subset of a
-    /// pairwise-distinct set is pairwise distinct.
     #[test]
-    fn a_filtered_view_is_still_distinguishable() {
-        let names: Vec<Vec<u8>> = vec![
-            b"alpha.txt".to_vec(),
-            b"alpha.log".to_vec(),
-            b"beta.txt".to_vec(),
-        ];
-        let listing = build(&names, by_text).expect("distinct");
-        let shown = listing.filter("alpha");
-        assert_eq!(shown, vec![0, 1]);
-
-        let mut seen: Vec<(RowDigest, Option<String>)> = Vec::new();
-        for &i in &shown {
-            let key = (
-                by_text(&listing.rows[i].transcript),
-                listing.rows[i].tag.clone(),
-            );
-            assert!(
-                !seen.contains(&key),
-                "filtering produced two indistinguishable rows, which cannot \
-                 happen if the full listing was distinguishable"
-            );
-            seen.push(key);
-        }
+    fn a_filter_keeps_the_rows_that_match() {
+        let listing = listing(&["alpha.txt", "alpha.log", "beta.txt"]);
+        assert_eq!(listing.filter("ALPHA"), [0, 1]);
+        assert_eq!(listing.filter(""), [0, 1, 2]);
     }
 
     /// The row remembers the bytes, not the drawing. The descriptor is minted
@@ -282,10 +254,10 @@ mod tests {
     #[test]
     fn a_row_carries_the_original_bytes_not_the_drawn_text() {
         let name = "rеsume.pdf".as_bytes().to_vec(); // Cyrillic e
-        let listing = build(std::slice::from_ref(&name), by_text).expect("one row");
+        let listing = Listing::new([name.clone()]);
         assert_eq!(listing.rows[0].name, name);
         assert_ne!(
-            listing.rows[0].transcript.text.as_bytes(),
+            listing.rows[0].transcript().text.as_bytes(),
             name.as_slice(),
             "this row is transcribed, so the drawn text differs from the bytes \
              — which is exactly why the bytes are kept"

@@ -23,13 +23,13 @@
 //! 2. **The group label** tells a human that a name they are reading is
 //!    Cyrillic rather than Latin, so a wholly-Cyrillic lookalike announces
 //!    itself.
-//! 3. **The per-listing digest** refuses a directory listing in which two
-//!    rows would render to identical pixels.
+//! 3. **The digest of the drawn rows** marks two rows on the picker's card
+//!    that would render to identical pixels.
 //!
 //! None of the three separates two codepoints of the **same group** that
 //! rasterize identically: the mixed-script rule sees one group, the label
 //! prints one name, and two such files in *different* directories never meet
-//! in one listing for the digest to compare. [`DENIED_APPEARANCE`] closes
+//! on one card for the digest to compare. [`DENIED_APPEARANCE`] closes
 //! exactly that gap, and nothing wider.
 //!
 //! ASCII letters are Unicode `Script=Latin` and are grouped as Latin here.

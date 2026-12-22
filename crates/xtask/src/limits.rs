@@ -2989,14 +2989,15 @@ pub const CLAIMS: &[Claim] = &[
         ],
     },
     Claim {
-        id: "picker-row-distinctness-is-per-listing",
-        says: "The picker guarantees that no two rows of ONE listing render alike, and does not \
-               guarantee that two files in different directories render differently. Global \
-               pixel-injectivity is impossible: a row is a bounded raster and the set of legal \
-               filenames is not finite.",
+        id: "picker-row-distinctness-is-per-card",
+        says: "The picker guarantees that no two rows on its card at once render alike, and does \
+               not guarantee that two files which are never on it together render differently. \
+               Global pixel-injectivity is impossible: a row is a bounded raster and the set of \
+               legal filenames is not finite.",
         issue: "No issue: this is a boundary rather than a gap. There is no version of this \
                 picker in which the global property holds, so nothing could track closing it. \
-                #190 (open) built the per-listing repair that the boundary is stated against.",
+                #190 (open) built the repair that the boundary is stated against, and \
+                GHSA-qjrr-fvr4-g8hc narrowed it from the listing to the card.",
         surfaces: &[
             // The bound and the guarantee, one anchor each. Publishing the
             // guarantee without the bound is the failure this limit exists to
@@ -3009,7 +3010,7 @@ pub const CLAIMS: &[Claim] = &[
             },
             Anchor {
                 path: LIMITS,
-                needle: "no two rows of one listing",
+                needle: "no two rows on the card at the same time render alike",
             },
             Anchor {
                 path: README,
@@ -3017,49 +3018,31 @@ pub const CLAIMS: &[Claim] = &[
             },
             Anchor {
                 path: README,
-                needle: "no two rows of one listing",
+                needle: "no two rows on the card at once",
             },
         ],
         evidence: &[
-            // "Per listing" is a property of WHERE the grouping happens: one
-            // map, built inside one `build` call, over the rows of that call.
-            // Nothing persists between listings, which is exactly why the
-            // guarantee cannot be global.
+            // What is compared is what is drawn: the caller hands `marks` the
+            // rows of the window and nothing else. Comparing the whole folder
+            // is what let an agent stop the core (GHSA-qjrr-fvr4-g8hc).
             Evidence::Contains {
                 path: "crates/vitrin-core/src/picker/listing.rs",
-                needle: "let mut groups: HashMap<RowDigest, Vec<usize>> = HashMap::new();",
-                means: "collisions are still found by grouping the rows of THIS listing, in a \
-                        map that lives no longer than the call. If this became a persistent \
-                        index across directories the published boundary would be understated \
-                        -- and the reverse, dropping the grouping, would make the per-listing \
-                        guarantee false.",
+                needle: "let digests: Vec<RowDigest> = window",
+                means: "the rows compared are still those of the drawn window. Fewer would make \
+                        the published guarantee false; the whole listing would understate it \
+                        and bring the stall back.",
             },
-            // The refusal. Without it the published sentence would be a
-            // promise the code cannot keep for a group larger than the gutter
-            // can label, and drawing two rows it cannot tell apart is the one
-            // outcome this whole mechanism exists to prevent.
+            // The published spelling of the mark itself: both pages say it is
+            // the row's place in the folder, and `docs/book/src/limits.md`
+            // shows a reader `#1`, `#2`. Pinned where the mark is MINTED rather
+            // than where it is drawn -- `consent::render`'s job is only to
+            // reserve room for it, and `every_gutter_mark_fits_its_reserved_column`
+            // holds the reservation.
             Evidence::Contains {
                 path: "crates/vitrin-core/src/picker/listing.rs",
-                needle: "Unseparable { alike: usize }",
-                means: "a collision group the gutter cannot label still REFUSES the listing. \
-                        Both pages publish the guarantee as unconditional-or-refused; if this \
-                        variant goes away the guarantee is silently conditional instead.",
-            },
-            // The published spelling of the mark itself. `docs/book/src/limits.md`
-            // shows a reader `#1`, `#2` as the thing they will see in the
-            // gutter, and until this row nothing held that: the repair could
-            // have started minting `(1)` with both surfaces green, which is the
-            // shape of drift a page showing a literal is most exposed to.
-            // Pinned where the mark is MINTED rather than where it is drawn --
-            // `consent::render`'s job is only to reserve room for it, and the
-            // reservation is already held there by a build-time assert and by
-            // `every_gutter_mark_fits_its_reserved_column`.
-            Evidence::Contains {
-                path: "crates/vitrin-core/src/picker/listing.rs",
-                needle: "rows[i].tag = Some(format!(\"#{}\", n + 1));",
-                means: "a repaired row's mark is still `#1`, `#2`, ... -- the form the limits \
-                        page shows a reader in as many characters. Change the mint and the \
-                        page is describing a gutter the picker does not draw.",
+                needle: "(alike > 1).then(|| format!(\"#{}\", row + 1))",
+                means: "a look-alike's mark is still `#` and its place in the listing. Change \
+                        the mint and both pages describe a gutter the picker does not draw.",
             },
             // The digest is over PIXELS, not over the transcript's text. This
             // is the difference between a repair that does something and one
@@ -4357,7 +4340,7 @@ pub const COVERED_CLAIMS: &[&str] = &[
     // three closes.
     "picker-transcribes-shaped-and-bidi-scripts",
     "picker-transcribes-kanji-outside-the-subset",
-    "picker-row-distinctness-is-per-listing",
+    "picker-row-distinctness-is-per-card",
     // #191's six. Five bound the shim's designation relay (LIMITS-only, on
     // #190's precedent); the sixth corrects a count three surfaces stated as
     // one and holds the decision log to keeping BOTH numbers -- the measured

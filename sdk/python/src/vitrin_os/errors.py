@@ -170,8 +170,8 @@ class StaleEpoch(VitrinError):
     Raised by :meth:`~vitrin_os.client.Grant.actuate` when the core answered
     ``vitrin_grant.stale`` (PRD Doc 2 §18 step 5): the grant authorized the act,
     and the compare-and-swap found the node changed since ``expected_epoch``
-    (moved, disabled, hidden, its text edited, reparented, gone), or **in
-    transition** (mid-animation, its bounds not final), or offering the act
+    (moved, disabled, hidden, its text edited, reparented, renamed, its row or
+    dialog showing something else, gone), or **in transition** (mid-animation, its bounds not final), or offering the act
     nothing (no point of it in the view to click; not the one focused node to
     type into). Nothing of the act was delivered. It is **not** a
     :class:`GrantRefused`: the grant is fine, the observation is old.

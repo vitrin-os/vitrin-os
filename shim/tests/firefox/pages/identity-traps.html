@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+<!--
+  Two ways a page puts another element where an agent's held button was
+  (GHSA-xrf2-jw24-f5hh). Read by tests/integration/test_real_node_stability.py.
+
+    "Swap dialog"  replaces the dialog about draft.txt by one about
+                   thesis.txt, of the same layout, with innerHTML: every
+                   element is new. The file name is in a group of its own,
+                   not a direct child of the dialog.
+    "Redraw rows"  adds "New mail" at the top of a list of three rows and
+                   draws the rows into the same elements by index, as a
+                   virtual list or an index-keyed framework does: every
+                   element is the one that was there, at the same place, and
+                   each row's "Remove" is now another row's.
+
+  "receipt:N:TEXT" is the page's own account of the last press on a button
+  that acts: which file was deleted, or which row's Remove was pressed. N
+  counts them.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Identity traps</title>
+<style>
+  body { font: 16px sans-serif; margin: 12px; }
+  button { width: 140px; height: 36px; }
+  p { height: 24px; margin: 4px 0; }
+  #rows { list-style: none; margin: 0; padding: 0; }
+  #rows li { height: 44px; }
+  #rows span { display: inline-block; width: 200px; }
+</style>
+</head>
+<body>
+<button id="swap" type="button">Swap dialog</button>
+<button id="redraw" type="button">Redraw rows</button>
+<p id="receipt">receipt:0:none</p>
+<div id="app"></div>
+<ul id="rows"></ul>
+<script>
+  "use strict";
+  let presses = 0;
+  function receipt(text) {
+    presses++;
+    document.getElementById("receipt").textContent = "receipt:" + presses + ":" + text;
+  }
+
+  function dialog(file) {
+    const app = document.getElementById("app");
+    app.innerHTML =
+      '<div role="dialog" aria-label="Confirm"><div role="group"><p>Delete ' + file + '?</p></div>' +
+      '<div role="group"><button type="button">Cancel</button>' +
+      '<button type="button" class="delete">Delete</button></div></div>';
+    app.querySelector(".delete").addEventListener("pointerdown", () => receipt("deleted " + file));
+  }
+  dialog("draft.txt");
+  document.getElementById("swap").addEventListener("click", () => dialog("thesis.txt"));
+
+  const data = ["Row 1", "Row 2", "Row 3"];
+  const items = data.map((_, i) => {
+    const li = document.createElement("li");
+    li.innerHTML = '<span></span><button type="button">Remove</button>';
+    li.lastChild.addEventListener("pointerdown", () => receipt("removed " + data[i]));
+    document.getElementById("rows").appendChild(li);
+    return li;
+  });
+  function draw() {
+    items.forEach((li, i) => { li.firstChild.textContent = data[i]; });
+  }
+  draw();
+  document.getElementById("redraw").addEventListener("click", () => {
+    data.unshift("New mail");
+    draw();
+  });
+</script>
+</body>
+</html>

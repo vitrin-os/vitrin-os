@@ -161,9 +161,9 @@ const FRAME_BUDGET: Duration = Duration::from_micros(16_667);
 /// A named type rather than an inline tuple because it carries a correctness
 /// property worth testing on its own — a key that failed to include the
 /// consent generation would leave a prompt off the screen (or a decided
-/// prompt on it) until the scene happened to change next, and GL presentation
-/// cannot be driven on a CI runner with no display. See
-/// `the_texture_key_changes_on_every_visible_transition`.
+/// prompt on it) until the scene happened to change next. See
+/// `the_texture_key_changes_on_every_visible_transition`; what a real window
+/// shows is `tests/integration/test_nested_window.py`'s, on the CPU path only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TextureKey {
     size: Size<i32, Physical>,
@@ -302,6 +302,28 @@ impl TextureKey {
             status_generation: status.generation(),
         }
     }
+}
+
+/// The rectangle a re-upload may be limited to, or `None` when the whole window
+/// must be uploaded.
+///
+/// `scene_damage` says where the *app* repainted. It bounds what changed on
+/// screen only if nothing else did, so every other field of the key must be
+/// equal -- compared as one value, so a field added to [`TextureKey`] cannot be
+/// forgotten here. It was: this was a list of five fields that left out the
+/// lock, so a session that locked in the same frame as a small app repaint
+/// uploaded the lock cover inside the app's rectangle only, stored the new key,
+/// and went on showing the app (GHSA-f7q5-r4r3-36xq).
+fn scene_only_damage(
+    uploaded: &TextureKey,
+    key: &TextureKey,
+    scene_damage: Option<crate::scene::DamageRect>,
+) -> Option<crate::scene::DamageRect> {
+    let only_the_scene_moved = TextureKey {
+        scene_generation: key.scene_generation,
+        ..uploaded.clone()
+    } == *key;
+    scene_damage.filter(|_| only_the_scene_moved)
 }
 
 /// The composed human-visible output ([`window_pixels`]) uploaded as a GLES
@@ -489,7 +511,8 @@ pub(crate) fn upload_status_texture<'t>(
 ///   `--dmabuf` a hidden realm's commit took over the human's window and
 ///   falsified the published "only the bound realm is on screen" claim on the
 ///   one path a human actually looks at.
-/// - **An overlay needs the window.** A consent card (P1.7.1), a dead-man
+/// - **An overlay needs the window.** A consent card (P1.7.1) or the file
+///   picker (P2.6.6), a dead-man
 ///   hold indicator (P1.7.3) or a **lock screen** (WS-E.2.2) is up, and none of
 ///   them can be composited onto a GPU texture on this path — see
 ///   [`NestedState::try_redraw`], which carries that seam's full argument. The
@@ -510,7 +533,8 @@ pub(crate) fn upload_status_texture<'t>(
 /// Three causes, and the third is a *security* one rather than a cosmetic one:
 ///
 /// - a **dead-man hold** is animating (P1.7.3);
-/// - a **consent card** is up (P1.7.1);
+/// - a **card** is up: a consent prompt (P1.7.1) or the file picker (P2.6.6),
+///   which holds the keyboard exactly as the prompt does;
 /// - a **lock screen** is up (WS-E.2.2, issue #214). The zero-copy branch
 ///   presents the confined client's own texture with no core composite at all,
 ///   so a locked session that took it would put the app on screen, full-window,
@@ -531,7 +555,7 @@ pub(crate) fn overlay_needs_the_window(
     notice: Option<&crate::notice::CoreNotice>,
 ) -> bool {
     hold.is_some()
-        || consent.prompt().is_some()
+        || consent.card_is_up()
         || lock.is_raised()
         // A fifth cause, and the same *security* shape as the lock (WS-E.4.3,
         // issue #223): the zero-copy branch presents the confined client's own
@@ -2784,31 +2808,17 @@ impl NestedState {
             // into view-space coordinates; this is the seam that turns it
             // into fewer bytes crossing the GPU bus. Any other cause — the
             // first frame, a resize, unbounded scene damage (a fresh/resized
-            // surface, or a shim that named none), or a consent / hold /
-            // agent-cursor transition riding along with this scene change —
-            // takes the full [`ImportMem::import_memory`] path unchanged from
-            // before this.
-            //
-            // **The agent-cursor term is load-bearing, not symmetry.** The
-            // sprite is drawn wherever the agent is pointing, which in the
-            // general case is outside the scene's damage rectangle — so a
-            // re-upload bounded to that rectangle would leave the *previous*
-            // sprite standing in the texture and put the new one nowhere: the
-            // cursor would smear a trail across the window instead of moving.
-            // The same failure the consent and hold terms exist to stop, one
-            // overlay along.
-            let bounded_scene_only_damage = match (&self.view.texture, scene_damage) {
-                (Some(prev), Some(rect))
-                    if prev.key.size == key.size
-                        && prev.key.realm == key.realm
-                        && prev.key.consent_generation == key.consent_generation
-                        && prev.key.hold_bucket == key.hold_bucket
-                        && prev.key.agent_cursor == key.agent_cursor =>
-                {
-                    Some(rect)
-                }
-                _ => None,
-            };
+            // surface, or a shim that named none), or anything else in the key
+            // changing along with the scene (a card, the lock, a hold, a
+            // cursor, the strip) — takes the full
+            // [`ImportMem::import_memory`] path. All of those draw outside the
+            // app's rectangle, so a bounded upload would leave the old one
+            // standing; [`scene_only_damage`] decides.
+            let bounded_scene_only_damage = self
+                .view
+                .texture
+                .as_ref()
+                .and_then(|prev| scene_only_damage(&prev.key, &key, scene_damage));
             match bounded_scene_only_damage {
                 Some(rect) if rect.width > 0 && rect.height > 0 => {
                     let region: Rectangle<i32, Buffer> =
@@ -3506,6 +3516,22 @@ mod tests {
         assert!(overlay_needs_the_window(
             None, &prompt, &idle_lock, &unblanked, None
         ));
+        // The file picker, the *other* card the same surface draws
+        // (GHSA-45q9-f9p4-7gmm). It takes every key exactly as the prompt
+        // does, so a frame presented without it hands a file away on an Enter
+        // the human pressed at the app.
+        let mut picking = ConsentSurface::new(indicator);
+        picking.show_picker_for_test(crate::consent::tests::picker_fixture());
+        assert!(
+            overlay_needs_the_window(None, &picking, &idle_lock, &unblanked, None),
+            "a raised file picker MUST force the CPU path: the zero-copy branch presents the \
+             client's own texture, so the picker would hold the human's keyboard while drawn \
+             nowhere"
+        );
+        picking.dismiss_for_test();
+        assert!(!overlay_needs_the_window(
+            None, &picking, &idle_lock, &unblanked, None
+        ));
         // A lock screen.
         let mut locked = no_lock();
         locked.raise(crate::lock::tests::lock_fixture());
@@ -3568,6 +3594,152 @@ mod tests {
             overlay_needs_the_window(None, &idle_consent, &locked, &covering, Some(&idle_notice)),
             "a raised blank cover MUST force the CPU path, or the frame the panel goes dark on \
              is made entirely of pixels the confined client owns"
+        );
+    }
+
+    /// **Whatever changes together with a small app repaint reaches the whole
+    /// window** (GHSA-f7q5-r4r3-36xq).
+    ///
+    /// The partial upload is right only while the app's damaged rectangle is
+    /// *everything* that changed. This plays the upload [`NestedState`] makes
+    /// onto a CPU copy of the texture: after it, the texture must equal the
+    /// frame that was composed. The lock is in both directions, because each
+    /// has its own failure: a locked window that shows the app, and an unlocked
+    /// one that shows the lock card and takes the passphrase into the app.
+    #[test]
+    fn a_change_beside_the_apps_damage_is_uploaded_whole() {
+        const W: u32 = 800;
+        const H: u32 = 600;
+
+        /// Everything a frame is composed from that this test moves.
+        struct Shown {
+            lock: crate::lock::LockSurface,
+            consent: ConsentSurface,
+            blank: crate::backend::blank::BlankSurface,
+            attention: bool,
+        }
+
+        fn frame(scene: &Scene, on: &mut Shown) -> (TextureKey, Vec<u8>) {
+            let realm = RealmId::new(crate::realm::WELL_KNOWN_REALM_ID);
+            let mut status = no_status();
+            let key = TextureKey::current(
+                size_of(W as i32, H as i32),
+                Some(&realm),
+                scene,
+                &on.consent,
+                &on.lock,
+                &on.blank,
+                None,
+                None,
+                on.attention,
+                &status,
+            );
+            let pixels = window_pixels(
+                scene,
+                &mut on.consent,
+                &mut on.lock,
+                &on.blank,
+                &mut status,
+                None,
+                None,
+                None,
+                None,
+                on.attention,
+                (W, H).into(),
+            );
+            (key, pixels)
+        }
+
+        /// Present, let the app repaint one small rectangle while `change`
+        /// happens, present again. Whether that took the partial upload, and
+        /// whether the window then shows the frame that was composed.
+        fn repaint_beside(
+            prepare: impl FnOnce(&mut Shown),
+            change: impl FnOnce(&mut Shown),
+        ) -> (bool, bool) {
+            let mut on = Shown {
+                lock: no_lock(),
+                consent: ConsentSurface::new(TrustedIndicator::for_test()),
+                blank: no_blank(),
+                attention: false,
+            };
+            prepare(&mut on);
+            let mut scene = Scene::new();
+            let mut content = client_pixels(W, H);
+            scene.commit(SurfaceContent::from_rgba(content.clone(), W, H).expect("content"));
+            let _ = scene.take_damage_view((W, H).into());
+            let (uploaded, mut texture) = frame(&scene, &mut on);
+
+            let damage = crate::scene::DamageRect {
+                x: 200,
+                y: 200,
+                width: 8,
+                height: 8,
+            };
+            let row = |y: i32, x: i32| (y as usize * W as usize + x as usize) * 4;
+            for y in damage.y..damage.y + damage.height {
+                content[row(y, damage.x)..row(y, damage.x + damage.width)].fill(0xff);
+            }
+            scene.commit_with_damage(
+                SurfaceContent::from_rgba(content, W, H).expect("content"),
+                Some(damage),
+            );
+            change(&mut on);
+
+            let (key, composed) = frame(&scene, &mut on);
+            let region = scene_only_damage(&uploaded, &key, scene.take_damage_view((W, H).into()));
+            match region {
+                Some(rect) => {
+                    for y in rect.y..rect.y + rect.height {
+                        let run = row(y, rect.x)..row(y, rect.x + rect.width);
+                        texture[run.clone()].copy_from_slice(&composed[run]);
+                    }
+                }
+                None => texture.clone_from(&composed),
+            }
+            (region.is_some(), texture == composed)
+        }
+
+        // The control: the app alone still takes the partial upload, and it is
+        // still enough. Without it, never uploading partially would pass.
+        assert_eq!(repaint_beside(|_| (), |_| ()), (true, true));
+
+        let raise = |on: &mut Shown| on.lock.raise(crate::lock::tests::lock_fixture());
+        let whole = (false, true);
+        assert_eq!(
+            repaint_beside(|_| (), raise),
+            whole,
+            "the session locked and the window still shows the app"
+        );
+        assert_eq!(
+            repaint_beside(raise, |on| on.lock.lower()),
+            whole,
+            "the session unlocked and the window still shows the lock card"
+        );
+        assert_eq!(
+            repaint_beside(|_| (), |on| on.attention = true),
+            whole,
+            "the attention marker"
+        );
+        assert_eq!(
+            repaint_beside(
+                |_| (),
+                |on| {
+                    on.blank.set_covering(true);
+                }
+            ),
+            whole,
+            "the idle cover"
+        );
+        assert_eq!(
+            repaint_beside(
+                |_| (),
+                |on| on
+                    .consent
+                    .show_picker_for_test(crate::consent::tests::picker_fixture())
+            ),
+            whole,
+            "the file picker"
         );
     }
 

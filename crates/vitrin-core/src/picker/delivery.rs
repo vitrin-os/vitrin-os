@@ -38,9 +38,19 @@
 //! descriptor is closed, because sending it would make the IDL's premise false
 //! on the wire and hand a realm a descriptor its agent never received.
 //!
+//! # A directory has one receiver
+//!
+//! A realm is never sent a directory ([`Half::for_realm`], GHSA-v3r7-86c8-7868).
+//! A descriptor of a host directory is a way out of the realm: `fchdir` to it
+//! and `..` climbs to the host's `/`, and no layer of the realm gates that
+//! walk, a `chmod` at the end of it, or (below Landlock ABI 9) a `connect`.
+//! `RESOLVE_BENEATH` bound the core's own open and says nothing about what the
+//! holder of the result does next. The agent's copy is unaffected: an agent
+//! runs outside every realm.
+//!
 //! # One open, two receivers, and a shared offset
 //!
-//! There is exactly one `openat2`. The same descriptor is sent twice, and
+//! There is exactly one `openat2`. A file's descriptor is sent twice, and
 //! `SCM_RIGHTS` installs a descriptor referring to the same open file
 //! description in each receiver — which is what `dup` produces, so no explicit
 //! `dup(2)` appears here. Two opens would be two race windows and could yield
@@ -77,6 +87,20 @@ pub(crate) enum Half {
     Owed,
     Sent,
     Failed,
+    /// This receiver is deliberately sent nothing.
+    Withheld,
+}
+
+impl Half {
+    /// What the realm is owed for `ask`, decided once, when the entry is made:
+    /// a [`Self::Withheld`] half never answers [`DeliveryTable::owed_by_realm`],
+    /// so no later wake can send it.
+    pub(crate) fn for_realm(ask: AskedFor) -> Self {
+        match ask {
+            AskedFor::File { .. } => Self::Owed,
+            AskedFor::Dir => Self::Withheld,
+        }
+    }
 }
 
 /// A descriptor opened for a designation and not yet fully handed over.
@@ -112,7 +136,7 @@ pub(crate) struct InFlight {
 }
 
 impl InFlight {
-    /// Nothing more is owed: both receivers have an answer.
+    /// Nothing more is owed to either receiver.
     pub(crate) fn settled(&self) -> bool {
         self.agent != Half::Owed && self.shim != Half::Owed
     }
@@ -423,6 +447,37 @@ mod tests {
         table.get_mut(id).unwrap().shim = Half::Sent;
         assert!(table.take_settled(id).is_some());
         assert_eq!(table.outstanding(), 0);
+    }
+
+    /// **A realm is never owed a directory**, even after the agent's copy went
+    /// out, and the entry is finished without it. The file is the control.
+    #[test]
+    fn a_realm_is_never_owed_a_directory() {
+        let now = Instant::now();
+        for (ask, owed) in [
+            (AskedFor::File { write: false }, true),
+            (AskedFor::File { write: true }, true),
+            (AskedFor::Dir, false),
+        ] {
+            let mut table = DeliveryTable::default();
+            let mut e = entry(1, "agent-a", "realm-0", now);
+            e.ask = ask;
+            e.shim = Half::for_realm(ask);
+            e.agent = Half::Sent;
+            table.park(e);
+            assert_eq!(
+                table.owed_by_realm(&RealmId::new("realm-0")).is_some(),
+                owed,
+                "{ask:?}"
+            );
+            assert_eq!(
+                table
+                    .take_settled(DesignationId::from_u32_for_test(1))
+                    .is_some(),
+                !owed,
+                "{ask:?}"
+            );
+        }
     }
 
     /// A descriptor is not held past its deadline, and one that is still

@@ -3183,6 +3183,31 @@ pub const CLAIMS: &[Claim] = &[
         ],
     },
     Claim {
+        id: "directory-designation-reaches-the-agent-only",
+        says: "A designated directory is delivered to the asking agent and never into a realm, \
+               because a descriptor of a host directory is a way out of the realm.",
+        issue: "GHSA-v3r7-86c8-7868. Handing a subtree to a realm needs a mount in the realm's \
+                own tree (PRD Doc 2 §12), which no issue schedules.",
+        surfaces: &[Anchor {
+            path: LIMITS,
+            needle: "A directory you pick reaches the asking agent only",
+        }],
+        evidence: &[
+            Evidence::Contains {
+                path: "crates/vitrin-core/src/picker/delivery.rs",
+                needle: "AskedFor::Dir => Self::Withheld,",
+                means: "the core still withholds the realm's copy of a directory. If this moves, \
+                        either a subtree is delivered in a form whose `..` stops in the realm \
+                        and the page is out of date, or the escape is back.",
+            },
+            Evidence::Contains {
+                path: "tests/integration/test_real_ransomware.py",
+                needle: "def test_a_designated_directory_is_not_a_way_out_of_the_realm(self):",
+                means: "the gate that tries the walk from inside a real realm is still there.",
+            },
+        ],
+    },
+    Claim {
         id: "designation-with-no-connected-app-is-closed-not-queued",
         says: "A designation arriving while no app is connected is closed, not queued; a \
                connected app that does not read pins designations in the kernel only until \
@@ -4338,6 +4363,7 @@ pub const COVERED_CLAIMS: &[&str] = &[
     // one and holds the decision log to keeping BOTH numbers -- the measured
     // one as a dated record, the current one as an appended correction.
     "designation-reaches-only-a-powerbox-aware-app",
+    "directory-designation-reaches-the-agent-only",
     "designation-with-no-connected-app-is-closed-not-queued",
     "designation-socket-holds-one-connection-first-holds",
     "designation-socket-is-uid-reachable-at-isolation-off",

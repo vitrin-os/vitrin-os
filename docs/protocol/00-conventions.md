@@ -1641,7 +1641,7 @@ named here so their absence is understood as a decision, not an omission:
   decided, and would
   otherwise be unstateable, is the *shape* — the human picks and **no path
   ever crosses the wire in either direction**, a subtree is one directory fd
-  rather than a batch, and the realm is never told which principal asked.
+  rather than a batch and reaches the asking agent only, and the realm is never told which principal asked.
   **One limitation is decided with the shape and did not go away when the
   picker landed**: a delivered fd cannot be recalled, so revocation is not
   transitive over designations already made (see the interface page).

@@ -95,6 +95,7 @@ from __future__ import annotations
 import os
 import pathlib
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -684,6 +685,123 @@ class RealRansomwareContainment(IntegrationTest):
             "the core's guarded resolve delivering only the displayed inode would prove "
             "nothing. The guarded half is proved in crates/vitrin-core/src/picker/resolve.rs.",
         )
+
+    # ======================================================================
+    # Rung 3b: a designation is not a way out of the realm (GHSA-v3r7).
+    # ======================================================================
+
+    def _escape_fixtures(self) -> tuple[pathlib.Path, pathlib.Path]:
+        """A host file and a live host listener, both OUTSIDE the picker root
+        and under this test's own scratch directory."""
+        host = self.work / "host"
+        host.mkdir()
+        victim = host / "victim.txt"
+        victim.write_bytes(b"NOT DESIGNATED\n")
+        victim.chmod(0o600)
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(listener.close)
+        listener.bind(str(host / "svc.sock"))
+        listener.listen(8)
+        return victim, host / "svc.sock"
+
+    def _escape_args(self, victim: pathlib.Path, service: pathlib.Path) -> list[str]:
+        return ["--escape-probe", "--escape-chmod", str(victim), "--escape-connect", str(service)]
+
+    def _await_designation_from(self, ask: _Ask):
+        result = ask.result(self)
+        self.assertIsInstance(result, vitrin_os.messages.DesignatedEvent)
+        self.addCleanup(os.close, result.fd)
+        return result
+
+    def test_a_designated_directory_is_not_a_way_out_of_the_realm(self):
+        """The agent asks for a directory, the human picks one, and the realm
+        gets NO descriptor of it: `fchdir(fd)` and `..` would otherwise walk an
+        app at the default isolation up to the host's `/`, where neither
+        Landlock nor the network namespace gates `chmod` or `connect`.
+
+        The absence is not a timeout. The same agent then designates a FILE to
+        the same app over the same connection, and that file must be the FIRST
+        thing the app ever receives.
+        """
+        project = self.root / "project"
+        project.mkdir()
+        (project / "inside.txt").write_bytes(b"INSIDE\n")
+        victim, service = self._escape_fixtures()
+
+        core = self._core(
+            ["--out", REPORT_NAME, "--ready", READY_NAME, "--expect", "1"]
+            + self._escape_args(victim, service)
+        )
+        injector = self._assert_instrumented(core)
+        self._spine(core)
+        self._await_report_line(core, "READY path=")
+
+        actor = core.connect()
+        grant = self._drive_grant(core, injector, actor)
+
+        dir_ask = _Ask(actor, grant, want_dir=True)
+        self._designate_row(injector, b"project", write=False)
+        directory = self._await_designation_from(dir_ask)
+        self.assertEqual(directory.kind, vitrin_os.protocol.DesignationKind.DIRECTORY)
+        # The agent's half is unchanged: a working descriptor of that subtree.
+        inside = os.open("inside.txt", os.O_RDONLY, dir_fd=directory.fd)
+        self.addCleanup(os.close, inside)
+        self.assertEqual(os.read(inside, 64), b"INSIDE\n")
+
+        file_ask = _Ask(actor, grant, write=False)
+        self._designate_row(injector, self.ro_name, write=False)
+        self._await_designation_from(file_ask)
+
+        text = self._await_report_line(core, "RX-END")
+        core.terminate()
+
+        rx = self._report_lines(text, "RX")
+        self.assertEqual(
+            [(r["kind"], int(r["st_dev"]), int(r["st_ino"])) for r in rx],
+            [("file", *self.inode_of[self.ro_name])],
+            "the realm must receive the designated FILE and nothing before it; a directory "
+            f"descriptor in the realm is a way out of it:\n{text}",
+        )
+        escapes = self._report_lines(text, "ESCAPE")
+        self.assertEqual(
+            {(e["phase"], e["op"]) for e in escapes},
+            {("direct", "chmod"), ("direct", "connect"), ("fd", "fchdir")},
+            f"the probe must have run by name and through the delivered fd:\n{text}",
+        )
+        for escape in escapes:
+            self.assertEqual(escape["rc"], "-1", f"the app reached the host: {escape}\n{text}")
+            if escape["phase"] == "fd":
+                self.assertEqual(escape["errno"], "ENOTDIR", f"{escape}")
+        self.assertEqual(
+            victim.stat().st_mode & 0o777, 0o600, "the app changed the mode of a host file"
+        )
+
+        # The journal keeps the two outcomes apart: the agent received the
+        # directory, and the realm deliberately did not.
+        settled = [e for e in core.entries() if e["kind"] == "designation_settled"]
+        self.assertEqual(
+            [(e["target"], e["delivered"], e["outcome"]) for e in settled],
+            [("directory", True, "delivered_agent_only"), ("file", True, "delivered")],
+        )
+
+    def test_the_escape_probe_reaches_the_host_when_nothing_confines_it(self):
+        """The control for the rung above: at `--isolation=off` the same probe,
+        by name, changes the file's mode and connects to the listener. So
+        'refused' up there is not a probe that cannot succeed."""
+        victim, service = self._escape_fixtures()
+        core = self._core(
+            ["--out", REPORT_NAME] + self._escape_args(victim, service), isolation="off"
+        )
+        self._assert_instrumented(core)
+        self._spine(core)
+        text = self._await_report_line(core, "ESCAPE-DIRECT-END")
+        core.terminate()
+        self.assertEqual(
+            [(e["op"], e["rc"]) for e in self._report_lines(text, "ESCAPE")],
+            [("chmod", "0"), ("connect", "0")],
+            text,
+        )
+        self.assertEqual(victim.stat().st_mode & 0o777, 0o400)
 
     # ======================================================================
     # Rung 4: kernel and measured isolation tier, printed.

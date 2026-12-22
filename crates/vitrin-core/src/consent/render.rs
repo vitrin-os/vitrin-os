@@ -1188,6 +1188,10 @@ const TITLE_PICK_DIR: &str = "Choose a folder to hand over";
 /// states outright: **one** item, a handle that lasts until the app exits,
 /// and a handle revoking the grant does not take back.
 ///
+/// The directory line names the agent, because the realm's app is never sent a
+/// directory ([`crate::picker::delivery`]): "this app" would let a human think
+/// they had opened the folder in the app on their screen.
+///
 /// The directory line deliberately does **not** claim read-only. The
 /// descriptor is opened `O_RDONLY`, but a directory descriptor is an anchor
 /// rather than a permission: what the app opens *through* it carries its own
@@ -1200,8 +1204,9 @@ const CONSEQUENCE_WRITE: &str =
     "This app gets a read-and-write handle to the one file you pick, and keeps it until it \
      exits. Revoking the grant does not take it back.";
 const CONSEQUENCE_DIR: &str =
-    "This app gets a handle to the one folder you pick and can reach everything under it, and \
-     keeps it until it exits. Revoking the grant does not take it back.";
+    "The agent that asks gets a handle to the one folder you pick and everything under it, and \
+     keeps it until it exits. The app in this realm gets nothing. Revoking the grant does not \
+     take it back.";
 
 const LABEL_LOCATION: &str = "Folder";
 const LABEL_FILTER: &str = "Filter";

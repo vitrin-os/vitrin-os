@@ -182,7 +182,14 @@ does not spend a weekend on something the project already says out loud:
   uid/gid map, **zero capabilities** and a private mount table, verified by the
   core from outside; a realm that cannot be verified is not spawned. An app can
   no longer read `$HOME` or reach a socket by a path it already knows, because
-  neither is in its mount table.
+  neither is in its mount table. That holds only while no descriptor of a host
+  directory is in the realm: with one, `fchdir` and `..` reach the host's tree,
+  where Landlock gates neither `chmod` nor, on most kernels, `connect`. The core
+  handed over such a descriptor when a human picked a directory
+  (GHSA-v3r7-86c8-7868); it no longer does, and
+  `tests/integration/test_real_ransomware.py` tries the walk from inside a
+  realm. **A new way for a host directory descriptor to reach a realm is a
+  finding.**
 
   Since P2.6.3 the helper also enforces a **Landlock ruleset** before the
   shim's `execve`, so a path the mount table happened to leave reachable is not

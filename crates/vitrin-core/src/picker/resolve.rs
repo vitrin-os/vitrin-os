@@ -164,9 +164,10 @@ pub(crate) fn resolve(
     let at = here.as_ref().map_or(root, |fd| fd.as_fd());
     let mut flags = mode.oflags() | OFlags::CLOEXEC;
     if directory {
-        // A subtree designation is a directory descriptor: the app's own
-        // `openat` walks it and the kernel enforces containment, so the core
-        // never re-checks a path after the designation. That is the point.
+        // A subtree designation is a directory descriptor. `RESOLVE_BENEATH`
+        // binds this open and not what the holder does with the result:
+        // `fchdir` and `..` leave the subtree. So it goes to the agent only,
+        // never into a realm (`super::delivery::Half::for_realm`).
         flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     }
     rustix::fs::openat2(at, *last, flags, Mode::empty(), RESOLVE).map_err(ResolveError::from_errno)

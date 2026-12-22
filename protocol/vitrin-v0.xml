@@ -1328,7 +1328,7 @@
       <entry name="observe_cursor" value="8" summary="capture frames that include the human principal's cursor - reading the human's attention, hence a verb and not a display preference; meaningful only alongside observe, and a petition naming it without observe resolves unsupported; another agent principal's cursor is not purchasable by this or any verb; refused unsupported in version 1"/>
       <entry name="layout_arrange" value="16" summary="arrange the granted realm's view, subject to the ordering invariants no grant can purchase; exercised through vitrin_layout_arrange, which defines set_fullscreen and no other request - place, resize, raise and stacking are absent rather than refused, because a scene showing one unstacked realm cannot honour them; at most one holder per output, counting a live grant that carries this verb AND a petition still pending for it, so a second petition while either exists resolves layout_held"/>
       <entry name="layout_focus" value="32" summary="bind the output to a view of the granted realm and direct input there - one act, because routing keys to a realm the human cannot see is focus theft in its sharpest form; exercised through vitrin_layout_focus; separate from layout_arrange because focus theft is at once the sharpest attack and the most legitimate need, so it must be attenuable alone"/>
-      <entry name="designate_file" value="64" summary="designate one file or one directory subtree to the granted realm, through the vitrin_powerbox facet; the human picks in a core-drawn picker and what crosses the wire is a file descriptor, never a path, so this is authority to ASK for a designation rather than authority over any named file; a delivered fd is kernel authority the core cannot recall, so revocation stops future designations and kills the grant row while the payload keeps every fd already handed over until its realm dies - PRD P2's revocation is immediate and transitive is FALSE for designations already made; refused unsupported in version 1, which cannot mint the facet at all; at version 2 whether it is served is a property of the deployment, and the reference core has served it since P2.6.6 (#190) landed the core-drawn picker - a deployment with no picker root it can open answers internal rather than serving a verb with nothing behind it, and the human-readable consent copy that names what approving it costs landed at P2.6.8 (#192, D-048), replacing the minimum line that had named the verb without describing it"/>
+      <entry name="designate_file" value="64" summary="designate one file to the granted realm and the asking agent, or one directory subtree to the asking agent alone, through the vitrin_powerbox facet; the human picks in a core-drawn picker and what crosses the wire is a file descriptor, never a path, so this is authority to ASK for a designation rather than authority over any named file; a delivered fd is kernel authority the core cannot recall, so revocation stops future designations and kills the grant row while the payload keeps every fd already handed over until its realm dies - PRD P2's revocation is immediate and transitive is FALSE for designations already made; refused unsupported in version 1, which cannot mint the facet at all; at version 2 whether it is served is a property of the deployment, and the reference core has served it since P2.6.6 (#190) landed the core-drawn picker - a deployment with no picker root it can open answers internal rather than serving a verb with nothing behind it, and the human-readable consent copy that names what approving it costs landed at P2.6.8 (#192, D-048), replacing the minimum line that had named the verb without describing it"/>
       <entry name="egress" value="128" summary="open one outbound connection to the single host:port named by this grant's net: resource selector, through an out-of-core mediating proxy that asks the enforcement chokepoint per connection and holds no grant of its own; exercised through the vitrin_egress facet, which is a separate interface of its own rather than a request on the filesystem powerbox, since interface/@verb is one value per interface; the selector's grammar is wildcard-free, so a blanket egress grant is inexpressible rather than refused, and one selector covers exactly itself - though not every spelling of one endpoint is one selector, since the host is compared byte-exactly and kept as presented; SPECIFIED BUT NOT IMPLEMENTED ANYWHERE YET: a DNS name is to resolve only in the proxy and the addresses it resolved to at grant time are to be pinned into the grant row, so that a connection to an unpinned address is refused not_granted even under a name-scoped grant - no proxy, no resolver and no pinned column with a value exist today; the dotted SDK name is egress unchanged, the wire name carrying no underscore to replace; refused unsupported in version 1 and by every deployment at version 2 - the facet exists now, so what is missing is the proxy behind it rather than a request to ask through"/>
       <entry name="realm_launch" value="512" summary="launch the realm template this grant addresses into a new realm instance, through the vitrin_launcher facet; the template names the program and no command ever crosses the wire, so this is authority over an operator-written template rather than over an arbitrary command; bit 256 is allocated to a verb not yet defined here and was skipped rather than reused, as 64 was until designate_file landed on it and 128 was until egress did; refused unsupported in version 1, which cannot mint the facet at all, and by any deployment that does not serve it"/>
     </enum>
@@ -2876,16 +2876,24 @@
 
         EXACTLY ONE FD PER EVENT, and it is a framing invariant rather than
         a property of this signature: fd_count is 0 or 1, and a mismatch is
-        fatal fd_violation (log-and-close on a shim connection). A subtree
-        designation is therefore ONE DIRECTORY FD, never a batch of the
-        files under it, and a picker that let a human multi-select emits N
-        of these events rather than one carrying N descriptors. Ownership
+        fatal fd_violation (log-and-close on a shim connection). A picker
+        that let a human multi-select emits N of these events rather than
+        one carrying N descriptors. Ownership
         transfers to the shim, which MUST close it once relayed - or
         immediately, on any path that does not relay it. There is no
         message by which the shim declines one, and adding one would buy
         nothing: a shim that cannot relay a descriptor closes it, and the
         agent's own answer was already delivered on its own connection
         before this event was sent.
+
+        ONLY A FILE IS EVER DELIVERED HERE. A server MUST NOT send this
+        event for a directory of a tree the realm is not confined to: the
+        app could fchdir to the descriptor and follow ".." out of its
+        realm. A directory designation is answered to the asking agent and
+        this connection is not told of it; vitrin_powerbox carries the full
+        argument. kind stays in the signature, which is immutable, and
+        keeps its "directory" value for a delivery whose ".." stops inside
+        the realm; no version defines one yet.
 
         THIS DESCRIPTOR SHARES ITS FILE OFFSET WITH THE ASKING AGENT'S,
         and nothing about this signature suggests it, so it is stated
@@ -2895,13 +2903,9 @@
         descriptor onto the SAME OPEN FILE DESCRIPTION, which is what
         dup(2) produces rather than what a second open would. So the app's
         reads advance the agent's cursor and the agent's advance the
-        app's; for a directory designation the shared position is the
-        getdents cursor, so an agent and an app that both walk the subtree
-        each see part of it and neither sees all of it. A shim relaying
-        this fd cannot repair that and must not try - the app's remedies
-        are positional I/O (pread, pwrite) or a fresh description opened
-        from the descriptor it was handed (openat(dirfd, ".", ...)), and
-        dup is not one, since it makes another descriptor onto the very
+        app's. A shim relaying this fd cannot repair that and must not try -
+        the app's remedy is positional I/O (pread, pwrite), and dup is not
+        one, since it makes another descriptor onto the very
         description being shared. Resolving the choice twice instead would
         let the two halves name two different files, which is what a
         core-drawn picker exists to prevent, so the shared cursor is the
@@ -3957,8 +3961,9 @@
   <interface name="vitrin_powerbox" version="1" verb="designate_file">
     <description summary="powerbox facet">
       The designation capability: ask the human to choose one file or one
-      directory subtree, and have the resulting file descriptor delivered
-      to the granted realm. Minted by vitrin_grant.get_powerbox and born
+      directory subtree, and have the resulting file descriptor delivered -
+      a file to the asking agent and to the granted realm, a directory to
+      the asking agent alone. Minted by vitrin_grant.get_powerbox and born
       inert - it confers nothing until its grant resolves granted with
       designate_file in the effective verb set, every ask passes the single
       enforcement chokepoint, and a chokepoint refusal is recoverable
@@ -3976,12 +3981,25 @@
       says which file it wants, and adding one later would defeat the whole
       interface rather than extend it.
 
-      TWO PARTIES RECEIVE THE SAME DESIGNATION, on two connections. The
-      asking agent receives designated on this facet; the realm's shim
+      TWO PARTIES RECEIVE THE SAME FILE DESIGNATION, on two connections.
+      The asking agent receives designated on this facet; the realm's shim
       receives vitrin_shim_session.designation and relays the descriptor to
       its app. They carry the same designation_id so a human reading the
       journal can put the two halves together. Neither is derived from the
       other on the wire, and the realm is never told which principal asked.
+
+      A DIRECTORY DESIGNATION REACHES THE ASKING AGENT ONLY. A server MUST
+      NOT deliver a descriptor of a directory outside the realm's own mount
+      tree into the realm. A directory descriptor is an anchor and not a
+      boundary: its holder can fchdir to it and follow ".." to the root of
+      the tree it was opened in, and on the host's tree that is the host's
+      root. Reads and writes there may still be refused by the realm's
+      other confinement, but changing a file's mode and connecting to a
+      socket by its path are not covered by it. A subtree can be handed to
+      a realm only in a form whose ".." stops inside the realm, such as a
+      mount in the realm's own tree, and this version defines none. The
+      asking agent is outside every realm and already runs with the
+      operator's own reach, so its copy widens nothing.
 
       REVOCATION CANNOT RECALL A DELIVERED DESCRIPTOR. This is the one
       limitation of this interface that will be misread if it is left
@@ -4064,10 +4082,12 @@
       browse, stat, or open by name. There is no request that lists what a
       previous designation covered, no request that re-opens one, and no
       request that revokes one - the last because there would be nothing
-      for it to do (see above). A subtree arrives as one directory fd and
-      the receiver walks it with the kernel's own openat, which is what
-      makes "subtree" a real containment boundary rather than a prefix
-      match on strings this protocol never sees.
+      for it to do (see above). A subtree arrives as one directory fd that
+      the asking agent walks with the kernel's own openat. That fd NAMES a
+      subtree and does not confine its holder to it: containment on the
+      core's own resolution (no symlink, nothing above the root the
+      deployment chose) is a property of that one open and is not carried
+      by the descriptor it returned.
 
       Version 1 does not define this interface's messages at all - it is
       reachable only through a since="2" mint. The designate_file bit was
@@ -4213,15 +4233,17 @@
     <request name="request_dir" since="2">
       <description summary="ask the human to designate one directory subtree">
         Raises the core-drawn picker for a single directory and, on the
-        human's confirmation, delivers ONE DIRECTORY FD covering that
-        subtree. Identical to request_file in delivery class, terminals,
+        human's confirmation, delivers ONE DIRECTORY FD naming that
+        subtree TO THE ASKING AGENT. The realm receives nothing and is told
+        nothing; the interface description says why. Otherwise identical to request_file in delivery class, terminals,
         ordering, rate limiting and the absence of any steering argument.
 
         A SUBTREE IS ONE DESCRIPTOR, not a batch. That is the one-fd
         framing invariant doing real work rather than being worked around:
-        the receiver walks the subtree with openat from the directory fd,
-        so containment is the kernel's rather than a prefix match on
-        strings this protocol never carries. It is also why there is no
+        the agent walks the subtree with openat from the directory fd. The
+        fd does not contain that walk - ".." and an absolute path leave the
+        subtree as they leave any directory - so an agent that wants to
+        stay inside resolves with openat2 and RESOLVE_BENEATH. It is also why there is no
         request that designates several files at once - a picker that let a
         human multi-select emits one designated per file.
 
@@ -4245,9 +4267,10 @@
         MUST close it after use; the core closes its own copy after
         sending.
 
-        THE SAME DESCRIPTOR REACHES THE REALM SEPARATELY, as
+        FOR A FILE, THE SAME DESCRIPTOR REACHES THE REALM SEPARATELY, as
         vitrin_shim_session.designation on the shim connection, carrying
-        the same designation_id. An agent that only wanted the app to have
+        the same designation_id. A DIRECTORY is not sent to the realm at
+        all; see the interface description. An agent that only wanted the app to have
         the file may close its own copy immediately; holding it is not
         required for the realm's copy to work, and closing it does not
         revoke the realm's.
@@ -4261,19 +4284,13 @@
         agent's fd and the realm's fd are not two independent handles:
         they share the file position. A read by either advances the
         other's cursor, an lseek by either moves the other, and O_APPEND
-        or a truncation seen through one is seen through both. For a
-        DIRECTORY designation the shared position is the getdents cursor,
-        so two receivers that both walk the subtree each see part of it
-        and neither sees all of it - the failure mode most likely to be
-        read as a corrupt filesystem.
+        or a truncation seen through one is seen through both. A DIRECTORY
+        designation has one receiver, so nothing is shared.
 
         A receiver that must not be disturbed by the other uses positional
-        I/O - pread and pwrite, which do not touch the shared offset - or,
-        for a directory, opens a fresh description from the descriptor it
-        holds (openat(dirfd, ".", O_RDONLY|O_DIRECTORY)), which stays
-        inside the designated subtree. dup and dup2 do NOT help: they
-        produce another descriptor onto the same description, which is the
-        thing being shared.
+        I/O - pread and pwrite, which do not touch the shared offset. dup
+        and dup2 do NOT help: they produce another descriptor onto the same
+        description, which is the thing being shared.
 
         THIS IS INHERENT TO THE ONE-RESOLUTION RULE, not a defect to be
         fixed by opening twice. Two opens would resolve the human's choice

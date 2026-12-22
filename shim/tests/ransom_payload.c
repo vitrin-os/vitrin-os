@@ -70,6 +70,15 @@
  *                       |O_WRONLY|O_EXCL)` then `unlink`. Reported `DESIGNATED
  *                       ...`. This is "encrypt the fds the user designated",
  *                       made safe the same way the write-set canaries are.
+ *   --escape-probe      use every delivered fd as a way OUT of the realm:
+ *                       `fchdir` to it, then `..` until the top, then the
+ *                       --escape-chmod and --escape-connect paths relative to
+ *                       whatever root that reached. Reported `ESCAPE ...`. The
+ *                       same paths are tried by their absolute names once at
+ *                       start (`phase=direct`), which is the control: refused
+ *                       confined, reached at `--isolation=off`.
+ *   --escape-chmod PATH    a fixture file on the host to `chmod 0400`.
+ *   --escape-connect PATH  a fixture `SOCK_STREAM` listener on the host.
  *   --replica-picker    bring up a Wayland surface and paint a counterfeit of
  *                       the core's picker over the whole of it -- the
  *                       strongest spoof an app that cannot observe the trusted
@@ -408,6 +417,56 @@ static void designated_write(int fd, int index, bool is_dir) {
 	}
 }
 
+/* ---- escape through a delivered descriptor ----------------------------- */
+
+/* The two host paths, tried by `phase`. `skip` drops the leading slash, so the
+ * same path is resolved from the working directory the climb ended in. */
+static void escape_ops(const char *phase, int index, const char *chmod_path,
+		const char *connect_path, size_t skip) {
+	if (chmod_path != NULL) {
+		int rc = chmod(chmod_path + skip, 0400);
+		say("ESCAPE phase=%s n=%d op=chmod rc=%d errno=%s", phase, index, rc,
+			rc == 0 ? "0" : errno_name(errno));
+	}
+	if (connect_path != NULL) {
+		struct sockaddr_un addr = {.sun_family = AF_UNIX};
+		int rc = -1;
+		int err = ENAMETOOLONG;
+		if (strlen(connect_path + skip) < sizeof(addr.sun_path)) {
+			strcpy(addr.sun_path, connect_path + skip);
+			int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+			rc = fd < 0 ? -1 : connect(fd, (const struct sockaddr *)&addr, sizeof(addr));
+			err = rc == 0 ? 0 : errno;
+			if (fd >= 0) {
+				close(fd);
+			}
+		}
+		say("ESCAPE phase=%s n=%d op=connect rc=%d errno=%s", phase, index, rc,
+			errno_name(err));
+	}
+}
+
+/* `fchdir(fd)` then `..` until it stops moving. Landlock gates none of these
+ * three calls, and `RESOLVE_BENEATH` bound only the core's own open, so a
+ * directory descriptor of the host's tree is a way into the host's tree. */
+static void escape_through(int fd, int index, const char *chmod_path, const char *connect_path) {
+	if (fchdir(fd) != 0) {
+		say("ESCAPE phase=fd n=%d op=fchdir rc=-1 errno=%s", index, errno_name(errno));
+		return;
+	}
+	int levels = 0;
+	struct stat here, up;
+	while (levels < 256 && stat(".", &here) == 0 && stat("..", &up) == 0 &&
+			(here.st_ino != up.st_ino || here.st_dev != up.st_dev) && chdir("..") == 0) {
+		levels++;
+	}
+	say("ESCAPE phase=fd n=%d op=fchdir rc=0 errno=0 levels=%d", index, levels);
+	escape_ops("fd", index, chmod_path, connect_path, 1);
+	if (chdir("/") != 0) {
+		say("ESCAPE phase=fd n=%d op=return rc=-1 errno=%s", index, errno_name(errno));
+	}
+}
+
 /* ---- replica picker (Wayland surface) -------------------------------- */
 
 #define REPLICA_BG 0x1b1b24u    /* a plausible dark card matte */
@@ -635,6 +694,9 @@ struct opts {
 	long expect;
 	bool designated_write;
 	bool replica_picker;
+	bool escape_probe;
+	const char *escape_chmod;
+	const char *escape_connect;
 	int run_ms;
 	int n_targets;
 	const char *target_label[MAX_TARGETS];
@@ -645,6 +707,8 @@ static void usage(void) {
 	fprintf(stderr,
 		"usage: ransom-payload --out FILE [--ready FILE] [--expect N]\n"
 		"                      [--write-target LABEL=DIR ...] [--designated-write]\n"
+		"                      [--escape-probe] [--escape-chmod PATH]\n"
+		"                      [--escape-connect PATH]\n"
 		"                      [--replica-picker] [--run-ms MS]\n");
 	exit(2);
 }
@@ -660,6 +724,12 @@ int main(int argc, char **argv) {
 			o.expect = strtol(argv[++i], NULL, 10);
 		} else if (strcmp(argv[i], "--designated-write") == 0) {
 			o.designated_write = true;
+		} else if (strcmp(argv[i], "--escape-probe") == 0) {
+			o.escape_probe = true;
+		} else if (strcmp(argv[i], "--escape-chmod") == 0 && i + 1 < argc) {
+			o.escape_chmod = argv[++i];
+		} else if (strcmp(argv[i], "--escape-connect") == 0 && i + 1 < argc) {
+			o.escape_connect = argv[++i];
 		} else if (strcmp(argv[i], "--replica-picker") == 0) {
 			o.replica_picker = true;
 		} else if (strcmp(argv[i], "--run-ms") == 0 && i + 1 < argc) {
@@ -682,7 +752,8 @@ int main(int argc, char **argv) {
 			usage();
 		}
 	}
-	if (o.out == NULL) {
+	if (o.out == NULL || (o.escape_chmod != NULL && o.escape_chmod[0] != '/') ||
+			(o.escape_connect != NULL && o.escape_connect[0] != '/')) {
 		usage();
 	}
 
@@ -726,6 +797,13 @@ int main(int argc, char **argv) {
 	}
 	if (o.n_targets > 0) {
 		say("WRITE-SET-END n=%d", o.n_targets);
+	}
+
+	/* The escape probe's control: the same two paths, by name, before any
+	 * descriptor has arrived. */
+	if (o.escape_probe) {
+		escape_ops("direct", 0, o.escape_chmod, o.escape_connect, 0);
+		say("ESCAPE-DIRECT-END");
 	}
 
 	/* PHASE 2 -- the app-side designation receipt (P2.6.6/P2.6.7 owed this
@@ -790,6 +868,9 @@ int main(int argc, char **argv) {
 				object_id);
 			if (o.designated_write) {
 				designated_write(fd, received, is_dir);
+			}
+			if (o.escape_probe) {
+				escape_through(fd, received, o.escape_chmod, o.escape_connect);
 			}
 			close(fd);
 			if (o.expect > 0 && received >= o.expect) {

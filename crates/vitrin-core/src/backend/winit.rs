@@ -489,7 +489,8 @@ pub(crate) fn upload_status_texture<'t>(
 ///   `--dmabuf` a hidden realm's commit took over the human's window and
 ///   falsified the published "only the bound realm is on screen" claim on the
 ///   one path a human actually looks at.
-/// - **An overlay needs the window.** A consent card (P1.7.1), a dead-man
+/// - **An overlay needs the window.** A consent card (P1.7.1) or the file
+///   picker (P2.6.6), a dead-man
 ///   hold indicator (P1.7.3) or a **lock screen** (WS-E.2.2) is up, and none of
 ///   them can be composited onto a GPU texture on this path — see
 ///   [`NestedState::try_redraw`], which carries that seam's full argument. The
@@ -510,7 +511,8 @@ pub(crate) fn upload_status_texture<'t>(
 /// Three causes, and the third is a *security* one rather than a cosmetic one:
 ///
 /// - a **dead-man hold** is animating (P1.7.3);
-/// - a **consent card** is up (P1.7.1);
+/// - a **card** is up: a consent prompt (P1.7.1) or the file picker (P2.6.6),
+///   which holds the keyboard exactly as the prompt does;
 /// - a **lock screen** is up (WS-E.2.2, issue #214). The zero-copy branch
 ///   presents the confined client's own texture with no core composite at all,
 ///   so a locked session that took it would put the app on screen, full-window,
@@ -531,7 +533,7 @@ pub(crate) fn overlay_needs_the_window(
     notice: Option<&crate::notice::CoreNotice>,
 ) -> bool {
     hold.is_some()
-        || consent.prompt().is_some()
+        || consent.card_is_up()
         || lock.is_raised()
         // A fifth cause, and the same *security* shape as the lock (WS-E.4.3,
         // issue #223): the zero-copy branch presents the confined client's own
@@ -3505,6 +3507,22 @@ mod tests {
         prompt.show_for_test(prompt_fixture());
         assert!(overlay_needs_the_window(
             None, &prompt, &idle_lock, &unblanked, None
+        ));
+        // The file picker, the *other* card the same surface draws
+        // (GHSA-45q9-f9p4-7gmm). It takes every key exactly as the prompt
+        // does, so a frame presented without it hands a file away on an Enter
+        // the human pressed at the app.
+        let mut picking = ConsentSurface::new(indicator);
+        picking.show_picker_for_test(crate::consent::tests::picker_fixture());
+        assert!(
+            overlay_needs_the_window(None, &picking, &idle_lock, &unblanked, None),
+            "a raised file picker MUST force the CPU path: the zero-copy branch presents the \
+             client's own texture, so the picker would hold the human's keyboard while drawn \
+             nowhere"
+        );
+        picking.dismiss_for_test();
+        assert!(!overlay_needs_the_window(
+            None, &picking, &idle_lock, &unblanked, None
         ));
         // A lock screen.
         let mut locked = no_lock();

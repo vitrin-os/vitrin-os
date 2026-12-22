@@ -52,6 +52,7 @@ from harness import (
     MOCK_SHIM,
     IntegrationTest,
     capture_when_ready,
+    packed_xrgb,
     require_binaries,
     whole_realm_grant,
 )
@@ -788,6 +789,73 @@ class RefusedUsesDoNotStallTheCore(IntegrationTest):
             grant.pointer.id, node_id=4_000_000_000, expected_epoch=1
         )
         self._flood_and_probe(core, victim, attacker, click)
+
+
+#: The rows at the top of the view that are the core's own (`consent::TRUST_BAND_HEIGHT`).
+TRUST_BAND_ROWS = 8
+
+
+class NodeCapturesCostWhatTheViewCosts(IntegrationTest):
+    """GHSA-jp3x-2f3c-w6p2: what an app's tree says does not price a capture.
+
+    A capture under a `node:` grant is redacted outside the granted subtree's
+    rectangles. The core used to mark every pixel of every rectangle, so an app
+    whose tree is 65,536 nodes, each as large as the view, made one admitted
+    capture hold the core for seconds. The rate limit counts captures.
+
+    A component test: the tree comes from `vitrin-mock-shim --wide-tree`,
+    confined in a real realm by the shipped core.
+    """
+
+    NODES = 65_536
+    #: The advisory's size. The unfixed release build took 1 s a capture here.
+    SIZE = "1920x1080"
+
+    def test_overlapping_nodes_do_not_price_a_capture(self):
+        core = self.core(
+            size=self.SIZE,
+            shim=MOCK_SHIM,
+            command=MOCK_SHIM,
+            args=["--serve", "--seat", "--wide-tree", str(self.NODES)],
+        )
+        whole = whole_realm_grant(core.connect())
+        deadline = time.monotonic() + 60
+        root = None
+        while root is None:
+            self.assertLess(time.monotonic(), deadline, "the realm's tree never arrived")
+            try:
+                root = whole.observe_tree().tree.root
+            except errors.NoSurface:
+                pass
+            time.sleep(0.05)
+        scoped = core.connect().request_grant(
+            resource=f"node:{root.id}",
+            verbs=("observe",),
+            persistence=vitrin_os.Persistence.WHILE_RUNNING,
+        ).await_consent()
+
+        def timed(grant):
+            started = time.monotonic()
+            frame = grant.observe()
+            pixels = packed_xrgb(frame)
+            # The band the core keeps for itself is not the app's, so no node
+            # covers it and a scoped capture shows it black.
+            return time.monotonic() - started, pixels[TRUST_BAND_ROWS * frame.width * 4 :]
+
+        # Until the view is recomposed the scoped capture is black, whole.
+        _, reference = timed(whole)
+        while timed(scoped)[1] != reference:
+            self.assertLess(time.monotonic(), deadline, "the granted subtree is the whole "
+                            "surface, and its capture never became the whole view")
+            time.sleep(0.05)
+            _, reference = timed(whole)
+        plain = min(timed(whole)[0] for _ in range(5))
+        took = min(timed(scoped)[0] for _ in range(5))
+        print(f"[node-capture-cost] whole realm {plain * 1e3:.1f} ms, "
+              f"node: over {self.NODES} full-view nodes {took * 1e3:.1f} ms", flush=True)
+        # One more pass over the pixels, and each rectangle once.
+        self.assertLess(took, 4 * plain + 0.3)
+        core.terminate()
 
 
 class HeavyTreesDoNotStallTheCore(IntegrationTest):

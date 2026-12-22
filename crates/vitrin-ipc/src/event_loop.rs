@@ -17,8 +17,8 @@
 //!   already captured). The core's usual move is to register each incoming
 //!   connection as a [`ConnectionSource`] on the same loop.
 //! - [`ConnectionSource`] becomes readable when a peer sends bytes; each
-//!   readiness drains complete frames to exhaustion and hands the core one
-//!   [`ConnectionEvent::Message`] per decoded frame. The connection is
+//!   readiness hands the core one [`ConnectionEvent::Message`] per complete
+//!   frame, up to a budget per dispatch. The connection is
 //!   surfaced to the callback as metadata so a reply can go out on the same
 //!   `sendmsg` turn.
 //!
@@ -29,10 +29,11 @@
 //! every other source -- the backend, the frame clock, SIGTERM. So both
 //! sources put their fd in non-blocking mode ([`Mode::Level`];
 //! [`Interest::READ`], with a [`ConnectionSource`] adding write-interest
-//! exactly while replies are parked in its send queue) and drain until the
-//! kernel returns `EAGAIN` ([`io::ErrorKind::WouldBlock`]), which the drain
-//! treats as "no more for now, wait for the next readiness" -- never as an
-//! error. A partial frame simply stays buffered on the [`Connection`] and
+//! while replies are parked in its send queue, a wake is owed or received
+//! frames are still undelivered) and read until the kernel returns `EAGAIN`
+//! ([`io::ErrorKind::WouldBlock`]) -- which is "no more for now, wait for the
+//! next readiness", never an error -- or, on a [`ConnectionSource`], until the
+//! dispatch's receive budget is spent (below). A partial frame simply stays buffered on the [`Connection`] and
 //! resumes on the next readiness. This is the Wayland/libwayland posture:
 //! the loop never blocks on a peer.
 //!
@@ -42,6 +43,19 @@
 //! posture is Wayland's, adopted wholesale: **a misbehaving client dies; the
 //! loop never blocks and never buffers unboundedly on a client's behalf.**
 //!
+//! - **Fast writers.** A peer that never stops writing would keep a
+//!   read-until-`EAGAIN` loop running for as long as it liked, and nothing
+//!   else on the thread -- other peers, input, timers, signals, the dead-man
+//!   switch -- would be served meanwhile (GHSA-m327-vrg8-qjjc). So one
+//!   dispatch delivers at most [`MAX_FRAMES_PER_DISPATCH`] frames and starts
+//!   no further frame once [`MAX_RECEIVE_TIME_PER_DISPATCH`] has passed, then
+//!   returns to the loop. Writing fast is not misbehavior: the peer keeps its
+//!   connection and gets its next share on the next iteration. The time bound
+//!   is checked *between* frames, so one frame's own handling is not cut
+//!   short; its cost is the handler's to bound.
+//! - **Connections the core closed.** The callback answers every event with a
+//!   [`ControlFlow`]. [`ControlFlow::Break`] means the core has closed this
+//!   connection, and not one further frame of it is delivered.
 //! - **Slow readers.** [`reply`] parks what the kernel will not take in the
 //!   connection's bounded send queue
 //!   ([`Connection::send_or_queue`]); the source adds write-interest while
@@ -77,8 +91,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
+use std::ops::ControlFlow;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use calloop::generic::{Generic, NoIoDrop};
 use calloop::ping::{make_ping, Ping, PingSource};
@@ -86,6 +102,22 @@ use calloop::{EventSource, Interest, Mode, Poll, PostAction, Readiness, Token, T
 
 use crate::error::PeerViolation;
 use crate::{Connection, Listener, Message, PeerCred, TransportError};
+
+/// How many frames one dispatch of a [`ConnectionSource`] delivers before it
+/// returns to the loop.
+///
+/// A compliant peer never notices it: a shim sends a handful of messages per
+/// frame and a principal waits for its answers. What it costs a peer that
+/// does exceed it is one trip round the loop per this many frames.
+pub const MAX_FRAMES_PER_DISPATCH: usize = 128;
+
+/// How long one dispatch of a [`ConnectionSource`] keeps starting new frames.
+///
+/// The frame budget alone bounds the loop only if every frame is cheap, and
+/// some are not (a `commit` copies a whole buffer in). A quarter of a 60 Hz
+/// frame leaves room for several busy peers inside one. Checked after each
+/// frame, so a dispatch overruns it by at most the last frame's own handling.
+pub const MAX_RECEIVE_TIME_PER_DISPATCH: Duration = Duration::from_millis(4);
 
 /// Why the event-loop glue terminated a connection -- the single
 /// classification `vitrind` logs and cleans up on. Every variant is
@@ -206,7 +238,7 @@ fn set_nonblocking(fd: BorrowedFd<'_>) -> io::Result<()> {
 /// What a [`ConnectionSource`] hands the core for one readiness.
 ///
 /// A single readiness fires the dispatch callback once per complete frame
-/// ([`Message`]), then -- if the core asked for a turn with [`Outbox::wake`]
+/// ([`Message`]), up to the dispatch's receive budget, then -- if the core asked for a turn with [`Outbox::wake`]
 /// -- once with [`Woken`](ConnectionEvent::Woken), then at most once more
 /// with a terminal variant ([`Disconnected`](ConnectionEvent::Disconnected)
 /// or [`Fault`](ConnectionEvent::Fault)) after which the source removes
@@ -222,9 +254,11 @@ pub enum ConnectionEvent {
     /// [`NoIoDrop<Connection>`](NoIoDrop) that [`reply`] needs and that only
     /// a dispatch callback holds.
     ///
-    /// Emitted at most once per [`Outbox::wake`], **after** every frame that
-    /// arrived in the same turn (so an inbound cancel is seen before the
-    /// write it would cancel), and never on a connection this turn has
+    /// Emitted at most once per [`Outbox::wake`], **after** every frame
+    /// delivered in the same turn (so an inbound cancel is seen before the
+    /// write it would cancel, unless it is queued behind more frames than one
+    /// turn's receive budget -- then it is a cancel that came too late, which
+    /// the core has to handle anyway), and never on a connection this turn has
     /// already decided to remove.
     Woken,
     /// The peer closed cleanly between frames. The source will be removed;
@@ -241,6 +275,13 @@ pub enum ConnectionEvent {
 /// A [`Connection`] wired into a calloop loop as a read-readiness source.
 ///
 /// Insert it with the usual calloop callback shape `|event, conn, state|`.
+/// The callback returns [`ControlFlow::Continue`] while the connection is to
+/// be kept, and [`ControlFlow::Break`] once the core has closed it (typically
+/// by removing this source's registration token): the source then delivers
+/// nothing further, not even frames it has already read. `Break` does **not**
+/// remove the source; that stays with whoever holds the token. The answer to
+/// a terminal event is ignored, since nothing follows one.
+///
 /// `conn` is a [`NoIoDrop<Connection>`](NoIoDrop) -- calloop's guard that the
 /// registered fd cannot be dropped out from under the poller. Through it you
 /// can [`peer_cred`](Connection::peer_cred) (a `&self` method, reached by
@@ -406,7 +447,7 @@ impl Outbox {
     /// one exception to "a later iteration" is a `wake` issued from inside
     /// *this* connection's own dispatch -- from a
     /// [`Message`](ConnectionEvent::Message) handler, say: the emit sits
-    /// after that dispatch's receive drain, so such a turn lands at the end
+    /// after that dispatch's receive loop, so such a turn lands at the end
     /// of the same dispatch rather than a later one.
     ///
     /// Repeated calls before a delivery collapse into one turn, exactly as
@@ -532,7 +573,7 @@ impl EventSource for ConnectionSource {
     // invariant type-enforced. Replies go through [`reply`], which confines
     // the one required `unsafe` to this crate.
     type Metadata = NoIoDrop<Connection>;
-    type Ret = ();
+    type Ret = ControlFlow<()>;
     type Error = io::Error;
 
     fn process_events<F>(
@@ -544,6 +585,8 @@ impl EventSource for ConnectionSource {
     where
         F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
     {
+        // Set once the callback says the core closed this connection.
+        let mut closed_by_core = false;
         // Split the borrow so the outbox drain can hold the queue and the
         // connection at once; `self` is reassembled implicitly at the end.
         let Self {
@@ -627,12 +670,21 @@ impl EventSource for ConnectionSource {
                 if let Err(e) = unsafe { conn_nodrop.get_mut() }.flush_send_queue() {
                     let reason = DisconnectReason::from(e);
                     log_disconnect(conn_nodrop, &reason);
-                    callback(ConnectionEvent::Fault(reason), conn_nodrop);
+                    let _ = callback(ConnectionEvent::Fault(reason), conn_nodrop);
                     return Ok(PostAction::Remove);
                 }
             }
             let mut action = PostAction::Continue;
-            loop {
+            let started = Instant::now();
+            let mut delivered = 0;
+            // Both budgets are checked after a frame, never before the first
+            // one, so every dispatch makes progress. Whatever is left is
+            // picked up by the next iteration: bytes still in the socket keep
+            // it readable, and frames already read are what the interest
+            // recomputation below re-arms for.
+            while delivered < MAX_FRAMES_PER_DISPATCH
+                && (delivered == 0 || started.elapsed() < MAX_RECEIVE_TIME_PER_DISPATCH)
+            {
                 // SAFETY: as above -- `get_mut` yields `&mut Connection`
                 // for exactly one `recv_message`, which mutates only the
                 // connection's own reassembly buffers and reads its fd;
@@ -641,9 +693,15 @@ impl EventSource for ConnectionSource {
                 // the callback.
                 let received = unsafe { conn_nodrop.get_mut() }.recv_message();
                 match received {
-                    Ok(Some(msg)) => callback(ConnectionEvent::Message(msg), conn_nodrop),
+                    Ok(Some(msg)) => {
+                        delivered += 1;
+                        if callback(ConnectionEvent::Message(msg), conn_nodrop).is_break() {
+                            closed_by_core = true;
+                            return Ok(PostAction::Continue);
+                        }
+                    }
                     Ok(None) => {
-                        callback(ConnectionEvent::Disconnected, conn_nodrop);
+                        let _ = callback(ConnectionEvent::Disconnected, conn_nodrop);
                         action = PostAction::Remove;
                         break;
                     }
@@ -655,7 +713,7 @@ impl EventSource for ConnectionSource {
                     Err(e) => {
                         let reason = DisconnectReason::from(e);
                         log_disconnect(conn_nodrop, &reason);
-                        callback(ConnectionEvent::Fault(reason), conn_nodrop);
+                        let _ = callback(ConnectionEvent::Fault(reason), conn_nodrop);
                         action = PostAction::Remove;
                         break;
                     }
@@ -683,7 +741,7 @@ impl EventSource for ConnectionSource {
                 //   so nothing re-arms write-interest below. A core that
                 //   asks for another turn from inside the handler sets it
                 //   again and gets exactly one more.
-                // - **After the recv drain**, so a frame that arrived in the
+                // - **After the receive loop**, so a frame delivered in the
                 //   same turn — an inbound cancel, say — has already been
                 //   dispatched and the core answers the wake knowing about
                 //   it.
@@ -692,27 +750,35 @@ impl EventSource for ConnectionSource {
                 //   callback is classified by the machinery that already
                 //   exists for exactly that (and so no turn is handed out on
                 //   a connection this dispatch has already condemned).
-                if wake.replace(false) {
-                    callback(ConnectionEvent::Woken, conn_nodrop);
+                if wake.replace(false) && callback(ConnectionEvent::Woken, conn_nodrop).is_break() {
+                    closed_by_core = true;
+                    return Ok(PostAction::Continue);
                 }
                 if conn_nodrop.send_queue_overflowed() {
                     let reason = DisconnectReason::SlowReader {
                         queued: conn_nodrop.queued_send_bytes(),
                     };
                     log_disconnect(conn_nodrop, &reason);
-                    callback(ConnectionEvent::Fault(reason), conn_nodrop);
+                    let _ = callback(ConnectionEvent::Fault(reason), conn_nodrop);
                     action = PostAction::Remove;
                 } else if let Some(kind) = conn_nodrop.send_poisoned() {
                     let reason = DisconnectReason::from(TransportError::Io(kind.into()));
                     log_disconnect(conn_nodrop, &reason);
-                    callback(ConnectionEvent::Fault(reason), conn_nodrop);
+                    let _ = callback(ConnectionEvent::Fault(reason), conn_nodrop);
                     action = PostAction::Remove;
                 }
             }
             Ok(action)
         })?;
+        // The core closed this connection, which means it has removed (or is
+        // about to remove) this source. Re-registering the fd now would only
+        // put a dead connection back in the poller.
+        if closed_by_core {
+            return Ok(PostAction::Continue);
+        }
         // Interest management: watch for write-readiness exactly while
-        // replies are parked *or* a turn is owed. `Reregister` makes calloop
+        // replies are parked, a turn is owed, *or* the receive budget ran out
+        // with whole frames already read off the socket. `Reregister` makes calloop
         // call `reregister`, which re-registers with the updated `interest`
         // field. calloop applies it only after `disp.process_events` has
         // returned and its `RefCell` borrow has been released (0.14.4,
@@ -730,8 +796,19 @@ impl EventSource for ConnectionSource {
         // socket with room in its send buffer is write-ready immediately.
         // Drop `|| wake.get()` and a wake on a silent peer — the only kind
         // worth asking for — is never delivered at all.
+        //
+        // The buffered-frames term is the same trick for the same reason:
+        // those bytes have left the socket, so read-readiness will never
+        // announce them, and a peer that has said its piece and is waiting
+        // for the answers would wait forever. The socket is write-ready
+        // unless the peer has let our replies fill its receive buffer, and
+        // then the frames wait until it reads some, which is the
+        // backpressure it asked for. Each such dispatch delivers at least
+        // one frame, so this cannot spin.
         if matches!(post, PostAction::Continue) {
-            let want_write = inner.get_ref().queued_send_bytes() > 0 || wake.get();
+            let conn = inner.get_ref();
+            let want_write =
+                conn.queued_send_bytes() > 0 || wake.get() || conn.has_buffered_message();
             if inner.interest.writable != want_write {
                 inner.interest = if want_write {
                     Interest::BOTH

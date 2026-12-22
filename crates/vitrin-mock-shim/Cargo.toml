@@ -16,4 +16,5 @@ vitrin-ipc = { path = "../vitrin-ipc", default-features = false, features = ["cl
 vitrin-protocol = { path = "../vitrin-protocol" }
 # memfd_create for the shm buffers the mock shim attaches (D3: buffer path v0
 # is shm/memfd copy-in). Same crate and posture as vitrin-ipc/vitrin-core.
-rustix = { version = "1", features = ["fs"] }
+# "net" is the flood fixture's raw `send` (`MockShim::flood`).
+rustix = { version = "1", features = ["fs", "net"] }

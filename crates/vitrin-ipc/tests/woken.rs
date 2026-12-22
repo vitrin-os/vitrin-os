@@ -22,6 +22,7 @@
 #![cfg(feature = "server")]
 
 use std::io;
+use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use calloop::generic::NoIoDrop;
@@ -79,7 +80,11 @@ impl Core {
 /// The dispatch callback. Deliberately does *not* re-arm anything: a core
 /// that ignores its wake must leave the loop quiescent, which `pump_quiet`
 /// checks.
-fn dispatch(event: ConnectionEvent, conn: &mut NoIoDrop<Connection>, core: &mut Core) {
+fn dispatch(
+    event: ConnectionEvent,
+    conn: &mut NoIoDrop<Connection>,
+    core: &mut Core,
+) -> ControlFlow<()> {
     match event {
         ConnectionEvent::Message(msg) => core
             .events
@@ -93,6 +98,7 @@ fn dispatch(event: ConnectionEvent, conn: &mut NoIoDrop<Connection>, core: &mut 
         ConnectionEvent::Disconnected => core.events.push(Ev::Disconnected),
         ConnectionEvent::Fault(_) => core.events.push(Ev::Fault),
     }
+    ControlFlow::Continue(())
 }
 
 /// A core-side [`ConnectionSource`] with an [`Outbox`], registered on a fresh

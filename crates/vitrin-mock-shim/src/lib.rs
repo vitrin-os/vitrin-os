@@ -617,6 +617,47 @@ impl MockShim {
         }
     }
 
+    /// Turn hostile (GHSA-m327-vrg8-qjjc): paint one frame like any shim,
+    /// then write one kind of legal message for as long as the core takes
+    /// it, reading nothing. Returns when the core hangs up.
+    ///
+    /// Several threads write whole blocks at once, because a flood the core
+    /// keeps up with floods nothing: one writer that is descheduled for a
+    /// moment lets the socket run empty, and that is all the core needs to
+    /// get back to its loop.
+    pub fn flood(&mut self, kind: Flood) -> Result<(), MockShimError> {
+        self.run_paced_animation(1)?;
+        let message = match kind {
+            Flood::Damage => shim_surface::requests::Damage {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            }
+            .encode(self.surface_id),
+            Flood::Commit => shim_surface::requests::Commit {}.encode(self.surface_id),
+        };
+        // Small enough for the kernel to queue in one piece, so blocks from
+        // different threads never interleave inside a message.
+        let block = message.repeat(16 * 1024 / message.len());
+        let fd = self.conn.as_fd();
+        std::thread::scope(|scope| {
+            for _ in 0..FLOOD_WRITERS {
+                scope.spawn(|| loop {
+                    match rustix::net::send(fd, &block, rustix::net::SendFlags::NOSIGNAL) {
+                        Ok(sent) if sent == block.len() => {}
+                        Err(rustix::io::Errno::INTR) => {}
+                        // The core hung up -- or took part of a block, after
+                        // which the stream is no longer made of legal
+                        // messages and this fixture would be lying.
+                        _ => return,
+                    }
+                });
+            }
+        });
+        Ok(())
+    }
+
     /// The underlying transport connection, for harness-side wire probes
     /// (e.g. asserting that no event is pending before a presentation
     /// tick). The frame-loop methods above are the normal interface.
@@ -671,6 +712,21 @@ impl MockShim {
         }
         Ok(stats)
     }
+}
+
+/// How many threads [`MockShim::flood`] writes from.
+const FLOOD_WRITERS: usize = 4;
+
+/// What [`MockShim::flood`] floods the core with. Every message is legal on
+/// its own; only the amount is hostile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flood {
+    /// `damage`: the core folds it into a bounded hint, so this never breaks
+    /// a rule and lasts until the core exits.
+    Damage,
+    /// `commit` without waiting for `frame_done`: every one obliges the core
+    /// to answer, so this breaches its cap on unanswered commits.
+    Commit,
 }
 
 #[cfg(test)]

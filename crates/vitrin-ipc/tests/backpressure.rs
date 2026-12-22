@@ -14,6 +14,7 @@
 
 use std::fmt::Write as _;
 use std::io::Write as _;
+use std::ops::ControlFlow;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
@@ -166,7 +167,8 @@ fn start_server(path: &Path) -> (EventLoop<'static, Server>, Server) {
                     let source = ConnectionSource::new(conn).unwrap();
                     state
                         .handle
-                        .insert_source(source, |event, conn, state| match event {
+                        .insert_source(source, |event, conn, state| {
+ match event {
                             ConnectionEvent::Message(msg) => {
                                 state.received.push((msg.header.object_id, msg.header.opcode));
                                 match msg.header.object_id {
@@ -280,6 +282,8 @@ fn start_server(path: &Path) -> (EventLoop<'static, Server>, Server) {
                             }
                             ConnectionEvent::Disconnected => state.disconnects += 1,
                             ConnectionEvent::Fault(reason) => state.faults.push(reason),
+                            }
+                            ControlFlow::Continue(())
                         })
                         .unwrap();
                 }

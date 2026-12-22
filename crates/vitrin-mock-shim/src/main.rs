@@ -58,6 +58,9 @@
 //!   "never a stale frame" is only meaningful if a real frame was there to
 //!   go stale. `N` is deliberately unbounded so a test can leave the shim
 //!   animating indefinitely and kill it at an arbitrary point.
+//! - `--flood damage|commit` — with `--serve`, paint one frame and then write
+//!   that message without pause ([`MockShim::flood`]): the peer that never
+//!   stops sending.
 //! - `--seat` — with `--serve`, mint the input-delivery object
 //!   ([`MockShim::get_seat`]) during bring-up, so the core's `ShimServer`
 //!   has a seat to address. A real shim mints one; the fixture defaulted to
@@ -211,6 +214,25 @@ fn main() -> ExitCode {
             "bridge" => Some(vitrin_protocol::generated::vitrin_shim_surface::TreeSource::Bridge),
             _ => None,
         });
+
+    // `--flood damage|commit` (GHSA-m327-vrg8-qjjc): paint one frame, then
+    // write that message without pause until the core hangs up.
+    if let Some(kind) = args
+        .iter()
+        .position(|a| a == "--flood")
+        .and_then(|i| args.get(i + 1))
+    {
+        let kind = match kind.as_str() {
+            "damage" => vitrin_mock_shim::Flood::Damage,
+            "commit" => vitrin_mock_shim::Flood::Commit,
+            other => {
+                eprintln!("vitrin-mock-shim: unknown --flood {other}");
+                return ExitCode::from(2);
+            }
+        };
+        let _ = shim.flood(kind);
+        return ExitCode::SUCCESS;
+    }
 
     if let Some(frames) = value("--animate") {
         let _ = shim.run_paced_animation(frames);

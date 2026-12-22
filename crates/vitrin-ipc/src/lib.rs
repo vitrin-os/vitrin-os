@@ -160,7 +160,7 @@ pub use error::{LocalMisuse, PeerViolation, TransportError};
 #[cfg(feature = "server")]
 pub use event_loop::{
     reply, ConnectionEvent, ConnectionSource, DisconnectReason, ListenerEvent, ListenerSource,
-    Outbox, MAX_OUTBOX_FRAMES,
+    Outbox, MAX_FRAMES_PER_DISPATCH, MAX_OUTBOX_FRAMES, MAX_RECEIVE_TIME_PER_DISPATCH,
 };
 #[cfg(feature = "client")]
 pub use listener::Listener;

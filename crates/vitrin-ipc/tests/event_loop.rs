@@ -9,6 +9,7 @@
 //! build compiles this file to nothing.
 #![cfg(feature = "server")]
 
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -102,6 +103,7 @@ fn accepts_n_connections_in_one_event_loop() {
                                     msg.bytes[HEADER_LEN..].to_vec(),
                                 ));
                             }
+                            ControlFlow::Continue(())
                         })
                         .unwrap();
                 }
@@ -180,6 +182,7 @@ fn blocking_client_round_trips_against_event_loop_server() {
                                     frame(msg.header.object_id, msg.header.opcode + 1, &payload);
                                 vitrin_ipc::reply(conn, &reply_frame, None).unwrap();
                             }
+                            ControlFlow::Continue(())
                         },
                     )
                     .unwrap();

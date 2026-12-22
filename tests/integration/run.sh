@@ -165,7 +165,11 @@ PROPERTY_GATES=(
                                 # both bound and served by the harness for the
                                 # whole run -- are unreachable from inside while
                                 # the --isolation=off app reaches both. No new CI
-                                # wiring and no cargo feature.
+                                # wiring and no cargo feature. And the two ways
+                                # a realm's start used to go wrong: a $HOME
+                                # behind a symlink was bound into the realm
+                                # (GHSA-hhg4-crvh-2v5q), and an app's `chmod 000`
+                                # stopped the next session (GHSA-9294-g328-r87w).
   test_real_seccomp.py          # P2.6.4 (#188): the TABLE-DRIVEN seccomp gate.
                                 # It reads the shipped filter table out of
                                 # `vitrind --print-seccomp` rather than

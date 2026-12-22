@@ -106,6 +106,23 @@ the journal:
     is that the refusal arrives at the namespace instead of at the mount, which
     is the difference between an app that degrades and an app that aborts.
 
+`RealConfinementSymlinkedHome` -- the home guard holds in every spelling
+(GHSA-hhg4-crvh-2v5q):
+
+6d. With the core's `$HOME` going through a symlink, an app sitting in that home
+    is refused exactly as under the plain spelling, and so is a realm whose
+    `binds` names the home. The control is the same symlinked `$HOME` with the
+    app one directory down: that realm starts, and its app cannot read a file in
+    the home.
+
+`RealConfinementRestart` -- what an app leaves behind does not decide whether
+the next session starts (GHSA-9294-g328-r87w):
+
+6e. The app runs `chmod 000` on its `HOME`, on its `$XDG_RUNTIME_DIR`, or on a
+    directory inside that. The next `vitrind` over the same directories starts
+    each time, its realm's app runs, and the file the first app kept in `HOME`
+    is still there. The control is the same two sessions with no `chmod`.
+
 `RealConfinementJournal` -- the flight recorder carries what the **parent**
 observed, not what the child claimed:
 
@@ -218,7 +235,10 @@ from __future__ import annotations
 import errno
 import os
 import pathlib
+import shutil
 import socket
+import stat
+import tempfile
 import threading
 import time
 
@@ -229,6 +249,7 @@ from harness import (
     LANDLOCK_MIN_ABI,
     SUPERVISOR_COMM,
     VITRIND,
+    CoreFailed,
     IntegrationTest,
     await_shims,
     children_of,
@@ -1899,6 +1920,141 @@ class RealConfinementDevices(_RealChain):
             f"permission refusal would be the kernel disagreeing with the group list rather "
             f"than the mount table doing the work. Report:\n{confined.raw}",
         )
+
+
+class RealConfinementSymlinkedHome(_RealChain):
+    """`$HOME` spelled through a symlink is still the operator's home."""
+
+    REPORT = "home-probe.txt"
+
+    def setUp(self) -> None:
+        super().setUp()
+        # In the operator's real `$HOME`, never `/tmp`: every realm gets its own
+        # `/tmp`, which would hide the secret whatever the guard did.
+        base = pathlib.Path(tempfile.mkdtemp(prefix=".vitrin-homes-", dir=self.home)).resolve()
+        self.addCleanup(shutil.rmtree, base, ignore_errors=True)
+        self.real = base / "data" / "op"
+        (self.real / "bin").mkdir(parents=True)
+        (base / "home").symlink_to("data")
+        self.linked = base / "home" / "op"
+        self.secret = self.real / "id_key"
+        self.secret.write_text("HOME SECRET\n")
+        shell = pathlib.Path(shutil.which("sh") or "/bin/sh").resolve()
+        for name in ("app", "bin/app"):
+            shutil.copy(shell, self.real / name)
+
+    def boot(self, home: pathlib.Path, app: str | None, **kwargs: object):
+        script = (
+            f'out="$XDG_RUNTIME_DIR/{self.REPORT}"; '
+            f'if read -r line < "{self.secret}"; then echo "read $line" > "$out"; '
+            'else echo denied > "$out"; fi; exec sleep 60'
+        )
+        return self.core(
+            size=REALM_SIZE,
+            shim=str(self.shim_bin),
+            command=str(self.real / app) if app else self.app_bin,
+            args=["-c", script] if app else self.probe_argv(),
+            env_allow=tuple(WLR_ENV),
+            extra_env={**WLR_ENV, "HOME": str(home)},
+            isolation="default",
+            **kwargs,
+        )
+
+    def test_a_home_behind_a_symlink_is_never_bound_into_a_realm(self):
+        # The control first: this home, this spelling, and a realm that starts.
+        core = self.boot(self.linked, "bin/app")
+        report = core.realm_dir() / self.REPORT
+        deadline = time.monotonic() + 20
+        text = ""
+        while not text.endswith("\n") and time.monotonic() < deadline:
+            time.sleep(0.05)
+            text = report.read_text() if report.exists() else ""
+        self.assertEqual(text, "denied\n", core.output()[-2000:])
+        core.terminate()
+
+        for home in (self.real, self.linked):
+            with self.subTest("the app sits in the home", home=home.parent.name):
+                with self.assertRaises(CoreFailed) as refused:
+                    self.boot(home, "app")
+                self.assertIn("lives directly in", str(refused.exception))
+            with self.subTest("the operator's binds name the home", home=home.parent.name):
+                with self.assertRaises(CoreFailed) as refused:
+                    self.boot(home, None, binds=(str(self.real),))
+                self.assertIn("is REACHABLE from inside the realm", str(refused.exception))
+
+
+class RealConfinementRestart(_RealChain):
+    """A realm's app cannot stop the next session with a `chmod`."""
+
+    def session(self, runtime: pathlib.Path, script: str):
+        # The harness waits on the recorder, which is append-only: the last
+        # session's `realm_spawned` would satisfy the wait for this one's.
+        (runtime / "flight.jsonl").unlink(missing_ok=True)
+        return self.core(
+            size=REALM_SIZE,
+            shim=str(self.shim_bin),
+            command=str(pathlib.Path(shutil.which("sh") or "/bin/sh").resolve()),
+            args=["-c", f"{script}; exec sleep 60"],
+            env_allow=tuple(WLR_ENV),
+            extra_env=WLR_ENV,
+            isolation="default",
+            runtime_dir=str(runtime),
+        )
+
+    def await_true(self, what: str, core, check) -> None:
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if check():
+                return
+            time.sleep(0.05)
+        self.fail(f"{what} within 20 s:\n{core.output()[-2000:]}")
+
+    def restart_after(self, chmod: str, locked) -> None:
+        runtime = pathlib.Path(tempfile.mkdtemp(prefix="vitrin-it-restart-"))
+        self.addCleanup(shutil.rmtree, runtime, ignore_errors=True)
+
+        first = self.session(
+            runtime, f'echo mine > "$HOME/kept"; mkdir -p "$XDG_RUNTIME_DIR/d/e"; {chmod or ":"}'
+        )
+        target = locked(first)
+        if chmod:
+            self.addCleanup(lambda: target.exists() and target.chmod(0o700))
+            self.await_true(
+                "the app never changed the mode",
+                first,
+                lambda: target.exists() and stat.S_IMODE(target.stat().st_mode) == 0,
+            )
+            # Root walks past any mode, and the restart would prove nothing.
+            with self.assertRaises(PermissionError):
+                os.listdir(target)
+        else:
+            self.await_true("the app never ran", first, target.exists)
+        self.assertEqual(first.terminate(), 0)
+
+        second = self.session(runtime, 'cat "$HOME/kept" > "$XDG_RUNTIME_DIR/second"')
+        report = second.realm_dir() / "second"
+        self.await_true(
+            "the second session's app never ran",
+            second,
+            lambda: report.exists() and report.read_text() == "mine\n",
+        )
+        self.assertEqual(
+            sorted(p.name for p in second.realm_dir().parent.glob("realm-0*")),
+            ["realm-0", "realm-0.lock"],
+            "the first session's tree was set aside instead of purged",
+        )
+
+    def test_the_control_restart(self):
+        self.restart_after("", lambda core: core.realm_dir() / "d" / "e")
+
+    def test_a_locked_home_does_not_stop_the_next_session(self):
+        self.restart_after('chmod 000 "$HOME"', lambda core: core.storage_dir())
+
+    def test_a_locked_runtime_directory_does_not_stop_the_next_session(self):
+        self.restart_after('chmod 000 "$XDG_RUNTIME_DIR"', lambda core: core.realm_dir())
+
+    def test_a_locked_subdirectory_does_not_stop_the_next_session(self):
+        self.restart_after('chmod 000 "$XDG_RUNTIME_DIR/d"', lambda core: core.realm_dir() / "d")
 
 
 class RealConfinementRefusesTheUnverifiable(_RealChain):

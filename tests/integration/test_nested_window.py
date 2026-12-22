@@ -1,0 +1,340 @@
+# SPDX-License-Identifier: Apache-2.0
+"""**What the human's window shows while the session holds their keyboard** --
+the shipped `vitrind --nested`, the real C shim and a real Wayland client, in a
+real X11 window, judged by the pixels of the X screen (GHSA-f7q5-r4r3-36xq).
+
+Every other gate here runs `--headless`, which has no window: `try_redraw`, its
+texture cache and its partial upload run in none of them. This one starts an
+`Xvfb`, opens the nested window on it (software EGL), types with XTEST, and
+reads the screen out of the framebuffer file Xvfb keeps (`-fbdir`, XWD format),
+so nothing vitrind says about itself is the evidence.
+
+## What is asserted
+
+1. **Lock and unlock reach the whole window** while the app repaints a 32x32
+   square on every frame it is given: no pixel of the app's background is left after a
+   lock, none of the cover after an unlock. `damage-client` is an honest app:
+   it repaints a small area and nothing else.
+2. **The file picker is on screen while it takes the keys**, over that same
+   repainting app: its card appears, its Cancel button ends it as `cancelled` and
+   the app is back; raised again, Enter hands over the file of the row it showed.
+
+The defect needs a repaint and the lock in the same frame, so (1) arranges it by
+holding the app back for a moment (`type_beside_a_repaint`). Run 14 times against
+a build without the fix, it failed 13 times. The display-free and deterministic
+form of the same claim is the unit test
+`a_change_beside_the_apps_damage_is_uploaded_whole`.
+
+## Not asserted
+
+The zero-copy path (GHSA-45q9-f9p4-7gmm): it needs a GPU and a shim that sends
+dmabufs, and the shipped shim attaches shm only (#253). What is presented there
+is pinned by unit tests on the functions that decide it. (2) is the shm path.
+
+Needs `VITRIN_C_SHIM_BIN`, `Xvfb` and `libXtst`. Without the shim it skips, as
+the rest of the real-app ladder does; with it, a missing X tool is a failure.
+"""
+
+from __future__ import annotations
+
+import collections
+import ctypes
+import os
+import pathlib
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__)))), "sdk", "python", "src"))
+
+from harness import (  # noqa: E402
+    IntegrationTest,
+    descendant_named,
+    exe_identity,
+    file_identity,
+    shims_of,
+    whole_realm_grant,
+)
+from vitrin_os import messages, protocol  # noqa: E402
+
+WLR_ENV = {
+    "WLR_BACKENDS": "headless",
+    "WLR_RENDERER": "pixman",
+    "WLR_RENDERER_ALLOW_SOFTWARE": "1",
+    "WLR_LIBINPUT_NO_DEVICES": "1",
+}
+
+#: `shim/tests/damage_client.c`'s BACKGROUND, as RGB.
+APP = (0x20, 0x40, 0x60)
+#: `lock/render.rs`'s COVER_RGBA, and `consent/render.rs`'s CARD_BG.
+COVER = (0x0A, 0x0B, 0x0F)
+PICKER = (0x14, 0x16, 0x1C)
+
+TOGGLES = int(os.environ.get("VITRIN_NESTED_LOCK_TOGGLES", "10"))
+#: A slow machine stops here with fewer, inside the harness's own alarm.
+TOGGLE_FOR_S = 45.0
+#: How long the window may take to show a change. Generous on purpose: a slow
+#: runner delivers the frame late, while the defect never delivers it -- the
+#: stale texture is what the core believes is current, until the next change.
+ARRIVES_S = 8.0
+
+
+class Screen:
+    """An Xvfb: its pixels from the framebuffer file, its keys through XTEST."""
+
+    def __init__(self, work: pathlib.Path) -> None:
+        read_end, write_end = os.pipe()
+        # `-displayfd` lets the server pick a free display and say which.
+        self._server = subprocess.Popen(
+            ["Xvfb", "-displayfd", str(write_end), "-screen", "0", "1280x800x24",
+             "-fbdir", str(work), "-nolisten", "tcp"],
+            pass_fds=(write_end,), stderr=subprocess.DEVNULL,
+        )
+        os.close(write_end)
+        with os.fdopen(read_end) as pipe:
+            number = pipe.readline().strip()
+        if not number:
+            raise RuntimeError(f"Xvfb did not start (exit {self._server.wait()})")
+        self.display = f":{number}"
+        self._fb = work / "Xvfb_screen0"
+        self._x = ctypes.CDLL("libX11.so.6")
+        self._xtst = ctypes.CDLL("libXtst.so.6")
+        self._x.XOpenDisplay.restype = ctypes.c_void_p
+        self._x.XStringToKeysym.restype = ctypes.c_ulong
+        self._x.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        self._x.XKeysymToKeycode.restype = ctypes.c_ubyte
+        self._x.XDefaultRootWindow.restype = ctypes.c_ulong
+        self._dpy = ctypes.c_void_p(self._x.XOpenDisplay(self.display.encode()))
+
+    def windows(self) -> list[int]:
+        """The top-level windows: vitrind's, since nothing else runs here."""
+        root, parent = ctypes.c_ulong(), ctypes.c_ulong()
+        kids, count = ctypes.POINTER(ctypes.c_ulong)(), ctypes.c_uint()
+        self._x.XQueryTree(
+            self._dpy, ctypes.c_ulong(self._x.XDefaultRootWindow(self._dpy)),
+            ctypes.byref(root), ctypes.byref(parent), ctypes.byref(kids), ctypes.byref(count),
+        )
+        return [kids[i] for i in range(count.value)]
+
+    def focus_the_window(self) -> None:
+        """Give the window the keyboard: there is no window manager to do it."""
+        for window in self.windows():
+            self._x.XSetInputFocus(self._dpy, ctypes.c_ulong(window), 1, ctypes.c_ulong(0))
+        self._x.XSync(self._dpy, 0)
+
+    def key(self, name: str, down: bool) -> None:
+        code = self._x.XKeysymToKeycode(self._dpy, self._x.XStringToKeysym(name.encode()))
+        self._xtst.XTestFakeKeyEvent(self._dpy, code, int(down), ctypes.c_ulong(0))
+        self._x.XSync(self._dpy, 0)
+
+    def chord(self, *names: str) -> None:
+        """Press the keys in order, release them in reverse."""
+        for name in names:
+            self.key(name, True)
+        for name in reversed(names):
+            self.key(name, False)
+
+    def shares(self) -> collections.Counter:
+        """Each colour's share of the screen, over a grid of every 8th pixel."""
+        raw = self._fb.read_bytes()
+        header = struct.unpack(">25I", raw[:100])  # XWDFileHeader
+        width, height, stride, colours = header[4], header[5], header[12], header[19]
+        base = header[0] + colours * 12
+        seen: collections.Counter = collections.Counter()
+        for y in range(0, height, 8):
+            for x in range(0, width, 8):
+                at = base + y * stride + x * 4
+                blue, green, red = raw[at:at + 3]
+                seen[(red, green, blue)] += 1
+        total = sum(seen.values())
+        return collections.Counter({c: n / total for c, n in seen.items()})
+
+    def close(self) -> None:
+        self._server.terminate()
+        self._server.wait()
+
+
+class NestedWindow(IntegrationTest):
+    def setUp(self) -> None:
+        super().setUp()
+        named = os.environ.get("VITRIN_C_SHIM_BIN")
+        if not named or os.environ.get("VITRIN_SKIP_REAL_APP"):
+            self.skipTest("VITRIN_C_SHIM_BIN is not set: no real C shim to run")
+        self.shim_bin = pathlib.Path(named).resolve()
+        app = self.shim_bin.parent / "damage-client"
+        self.assertTrue(app.exists(), f"{app} is co-built with the shim; rebuild it")
+        self.assertIsNotNone(shutil.which("Xvfb"), "this gate needs Xvfb (apt: xvfb)")
+        self.work = pathlib.Path(tempfile.mkdtemp(prefix="vitrin-nested-"))
+        self.addCleanup(shutil.rmtree, self.work, True)
+        self.root = self.work / "docs"
+        self.root.mkdir()
+        self.file = self.root / "alpha.txt"
+        self.file.write_bytes(b"the human's file\n")
+
+        self.screen = Screen(self.work)
+        self.addCleanup(self.screen.close)
+        env = {
+            **WLR_ENV,
+            "DISPLAY": self.screen.display,
+            "WAYLAND_DISPLAY": "",
+            "LIBGL_ALWAYS_SOFTWARE": "1",
+        }
+        self.session = self.core(
+            nested=True,
+            shim=self.shim_bin,
+            command=app,
+            args=["--run-ms", "120000"],
+            env_allow=tuple(WLR_ENV),
+            extra_env=env,
+            log_file=self.work / "core.log",
+            picker_root=self.root,
+        )
+        self.assertEqual(
+            exe_identity(shims_of(self.session.pid)[0]), file_identity(self.shim_bin),
+            "the realm must run the real C shim",
+        )
+        self.await_share(APP, 0.9, "the app's first frame")
+        self.screen.focus_the_window()
+
+    def await_share(self, colour: tuple[int, int, int], least: float, what: str) -> None:
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            shares = self.screen.shares()
+            if shares[colour] >= least:
+                return
+            time.sleep(0.05)
+        self.fail(
+            f"{what} never reached the window: {colour} covers {shares[colour]:.1%}, "
+            f"wanted {least:.0%}; most common {shares.most_common(3)}\n{self.session.output()}"
+        )
+
+    def type_beside_a_repaint(self, *keys: str) -> None:
+        """Press `keys` so that the last one arrives while the core takes in a
+        repaint of the app's, and one frame is drawn for both.
+
+        That is the frame the defect needs, and left to chance it is rare: the
+        app commits some milliseconds after each frame, in step with the core.
+        So the app is held until the core has drawn everything it owes, then let
+        go, and the key is pressed the moment its commit sets the core to work.
+        """
+        app = descendant_named(self.session.pid, "damage-client")
+        self.assertIsNotNone(app, "the realm's app is gone")
+        os.kill(app, signal.SIGSTOP)
+        try:
+            for name in keys[:-1]:
+                self.screen.key(name, True)
+            self.await_the_core(idle=True)
+        finally:
+            os.kill(app, signal.SIGCONT)
+        self.await_the_core(idle=False)
+        self.screen.chord(keys[-1])
+        for name in reversed(keys[:-1]):
+            self.screen.key(name, False)
+
+    def await_the_core(self, *, idle: bool) -> None:
+        """Until the core has slept for 0.2 s on end, or until it runs."""
+        stat = pathlib.Path(f"/proc/{self.session.pid}/stat")
+        deadline = slept_since = time.monotonic()
+        deadline += 10.0
+        while time.monotonic() < deadline:
+            if stat.read_text().rsplit(")", 1)[1].split()[0] == "S":
+                if idle and time.monotonic() - slept_since > 0.2:
+                    return
+            elif idle:
+                slept_since = time.monotonic()
+            else:
+                return
+        self.fail(f"the core never went {'idle' if idle else 'to work'}")
+
+    def what_stays(self, colour: tuple[int, int, int]) -> tuple[float, float]:
+        """Wait for `colour` to leave the window: the share left, and the wait."""
+        began = time.monotonic()
+        while True:
+            left, waited = self.screen.shares()[colour], time.monotonic() - began
+            if left == 0 or waited > ARRIVES_S:
+                return left, waited
+            time.sleep(0.02)
+
+    def test_a_lock_and_an_unlock_reach_the_whole_window(self) -> None:
+        slowest, n, began = 0.0, 0, time.monotonic()
+        while n < TOGGLES and time.monotonic() - began < TOGGLE_FOR_S:
+            n += 1
+            for keys, leaves, what in (
+                (("Control_L", "Alt_L", "Delete"), APP, "locked, and the app shows"),
+                (("Return",), COVER, "unlocked, and the lock shows"),
+            ):
+                self.type_beside_a_repaint(*keys)
+                left, took = self.what_stays(leaves)
+                slowest = max(slowest, took)
+                self.assertEqual(
+                    left, 0, f"toggle {n}: {what} on {left:.1%} of the window {took:.0f} s later"
+                )
+
+        # The journal is written behind the frame, so give its last line a moment.
+        want, deadline = (n, n), time.monotonic() + 5.0
+        while (seen := self.toggles_journalled()) != want and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(
+            seen, want,
+            "every chord must have locked and every Return unlocked, or the pixels above "
+            "were about nothing",
+        )
+        print(f"\n[nested-window] {n} toggles, slowest to reach the window {slowest:.2f} s")
+
+    def toggles_journalled(self) -> tuple[int, int]:
+        kinds = [entry["kind"] for entry in self.session.entries()]
+        return kinds.count("session_locked"), kinds.count("session_unlocked")
+
+    def ask(self, conn, grant) -> tuple[threading.Thread, list]:
+        """`request_file` on a thread: it blocks until the human answers."""
+        out: list = []
+
+        thread = threading.Thread(
+            target=lambda: out.append(conn.request_file(grant)), daemon=True
+        )
+        thread.start()
+        return thread, out
+
+    def answer(self, keys: tuple[str, ...], asked: tuple[threading.Thread, list]):
+        """Wait until the picker is on screen, outlast its guard, press `keys` in turn."""
+        self.await_share(PICKER, 0.05, "the raised file picker")
+        time.sleep(0.6)  # the 500 ms guard interval
+        self.assertGreater(self.screen.shares()[PICKER], 0.05, "the picker must stay drawn")
+        for key in keys:
+            self.screen.chord(key)
+        thread, out = asked
+        thread.join(15.0)
+        self.assertTrue(out, f"{keys} did not answer the picker\n{self.session.output()}")
+        self.await_share(APP, 0.9, "the app, once the picker is down")
+        self.assertEqual(self.screen.shares()[PICKER], 0)
+        return out[0]
+
+    def test_the_picker_is_on_screen_while_it_takes_the_keys(self) -> None:
+        conn = self.session.connect()
+        self.addCleanup(conn.close)
+        grant = whole_realm_grant(conn, verbs=("designate.file",))
+
+        # Escape is the dead-man chord, never a picker key (`picker/keys.rs`):
+        # Cancel is a button, two Tabs from the listing.
+        cancelled = self.answer(("Tab", "Tab", "Return"), self.ask(conn, grant))
+        self.assertIsInstance(cancelled, messages.PowerboxRefusedEvent)
+        self.assertEqual(cancelled.code, protocol.PowerboxRefusal.CANCELLED)
+
+        given = self.answer(("Return",), self.ask(conn, grant))
+        self.addCleanup(os.close, given.fd)
+        self.assertTrue(
+            os.path.samestat(os.fstat(given.fd), self.file.stat()),
+            "Enter must hand over the file of the row the picker showed",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

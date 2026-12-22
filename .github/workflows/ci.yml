@@ -1863,7 +1863,7 @@ jobs:
           # check on a file no one had claimed to write. The extraction below
           # is anchored to array ENTRIES (two-space indent, then the name) so
           # a comment can never nominate a gate.
-          for gate in test_real_trust_band.py test_two_realms.py test_layout.py test_input_switch.py test_attention.py test_real_clipboard.py test_screenshot.py test_real_gestures.py test_real_confinement.py test_launch.py test_shell.py test_real_seccomp.py test_real_powerbox.py test_real_in_transition.py; do
+          for gate in test_real_trust_band.py test_two_realms.py test_layout.py test_input_switch.py test_attention.py test_real_clipboard.py test_screenshot.py test_real_gestures.py test_real_confinement.py test_launch.py test_shell.py test_real_seccomp.py test_real_powerbox.py test_real_in_transition.py test_nested_window.py; do
             if [ ! -f "tests/integration/$gate" ]; then
               echo "::error::named property gate tests/integration/$gate is missing -- unittest discover would not collect it and this job would stay green with that property's evidence contributing nothing. Restore it, or retire it from run.sh's PROPERTY_GATES, this list, and tests/integration/README.md's gate table together."
               missing=1
@@ -1884,7 +1884,7 @@ jobs:
             test_real_clipboard.py test_screenshot.py test_real_gestures.py \
             test_real_confinement.py test_launch.py test_shell.py \
             test_real_seccomp.py test_real_powerbox.py \
-            test_real_in_transition.py \
+            test_real_in_transition.py test_nested_window.py \
             | sort -u)
           if [ "$runsh_gates" != "$ci_gates" ]; then
             echo "::error::this job's copy of run.sh's PROPERTY_GATES has drifted. It has drifted three times before, each time leaving named gates unguarded while this job stayed green. Diff follows; edit run.sh, this list and tests/integration/README.md's gate table together."
@@ -1962,6 +1962,16 @@ jobs:
         # that list already, so the gate FAILS-not-skips on a missing app.
         if: hashFiles('tests/integration/run.sh') != ''
         run: sudo bash shim/ci/install-deps.sh
+
+      - name: Install an X server for the nested-window gate
+        # `test_nested_window.py` opens `vitrind --nested` in a real X11 window:
+        # Xvfb is the screen, libXtst types on it, Mesa's software EGL draws,
+        # and the rest is what winit dlopens on X11. Not in install-deps.sh:
+        # that list is the shim's build, and no shim job needs a display.
+        if: hashFiles('tests/integration/run.sh') != ''
+        run: |
+          sudo apt-get install -y -qq xvfb libxtst6 libegl1 libgl1-mesa-dri \
+            libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxi6 libxrandr2
 
       - name: Warm build (workspace)
         # Separates compile time from the suite's 10-minute budget: vitrind

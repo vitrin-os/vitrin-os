@@ -675,13 +675,30 @@ impl ConsentSurface {
         self.show(prompt);
     }
 
+    /// Test-only `show_picker` — see [`Self::show_for_test`].
+    #[cfg(test)]
+    pub(crate) fn show_picker_for_test(&mut self, content: PickerContent) {
+        self.show_picker(content);
+    }
+
     /// Test-only `dismiss` — see [`Self::show_for_test`].
     #[cfg(test)]
     pub(crate) fn dismiss_for_test(&mut self) {
         self.dismiss();
     }
 
-    /// The prompt currently up, if any.
+    /// Whether this surface has a card on screen, of **either** kind.
+    ///
+    /// The question every "is something of the core's up" decision means: both
+    /// cards are drawn here and both hold the human's input. Asking
+    /// [`Self::prompt`] instead left a raised picker holding the keyboard
+    /// behind a client's own texture (GHSA-45q9-f9p4-7gmm).
+    pub fn card_is_up(&self) -> bool {
+        self.prompt.is_some() || self.picker.is_some()
+    }
+
+    /// The *petition* prompt currently up, if any. `None` while the picker is
+    /// up: to ask whether anything is on screen, use [`Self::card_is_up`].
     pub fn prompt(&self) -> Option<&PromptContent> {
         self.prompt.as_ref()
     }

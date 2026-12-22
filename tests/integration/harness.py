@@ -928,6 +928,7 @@ class Core:
         binds: tuple[str, ...] = (),
         realm_init: str | os.PathLike[str] | None = None,
         picker_root: str | os.PathLike[str] | None = None,
+        nested: bool = False,
     ) -> None:
         self.runtime = pathlib.Path(runtime_dir or tempfile.mkdtemp(prefix="vitrin-it-"))
         self._owns_runtime = runtime_dir is None
@@ -1091,9 +1092,10 @@ class Core:
             # :data:`CORE_WRAPPER` for what may legally go in it.
             *CORE_WRAPPER,
             str(VITRIND),
-            "--headless",
-            "--size",
-            size,
+            # `nested` opens a window on the host session named by `extra_env`
+            # (`DISPLAY`), which decides the size; `test_nested_window.py` is
+            # the caller, on an Xvfb of its own.
+            *(("--nested",) if nested else ("--headless", "--size", size)),
             f"--consent={consent}",
             "--principals",
             str(self.principals),

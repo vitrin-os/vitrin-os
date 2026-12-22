@@ -73,15 +73,23 @@ that moves one has to move this table too.
 |---|---|---|---|---|---|---|---|
 | `text` | 8 | 36 | 278 | 278 | 0 | 278 (100%) | **0** |
 | `sibling` | 8 | 35 | 265 | 265 | 0 | 265 (100%) | **0** |
-| `rerender` | 8 | 33 | 268 | 33 | 129 | 162 (60.4%) | **0** |
+| `rerender` | 8 | 33 | 268 | 33 | 0 | 33 (12.3%) | **0** |
+
+`rerender` read 60.4% until GHSA-xrf2-jw24-f5hh. Tier 2 then also bound nodes
+whose source keys differed, 129 of them here, all rightly; on a page outside
+this corpus it bound the Delete button of one dialog to the next dialog's.
+Without the page's own source keys (the test removes them from every labelled
+node but `#app`), tier 2 carries 116 of the 268, so 55.6% are re-identified,
+with zero false identifications. That is what a source that sends no keys
+gets.
 
 What each tier holds, what it costs, and where it degrades:
 
 | Tier | Carries an id when | Measured | Degrades to invalidation when | What it cannot see |
 |---|---|---|---|---|
-| 1. source key | `source_key` is in both trees, once in each, and the role is equal | all of `text` and `sibling`. In `rerender` it carries only `#app`, the one element the page does not rebuild | the toolkit makes a new object for the element: every node a re-render rebuilds | an object the toolkit or the page reuses for another logical element of the same role. A framework that patches a list item by index instead of by key keeps the DOM node, so the key carries the id to the other item. The corpus has no such trace: Firefox sends no signal when a description changes, so the ground truth cannot follow a relabelled node |
-| 2. fingerprint | the node's own content (role, name, value, its children's roles and names) and every ancestor's content up to the nearest tier-1 anchor are unchanged and occur once in each tree, and the node is no twin (unique in its own tree without anchors) | 129 of `rerender`'s 268 opportunities | the node's text, name or value changed. A parent gained, lost or reordered a child, so the parent and everything below it is invalidated (todo add/remove, form validation, table sort). Two identical siblings are twins and stay ambiguous (the duplicate todo items) | an element replaced, in the same place, by another that agrees in every field the fingerprint reads. Nothing in the tree tells them apart |
-| 3. invalidation | nothing resolves | the other 106 `rerender` opportunities | always explicit: the old id is reported as invalidated and never reused | — |
+| 1. source key | `source_key` is in both trees, once in each, and the role is equal | all of `text` and `sibling`. In `rerender` it carries only `#app`, the one element the page does not rebuild | the toolkit makes a new object for the element: every node a re-render rebuilds | an object the toolkit or the page reuses for another logical element of the same role. A framework that patches a list item by index instead of by key keeps the DOM node, so the key carries the id to the other item, and only the node's epoch moves (`semantic/naming.rs`). The corpus has no such trace: Firefox sends no signal when a description changes, so the ground truth cannot follow a relabelled node |
+| 2. fingerprint | the two nodes' source keys do not differ, and the node's content (role, name, value, and its children's content, to the leaves) and every ancestor's content up to the nearest tier-1 anchor are unchanged and occur once in each tree, and the node is no twin (unique in its own tree without anchors) | nothing here, since Firefox's every node has a key; 116 of `rerender`'s 268 opportunities with the page's keys removed | the node's text, name or value changed. A parent gained, lost or reordered a child, so the parent and everything below it is invalidated (todo add/remove, form validation, table sort). Two identical siblings are twins and stay ambiguous (the duplicate todo items) | an element replaced, in the same place, by another that agrees in every field the fingerprint reads. Nothing in the tree tells them apart |
+| 3. invalidation | nothing resolves | the other 235 `rerender` opportunities | always explicit: the old id is reported as invalidated and never reused | — |
 
 **Collector misses show in the numbers.** Some steps' mirrors lack a node
 that the page's DOM has. In `rerender/counter`, one of the heading, the

@@ -67,6 +67,10 @@
 //! - `--wide-tree N` — with `--serve`, commit one frame whose tree is a root
 //!   and `N - 1` children, then serve: the largest trees an app may push,
 //!   for tests of what judging a use against one costs the core.
+//! - `--heavy-trees staged|surfaces|commits [N]` — with `--serve`, paint one
+//!   frame and then send the costliest trees the format allows
+//!   ([`MockShim::send_heavy_trees`]): `N` of them on one surface, one on each
+//!   of `N` surfaces, or one with every commit without pause; then serve on.
 //! - `--seat` — with `--serve`, mint the input-delivery object
 //!   ([`MockShim::get_seat`]) during bring-up, so the core's `ShimServer`
 //!   has a seat to address. A real shim mints one; the fixture defaulted to
@@ -257,6 +261,24 @@ fn main() -> ExitCode {
         if let Err(err) = shim.commit_wide_tree(nodes) {
             eprintln!("vitrin-mock-shim: --wide-tree failed: {err}");
             return ExitCode::FAILURE;
+        }
+    }
+
+    // `--heavy-trees HOW N` (GHSA-xw4h-mw8h-qx9r).
+    if let Some(at) = args.iter().position(|a| a == "--heavy-trees") {
+        let count = args.get(at + 2).and_then(|n| n.parse().ok()).unwrap_or(1);
+        let how = match args.get(at + 1).map(String::as_str) {
+            Some("staged") => vitrin_mock_shim::HeavyTrees::Staged(count),
+            Some("surfaces") => vitrin_mock_shim::HeavyTrees::Surfaces(count),
+            Some("commits") => vitrin_mock_shim::HeavyTrees::Commits,
+            other => {
+                eprintln!("vitrin-mock-shim: unknown --heavy-trees {other:?}");
+                return ExitCode::from(2);
+            }
+        };
+        if let Err(err) = shim.send_heavy_trees(how) {
+            eprintln!("vitrin-mock-shim: --heavy-trees ended: {err}");
+            return ExitCode::SUCCESS;
         }
     }
 

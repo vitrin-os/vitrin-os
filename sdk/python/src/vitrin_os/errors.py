@@ -390,7 +390,9 @@ class GrantUnsupported(GrantResolutionError):
 
 
 class Busy(GrantResolutionError):
-    """The pending-petition admission cap for this identity was reached."""
+    """No prompt for this identity right now: its pending-petition admission cap
+    was reached, or the human refused one of its prompts a moment ago. Wait
+    before asking again; each refused prompt in a row makes the wait longer."""
 
     OUTCOME = 5
 

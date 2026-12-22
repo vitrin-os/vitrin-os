@@ -1021,11 +1021,11 @@ All outcomes are recoverable: a denial is an answer, not a protocol violation.
 | entry | value | meaning |
 |---|---|---|
 | `granted` | 0 | authority active; the `resolved` event carries the effective verbs, rung, and expiry |
-| `denied` | 1 | the human said no |
+| `denied` | 1 | the human said no, to this petition or to all of them with the dead-man switch |
 | `timed_out` | 2 | the consent prompt expired unanswered; petitioning again later is legal |
 | `unavailable` | 3 | the realm was unknown, vacant, or closed while the petition was pending |
 | `unsupported` | 4 | well-formed but refused by policy: durable rung without provenance, reserved flag set, unserved resource prefix, or a defined verb this deployment does not serve (an *out-of-range* verb bit is instead fatal `invalid_argument`) |
-| `busy` | 5 | the pending-petition admission cap for this verified identity (across all of its connections) was reached |
+| `busy` | 5 | the pending-petition admission cap for this verified identity (across all of its connections) was reached, or the human refused one of its prompts a moment ago; petitioning again later is legal |
 | `layout_held` | 6 | `layout_arrange` is already spoken for on this output — by a live grant carrying it, or by another petition still pending for it |
 
 This enum types `resolved.outcome`.

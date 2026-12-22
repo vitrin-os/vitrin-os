@@ -252,7 +252,11 @@ PROPERTY_GATES=(
                                 # GHSA-q2hq-g3ff-m3ff, GHSA-qjrr-fvr4-g8hc: a
                                 # typed line answers no picker, and a folder
                                 # of look-alikes does not stop the core.
-                                # Needs Xvfb and libXtst; about a minute.
+                                # GHSA-grcc-x9f6-j95q: a principal with no
+                                # grant that keeps asking does not keep the
+                                # human's keys, and the dead-man chord ends
+                                # pickers and cards for good.
+                                # Needs Xvfb and libXtst; about two minutes.
 )
 # The rest of the suite: modules that are neither a milestone gate nor a named
 # property gate, but that `unittest discover` collects and this run is cited

@@ -45,7 +45,7 @@ use vitrin_protocol::generated::vitrin_grant::Verb;
 
 use super::{Choice, PanelContent, PromptContent};
 use crate::designation::AskedFor;
-use crate::grants::RealmId;
+use crate::grants::{PersistenceRung, RealmId};
 use crate::identity::PrincipalIdentity;
 use crate::paint::canvas::{Canvas, Rect};
 use crate::paint::script::Group;
@@ -88,6 +88,9 @@ const LABEL_GAP: u32 = 2;
 const RULE_H: u32 = 1;
 const BUTTON_H: u32 = 32;
 const BUTTON_GAP: u32 = 10;
+/// Places on the button row of every card: one for each rung a card can offer,
+/// and the last for Deny or Cancel. See [`draw_buttons`].
+const BUTTON_SLOTS: u32 = PersistenceRung::ALL.len() as u32 + 1;
 /// How many lines one field value may wrap to before it is truncated with a
 /// visible marker (see [`Text::wrap`] on why truncation is marked).
 const MAX_VALUE_LINES: usize = 3;
@@ -513,11 +516,11 @@ impl CardAction {
             // Not "OK". The verb the human is taking is handing over one
             // named thing, and a caption that named no act would read as
             // acknowledging a message rather than as taking one.
-            CardAction::Confirm => "Hand over the selected item",
+            CardAction::Confirm => "Hand over selected",
             // Not "Close". Cancelling *refuses* the ask -- the agent is told
             // `cancelled`, and a `once` rung is spent by it -- and a caption
             // that read as dismissing a window would understate that.
-            CardAction::Cancel => "Cancel - hand over nothing",
+            CardAction::Cancel => "Cancel, give nothing",
         }
     }
 }
@@ -1075,10 +1078,16 @@ fn duration_text(ms: u32) -> String {
 
 /// Draw the button row at `y` and report where each button landed.
 ///
-/// Equal widths, computed once and used for every button; the row is centered
-/// inside the content column and any remainder from the integer division goes
-/// to the outer margins (module docs: no choice may be a pixel wider than
-/// another).
+/// Equal widths, the same on every card; the row is centered inside the content
+/// column and any remainder from the integer division goes to the outer margins
+/// (module docs: no choice may be a pixel wider than another).
+///
+/// **The last button is always in the last of [`BUTTON_SLOTS`] places**
+/// (GHSA-grcc-x9f6-j95q). It is the one that gives nothing away, Deny or
+/// Cancel, on every card. When a card with fewer buttons spread them wider, a
+/// human who clicked Deny on one card had their next click land on an Allow of
+/// the card after it. The others fill the row from the left, and a card with
+/// fewer of them leaves a gap before the last.
 ///
 /// **The equal-geometry rule applies to the picker's two buttons too**, and
 /// for the same reason one level over: Confirm hands a descriptor to an agent
@@ -1096,16 +1105,25 @@ fn draw_buttons(
     if n == 0 {
         return Vec::new();
     }
-    let gaps = BUTTON_GAP * n.saturating_sub(1);
-    let width = CONTENT_W.saturating_sub(gaps) / n;
+    // More buttons than places would be a rung added without a slot for it;
+    // `no_place_on_the_row_both_refuses_and_allows` names it.
+    let slots = BUTTON_SLOTS.max(n);
+    let gaps = BUTTON_GAP * (slots - 1);
+    let width = CONTENT_W.saturating_sub(gaps) / slots;
     if width == 0 {
         return Vec::new();
     }
-    let used = width * n + gaps;
-    let mut x = CONTENT_X as i32 + ((CONTENT_W - used) / 2) as i32;
+    let used = width * slots + gaps;
+    let left = CONTENT_X as i32 + ((CONTENT_W - used) / 2) as i32;
 
     let mut boxes = Vec::with_capacity(actions.len());
     for (i, action) in actions.iter().enumerate() {
+        let slot = if i + 1 == actions.len() {
+            slots - 1
+        } else {
+            i as u32
+        };
+        let x = left + (slot * (width + BUTTON_GAP)) as i32;
         let rect = Rect {
             x,
             y,
@@ -1138,7 +1156,6 @@ fn draw_buttons(
             action: *action,
             rect,
         });
-        x += (width + BUTTON_GAP) as i32;
     }
     boxes
 }
@@ -2496,6 +2513,49 @@ mod tests {
             .controls
             .iter()
             .all(|b| matches!(b.action, CardAction::Decide(_))));
+    }
+
+    /// GHSA-grcc-x9f6-j95q: across every card there is, no column of the button
+    /// row holds a refusal on one and something else on another.
+    #[test]
+    fn no_place_on_the_row_both_refuses_and_allows() {
+        let mut cards: Vec<Vec<CardAction>> = PersistenceRung::ALL
+            .iter()
+            .map(|rung| {
+                let mut asked = PersistenceRung::ALL
+                    .iter()
+                    .filter(|r| r.narrows(*rung))
+                    .map(|r| CardAction::Decide(Choice::Allow(*r)))
+                    .collect::<Vec<_>>();
+                asked.push(CardAction::Decide(Choice::Deny));
+                asked
+            })
+            .collect();
+        cards.push(vec![CardAction::Confirm, CardAction::Cancel]);
+
+        let mut text = Text::new();
+        let (mut refuses, mut gives) = (Vec::new(), Vec::new());
+        for actions in &cards {
+            let mut rgba = vec![0u8; (CARD_WIDTH * BUTTON_H) as usize * BYTES_PER_PIXEL];
+            let mut canvas = Canvas::new(&mut rgba, CARD_WIDTH, BUTTON_H).unwrap();
+            for b in draw_buttons(&mut canvas, &mut text, actions, None, 0) {
+                match b.action {
+                    CardAction::Decide(Choice::Deny) | CardAction::Cancel => refuses.push(b.rect),
+                    CardAction::Decide(Choice::Allow(_)) | CardAction::Confirm => {
+                        gives.push(b.rect)
+                    }
+                }
+            }
+        }
+        assert_eq!(refuses.len(), cards.len());
+        assert!(refuses.iter().all(|r| *r == refuses[0]), "{refuses:?}");
+        for g in &gives {
+            assert!(
+                g.x + g.w as i32 <= refuses[0].x,
+                "{g:?} reaches {:?}",
+                refuses[0]
+            );
+        }
     }
 
     /// The picker's two buttons get identical geometry, and are painted where

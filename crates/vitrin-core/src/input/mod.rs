@@ -5659,7 +5659,7 @@ pub(crate) mod tests {
         // And the decision resolves the petition through the production
         // path, with the protocol's clean denial.
         let resolution = registry
-            .resolve_human(petition, Choice::Deny)
+            .resolve_human(petition, Choice::Deny, std::time::Instant::now())
             .expect("the petition is still pending");
         assert!(matches!(
             resolution.verdict,
@@ -5818,7 +5818,11 @@ pub(crate) mod tests {
         // is the post-prompt actuation and not a mid-prompt one.
         rig.lower(&mut registry);
         registry
-            .resolve_human(petition, crate::consent::Choice::Deny)
+            .resolve_human(
+                petition,
+                crate::consent::Choice::Deny,
+                std::time::Instant::now(),
+            )
             .expect("still pending");
         let outcome = actuate(
             &mut chokepoint,

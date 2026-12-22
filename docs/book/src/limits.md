@@ -2782,6 +2782,15 @@ who stops for half a second and then presses an arrow and Enter, meaning both
 for the app and not looking at the card, still hands over the first file. **No
 issue tracks this**: any card that a key can answer has some such sequence.
 
+**An agent that holds nothing can still interrupt you, just not without end.**
+While a consent card is up, no key or click reaches any app, and asking for one
+takes no grant. When you refuse two cards in a row from one agent, or leave them
+until they time out, that identity waits 5 seconds for its next one, and twice as
+long after each further refusal, up to 10 minutes (GHSA-grcc-x9f6-j95q). Several registered
+agents each have their own wait. The dead-man chord ends it for all of them: it
+takes down whatever card is up, and no new one is shown for the rest of the
+session. **No issue tracks this**: an agent that may ask must be able to interrupt.
+
 **A designation reaches only a powerbox-aware app, and a legacy application
 that expects a path gets nothing.** What the picker delivers to a realm is a
 file descriptor over `SCM_RIGHTS`, and the realm's shim hands it on over one

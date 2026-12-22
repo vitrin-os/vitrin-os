@@ -2772,8 +2772,9 @@ impl PrincipalServer {
         petitions: &mut PetitionRegistry,
         grants: &mut GrantTable,
         recorder: &mut Recorder,
+        now: Instant,
     ) {
-        let withdrawn = petitions.withdraw_connection(self.connection);
+        let withdrawn = petitions.withdraw_connection(self.connection, now);
         let mut removed = 0usize;
         for kind in self.objects.values() {
             if let ObjectKind::Grant(GrantHandleState::Resolved { row: Some(id) }) = kind {
@@ -4990,7 +4991,7 @@ pub(crate) mod tests {
         let choice = Choice::Allow(crate::grants::PersistenceRung::WhileRunning);
         let resolution = shared
             .petitions
-            .resolve_human(petition, choice)
+            .resolve_human(petition, choice, Instant::now())
             .expect("still pending");
         grab.lower(&mut shared.petitions, &mut surface);
         deliver(&mut server, &mut core, &mut shared, resolution);
@@ -5065,7 +5066,7 @@ pub(crate) mod tests {
 
         let resolution = shared
             .petitions
-            .resolve_human(petition, Choice::Deny)
+            .resolve_human(petition, Choice::Deny, Instant::now())
             .expect("still pending");
         grab.lower(&mut shared.petitions, &mut surface);
         deliver(&mut server, &mut core, &mut shared, resolution);
@@ -5120,7 +5121,7 @@ pub(crate) mod tests {
         );
         let resolution = shared
             .petitions
-            .resolve_human(petition, Choice::Deny)
+            .resolve_human(petition, Choice::Deny, Instant::now())
             .expect("still pending");
         grab.lower(&mut shared.petitions, &mut surface);
         deliver(&mut server, &mut core, &mut shared, resolution);
@@ -5186,6 +5187,7 @@ pub(crate) mod tests {
             .resolve_human(
                 petition,
                 Choice::Allow(crate::grants::PersistenceRung::WhileRunning),
+                Instant::now(),
             )
             .expect("pending");
         grab.lower(&mut shared.petitions, &mut surface);
@@ -5212,7 +5214,7 @@ pub(crate) mod tests {
         let petition = shared.petitions.pending_ids()[0];
         let resolution = shared
             .petitions
-            .resolve_human(petition, Choice::Deny)
+            .resolve_human(petition, Choice::Deny, Instant::now())
             .expect("pending");
         deliver(&mut server, &mut core, &mut shared, resolution);
         let entry = last_resolution(&shared);
@@ -5324,6 +5326,7 @@ pub(crate) mod tests {
             &mut shared.petitions,
             &mut shared.grants,
             &mut shared.recorder,
+            Instant::now(),
         );
         assert!(matches!(
             server.emit_consent_shown(route, &mut |f, fd| core.send_message(f, fd)),
@@ -5652,6 +5655,7 @@ pub(crate) mod tests {
             &mut shared.petitions,
             &mut shared.grants,
             &mut shared.recorder,
+            Instant::now(),
         );
         assert_eq!(shared.petitions.pending_total(), 1);
         // Removal, not revocation (the grant table's documented teardown
@@ -5675,6 +5679,7 @@ pub(crate) mod tests {
             &mut shared.petitions,
             &mut shared.grants,
             &mut shared.recorder,
+            Instant::now(),
         );
     }
 
@@ -5717,6 +5722,7 @@ pub(crate) mod tests {
             &mut shared.petitions,
             &mut shared.grants,
             &mut shared.recorder,
+            Instant::now(),
         );
         assert_eq!(shared.grants.rows(shared.now).count(), 0);
 
@@ -8398,6 +8404,7 @@ pub(crate) mod tests {
             &mut shared.petitions,
             &mut shared.grants,
             &mut shared.recorder,
+            Instant::now(),
         );
 
         // --- now read the session back out of the log ---------------------
@@ -8627,6 +8634,7 @@ pub(crate) mod tests {
             &mut shared.petitions,
             &mut shared.grants,
             &mut shared.recorder,
+            Instant::now(),
         );
 
         let entries = shared.log();
@@ -8683,6 +8691,7 @@ pub(crate) mod tests {
             &mut shared.petitions,
             &mut shared.grants,
             &mut shared.recorder,
+            Instant::now(),
         );
         let err = server
             .deliver_resolution(
@@ -8792,6 +8801,7 @@ pub(crate) mod tests {
             &mut shared.petitions,
             &mut shared.grants,
             &mut shared.recorder,
+            Instant::now(),
         );
 
         let entries = shared.log();

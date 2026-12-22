@@ -3925,6 +3925,49 @@ mod tests {
         assert_eq!(grab.raised_designation(), Some(designation(1)));
     }
 
+    /// GHSA-grcc: the same click point, on two successive cards of one petitioner.
+    #[test]
+    fn hum_the_place_that_said_deny_never_says_allow() {
+        let run = |persistence, at: Option<(f64, f64)>| {
+            let (mut registry, petition) = pending_petition(persistence);
+            let mut surface = ConsentSurface::new(crate::consent::TrustedIndicator::for_test());
+            let mut grab = ConsentGrab::new();
+            let t = t0();
+            grab.set_view(VIEW);
+            grab.raise(
+                petition,
+                t,
+                &mut registry,
+                &mut surface,
+                &mut Scratch::new().recorder,
+            )
+            .unwrap();
+            let card = grab.prompt.as_ref().unwrap().card;
+            let (ox, oy) = centered(card.0, card.1, VIEW.0, VIEW.1);
+            let deny = grab
+                .buttons()
+                .unwrap()
+                .iter()
+                .find(|b| b.choice == Choice::Deny)
+                .unwrap()
+                .rect;
+            let p = at.unwrap_or((f64::from(ox + deny.x + 20), f64::from(oy + deny.y + 10)));
+            click(&mut grab, p, awake(t));
+            (p, grab.take_decision().map(|d| d.choice))
+        };
+        let (p, first) = run(WirePersistence::Once, None);
+        assert_eq!(
+            first,
+            Some(Choice::Deny),
+            "control: the human denies card A at {p:?}"
+        );
+        let (_, second) = run(WirePersistence::WhileRunning, Some(p));
+        assert!(
+            !matches!(second, Some(Choice::Allow(_))),
+            "the same click on card B (same verbs, longer rung) answered {second:?}"
+        );
+    }
+
     /// Keys drive a picker, and every one of them is still consumed.
     #[test]
     fn keys_drive_a_raised_picker() {

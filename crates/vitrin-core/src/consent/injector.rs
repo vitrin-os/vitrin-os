@@ -73,7 +73,7 @@
 //!                     band <composites> <band_changes> ...  (band reply)
 //!                     decided-ack <queued|no-prompt|unknown-token
 //!                                 |no-such-button|malformed>
-//!                     picker <none|shown> <designation|-> <cursor> <visible>
+//!                     picker <none|shown> <designation|-> <cursor|-> <visible>
 //!                            <listing|confirm|cancel|-> <selected-hex|->
 //!                     picker-ack <queued|no-picker>
 //! ```

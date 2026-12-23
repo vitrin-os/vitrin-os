@@ -482,7 +482,7 @@ pub enum Error {
     AuthFailed = 7,
     /// server-side failure that poisoned the connection
     Internal = 8,
-    /// a documented per-connection resource bound was breached: the petition-rate ceiling, the live-object cap, or object-id exhaustion; denial-of-service confinement, not a semantic judgement
+    /// a documented per-connection resource bound was breached: the petition-rate ceiling, the refused-use ceiling, the live-object cap, or object-id exhaustion; denial-of-service confinement, not a semantic judgement
     ResourceExhausted = 9,
 }
 

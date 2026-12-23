@@ -3985,10 +3985,11 @@ fn dispatch_principal<H: RuntimeHost>(
                 // (P2.2.6), both read from the realm's own scene on the same
                 // line: where its surface sits in the view now (the
                 // placement the compositor and the router share), and
-                // whether the cached bytes are a composition of the content
-                // the scene holds now. The tree a node grant is judged
-                // against latched at the commit the scene holds, so a frame
-                // from an earlier commit is one the tree does not describe.
+                // which of the cached bytes the tree a node grant is judged
+                // against does not describe: all of them unless they are a
+                // composition of the content the scene holds now, and then
+                // what was drawn since the shim said its tree describes that
+                // content.
                 let geom = view.view_geometry();
                 let realm_view = |realm_id: &RealmId| {
                     view_cache.get(realm_id).map(|cached| {
@@ -4006,13 +4007,15 @@ fn dispatch_principal<H: RuntimeHost>(
                                     height: size.1,
                                 }
                             }),
-                            current: scene.is_some_and(|scene| {
-                                cached.key
-                                    == ViewKey {
-                                        generation: scene.generation(),
-                                        size: (width, height),
-                                    }
-                            }),
+                            undescribed: scene
+                                .filter(|scene| {
+                                    cached.key
+                                        == ViewKey {
+                                            generation: scene.generation(),
+                                            size: (width, height),
+                                        }
+                                })
+                                .and_then(Scene::drawn_since_described),
                         }
                     })
                 };
@@ -4096,6 +4099,12 @@ fn dispatch_principal<H: RuntimeHost>(
                 // and therefore needs a dispatch turn.
                 let picker_root = kernel.picker_root.as_ref();
                 let designations = &mut kernel.designations;
+                // Asked here because the sink below borrows the ledger for
+                // the rest of the dispatch, and one message is at most one use.
+                let own_designation_pending = state
+                    .server
+                    .bound_identity()
+                    .is_some_and(|who| designations.owes(who));
                 let mut designate = |ask: crate::enforcement::DesignateAsk<'_>| {
                     if picker_root.is_none() {
                         return Err(crate::enforcement::DesignateRefusal::Unavailable);
@@ -4176,6 +4185,7 @@ fn dispatch_principal<H: RuntimeHost>(
                     actuations: &mut actuations,
                     layout: &mut layout,
                     launch: &mut launch,
+                    own_designation_pending,
                     designate: &mut designate,
                     recorder: &mut kernel.recorder,
                 };
@@ -13444,9 +13454,14 @@ mod tests {
         // connection class no principal can address. It names the producer
         // of the next `push_tree` for the core's accounting and arranges,
         // stacks and routes nothing, so invariant 2 is not at stake.
+        //
+        // Re-pinned 65 -> 66 for GHSA-mfwp-6fhv-hw52, decision taken: the one
+        // message is `vitrin_shim_surface.mark_described`, on the shim
+        // connection class too. It says whether a tree describes a commit's
+        // pixels and arranges nothing, so invariant 2 is not at stake.
         assert_eq!(
             vitrin_protocol::generated::MESSAGE_COUNT,
-            65,
+            66,
             "a message was added to the IDL. If it is a request on \
              vitrin_layout_arrange or vitrin_layout_focus, D-018(2) invariant 2 is at \
              stake: this scene shows one realm, unstacked and unoverlapped, so it cannot \
@@ -13984,6 +13999,158 @@ mod tests {
             Some(&RealmId::new("realm-c")),
             "and the refused focus must not have bound the output to the vacant realm"
         );
+    }
+
+    /// **A principal's own pending designation holds its actuation and its
+    /// layout uses, and nothing else** (GHSA-pxmp-cjfm-w3pm).
+    ///
+    /// The IDL names two prompts that raise `consent_held`: the principal's
+    /// own pending petition, which the case above drives, and a designation
+    /// of its own still waiting on the human. The ask and the uses behind it
+    /// are sent in one burst, so the hold must be in force from the ask's own
+    /// dispatch and not from the round that draws the card.
+    ///
+    /// Read out of the journal, because a repeated refusal is coalesced on
+    /// the wire and its silence would read as an admission.
+    #[test]
+    fn a_pending_designation_holds_its_own_principals_actuation_and_layout() {
+        use vitrin_protocol::generated::{
+            vitrin_actuator_pointer, vitrin_actuator_text, vitrin_grant, vitrin_powerbox,
+            vitrin_view,
+        };
+        const POWERBOX: u32 = 11;
+
+        let _fd = crate::capture::tests::fd_lock();
+        let (mut rig, a, b) = two_realm_rig("designation-holds");
+        commit_into(&mut rig, &a, VIEW.0, VIEW.1, 0x11);
+        commit_into(&mut rig, &b, VIEW.0, VIEW.1, 0x99);
+        let (dir, root) = picker_fixture("holds");
+        rig.host.runtime.kernel.picker_root = Some(root);
+
+        let mut client = agent(&rig.socket);
+        send_preamble_as(&mut client, DEMO_IDENTITY, TOKEN, "realm-b");
+        send_petition_for(
+            &mut client,
+            Verb::OBSERVE
+                | Verb::ACTUATE_POINTER
+                | Verb::ACTUATE_TEXT
+                | Verb::LAYOUT_ARRANGE
+                | Verb::LAYOUT_FOCUS
+                | Verb::DESIGNATE_FILE,
+        );
+        rig.pump(Duration::from_millis(400));
+        assert_eq!(await_resolution(&mut client), Outcome::Granted);
+        mint_layout_facets(&mut client);
+        client
+            .send_message(
+                &vitrin_grant::requests::GetPowerbox { powerbox: POWERBOX }.encode(GRANT_ID),
+                None,
+            )
+            .expect("get_powerbox");
+
+        // Another principal over the same realm, asking for nothing.
+        let mut other = agent(&rig.socket);
+        send_preamble_as(&mut other, OTHER_IDENTITY, OTHER_TOKEN, "realm-b");
+        send_petition_for(&mut other, Verb::ACTUATE_POINTER);
+        rig.pump(Duration::from_millis(400));
+        assert_eq!(await_resolution(&mut other), Outcome::Granted);
+
+        let point = |client: &mut Connection| {
+            client
+                .send_message(
+                    &vitrin_actuator_pointer::requests::Move { x: 5, y: 5 }.encode(7),
+                    None,
+                )
+                .expect("move");
+        };
+        let decisions = |rig: &mut Rig, from: usize| -> Vec<(String, String)> {
+            crate::recorder::tests::of_kind(&rig.entries(), "use_decision")
+                .into_iter()
+                .skip(from)
+                .map(|e| {
+                    let answer = match e.str("decision") {
+                        "refused" => e.str("refusal"),
+                        other => other,
+                    };
+                    (e.str("verb").to_string(), answer.to_string())
+                })
+                .collect()
+        };
+        let pairs = |want: &[(&str, &str)]| -> Vec<(String, String)> {
+            want.iter()
+                .map(|(verb, answer)| (verb.to_string(), answer.to_string()))
+                .collect()
+        };
+
+        client
+            .send_message(
+                &vitrin_powerbox::requests::RequestFile {
+                    mode: vitrin_powerbox::Mode::Read,
+                }
+                .encode(POWERBOX),
+                None,
+            )
+            .expect("request_file");
+        send_focus(&mut client);
+        send_set_fullscreen(
+            &mut client,
+            vitrin_protocol::generated::vitrin_layout_arrange::Mode::Fullscreen,
+        );
+        point(&mut client);
+        client
+            .send_message(
+                &vitrin_actuator_text::requests::Type { text: "x".into() }.encode(8),
+                None,
+            )
+            .expect("type");
+        client
+            .send_message(&vitrin_view::requests::CaptureFrame {}.encode(6), None)
+            .expect("capture_frame");
+        rig.pump(Duration::from_millis(300));
+        assert_eq!(
+            rig.host.runtime.kernel.designations.outstanding(),
+            1,
+            "fixture check: the ask must still be waiting on the human"
+        );
+        let first = decisions(&mut rig, 0);
+        assert_eq!(
+            first,
+            pairs(&[
+                ("designate_file", "owed"),
+                ("layout_focus", "consent_held"),
+                ("layout_arrange", "consent_held"),
+                ("actuate_pointer", "consent_held"),
+                ("actuate_text", "consent_held"),
+                ("observe", "allowed"),
+            ]),
+            "a principal must not act behind its own file picker, and may go on watching"
+        );
+        assert_eq!(
+            rig.host.view.focused(),
+            Some(&a),
+            "a refused focus moves nothing"
+        );
+
+        point(&mut other);
+        rig.pump(Duration::from_millis(300));
+        assert_eq!(
+            decisions(&mut rig, first.len()),
+            pairs(&[("actuate_pointer", "allowed")]),
+            "another principal's uses are not held by this one's picker"
+        );
+
+        // The terminal ends the hold: here, a deadline nobody answered.
+        sweep_at(&mut rig.host, Instant::now() + Duration::from_secs(3600));
+        assert_eq!(rig.host.runtime.kernel.designations.outstanding(), 0);
+        send_focus(&mut client);
+        rig.pump(Duration::from_millis(300));
+        assert_eq!(
+            decisions(&mut rig, first.len() + 1),
+            pairs(&[("layout_focus", "allowed")]),
+            "the hold lasts exactly as long as the ask"
+        );
+        assert_eq!(rig.host.view.focused(), Some(&b));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// **The human's attention key lifts `preempted` for exactly one layout

@@ -326,7 +326,7 @@ connection.
 | `version_unsupported` | 6 | `hello` carried a protocol version the server does not implement; downgrade is refusal. |
 | `auth_failed` | 7 | Credential rejected: unknown identity, bad token, verifier failure, or `SO_PEERCRED` mismatch. The cause is never distinguished on the wire — uniform code, fixed message text, detail in the server log only. |
 | `internal` | 8 | A server-side failure that poisoned the connection. |
-| `resource_exhausted` | 9 | A documented per-connection resource bound was breached: the petition-rate ceiling, the live-object cap, or object-id exhaustion. Denial-of-service confinement, not a semantic judgement. |
+| `resource_exhausted` | 9 | A documented per-connection resource bound was breached: the petition-rate ceiling, the [refused-use ceiling](04-vitrin_grant.md#the-refused-use-ceiling), the live-object cap, or object-id exhaustion. Denial-of-service confinement, not a semantic judgement. |
 
 This enum is not a bitfield: `code` carries exactly one value. Values are immutable across versions;
 later versions append entries and mark deprecations, never renumber (see

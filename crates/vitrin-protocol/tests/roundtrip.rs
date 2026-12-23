@@ -95,6 +95,7 @@ type ObserveTree = gen::vitrin_view::requests::ObserveTree;
 type TreeReady = gen::vitrin_view::events::TreeReady;
 type PushTree = gen::vitrin_shim_surface::requests::PushTree;
 type SetTreeSource = gen::vitrin_shim_surface::requests::SetTreeSource;
+type MarkDescribed = gen::vitrin_shim_surface::requests::MarkDescribed;
 
 type PointerMove = gen::vitrin_actuator_pointer::requests::Move;
 type PointerButton = gen::vitrin_actuator_pointer::requests::Button;
@@ -301,6 +302,7 @@ impl_message!(
     TreeReady,
     PushTree,
     SetTreeSource,
+    MarkDescribed,
     ClickNode,
     TypeInto,
     Stale,
@@ -805,6 +807,10 @@ fn set_tree_source() -> impl Strategy<Value = SetTreeSource> {
         .prop_map(|source| SetTreeSource { source })
 }
 
+fn mark_described() -> impl Strategy<Value = MarkDescribed> {
+    Just(MarkDescribed {})
+}
+
 fn frame_done() -> impl Strategy<Value = FrameDone> {
     any_u32().prop_map(|time_ms| FrameDone { time_ms })
 }
@@ -1144,6 +1150,10 @@ roundtrip_test!(roundtrip_vitrin_shim_surface_commit, commit());
 roundtrip_test!(
     roundtrip_vitrin_shim_surface_set_tree_source,
     set_tree_source()
+);
+roundtrip_test!(
+    roundtrip_vitrin_shim_surface_mark_described,
+    mark_described()
 );
 roundtrip_test!(roundtrip_vitrin_shim_surface_frame_done, frame_done());
 roundtrip_test!(roundtrip_vitrin_shim_surface_buffer_done, buffer_done());

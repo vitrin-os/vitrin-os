@@ -19,7 +19,7 @@ pub const PROTOCOL_VERSION: u32 = 2;
 /// enumerating every message (e.g. the round-trip table) checks its own
 /// length against this, so a message added to the IDL cannot ship silently
 /// untested.
-pub const MESSAGE_COUNT: usize = 65;
+pub const MESSAGE_COUNT: usize = 66;
 
 /// Every `interface/@verb` in the document, in interface document order:
 /// the grant verbs that have a facet interface to be exercised through.

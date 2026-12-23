@@ -133,7 +133,8 @@
 //!       refused `not_granted`. After 5a, so a vacant realm still answers
 //!       `no_surface`; before 5b-5d, because whether the grant reaches the
 //!       target is the grant's own judgement, and an out-of-scope use spends
-//!       no token. A capture and a tree read are never refused for scope.
+//!       no token (it counts against the refused-use ceiling, below). A
+//!       capture and a tree read are never refused for scope.
 //!    a''. **the compare-and-swap** (P2.3.2, C3; "Compare-and-swap" below):
 //!       a node-addressed actuation (`click_node`, `type_into`) is performed
 //!       only if its target is as the agent observed it at
@@ -145,8 +146,11 @@
 //!       token.
 //!    b. `consent_held` (attention-contending -- actuation *and* layout, see
 //!       [`UseKind::contends_for_attention`]): the principal's own prompt is
-//!       up ([`PetitionRegistry::prompt_up_for`] -- the mapping is
-//!       documented in [`crate::petitions`]). Layout joined at WS-E.1.4
+//!       up. Two prompts count: its pending petition
+//!       ([`PetitionRegistry::prompt_up_for`] -- the mapping is
+//!       documented in [`crate::petitions`]) and a designation of its own
+//!       still waiting on the human ([`UseEnv::own_designation_pending`]).
+//!       Layout joined at WS-E.1.4
 //!       because a principal that could fullscreen over its own pending
 //!       card would be arranging the decision it is waiting on.
 //!    c. `preempted` (attention-contending, same set): physical human input
@@ -206,6 +210,19 @@
 //!    it, exactly as a refused use never burns a `once` rung, and a use that
 //!    needed no exemption leaves it open for the one that does.
 //!
+//! # What a refused use costs (GHSA-27vv-7chx-fj7h)
+//!
+//! A use that is not performed spends no token, and that is deliberate: quota
+//! meters what would actually happen. It is still judged, so two things bound
+//! what a client can take from the core with uses it knows will be refused:
+//!
+//! - **each is cheap**: a scope and the tree's focus are read from an index
+//!   built once per latched tree ([`crate::semantic::TreeIndex`]), never by
+//!   walking the tree at the use;
+//! - **there are only so many**: [`Chokepoint::within_refused_use_ceiling`]
+//!   counts every refused and every `stale` use of the connection, and past
+//!   the ceiling the connection is closed `resource_exhausted`.
+//!
 //! # Compare-and-swap (P2.3.2)
 //!
 //! [`compare_and_swap`] is the one place in the core where an
@@ -230,9 +247,10 @@
 //! - **capture**: [`capture::render_frame`] is given the scope's
 //!   rectangles and redacts every other pixel before the digest and the
 //!   copy, so the frame keeps its size and coordinates and what is outside
-//!   never reaches the memfd. A frame the tree does not yet describe
-//!   ([`RealmViewFrame::current`] false: the view not recomposed since the
-//!   commit the tree latched at) is redacted whole.
+//!   never reaches the memfd. The pixels the tree does not yet describe
+//!   ([`RealmViewFrame::undescribed`]) are redacted too: what was drawn since
+//!   the shim last said its tree describes the surface, or the whole frame
+//!   when that is not known.
 //! - **observe_tree**: [`semantic::render_tree`] answers over the subtree
 //!   ([`crate::semantic::TreeSlot::answer_scoped`]), whole or as a delta.
 //! - **pointer**: a move is admitted at the point it is delivered to (after
@@ -240,7 +258,9 @@
 //!   delivered at the grant's last admitted move, re-asserted first through
 //!   the same single mint, because the principal's pointer is moved by its
 //!   other grants on the realm too.
-//! - **text**: admitted while the tree's one focused node is in the subtree.
+//! - **text**: admitted while the tree's one focused node is in the subtree,
+//!   and only if no key in it can move focus before the rest of it arrives
+//!   ([`text_stays_put`]): focus is judged once, for the whole string.
 //!
 //! Every one of these reads the tree **at the use**. A node the tree no
 //! longer holds gives the empty scope, and node ids are never reissued
@@ -303,10 +323,12 @@
 //! **`consent_held` mapping**: decided and documented in
 //! [`crate::petitions`] (prompt *shown* holds, `queued` does not; keyed by
 //! verified identity across its connections; the hold ends when the
-//! petition leaves the pending table). This module only consults
-//! [`PetitionRegistry::prompt_up_for`], so P1.7.2's renderer inherits the
-//! enforcement semantics by calling `mark_prompt_shown` -- no chokepoint
-//! change.
+//! petition leaves the pending table). For petitions this module only
+//! consults [`PetitionRegistry::prompt_up_for`], so P1.7.2's renderer
+//! inherits the enforcement semantics by calling `mark_prompt_shown` -- no
+//! chokepoint change. The second prompt, a file picker, holds from the ask's
+//! admission to its terminal (IDL `vitrin_powerbox`), drawn yet or not: the
+//! designation ledger answers it, through [`UseEnv::own_designation_pending`].
 //!
 //! # One natural emission site (the P1.4.5 seam, now consumed)
 //!
@@ -342,7 +364,6 @@ use vitrin_ipc::TransportError;
 use vitrin_protocol::generated::vitrin_actuator_pointer::ButtonState;
 use vitrin_protocol::generated::vitrin_grant::{self as grant, Refusal, Verb};
 use vitrin_protocol::generated::vitrin_launcher as launcher;
-use vitrin_protocol::generated::vitrin_view::NodeState;
 
 use crate::capture::{self, RealmViewFrame};
 use crate::designation::{AskedFor, DesignationId};
@@ -356,6 +377,19 @@ use crate::semantic::{self, InvalidationCounts, Moved, NodeScope};
 
 /// Nanoseconds per second, for exact integer bucket arithmetic.
 const NANOS_PER_SEC: u64 = 1_000_000_000;
+
+/// The refused-use ceiling: how many uses one connection may have refused or
+/// answered `stale`, as a burst and per second after it, before the core
+/// closes it (`resource_exhausted`, IDL `vitrin_grant.refused`).
+///
+/// Such a use spends no token of its grant's rate, on purpose, and still
+/// costs the core a judgement, so without a bound of their own these uses
+/// were free without end (GHSA-27vv-7chx-fj7h). Fixed rather than the grant's
+/// `max_event_rate`: at a grant of one event per second that would throw out
+/// an honest agent for the second move of a drag that left its node. This one
+/// is above the 1000 Hz of the fastest pointer an agent could imitate, which
+/// is the floor the IDL promises.
+const REFUSED_USES_PER_SEC: NonZeroU32 = NonZeroU32::new(1024).unwrap();
 
 /// How long an admitted designation's terminal may stay owed (issue #343).
 ///
@@ -733,6 +767,12 @@ impl UseKind {
 /// message: everything the chokepoint's use-context judgements and the
 /// admitted operation need, borrowed for the call.
 pub(crate) struct UseEnv<'a> {
+    /// Whether the asking principal has a designation of its own still
+    /// waiting on the human: the second prompt behind `consent_held` (step
+    /// 5b). Answered by [`crate::designation::Ledger::owes`], which keys on
+    /// the principal, so an ask on one of its connections holds its uses on
+    /// all of them.
+    pub own_designation_pending: bool,
     /// The realm's latest completed view, `None` while the realm has no
     /// surface (shim never attached, crashed, or exited): the
     /// `no_surface` judgement (capture and actuation alike) and the
@@ -1348,11 +1388,31 @@ impl GrantUseState {
 #[derive(Debug, Default)]
 pub(crate) struct Chokepoint {
     states: BTreeMap<u32, GrantUseState>,
+    /// [`REFUSED_USES_PER_SEC`], over every grant of the connection.
+    refused_uses: Option<TokenBucket>,
 }
 
 impl Chokepoint {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Count one judged use against the refused-use ceiling
+    /// ([`REFUSED_USES_PER_SEC`]) if it was refused or `stale`. `false` when
+    /// the connection is past it: the caller closes it.
+    ///
+    /// Asked by [`Self::enforce_use`]'s one caller, of the outcome it just
+    /// recorded, so every refusal counts whichever step gave it and whether
+    /// or not it was voiced.
+    pub fn within_refused_use_ceiling(&mut self, outcome: &UseOutcome, now: Instant) -> bool {
+        match outcome {
+            UseOutcome::Refused { .. } | UseOutcome::Stale { .. } => self
+                .refused_uses
+                .get_or_insert_with(|| TokenBucket::full(REFUSED_USES_PER_SEC, now))
+                .take(REFUSED_USES_PER_SEC, now)
+                .is_ok(),
+            _ => true,
+        }
     }
 
     /// **THE enforcement chokepoint** (PRD Doc 2 §5; issue #28): every
@@ -1389,7 +1449,7 @@ impl Chokepoint {
         // A `node:` grant's reach at this use (P2.2.6), computed once at
         // step 5a' and read again by the operation it admits, so the use is
         // judged and performed against the same tree.
-        let mut scope: Option<NodeScope> = None;
+        let mut scope: Option<NodeScope<'_>> = None;
 
         // The decision chain (module docs). Every early exit is a typed
         // refusal -- fail closed: no path falls through to the operation
@@ -1447,7 +1507,9 @@ impl Chokepoint {
                         .get(&req.grant_wire_id)
                         .and_then(|state| state.node_point)
                         .is_some_and(|(x, y)| reach.covers_point(x, y)),
-                    UseKind::Text(SeatInputKind::Text { .. }) => reach.holds_focus(),
+                    UseKind::Text(SeatInputKind::Text { text }) => {
+                        reach.holds_focus() && text_stays_put(text)
+                    }
                     // A node-addressed actuation (P2.3.2) is in scope iff
                     // its target is in the granted subtree now. A target
                     // the tree no longer holds is in no subtree, so it is
@@ -1457,10 +1519,8 @@ impl Chokepoint {
                     // exist. Its cost is named in the IDL: under a `node:`
                     // grant a removed target is answered `not_granted`
                     // where a whole-realm grant hears `stale`.
-                    UseKind::ClickNode(act) | UseKind::TypeInto(act, _) => env
-                        .realm_tree
-                        .and_then(semantic::TreeSlot::tree)
-                        .is_some_and(|tree| node.subtree(tree).contains(&act.node)),
+                    UseKind::ClickNode(act) => reach.holds(act.node),
+                    UseKind::TypeInto(act, text) => reach.holds(act.node) && text_stays_put(text),
                     // Admission serves `node:` only for the three verbs
                     // above, so nothing else reaches here; if it did, a
                     // selector that cannot narrow a use must not carry it.
@@ -1543,8 +1603,10 @@ impl Chokepoint {
                 // it -- would be arranging the very decision it is waiting
                 // on. (Invariant 3 makes the card itself untouchable
                 // whatever this gate does; this gate is the layer above,
-                // and both exist.)
-                if petitions.prompt_up_for(req.principal) {
+                // and both exist.) Its own file picker is such a prompt too:
+                // the human's keyboard is in it, and nobody would see what
+                // the agent did behind it.
+                if petitions.prompt_up_for(req.principal) || env.own_designation_pending {
                     break 'decide Err(Denial::Refuse(Refuse::code(Refusal::ConsentHeld)));
                 }
                 // 5c, preempted (attention-contending uses only): physical
@@ -1698,18 +1760,17 @@ impl Chokepoint {
             UseKind::Capture => {
                 let rendered = match live_view(env.realm_view) {
                     // A `node:` grant keeps its subtree's rectangles and
-                    // nothing else; of a frame the tree does not describe
-                    // (the view not yet recomposed since the commit the tree
-                    // latched at) it keeps nothing.
+                    // nothing else, less the pixels the tree does not
+                    // describe (`RealmViewFrame::undescribed`).
                     Some(view) => {
-                        let keep = scope.as_ref().map(|scope| {
-                            if view.current {
-                                scope.rects().to_vec()
-                            } else {
-                                Vec::new()
-                            }
+                        let keep = scope.as_ref().map(|scope| match view.undescribed {
+                            Some(drawn) => capture::Kept {
+                                rects: scope.rects(),
+                                except: scope.drawn_into(drawn),
+                            },
+                            None => capture::Kept::default(),
                         });
-                        capture::render_frame(view, keep.as_deref())
+                        capture::render_frame(view, keep.as_ref())
                     }
                     // Unreachable: the chain refused `no_surface` above at
                     // the same `now`. Surface typed and fail-closed --
@@ -2341,14 +2402,27 @@ fn live_view<'v, 'p>(view: Option<&'v RealmViewFrame<'p>>) -> Option<&'v RealmVi
 /// A `node:` grant's reach in the grant's realm's view now (P2.2.6): the
 /// view's tree, the surface's placement and the view's size, from the same
 /// `env` the use is performed against.
-fn node_scope(node: NodeSelector, env: &UseEnv<'_>) -> NodeScope {
+fn node_scope<'a>(node: NodeSelector, env: &UseEnv<'a>) -> NodeScope<'a> {
     let view = live_view(env.realm_view);
     NodeScope::of(
-        env.realm_tree.and_then(semantic::TreeSlot::tree),
+        env.realm_tree.and_then(semantic::TreeSlot::index),
         node,
         view.and_then(|v| v.surface),
         view.map_or((0, 0), |v| (v.width, v.height)),
     )
+}
+
+/// Whether every character of `text` lands where its first one does, as far
+/// as the core can tell (IDL `vitrin_actuator_text.type`, node scope).
+///
+/// Focus is judged once for the whole string, so under a `node:` grant
+/// nothing in it may follow a key that can move focus. A tab is delivered as
+/// Tab, whose purpose is to leave the element, so it is refused anywhere. A
+/// newline is delivered as Return, which acts on the focused element: allowed
+/// as the last character, where nothing follows it, and refused before that.
+fn text_stays_put(text: &str) -> bool {
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    !body.contains('\n') && !text.contains('\t')
 }
 
 /// Linux evdev `BTN_LEFT`, the primary button `click_node` clicks (IDL).
@@ -2433,18 +2507,10 @@ fn compare_and_swap(act: NodeAct, need: NodeNeed, env: &UseEnv<'_>) -> Cas {
                 None => stale(Moved::unpointable),
             }
         }
-        NodeNeed::Focus => {
-            let focused = NodeState::Focused as u32;
-            let mut holders = tree
-                .nodes
-                .iter()
-                .filter(|(_, n)| n.states.contains(&focused))
-                .map(|(&id, _)| id);
-            match (holders.next(), holders.next()) {
-                (Some(only), None) if only == act.node => Cas::Current { point: None },
-                _ => stale(Moved::unfocused),
-            }
-        }
+        NodeNeed::Focus => match slot.index().and_then(semantic::TreeIndex::focus) {
+            Some(only) if only == act.node => Cas::Current { point: None },
+            _ => stale(Moved::unfocused),
+        },
     }
 }
 
@@ -2777,7 +2843,7 @@ mod tests {
             width: 64,
             height: 48,
             surface: None,
-            current: true,
+            undescribed: Some(&[]),
         };
         let clamped = clamp_to_view(
             SeatInputKind::Motion { x: 1e6, y: -3.0 },
@@ -2834,14 +2900,14 @@ mod tests {
             width: 8,
             height: 6,
             surface: None,
-            current: true,
+            undescribed: Some(&[]),
         };
         let realm_a = RealmViewFrame {
             rgba: &large,
             width: 64,
             height: 48,
             surface: None,
-            current: true,
+            undescribed: Some(&[]),
         };
         let far = || SeatInputKind::Motion { x: 1e6, y: 1e6 };
         assert_eq!(
@@ -3354,9 +3420,8 @@ mod tests {
         chokepoint: Chokepoint,
         slot: TreeSlot,
         rgba: Vec<u8>,
-        /// Whether the view's pixels are a composition of the commit the
-        /// tree latched at.
-        current: bool,
+        /// What the tree does not describe of the view's pixels.
+        undescribed: Option<Vec<crate::scene::DamageRect>>,
     }
 
     /// What one use did: its outcome, every seat input handed to the
@@ -3426,7 +3491,7 @@ mod tests {
                 chokepoint: Chokepoint::new(),
                 slot,
                 rgba,
-                current: true,
+                undescribed: Some(Vec::new()),
             }
         }
 
@@ -3461,7 +3526,7 @@ mod tests {
                 width: VIEW.0,
                 height: VIEW.1,
                 surface: Some(SURFACE),
-                current: self.current,
+                undescribed: self.undescribed.as_deref(),
             };
             let mut delivered = Vec::new();
             let mut payload = None;
@@ -3480,6 +3545,7 @@ mod tests {
                     &mut self.grants,
                     &self.registry,
                     UseEnv {
+                        own_designation_pending: false,
                         realm_view: Some(&view),
                         realm_tree: Some(&self.slot),
                         tree_observer: Some(&mut observer),
@@ -3596,9 +3662,10 @@ mod tests {
 
     /// **Capture under a `node:` grant, per pixel**: the toolbar's rectangle
     /// placed in the view (8, 12, 48, 8; its button is inside it) is the
-    /// source's, every other pixel is redacted; a frame the tree does not
-    /// describe is redacted whole; and once the toolbar is gone, so is
-    /// everything.
+    /// source's, every other pixel is redacted; so is what was drawn since
+    /// the tree described the surface, placed as the toolbar is; a frame the
+    /// tree describes nothing of is redacted whole; and once the toolbar is
+    /// gone, so is everything.
     #[test]
     fn a_node_grants_capture_is_redacted_outside_its_subtree_pixel_by_pixel() {
         let _fd = crate::capture::tests::fd_lock();
@@ -3607,12 +3674,28 @@ mod tests {
         admitted(&used);
         assert_redacted(&fx, used.payload.as_deref().unwrap(), &[(8, 12, 48, 8)]);
 
-        fx.current = false;
+        // View x 20 to 30 over the toolbar's full height, and a spot off it.
+        let drawn = |x, y, width, height| crate::scene::DamageRect {
+            x: x - SURFACE.x as i32,
+            y: y - SURFACE.y as i32,
+            width,
+            height,
+        };
+        fx.undescribed = Some(vec![drawn(20, 9, 10, 20), drawn(8, 30, 4, 4)]);
+        let used = fx.use_(UseKind::Capture);
+        admitted(&used);
+        assert_redacted(
+            &fx,
+            used.payload.as_deref().unwrap(),
+            &[(8, 12, 12, 8), (30, 12, 26, 8)],
+        );
+
+        fx.undescribed = None;
         let used = fx.use_(UseKind::Capture);
         admitted(&used);
         assert_redacted(&fx, used.payload.as_deref().unwrap(), &[]);
 
-        fx.current = true;
+        fx.undescribed = Some(Vec::new());
         fx.push(None, false);
         let used = fx.use_(UseKind::Capture);
         admitted(&used);
@@ -3800,6 +3883,50 @@ mod tests {
         assert_eq!(used.delivered, [SeatInputKind::Text { text: "ok".into() }]);
     }
 
+    /// **One text may not carry itself out of the subtree**
+    /// (GHSA-5w2m-3xjh-843c). Focus is judged once for the whole string, and
+    /// a tab in it, or a newline with text behind it, is a key that can move
+    /// focus before the rest arrives. Both requests refuse such a text
+    /// `not_granted` with the focus where it should be, and deliver none of
+    /// it. A newline that ends the text is delivered, and a whole-realm
+    /// grant's text is not affected.
+    #[test]
+    fn a_node_grants_text_may_not_move_focus_and_go_on() {
+        let _fd = crate::capture::tests::fd_lock();
+        let into = |node, epoch, text: &str| {
+            UseKind::TypeInto(
+                NodeAct {
+                    node,
+                    expected_epoch: epoch,
+                },
+                text.into(),
+            )
+        };
+        let mut fx = NodeFixture::new(Some("button"), NodeFixture::toolbar);
+        let (button, epoch) = (core_id(&fx.slot, "button"), fx.slot.epoch());
+        for text in [
+            "x\ty", "\ty", "x\t", "\t", "x\ny", "\n\n", "x\n\t", "x\ty\n",
+        ] {
+            refused_not_granted(&fx.use_(type_(text)));
+            refused_not_granted(&fx.use_(into(button, epoch, text)));
+        }
+        for text in ["x", "x\n", "\n", ""] {
+            for kind in [type_(text), into(button, epoch, text)] {
+                let used = fx.use_(kind);
+                admitted(&used);
+                assert_eq!(used.delivered, [SeatInputKind::Text { text: text.into() }]);
+            }
+        }
+
+        let mut fx = NodeFixture::new(Some("button"), whole_realm);
+        let text = "a\tb\nc";
+        for kind in [type_(text), into(button, epoch, text)] {
+            let used = fx.use_(kind);
+            admitted(&used);
+            assert_eq!(used.delivered, [SeatInputKind::Text { text: text.into() }]);
+        }
+    }
+
     /// **The tree, under a `node:` grant**: the subtree rooted at the
     /// toolbar, and nothing else, and the empty tree once it is gone.
     #[test]
@@ -3956,6 +4083,7 @@ mod tests {
                 &mut grants,
                 &registry,
                 UseEnv {
+                    own_designation_pending: false,
                     // No view: a designation is not refused by a vacant realm
                     // (`refused_by_a_vacant_realm` is false for it), and a
                     // test that supplied one could not tell the difference.
@@ -4406,6 +4534,35 @@ mod tests {
         refused_not_granted(&fx.use_(click(field, observed)));
         fx.push(None, false);
         refused_not_granted(&fx.use_(click(button, observed)));
+    }
+
+    /// GHSA-27vv-7chx-fj7h: the refused-use ceiling counts what was judged
+    /// and not performed -- out of scope and `stale` alike -- and nothing
+    /// that was performed.
+    #[test]
+    fn the_refused_use_ceiling_counts_refused_and_stale_uses_only() {
+        let mut fx = NodeFixture::new(None, NodeFixture::toolbar);
+        let observed = fx.slot.epoch();
+        let button = core_id(&fx.slot, "button");
+        let performed = fx.use_(click(button, observed));
+        admitted(&performed);
+        let outside = fx.use_(motion(0.0, 0.0));
+        refused_not_granted(&outside);
+        fx.slot.bump(EpochCause::Geometry);
+        let stale = fx.use_(click(button, observed));
+        assert!(matches!(stale.outcome, UseOutcome::Stale { .. }));
+
+        let now = Instant::now();
+        let ceiling = REFUSED_USES_PER_SEC.get();
+        let mut fresh = Chokepoint::new();
+        for i in 0..ceiling {
+            let one = if i % 2 == 0 { &outside } else { &stale };
+            assert!(fresh.within_refused_use_ceiling(&one.outcome, now), "{i}");
+            assert!(fresh.within_refused_use_ceiling(&performed.outcome, now));
+        }
+        assert!(!fresh.within_refused_use_ceiling(&stale.outcome, now));
+        assert!(!fresh.within_refused_use_ceiling(&outside.outcome, now));
+        assert!(fresh.within_refused_use_ceiling(&performed.outcome, now));
     }
 
     // -- P2.3.3: the compare-and-swap at the single chokepoint ----------------

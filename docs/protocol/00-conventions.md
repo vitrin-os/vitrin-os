@@ -607,7 +607,7 @@ the only error enum, so all fatal codes are connection-global):
 | `version_unsupported` | 6 | `hello` offered a protocol version the server does not implement — i.e. above its maximum, since additive growth means a server implements every version up to its maximum; downgrade is refusal, not negotiation |
 | `auth_failed` | 7 | credential rejected: unknown identity, bad token, verifier failure, or `SO_PEERCRED` mismatch — never distinguished on the wire (uniform code, fixed message text, detail in the server log only, §7.1) |
 | `internal` | 8 | server-side failure that poisoned the connection |
-| `resource_exhausted` | 9 | a documented per-connection resource bound was breached: the petition-rate ceiling, the live-object cap, or object-id exhaustion — denial-of-service confinement, not a semantic judgement |
+| `resource_exhausted` | 9 | a documented per-connection resource bound was breached: the petition-rate ceiling, the [refused-use ceiling](04-vitrin_grant.md#the-refused-use-ceiling), the live-object cap, or object-id exhaustion — denial-of-service confinement, not a semantic judgement |
 
 **Shim log-only conditions** (defined here, but delivered as log-and-close, not
 as a wire code):
@@ -955,7 +955,7 @@ still holds.
 
 `move`, `button`, `scroll`, `click_node` (`vitrin_actuator_pointer`); `type`,
 `type_into` (`vitrin_actuator_text`); `attach`, `damage`, `commit`, `push_tree`,
-`set_tree_source` (`vitrin_shim_surface`); `focus` ([`vitrin_layout_focus`](17-vitrin_layout_focus.md))
+`set_tree_source`, `mark_described` (`vitrin_shim_surface`); `focus` ([`vitrin_layout_focus`](17-vitrin_layout_focus.md))
 and `set_fullscreen` ([`vitrin_layout_arrange`](18-vitrin_layout_arrange.md));
 `selection`, `pointer_constraint` and `idle_inhibit`
 (`vitrin_shim_session`). Every message named after `commit` is *since 2*, and
@@ -1197,7 +1197,7 @@ messages, and nothing else:
 | `vitrin_shim_session` | events `request_selection`, `offer_selection`, `pointer_constraint_state`, `designation`; requests `selection`, `pointer_constraint`, `idle_inhibit` |
 | `vitrin_shim_seat` | events `relative_motion`, `gesture_begin`, `gesture_swipe_update`, `gesture_pinch_update`, `gesture_end` |
 | `vitrin_view` | request `observe_tree`, event `tree_ready` (P2.1.2) |
-| `vitrin_shim_surface` | requests `push_tree` (P2.1.2) and `set_tree_source` (P2.5.5) |
+| `vitrin_shim_surface` | requests `push_tree` (P2.1.2), `set_tree_source` (P2.5.5) and `mark_described` (GHSA-mfwp-6fhv-hw52) |
 
 `egress` (128) appended **no message at all** when the bit landed, and it is
 listed above with

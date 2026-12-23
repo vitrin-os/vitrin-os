@@ -150,7 +150,7 @@ these arrives as `vitrin_grant.refused(layout_focus, code, retry_after_ms)`:
 | `rate_limited` | the grant's token bucket is empty; `retry_after_ms` > 0 |
 | `no_surface` | the granted realm has no live view to show |
 | `preempted` | physical human input owns the target right now — **conditional**, see below |
-| `consent_held` | this principal's own consent prompt is up |
+| `consent_held` | this principal's own consent prompt or [file picker](13-vitrin_powerbox.md#while-an-ask-is-pending) is up |
 | `internal` | a server-side failure carrying out the binding |
 
 `capacity` is never produced — it concerns creating a realm.

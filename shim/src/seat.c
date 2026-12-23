@@ -159,8 +159,11 @@ _Static_assert(VITRIN_SHIM_SEAT_EVT_GESTURE_END_OPCODE < VITRIN_SEAT_EVENT_SLOTS
  * surface, sent by upstream.c before each `push_tree`. It is not a
  * `vitrin_shim_seat` event -- that interface's event list still ends at
  * `gesture_end` (opcode 9), so `VITRIN_SEAT_EVENT_SLOTS` is still 10 and
- * `delivered[]` is untouched. */
-_Static_assert(VITRIN_MESSAGE_COUNT == 65,
+ * `delivered[]` is untouched.
+ *
+ * 65 -> 66 for GHSA-mfwp-6fhv-hw52, the same answer: `vitrin_shim_surface.
+ * mark_described` is a request on the shim surface, and touches no seat. */
+_Static_assert(VITRIN_MESSAGE_COUNT == 66,
 	"a message was appended to the IDL -- read the paragraph above before touching "
 	"delivered[]");
 

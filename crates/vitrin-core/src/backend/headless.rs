@@ -2537,7 +2537,7 @@ mod tests {
                 width: VW,
                 height: VH,
                 surface: None,
-                current: true,
+                undescribed: Some(&[]),
             },
             None,
         )
@@ -2757,7 +2757,7 @@ mod tests {
                     width: VW,
                     height: VH,
                     surface: None,
-                    current: true,
+                    undescribed: Some(&[]),
                 },
                 None,
             )
@@ -2923,7 +2923,7 @@ mod tests {
                 width: VW,
                 height: VH,
                 surface: None,
-                current: true,
+                undescribed: Some(&[]),
             },
             None,
         )
@@ -3079,7 +3079,7 @@ mod tests {
                 width: VW,
                 height: VH,
                 surface: None,
-                current: true,
+                undescribed: Some(&[]),
             },
             None,
         )
@@ -3284,7 +3284,7 @@ mod tests {
                 width: VW,
                 height: VH,
                 surface: None,
-                current: true,
+                undescribed: Some(&[]),
             },
             None,
         )
@@ -3445,7 +3445,7 @@ mod tests {
                 width: VW,
                 height: VH,
                 surface: None,
-                current: true,
+                undescribed: Some(&[]),
             },
             None,
         )

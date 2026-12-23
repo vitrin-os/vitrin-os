@@ -870,7 +870,7 @@ red. `VITRIN_LANDLOCK=off bash tests/integration/run.sh` still exists as the
 no-ruleset control; that run announces itself as a control, is not the shipped
 default, and is evidence for no milestone.
 
-Three things survive the namespaces, and each is published rather than left
+Four things survive the namespaces, and each is published rather than left
 to be found:
 
 - **The realm keeps your supplementary groups.** `video`, `render`, `input`,
@@ -889,6 +889,15 @@ to be found:
   does not change this, for the same reason in a different mechanism: its
   `IOCTL_DEV` right is one bit per hierarchy, not a per-command filter, so the
   ruleset grants it on the node.
+- **Nothing caps what a realm writes to your disks.** Its runtime directory is
+  on the filesystem behind your `$XDG_RUNTIME_DIR` and its `HOME` is on your
+  data partition, so an app can fill either. The flight recorder's default log
+  shares the first of the two. It keeps 16 MiB allocated ahead of itself, so it
+  goes on recording when an app takes the last free block, and if that runs out
+  it retries for as long as the run lasts: entries are lost until there is room
+  again, and the log says how many. An app that never gives the space back can
+  still stop it. `--recorder PATH` on a filesystem no realm can write to is the
+  way out of that.
 - **`--isolation=off` is exactly the old, unconfined path**, and it exists so
   the confinement gates can run their positive controls. It has to be named
   on the command line; nothing selects it implicitly, and a session running

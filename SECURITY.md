@@ -387,7 +387,11 @@ does not spend a weekend on something the project already says out loud:
 - **The flight recorder is a plain JSON-lines log** (`recorder.rs`),
   explicitly *not* the signed, append-only journal the PRD describes for a
   later phase. It is not tamper-evident and nothing in the tree claims it
-  is.
+  is. What it does promise is bounded: refused and stale uses are counted
+  rather than written one by one, so a flood of them cannot grow it at the
+  rate it is sent, and a full disk interrupts it rather than ending it. A
+  realm that *keeps* the log's filesystem full longer than the 16 MiB the
+  recorder holds in reserve still loses entries (the log says how many).
 - **The consent gate proves occlusion, not the physical click.**
   [#138](https://github.com/vitrin-os/vitrin-os/issues/138) closed the half
   [#109](https://github.com/vitrin-os/vitrin-os/issues/109) left open:

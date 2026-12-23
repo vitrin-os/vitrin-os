@@ -3,7 +3,7 @@
 against the shipped `vitrind`, the real `vitrin-shim`, and a real app.
 
 This is the mock-free half of issue #207. `vitrin-mock-shim` appears nowhere in
-this path: the core execs the built C shim, which fork/execs a real
+assertions 1 to 6: the core execs the built C shim, which fork/execs a real
 `weston-terminal`, and the launched realm's pixels come back to the agent
 through the real enforcement and capture path.
 
@@ -31,6 +31,13 @@ verb had been wired straight to `spawn.rs`:
    refused `rate_limited` with a nonzero `retry_after_ms`.
 6. **The journal names who asked** — asserted on the `realm_spawned` record's
    `principal` and `grant_id`, never inferred from timing.
+7. **A launch leaves nothing behind once it is over** (GHSA-63xq-4gp9-v9rw).
+   A realm that exited keeps no descriptor in the core; a shim that hangs up
+   and ignores `SIGTERM` is killed, and never adds up to more processes than
+   the realm cap; and a core that is itself `SIGKILL`ed takes its realms with
+   it. The last two need a hostile shim — the shim is outside the TCB — so
+   there, and only there, `vitrin-mock-shim --hang-up-and-stay` takes the C
+   shim's place, under the shipped core and the shipped `vitrin-realm-init`.
 
 ## What this test deliberately does not assert
 
@@ -58,7 +65,9 @@ from __future__ import annotations
 import os
 import pathlib
 import shutil
+import signal
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -66,9 +75,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__)))), "sdk", "python", "src"))
 
 from harness import (  # noqa: E402
+    MOCK_SHIM,
     IntegrationTest,
     children_of,
+    comm_of,
     descendant_named,
+    fd_targets_of,
     has_real_content,
     shims_of,
     whole_realm_grant,
@@ -99,6 +111,15 @@ WLR_ENV = {
     "WLR_RENDERER_ALLOW_SOFTWARE": "1",
     "WLR_LIBINPUT_NO_DEVICES": "1",
 }
+
+
+#: The mock shim as a hostile one: it hangs up on its core and stays. Inside a
+#: realm `SIGTERM` is blocked for it (`vitrin-realm-init` leaves that to the
+#: shim's own handler, and this one installs none), so only `SIGKILL` ends it.
+STUBBORN = ["--serve", "--hang-up-and-stay"]
+
+#: `MAX_REALMS` (crates/vitrin-core/src/realm.rs).
+REALM_CAP = 16
 
 
 class RealLaunch(IntegrationTest):
@@ -366,3 +387,130 @@ class RealLaunch(IntegrationTest):
             )
             conn.close()
             core.terminate()
+
+    # -- 7: nothing is left behind -------------------------------------------
+
+    def _launch_through_the_bucket(self, grant) -> str | None:
+        """One launch, waiting out the rate ceiling; None at the realm cap.
+
+        A spawn that misses the core's 250 ms bound is refused `internal` and
+        leaves nothing behind, so on a loaded machine it is tried again, a few
+        times: what these tests measure is what a *launched* realm leaves.
+        """
+        failures = 0
+        while True:
+            try:
+                return grant.launch()
+            except errors.RateLimited as limited:
+                time.sleep(max(limited.retry_after_ms / 1000.0, 0.01))
+            except errors.AtCapacity:
+                return None
+            except errors.OperationFailed:
+                failures += 1
+                if failures == 5:
+                    raise
+
+    def _await(self, what: str, done, timeout: float = 15.0) -> None:
+        deadline = time.monotonic() + timeout
+        while not done():
+            self.assertLess(time.monotonic(), deadline, f"timed out waiting for {what}")
+            time.sleep(0.05)
+
+    def _stubborn_core(self):
+        """A core whose every shim is `STUBBORN`, once `realm-0` runs one."""
+        core = self.core(
+            size=REALM_SIZE, command=str(MOCK_SHIM), args=STUBBORN,
+            templates=(TEMPLATE,), wait=False,
+        )
+        self._await(
+            "realm-0's shim", lambda: shims_of(core.pid) or core.proc.poll() is not None
+        )
+        if core.proc.poll() is not None:
+            self.fail(f"the core could not start its realm:\n{core.output()[-2000:]}")
+        return core
+
+    def test_a_realm_that_exited_keeps_no_descriptor_in_the_core(self) -> None:
+        launches = int(os.environ.get("VITRIN_LAUNCHES", "40"))
+        # A file, not a pipe: every launch logs about a kilobyte, and a pipe
+        # nobody reads until the core exits is full after some sixty of them.
+        log = tempfile.NamedTemporaryFile(prefix="vitrin-launch-", suffix=".log")
+        self.addCleanup(log.close)
+        with self.launch_core(
+            realm_commands={TEMPLATE: "/usr/bin/true"}, log_file=log.name
+        ) as core:
+            self._await_startup(core, expected=1)
+            conn = core.connect()
+            grant = whole_realm_grant(conn, verbs=("realm.launch",), realm=TEMPLATE)
+
+            def settled() -> bool:
+                return len(children_of(core.pid)) == 1
+
+            def launch(count: int) -> None:
+                done = 0
+                while done < count:
+                    if self._launch_through_the_bucket(grant) is None:
+                        time.sleep(0.05)
+                    else:
+                        done += 1
+                self._await("every launched realm to exit", settled)
+
+            # A few first, so whatever the core opens lazily is open.
+            launch(3)
+            before = fd_targets_of(core.pid)
+            launch(launches)
+            after = fd_targets_of(core.pid)
+            self.assertLessEqual(
+                len(after), len(before),
+                f"{launches} realms that exited left descriptors in the core: {after}",
+            )
+            conn.close()
+            core.terminate()
+
+    def test_a_shim_that_ignores_sigterm_cannot_outgrow_the_realm_cap(self) -> None:
+        with self._stubborn_core() as core:
+            conn = core.connect()
+            grant = whole_realm_grant(conn, verbs=("realm.launch",), realm=TEMPLATE)
+            most = launched = 0
+            for _ in range(REALM_CAP + 8):
+                if self._launch_through_the_bucket(grant) is None:
+                    time.sleep(0.1)
+                else:
+                    launched += 1
+                most = max(most, len(children_of(core.pid)))
+            self.assertGreater(launched, 1)
+            self.assertLessEqual(
+                most, REALM_CAP, "realms whose shim hung up must still count against the cap"
+            )
+            # ...and every one of them is ended by the core, with the client
+            # and the session still there.
+            self._await("the core to kill every stubborn shim", lambda: not children_of(core.pid))
+            self.assertIsNotNone(self._launch_through_the_bucket(grant), "the slots come back")
+            conn.close()
+            core.terminate()
+            exited = [e for e in core.entries() if e["kind"] == "realm_exited"]
+            # `realm-0`'s shim is stubborn too, and the last launch is ended
+            # by the shutdown ladder.
+            self.assertEqual(len(exited), launched + 2)
+            for entry in exited:
+                self.assertEqual((entry["signal"], entry["core_initiated"]), (9, True), entry)
+
+    def test_a_killed_core_takes_its_realms_with_it(self) -> None:
+        with self._stubborn_core() as core:
+            [supervisor], [shim] = children_of(core.pid), shims_of(core.pid)
+
+            def running(pid: int, name: str) -> bool:
+                # A zombie is gone: who reaps it is up to this machine's init.
+                try:
+                    stat = pathlib.Path(f"/proc/{pid}/stat").read_text()
+                except OSError:
+                    return False
+                return comm_of(pid) == name and stat.rpartition(")")[2].split()[0] not in "ZX"
+
+            names = {pid: comm_of(pid) for pid in (supervisor, shim)}
+            self.assertTrue(all(running(pid, name) for pid, name in names.items()))
+            os.kill(core.pid, signal.SIGKILL)
+            core.await_exit()
+            self._await(
+                "the realm to die with its core",
+                lambda: not any(running(pid, name) for pid, name in names.items()),
+            )

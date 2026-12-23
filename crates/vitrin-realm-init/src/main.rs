@@ -18,8 +18,8 @@
 //!                            +-- becomes the SUPERVISOR: stays in the host
 //!                                pid namespace, is the process vitrind's
 //!                                `std::process::Child` names, forwards
-//!                                SIGTERM/SIGINT to PID 1, and mirrors its
-//!                                exit
+//!                                SIGTERM/SIGINT to PID 1, mirrors its
+//!                                exit, and ends the realm if vitrind dies
 //! ```
 //!
 //! # Allocation is allowed here, and that is the point
@@ -51,10 +51,11 @@ use std::ffi::{CStr, CString, OsStr};
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use vitrin_realm_init::{
     mount_fingerprint, seccomp, Config, Frame, Stage, CONFIG_MAX, IN_REALM_HOME,
-    IN_REALM_RUNTIME_DIR, IN_REALM_SHIM, PRE_EXEC_EXIT,
+    IN_REALM_RUNTIME_DIR, IN_REALM_SHIM, PRE_EXEC_EXIT, TERM_GRACE,
 };
 
 mod landlock;
@@ -356,14 +357,38 @@ fn run(chan: &Chan) -> Result<std::convert::Infallible, Fail> {
     // it would hold the old root alive after the detach.
     check(unsafe { libc::chdir(c"/".as_ptr()) }, Stage::Internal)?;
 
-    // Block the three signals the supervisor's loop consumes BEFORE the fork,
+    // Block the four signals the supervisor's loop consumes BEFORE the fork,
     // so there is no window in which a `SIGTERM` from the core's ladder is
     // taken by the default disposition and kills the supervisor outright.
-    let ladder = sigset(&[libc::SIGTERM, libc::SIGINT, libc::SIGCHLD]);
+    let ladder = sigset(&SUPERVISOR_SIGNALS);
     check(
         unsafe { libc::sigprocmask(libc::SIG_BLOCK, &ladder, std::ptr::null_mut()) },
         Stage::Internal,
     )?;
+
+    // C6b. **A supervisor must not outlive its core** (GHSA-63xq-4gp9-v9rw).
+    // Without this a core that was `SIGKILL`ed or crashed left every realm
+    // whose shim ignored the hang-up running under init.
+    //
+    // `SIGHUP` rather than `SIGKILL`, so that the shim still gets the grace
+    // period the core's own ladder would have given it (see [`supervise`]).
+    // Armed after the `unshare`, because a credential change can clear it,
+    // and read back for the same reason K10 reads PID 1's back.
+    //
+    // A core that died before this line is noticed too: PID 1 still has to
+    // receive `PROCEED`, and a dead core's channel answers EOF.
+    check(
+        unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, CORE_DIED) },
+        Stage::Internal,
+    )?;
+    let mut armed: libc::c_int = 0;
+    check(
+        unsafe { libc::prctl(libc::PR_GET_PDEATHSIG, &mut armed as *mut libc::c_int) },
+        Stage::Internal,
+    )?;
+    if armed != CORE_DIED {
+        return Err(Fail::with(Stage::Internal, libc::EPERM));
+    }
 
     // C7. The supervisor-liveness pipe, then the fork that produces PID 1.
     //
@@ -474,8 +499,18 @@ fn verify_maps(config: &Config) -> Result<(), Fail> {
 // S1-S3: the supervisor
 // ---------------------------------------------------------------------------
 
+/// What the kernel sends the supervisor when the core dies.
+const CORE_DIED: libc::c_int = libc::SIGHUP;
+
+/// Everything the supervisor waits for: the two signals it forwards, its
+/// child's end, and its parent's.
+const SUPERVISOR_SIGNALS: [libc::c_int; 4] =
+    [libc::SIGTERM, libc::SIGINT, libc::SIGCHLD, CORE_DIED];
+
 /// The supervisor: host-pid-namespace resident, the process the core's
-/// `Child` names, and from here on a signal relay and nothing else.
+/// `Child` names, and from here on a signal relay -- until the core dies, when
+/// it ends the realm itself, on the rungs the core's own ladder would have
+/// used: `SIGTERM`, [`TERM_GRACE`], `SIGKILL`.
 fn supervise(
     chan: &Chan,
     child: libc::pid_t,
@@ -495,7 +530,9 @@ fn supervise(
     // polite request would kill the supervisor, PDEATHSIG would `SIGKILL` the
     // shim, and the grace period a legitimate handler exists to use would
     // never be reached.
-    let wait_for = sigset(&[libc::SIGTERM, libc::SIGINT, libc::SIGCHLD]);
+    let wait_for = sigset(&SUPERVISOR_SIGNALS);
+    // Set once the core has died: when the shim's grace period runs out.
+    let mut kill_at: Option<Instant> = None;
     loop {
         // Reap first, so a child that died before the first `sigwaitinfo` --
         // or whose `SIGCHLD` was coalesced with another -- is still noticed.
@@ -511,17 +548,39 @@ fn supervise(
             unsafe { libc::_exit(PRE_EXEC_EXIT) };
         }
 
-        // SAFETY: `wait_for` is a fully initialized set and `info` a valid
-        // out-parameter.
+        let timeout = kill_at.map(|at| {
+            let left = at.saturating_duration_since(Instant::now());
+            libc::timespec {
+                tv_sec: left.as_secs() as libc::time_t,
+                tv_nsec: left.subsec_nanos() as _,
+            }
+        });
+        // SAFETY: `wait_for` is a fully initialized set, a null `info` asks
+        // for no details, and `timeout` outlives the call; a null timeout
+        // waits without one.
         let sig = unsafe {
-            let mut info = std::mem::zeroed::<libc::siginfo_t>();
-            libc::sigwaitinfo(&wait_for, &mut info)
+            libc::sigtimedwait(
+                &wait_for,
+                std::ptr::null_mut(),
+                timeout.as_ref().map_or(std::ptr::null(), |t| t),
+            )
         };
         if sig < 0 {
-            if errno() == libc::EINTR {
-                continue;
+            match errno() {
+                libc::EINTR => continue,
+                // The grace period is over. Nothing is left to time: the
+                // `SIGCHLD` this causes is the last thing to wait for.
+                libc::EAGAIN => {
+                    unsafe { libc::kill(child, libc::SIGKILL) };
+                    kill_at = None;
+                    continue;
+                }
+                _ => unsafe { libc::_exit(PRE_EXEC_EXIT) },
             }
-            unsafe { libc::_exit(PRE_EXEC_EXIT) };
+        }
+        if sig == CORE_DIED && kill_at.is_none() {
+            kill_at = Some(Instant::now() + TERM_GRACE);
+            unsafe { libc::kill(child, libc::SIGTERM) };
         }
         if sig == libc::SIGTERM || sig == libc::SIGINT {
             // By host pid: the supervisor is the only process that knows both

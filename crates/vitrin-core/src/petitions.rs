@@ -54,6 +54,12 @@
 //! ([`PetitionConfig`]); both refusals are `busy`, the IDL's one
 //! consent-fatigue outcome.
 //!
+//! **A refused card is remembered** (GHSA-grcc-x9f6-j95q). The caps bound how
+//! many petitions wait, not how many cards follow one another. So after a
+//! second denial, timeout on screen or disconnect under a card in a row, that
+//! identity's new petitions resolve `busy` and its queued ones are passed over,
+//! for a time that doubles with each further one ([`COOL_DOWN_FIRST`]).
+//!
 //! **Server default event-rate ceiling: 20 events/second.** The wire's
 //! `max_event_rate = 0` means "the server's default ceiling -- never
 //! unlimited"; 20/s is the PRD's own example grant constraint (Doc 2
@@ -196,10 +202,11 @@
 //! and something has to decide which one the human is looking at. The
 //! pending table is a `BTreeMap` keyed by a monotonically increasing
 //! [`PetitionId`], so "lowest id" is "admitted earliest" is a total,
-//! deterministic order that needs no extra bookkeeping -- and the oldest
+//! deterministic order that needs no extra bookkeeping (identities that are
+//! cooling down are passed over: [`PetitionRegistry::next_to_show`]) -- and the oldest
 //! petition is also the one closest to its consent deadline, so serving it
 //! first is what keeps a queue from timing out from the back. The embedder
-//! raises `front_pending`, and advances by `lower` then `raise` again.
+//! raises `next_to_show`, and advances by `lower` then `raise` again.
 //! Deliberately **not** `pending_ids`: that one is build-gated to tests and
 //! the `scripted-consent` feature, so a deployment build could not have
 //! enumerated the table at all.
@@ -222,6 +229,7 @@
 //! **Policy-check order at admission** (documented determinism):
 //! `unavailable` (addressing: which realm) precedes `unsupported` (policy:
 //! flags, unserved verb bits, durable rung, resource granularity)
+//! precedes `denied` (the dead-man switch has fired) precedes `layout_held`
 //! precedes `busy` (admission).
 //! Petitions refused by any of these never enter the pending table, never
 //! consume an admission slot, and emit **no** consent transitions -- no
@@ -306,6 +314,23 @@ pub(crate) enum ConsentPolicy {
 /// a wire value of 4294967295 used to be stored as asked, which is no limit
 /// at all (GHSA-qjrr-fvr4-g8hc).
 pub(crate) const MAX_EVENT_RATE: NonZeroU32 = NonZeroU32::new(1000).unwrap();
+
+/// How long an identity waits for its next card after the human refused its
+/// **second** one in a row (GHSA-grcc-x9f6-j95q). It doubles with every further
+/// one, up to [`COOL_DOWN_MOST`]; an approval, or [`COOL_DOWN_FORGOTTEN`]
+/// without a refused card, starts the count over. Refused means denied, timed
+/// out on screen, or taken away by a disconnect.
+///
+/// While a card is up no key or click reaches any app, so without this an
+/// agent that holds nothing could keep the human's input for as long as it
+/// liked. The first refusal costs nothing, because an honest program asks for
+/// several things in turn (`examples/shell` does) and a no to one of them is
+/// not a no to the next.
+pub(crate) const COOL_DOWN_FIRST: Duration = Duration::from_secs(5);
+/// The longest cool-down.
+pub(crate) const COOL_DOWN_MOST: Duration = Duration::from_secs(600);
+/// How long after a cool-down ended its count is kept.
+const COOL_DOWN_FORGOTTEN: Duration = Duration::from_secs(3600);
 
 /// Deployment-tunable petition policy. Defaults are the settled values in
 /// the module docs.
@@ -664,8 +689,20 @@ pub(crate) struct PetitionRegistry {
     /// minted monotonically), which makes expiry and enumeration
     /// deterministic.
     pending: BTreeMap<PetitionId, PendingPetition>,
+    /// Identities a human refused, and until when they may not have a card.
+    /// Bounded by the configured identities: only a verified one petitions.
+    refused: BTreeMap<PrincipalIdentity, CoolDown>,
+    /// The dead-man switch fired: every petition from here on is `denied`.
+    sealed: bool,
     next_petition_id: u64,
     next_connection_id: u64,
+}
+
+/// What one identity's refused cards cost it. See [`COOL_DOWN_FIRST`].
+#[derive(Debug, Clone, Copy)]
+struct CoolDown {
+    in_a_row: u32,
+    until: Instant,
 }
 
 impl PetitionRegistry {
@@ -674,6 +711,8 @@ impl PetitionRegistry {
             policy,
             config,
             pending: BTreeMap::new(),
+            refused: BTreeMap::new(),
+            sealed: false,
             next_petition_id: 1,
             next_connection_id: 1,
         }
@@ -689,8 +728,8 @@ impl PetitionRegistry {
     }
 
     /// Admit one wire-valid petition: run the policy checks in the
-    /// documented order (`unavailable` -> `unsupported` -> `layout_held`
-    /// -> `busy`), then
+    /// documented order (`unavailable` -> `unsupported` -> `denied` after the
+    /// dead-man switch -> `layout_held` -> `busy`), then
     /// either resolve on the spot (policy refusal, or auto-approve
     /// approval) or enter it pending for a consent decision. Infallible by
     /// construction: admission decides, it never writes the grant table --
@@ -778,6 +817,12 @@ impl PetitionRegistry {
             return declined(Outcome::Unsupported);
         };
 
+        // The human pulled the off-switch (GHSA-grcc-x9f6-j95q). That was the
+        // answer to this petition too, under every policy: no card, no grant.
+        if self.sealed {
+            return declined(Outcome::Denied);
+        }
+
         // D-018(4)'s single-holder rule: at most one live grant carries
         // `layout_arrange` per output, and there is exactly one output.
         //
@@ -814,9 +859,11 @@ impl PetitionRegistry {
         }
 
         // Admission caps: per verified identity across all its connections,
-        // and the global prompt ceiling. Excess resolves busy -- the
-        // consent-fatigue valve -- and consumes nothing.
-        if self.pending_for_identity(&req.identity) >= self.config.max_pending_per_identity
+        // and the global prompt ceiling; and the cool-down after a refused
+        // card. Excess resolves busy -- the consent-fatigue valve -- and
+        // consumes nothing.
+        if self.cooling(&req.identity, now)
+            || self.pending_for_identity(&req.identity) >= self.config.max_pending_per_identity
             || self.pending.len() >= self.config.max_pending_global
         {
             return declined(Outcome::Busy);
@@ -925,6 +972,11 @@ impl PetitionRegistry {
                     .pending
                     .remove(&id)
                     .expect("due id was just observed in the map");
+                // Only a card the human had in front of them: a petition that
+                // waited its whole life in the queue cost them nothing.
+                if p.prompt_shown {
+                    self.cool_down(&p.identity, now);
+                }
                 Resolution {
                     connection: p.connection,
                     grant_wire_id: p.grant_wire_id,
@@ -943,7 +995,19 @@ impl PetitionRegistry {
     /// Withdraw every pending petition of one closing connection, with no
     /// events (module docs: the prompt disappears with the petitioner).
     /// Returns how many petitions were withdrawn, for the teardown log.
-    pub fn withdraw_connection(&mut self, connection: ConnectionId) -> usize {
+    ///
+    /// A card taken off the screen this way counts as a refused one, or
+    /// disconnecting just before the human answers would be a way to hold
+    /// their input for ever and never be told no.
+    pub fn withdraw_connection(&mut self, connection: ConnectionId, now: Instant) -> usize {
+        let shown = self
+            .pending
+            .values()
+            .find(|p| p.connection == connection && p.prompt_shown)
+            .map(|p| p.identity.clone());
+        if let Some(identity) = shown {
+            self.cool_down(&identity, now);
+        }
         let before = self.pending.len();
         self.pending.retain(|_, p| p.connection != connection);
         before - self.pending.len()
@@ -1014,7 +1078,7 @@ impl PetitionRegistry {
         Some(self.pending.get(&petition)?.deadline)
     }
 
-    /// The petition whose prompt should be shown next: the lowest pending
+    /// The front of the queue: the lowest pending
     /// id, i.e. the earliest admitted (module docs: prompt selection is
     /// FIFO by admission, and `PetitionId`s are handed out monotonically
     /// into a `BTreeMap`, so this is a total deterministic order).
@@ -1028,6 +1092,46 @@ impl PetitionRegistry {
     /// [`Self::prompt_content`] do not.
     pub fn front_pending(&self) -> Option<PetitionId> {
         self.pending.keys().next().copied()
+    }
+
+    /// The petition to put on screen now: [`Self::front_pending`], passing over
+    /// identities that are cooling down. Theirs stay queued, and come up when
+    /// the cool-down ends if they have not timed out by then.
+    pub fn next_to_show(&self, now: Instant) -> Option<PetitionId> {
+        self.pending
+            .iter()
+            .find(|(_, p)| !self.cooling(&p.identity, now))
+            .map(|(&id, _)| id)
+    }
+
+    fn cooling(&self, identity: &PrincipalIdentity, now: Instant) -> bool {
+        self.refused.get(identity).is_some_and(|r| now < r.until)
+    }
+
+    /// Start, or lengthen, this identity's cool-down ([`COOL_DOWN_FIRST`]).
+    fn cool_down(&mut self, identity: &PrincipalIdentity, now: Instant) {
+        let in_a_row = match self.refused.get(identity) {
+            Some(r) if now.saturating_duration_since(r.until) < COOL_DOWN_FORGOTTEN => {
+                r.in_a_row.saturating_add(1)
+            }
+            _ => 1,
+        };
+        let wait = match in_a_row {
+            1 => Duration::ZERO,
+            n => COOL_DOWN_FIRST
+                .saturating_mul(1 << (n - 2).min(16))
+                .min(COOL_DOWN_MOST),
+        };
+        tracing::info!(%identity, in_a_row, ?wait, "a card was refused; this identity waits");
+        let until = now + wait;
+        self.refused
+            .insert(identity.clone(), CoolDown { in_a_row, until });
+    }
+
+    /// Deny everything from here on: the dead-man switch, for petitions.
+    /// [`GrantTable::seal_dead_man`]'s sibling, called beside it.
+    pub fn seal_dead_man(&mut self) {
+        self.sealed = true;
     }
 
     /// What the consent prompt for `petition` may say (P1.7.1, E7).
@@ -1133,11 +1237,13 @@ impl PetitionRegistry {
     ///
     /// `Deny` resolves `denied` with zeroed effective arguments: a clean
     /// protocol terminal on the petitioner's grant handle, which is what
-    /// makes refusal a *decision the agent observes* rather than a hang.
+    /// makes refusal a *decision the agent observes* rather than a hang. It
+    /// also starts the identity's cool-down, and an approval ends its count.
     pub fn resolve_human(
         &mut self,
         petition: PetitionId,
         choice: Choice,
+        now: Instant,
     ) -> Result<Resolution, HumanDecisionError> {
         let pending = self
             .pending
@@ -1169,6 +1275,12 @@ impl PetitionRegistry {
             granted = approved.is_some(),
             "consent decision taken on the prompt"
         );
+        let identity = pending.identity.clone();
+        if approved.is_some() {
+            self.refused.remove(&identity);
+        } else {
+            self.cool_down(&identity, now);
+        }
         Ok(self.finish(petition, approved, Issuer::HumanConsent))
     }
 
@@ -1330,6 +1442,7 @@ mod tests {
     }
 
     const DEMO: &str = "vitrin://local/agent/demo";
+    const OTHER: &str = "vitrin://local/agent/other";
 
     fn registry(policy: ConsentPolicy) -> PetitionRegistry {
         PetitionRegistry::new(policy, PetitionConfig::default())
@@ -1835,7 +1948,7 @@ mod tests {
         };
         assert!(reg.mark_prompt_shown(petition));
         assert!(reg.prompt_up_for(&identity(DEMO)));
-        assert_eq!(reg.withdraw_connection(conn_b), 1);
+        assert_eq!(reg.withdraw_connection(conn_b, t0), 1);
         assert!(!reg.prompt_up_for(&identity(DEMO)));
         assert!(!reg.mark_prompt_shown(petition));
     }
@@ -2189,7 +2302,7 @@ mod tests {
         };
 
         let res = reg
-            .resolve_human(petition, Choice::Allow(PersistenceRung::Once))
+            .resolve_human(petition, Choice::Allow(PersistenceRung::Once), t0)
             .expect("the petition is pending");
         assert_eq!(res.connection, conn);
         assert!(res.emit_closed, "a prompt lifecycle existed");
@@ -2221,7 +2334,7 @@ mod tests {
             panic!("interactive petition must pend");
         };
         let res = reg
-            .resolve_human(petition, Choice::Deny)
+            .resolve_human(petition, Choice::Deny, t0)
             .expect("the petition is pending");
         assert!(matches!(
             res.verdict,
@@ -2250,24 +2363,25 @@ mod tests {
 
         // A `once` petition cannot be approved `while_running`...
         assert_eq!(
-            reg.resolve_human(petition, Choice::Allow(PersistenceRung::WhileRunning))
+            reg.resolve_human(petition, Choice::Allow(PersistenceRung::WhileRunning), t0)
                 .err(),
             Some(HumanDecisionError::WouldWiden)
         );
         // ...and the refusal left it pending, so the human can still answer.
         assert_eq!(reg.pending_ids(), vec![petition]);
         assert!(reg
-            .resolve_human(petition, Choice::Allow(PersistenceRung::Once))
+            .resolve_human(petition, Choice::Allow(PersistenceRung::Once), t0)
             .is_ok());
 
         // Exactly once: a second decision on the same petition -- a click
         // that raced a timeout, a decision drained twice -- finds nothing.
         assert_eq!(
-            reg.resolve_human(petition, Choice::Deny).err(),
+            reg.resolve_human(petition, Choice::Deny, t0).err(),
             Some(HumanDecisionError::NotPending)
         );
         assert_eq!(
-            reg.resolve_human(PetitionId(u64::MAX), Choice::Deny).err(),
+            reg.resolve_human(PetitionId(u64::MAX), Choice::Deny, t0)
+                .err(),
             Some(HumanDecisionError::NotPending)
         );
     }
@@ -2295,7 +2409,7 @@ mod tests {
                     panic!("interactive petition must pend");
                 };
                 assert!(
-                    reg.resolve_human(petition, choice).is_ok(),
+                    reg.resolve_human(petition, choice, t0).is_ok(),
                     "the prompt offered {choice:?} on a {requested:?} petition, \
                      which the consent path refuses"
                 );
@@ -2323,8 +2437,139 @@ mod tests {
                 consent_wire_id: 11,
             })
         );
-        reg.resolve_human(petition, Choice::Deny).unwrap();
+        reg.resolve_human(petition, Choice::Deny, t0).unwrap();
         assert_eq!(reg.pending_route(petition), None);
+    }
+
+    /// Put `who`'s next card up at `at`, or `None` when it is answered `busy`.
+    fn card_up(reg: &mut PetitionRegistry, who: &str, at: Instant) -> Option<PetitionId> {
+        let conn = reg.register_connection();
+        match reg.admit(request(who, conn, 10), at, &realms(), false) {
+            Admission::Pending { petition } => {
+                assert_eq!(reg.next_to_show(at), Some(petition));
+                assert!(reg.mark_prompt_shown(petition));
+                Some(petition)
+            }
+            Admission::Resolved(res) => {
+                assert!(matches!(
+                    res.verdict,
+                    Verdict::Declined {
+                        outcome: Outcome::Busy
+                    }
+                ));
+                None
+            }
+        }
+    }
+
+    /// A registry in which `DEMO` has used up its free refusal.
+    fn refused_once(at: Instant) -> PetitionRegistry {
+        let mut reg = registry(ConsentPolicy::Interactive);
+        let card = card_up(&mut reg, DEMO, at).unwrap();
+        reg.resolve_human(card, Choice::Deny, at).unwrap();
+        reg
+    }
+
+    /// GHSA-grcc-x9f6-j95q: each refused card in a row doubles the wait, up to
+    /// the longest; an approval or a long quiet time starts it over.
+    #[test]
+    fn refused_cards_cost_an_identity_a_growing_wait() {
+        let mut reg = registry(ConsentPolicy::Interactive);
+        let mut at = t0();
+        for wait in [0, 5, 10, 20, 40, 80, 160, 320, 600, 600] {
+            let wait = Duration::from_secs(wait);
+            let card = card_up(&mut reg, DEMO, at).expect("the wait is over");
+            reg.resolve_human(card, Choice::Deny, at).unwrap();
+            if !wait.is_zero() {
+                let almost = at + wait - Duration::from_millis(1);
+                assert_eq!(card_up(&mut reg, DEMO, almost), None, "{wait:?}");
+            }
+            at += wait;
+        }
+        // Another identity never waited.
+        let other = card_up(&mut reg, OTHER, at).unwrap();
+        reg.resolve_human(other, Choice::Deny, at).unwrap();
+
+        let card = card_up(&mut reg, DEMO, at).unwrap();
+        reg.resolve_human(card, Choice::Allow(PersistenceRung::Once), at)
+            .unwrap();
+        for quiet in [Duration::ZERO, COOL_DOWN_FORGOTTEN] {
+            at += quiet;
+            let card = card_up(&mut reg, DEMO, at).expect("the count started over");
+            reg.resolve_human(card, Choice::Deny, at).unwrap();
+            assert!(!reg.cooling(&identity(DEMO), at));
+        }
+    }
+
+    /// A card that timed out or left with its connection was refused too; a
+    /// petition nobody ever saw was not.
+    #[test]
+    fn a_card_that_ends_unanswered_counts_as_refused() {
+        let start = t0();
+        let timeout = PetitionConfig::default().consent_timeout;
+
+        let mut reg = refused_once(start);
+        card_up(&mut reg, DEMO, start).unwrap();
+        assert_eq!(reg.expire_due(start + timeout).len(), 1);
+        assert_eq!(card_up(&mut reg, DEMO, start + timeout), None);
+
+        let mut reg = refused_once(start);
+        let conn = reg.register_connection();
+        let Admission::Pending { petition } =
+            reg.admit(request(DEMO, conn, 10), start, &realms(), false)
+        else {
+            panic!("must pend");
+        };
+        reg.mark_prompt_shown(petition);
+        reg.withdraw_connection(conn, start);
+        assert_eq!(card_up(&mut reg, DEMO, start), None);
+
+        let mut reg = refused_once(start);
+        let conn = reg.register_connection();
+        for wire in [10, 20] {
+            reg.admit(request(DEMO, conn, wire), start, &realms(), false);
+        }
+        reg.expire_due(start + timeout);
+        assert!(card_up(&mut reg, DEMO, start + timeout).is_some());
+    }
+
+    /// What was queued when the human said no waits with its identity, and
+    /// does not hold up anybody behind it.
+    #[test]
+    fn a_cooling_identitys_queued_petitions_are_passed_over() {
+        let start = t0();
+        let mut reg = refused_once(start);
+        let first = card_up(&mut reg, DEMO, start).unwrap();
+        let mut queue = |who| {
+            let conn = reg.register_connection();
+            match reg.admit(request(who, conn, 10), start, &realms(), false) {
+                Admission::Pending { petition } => petition,
+                other => panic!("must pend: {other:?}"),
+            }
+        };
+        let (second, others) = (queue(DEMO), queue(OTHER));
+        reg.resolve_human(first, Choice::Deny, start).unwrap();
+        assert_eq!(reg.next_to_show(start), Some(others));
+        reg.resolve_human(others, Choice::Allow(PersistenceRung::Once), start)
+            .unwrap();
+        assert_eq!(reg.next_to_show(start), None);
+        assert_eq!(reg.next_to_show(start + COOL_DOWN_FIRST), Some(second));
+    }
+
+    /// After the dead-man switch every petition is `denied`, whatever the policy.
+    #[test]
+    fn a_sealed_registry_denies_at_admission() {
+        for policy in [ConsentPolicy::Interactive, ConsentPolicy::AutoApprove] {
+            let mut reg = registry(policy);
+            reg.seal_dead_man();
+            let conn = reg.register_connection();
+            let res = expect_declined(
+                reg.admit(request(DEMO, conn, 10), t0(), &realms(), false),
+                Outcome::Denied,
+            );
+            assert!(!res.emit_closed, "no card ever began");
+            assert_eq!(reg.pending_total(), 0);
+        }
     }
 
     #[test]
@@ -2346,7 +2591,7 @@ mod tests {
             Admission::Pending { .. }
         ));
 
-        assert_eq!(reg.withdraw_connection(a), 2);
+        assert_eq!(reg.withdraw_connection(a, t0), 2);
         assert_eq!(reg.pending_total(), 1);
         // Withdrawn petitions never time out (no ghost resolutions for a
         // dead connection); the survivor still does.
@@ -2354,7 +2599,7 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].connection, b);
         // Idempotent.
-        assert_eq!(reg.withdraw_connection(a), 0);
+        assert_eq!(reg.withdraw_connection(a, t0), 0);
     }
 
     #[test]

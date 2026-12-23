@@ -412,7 +412,7 @@ const REFUSED_USES_PER_SEC: NonZeroU32 = NonZeroU32::new(1024).unwrap();
 /// deployment gets to choose is what a timeout *means*
 /// ([`crate::designation::TimeoutPolicy`]), which is a policy question about
 /// authority. How long a human takes to pick a file is not.
-const PICKER_DEADLINE: Duration = Duration::from_secs(90);
+pub(crate) const PICKER_DEADLINE: Duration = Duration::from_secs(90);
 
 /// One facet-borne use, as the connection server resolved it from its
 /// object table before calling the chokepoint (steps 1-2 of the chain:

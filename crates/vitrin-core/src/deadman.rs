@@ -311,6 +311,12 @@
 //! is a property of the grant table, which is the one place authority is
 //! created.
 //!
+//! The petition registry is sealed with it
+//! ([`PetitionRegistry::seal_dead_man`]): a petition made after the chord is
+//! `denied` at admission and puts no card on the screen. And a file picker that
+//! is up comes down, because `session::Runtime::apply_dead_man` ends every ask
+//! that is still open.
+//!
 //! This is what makes the gesture mean "stop, and stay stopped" rather than
 //! "stop until the next petition". It is deliberately **not** undoable from
 //! inside the session: a human who wants authority back after hitting the
@@ -1107,6 +1113,10 @@ pub(crate) fn apply(
     // from here on born revoked; see its doc comment for why that lives on the
     // table rather than at each caller.
     grants.seal_dead_man();
+    // The same for what has not been asked yet (GHSA-grcc-x9f6-j95q): without
+    // it the next petition put a new card over the human's apps, which took
+    // their input to ask about authority that would be born revoked.
+    petitions.seal_dead_man();
 
     // Every pending petition is denied through the ordinary human-decision
     // path. `front_pending` rather than the build-gated `pending_ids`, so this
@@ -1117,7 +1127,7 @@ pub(crate) fn apply(
     // never turn this into a spin.
     let mut denied = Vec::new();
     while let Some(petition) = petitions.front_pending() {
-        match petitions.resolve_human(petition, Choice::Deny) {
+        match petitions.resolve_human(petition, Choice::Deny, now) {
             Ok(resolution) => denied.push(resolution),
             Err(err) => {
                 tracing::error!(

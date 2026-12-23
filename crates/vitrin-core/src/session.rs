@@ -1277,6 +1277,7 @@ impl<H: PreemptionHook> Runtime<H> {
                 &mut self.kernel.petitions,
                 &mut self.kernel.grants,
                 &mut self.kernel.recorder,
+                Instant::now(),
             );
         }
     }
@@ -1323,12 +1324,17 @@ impl<H: PreemptionHook> Runtime<H> {
         for resolution in effect.denied {
             deliver(self, resolution, now);
         }
+        // The grants behind every open file ask are gone, so its card is a
+        // question about nothing that holds the keyboard (GHSA-grcc-x9f6-j95q).
+        // The next `service_picker_round` finds the ask ended and lowers it.
+        let asks = cancel_outstanding_designations(self, SettleFailure::AuthorityDied, now).len();
         tracing::warn!(
             chord = trigger.chord,
             held_ms = trigger.held.as_millis(),
             revoked_grants = revoked,
             denied_petitions = denied,
             withdrawn_pointer_constraints = constraints,
+            ended_file_asks = asks,
             "dead-man chord completed: every grant in this session is revoked and the grant \
              table is sealed"
         );
@@ -2274,7 +2280,9 @@ pub(crate) enum PromptVisibility {
 /// 3. `retire_stale` again: a just-decided petition has left the pending table,
 ///    so its card comes down *this* round and the queue advances immediately
 ///    rather than one turn late.
-/// 4. Raise the front prompt **only when none is up**, and **only onto a
+/// 4. Raise the next prompt ([`PetitionRegistry::next_to_show`]: the front of
+///    the queue, passing over identities that were just refused) **only when
+///    none is up**, and **only onto a
 ///    screen this session still owns** ([`PromptVisibility`]). The first makes
 ///    one-prompt-at-a-time structural, and is also what stops a busy-spin:
 ///    re-raising an already-shown petition returns `Some(route)`, which would
@@ -2301,7 +2309,7 @@ pub(crate) fn service_consent_round<H: PreemptionHook>(
         match runtime
             .kernel
             .petitions
-            .resolve_human(decision.petition, decision.choice)
+            .resolve_human(decision.petition, decision.choice, now)
         {
             Ok(resolution) => {
                 deliver(runtime, resolution, now);
@@ -2335,7 +2343,7 @@ pub(crate) fn service_consent_round<H: PreemptionHook>(
     // live designation: two security questions, one keyboard, and a card whose
     // guard interval starts while the human is mid-keystroke in the other one.
     if visibility == PromptVisibility::Reachable && grab.raised().is_none() {
-        if let Some(front) = runtime.kernel.petitions.front_pending() {
+        if let Some(front) = runtime.kernel.petitions.next_to_show(now) {
             // `raise` borrows two disjoint fields of `runtime.kernel` (the
             // petition registry and the recorder) alongside the `consent`
             // param — allowed because they are distinct fields, and the reason
@@ -2690,16 +2698,15 @@ pub(crate) fn service_picker_round<H: PreemptionHook>(
     changed
 }
 
-/// End every outstanding designation on the "nobody answered" rule, and
-/// return the ids that were ended.
+/// End every outstanding designation, and return the ids that were ended.
 ///
 /// One helper rather than a loop at each call site, so the two occasions that
-/// use it (a lock going up, and — through
-/// [`service_picker_round`] — a screen that stopped being the human's) cannot
-/// answer the client differently. Every one goes out as `timed_out`, which is
-/// what the sweep would have produced on its own.
+/// use it (a lock going up, and the dead-man switch) cannot answer the client
+/// differently. Every one goes out as `timed_out`, which is what the sweep
+/// would have produced on its own; `why` is the journal's finer word.
 fn cancel_outstanding_designations<H: PreemptionHook>(
     runtime: &mut Runtime<H>,
+    why: SettleFailure,
     now: Instant,
 ) -> Vec<crate::designation::DesignationId> {
     let mut ended = Vec::new();
@@ -2709,7 +2716,7 @@ fn cancel_outstanding_designations<H: PreemptionHook>(
     // missed -- nothing can mint one here, and the loop shape means nothing
     // has to prove that.
     while let Some(id) = runtime.kernel.designations.front_open() {
-        settle_refused(runtime, id, SettleFailure::TimedOut, now);
+        settle_refused(runtime, id, why, now);
         ended.push(id);
     }
     runtime.kernel.picker = None;
@@ -3123,6 +3130,11 @@ fn journal_delivered<H: PreemptionHook>(
 /// 2. the ledger still holds that designation (so the obligation is real),
 /// 3. `now` is before that ticket's own deadline.
 ///
+/// That bounds one picker. A row of them is bounded by the human: both timers
+/// honour this only until one picker deadline past the idle time, counted from
+/// the last physical input, so agents that take turns asking cannot keep an
+/// unattended session awake or unlocked (GHSA-c9c5-c4fp-93j7).
+///
 /// There is nothing to release. The ledger's sweep removes the ticket at its
 /// deadline, and even before the sweep runs, condition 3 reads the deadline
 /// off the ticket itself — so the answer flips to `false` at the deadline
@@ -3263,7 +3275,7 @@ pub(crate) fn service_lock_round<H: PreemptionHook>(
                 // to save a round would put lock-screen code in the business
                 // of lowering consent cards. The grab's own deadline backstop
                 // bounds the gap either way.
-                for id in cancel_outstanding_designations(runtime, now) {
+                for id in cancel_outstanding_designations(runtime, SettleFailure::TimedOut, now) {
                     tracing::info!(%id, "cancelling a designation: the session just locked");
                 }
                 crate::recorder::Event::SessionLocked {
@@ -3413,7 +3425,8 @@ pub(crate) fn service_blank_round<H: PreemptionHook>(
     // site that already samples this round's instant, rather than merged into
     // one record — so widening what an app may inhibit can never widen what a
     // picker suppresses, or the reverse.
-    let held_by_picker = picker_holds_the_screen_awake(runtime, grab, now);
+    let held_by_picker =
+        picker_holds_the_screen_awake(runtime, grab, now) && activity.picker_may_hold(now);
     activity.tick(now, inhibited || held_by_picker);
     // A wake that outran its deadline with no flip behind it is abandoned, so
     // the session is not left in a state where every subsequent press is
@@ -3806,6 +3819,7 @@ fn close_principal<H: RuntimeHost>(host: &mut H, id: ConnectionId, cause: CloseC
         &mut runtime.kernel.petitions,
         &mut runtime.kernel.grants,
         &mut runtime.kernel.recorder,
+        Instant::now(),
     );
     // **Both designation tables, not just the ledger.** A peer that
     // disconnects is owed nothing, and neither an obligation nor a held
@@ -8394,6 +8408,196 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    fn hum_idle_lock_run(two: bool) -> Option<u64> {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = Rig::new(
+            "hum-idle",
+            ConsentPolicyArg {
+                policy: crate::petitions::ConsentPolicy::AutoApprove,
+                config: PetitionConfig::default(),
+            },
+        );
+        let (dir, root) = picker_fixture("hum-idle");
+        rig.host.runtime.kernel.picker_root = Some(root);
+        let grab = rig.attach_grab();
+        let t0 = Instant::now();
+        let who = [
+            PrincipalIdentity::parse(DEMO_IDENTITY).unwrap(),
+            PrincipalIdentity::parse("vitrin://local/agent/two").unwrap(),
+        ];
+        let grants = [
+            designation_grant(&mut rig, &who[0], t0),
+            designation_grant(&mut rig, &who[1], t0),
+        ];
+        let mut screen = crate::lock::LockScreen::new(
+            crate::chord::ModChord::parse(crate::lock::DEFAULT_LOCK_CHORD).unwrap(),
+            Some(Duration::from_secs(60)),
+            None,
+            Rc::new(RefCell::new(crate::backend::blank::SessionActivity::new(
+                None, t0,
+            ))),
+        );
+        let mut lock_surface =
+            crate::lock::LockSurface::new(crate::consent::TrustedIndicator::for_test());
+        let mut surface =
+            crate::consent::ConsentSurface::new(crate::consent::TrustedIndicator::for_test());
+        let mut locked_at = None;
+        for s in 0..3600u64 {
+            let now = t0 + Duration::from_secs(s);
+            sweep_at(&mut rig.host, now);
+            service_picker_round(
+                &mut grab.borrow_mut(),
+                &mut rig.host.runtime,
+                &mut surface,
+                now,
+                PromptVisibility::Reachable,
+            );
+            service_lock_round(
+                &mut screen,
+                &mut lock_surface,
+                &mut rig.host.runtime,
+                &grab,
+                "esc",
+                now,
+            );
+            if screen.is_locked() {
+                locked_at = Some(s);
+                break;
+            }
+            // each agent asks again as soon as its previous ask was answered; nobody is at the machine
+            for (i, w) in who.iter().enumerate() {
+                if (i == 1 && (!two || s < 45)) || rig.host.runtime.kernel.designations.owes(w) {
+                    continue;
+                }
+                open_designation(&mut rig, w, grants[i], now + Duration::from_secs(90));
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        locked_at
+    }
+
+    /// GHSA-c9c5: `--lock-idle 60`, nobody present for an hour.
+    #[test]
+    fn hum_pickers_cannot_hold_the_idle_lock_off_for_ever() {
+        let one = hum_idle_lock_run(false);
+        let two = hum_idle_lock_run(true);
+        println!("idle lock raised after: one asking principal {one:?} s, two asking principals {two:?} s");
+        assert!(
+            one.is_some(),
+            "control: with one asker the lock comes up at its first expiry"
+        );
+        assert!(
+            two.is_some(),
+            "two principals taking turns kept an absent human's session unlocked for an hour"
+        );
+        assert!(
+            two < Some(60 + 90 + 5),
+            "past the idle time plus one picker: {two:?}"
+        );
+    }
+
+    /// GHSA-c9c5: the same bound for the idle blank.
+    #[test]
+    fn a_picker_holds_the_blank_for_one_deadline_past_the_idle_time() {
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut a = crate::backend::blank::SessionActivity::new(Some(Duration::from_secs(60)), t0);
+        assert!(a.picker_may_hold(at(149)));
+        assert!(!a.picker_may_hold(at(150)));
+        a.note_physical(at(149));
+        assert!(a.picker_may_hold(at(298)));
+        assert!(!a.picker_may_hold(at(299)));
+    }
+
+    /// GHSA-grcc: the off-switch must not leave a dead picker holding the keyboard.
+    #[test]
+    fn hum_the_dead_man_chord_releases_the_pickers_grab() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = Rig::new(
+            "hum-deadman",
+            ConsentPolicyArg {
+                policy: crate::petitions::ConsentPolicy::AutoApprove,
+                config: PetitionConfig::default(),
+            },
+        );
+        let (dir, root) = picker_fixture("hum-deadman");
+        rig.host.runtime.kernel.picker_root = Some(root);
+        let grab = rig.attach_grab();
+        let now = Instant::now();
+        let who = PrincipalIdentity::parse(DEMO_IDENTITY).unwrap();
+        let grant = designation_grant(&mut rig, &who, now);
+        open_designation(&mut rig, &who, grant, now + Duration::from_secs(90));
+        let mut surface =
+            crate::consent::ConsentSurface::new(crate::consent::TrustedIndicator::for_test());
+        service_picker_round(
+            &mut grab.borrow_mut(),
+            &mut rig.host.runtime,
+            &mut surface,
+            now,
+            PromptVisibility::Reachable,
+        );
+        assert!(grab.borrow().raised_designation().is_some());
+        rig.host.runtime.apply_dead_man(
+            &crate::deadman::Trigger {
+                chord: "esc",
+                held: Duration::from_secs(1),
+            },
+            now,
+        );
+        let later = now + Duration::from_secs(60);
+        sweep_at(&mut rig.host, later);
+        service_picker_round(
+            &mut grab.borrow_mut(),
+            &mut rig.host.runtime,
+            &mut surface,
+            later,
+            PromptVisibility::Reachable,
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(
+            grab.borrow().raised_designation().is_none(),
+            "60 s after the dead-man chord a picker of a revoked grant still holds the keyboard"
+        );
+    }
+
+    /// GHSA-grcc: after the chord a petition is answered `denied` with no card.
+    #[test]
+    fn prn7_no_prompt_is_raised_after_the_dead_man_chord() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = Rig::new(
+            "prn7",
+            ConsentPolicyArg {
+                policy: crate::petitions::ConsentPolicy::Interactive,
+                config: PetitionConfig::default(),
+            },
+        );
+        let grab = rig.attach_grab();
+        let now = Instant::now();
+        rig.host.runtime.apply_dead_man(
+            &crate::deadman::Trigger {
+                chord: "esc",
+                held: Duration::from_secs(1),
+            },
+            now,
+        );
+        let mut client = agent(&rig.socket);
+        send_preamble(&mut client);
+        send_petition(&mut client);
+        rig.pump(Duration::from_millis(300));
+        assert!(
+            grab.borrow().raised().is_none(),
+            "a card went up after the off-switch"
+        );
+        assert_eq!(rig.host.runtime.kernel.petitions.pending_total(), 0);
+        let entries = rig.entries();
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.str("kind") == "petition_resolved" && e.str("outcome") == "denied"),
+            "the petition must be answered, not dropped; got {entries:?}"
+        );
+    }
+
     /// A step typed against one designation never lands on another.
     ///
     /// [`crate::consent::grab::Decision`]'s fail-closed shape, applied to a
@@ -12182,6 +12386,48 @@ mod tests {
             grab.borrow().raised_petition().is_none(),
             "the refused petition's card must be lowered too"
         );
+    }
+
+    /// GHSA-grcc: a second "no" in a row is remembered. The refused identity's
+    /// other queued petition, on another connection, does not take the screen
+    /// straight away, and a new one is answered `busy`.
+    #[test]
+    fn a_denied_identity_cannot_put_its_next_card_up_at_once() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = Rig::new(
+            "consent-again",
+            ConsentPolicyArg {
+                policy: crate::petitions::ConsentPolicy::Interactive,
+                config: PetitionConfig::default(),
+            },
+        );
+        let grab = rig.attach_grab();
+        let mut clients: Vec<Connection> = (0..4).map(|_| agent(&rig.socket)).collect();
+        for client in &mut clients {
+            send_preamble(client);
+        }
+        for client in &mut clients[..3] {
+            send_petition(client);
+        }
+        for _ in 0..2 {
+            let petition = pump_until_armed(&mut rig, &grab);
+            rig.pump(Duration::from_millis(100));
+            grab.borrow_mut().queue_decision(Decision {
+                petition,
+                choice: Choice::Deny,
+            });
+            rig.pump(Duration::from_millis(400));
+        }
+        assert_eq!(rig.host.runtime.kernel.petitions.pending_total(), 1);
+        assert!(
+            grab.borrow().raised().is_none(),
+            "the identity just told no twice has its next card up already"
+        );
+
+        send_petition(&mut clients[3]);
+        rig.pump(Duration::from_millis(400));
+        assert!(grab.borrow().raised().is_none());
+        assert_eq!(await_resolution(&mut clients[3]), Outcome::Busy);
     }
 
     /// **A raised prompt does not keep the frame dirty.** Re-raising the

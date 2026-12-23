@@ -1020,7 +1020,7 @@ impl Persistence {
 pub enum Outcome {
     /// authority active; the event carries the effective verbs, rung, and expiry
     Granted = 0,
-    /// the human said no
+    /// the human said no, to this petition or to all of them with the dead-man switch
     Denied = 1,
     /// the consent prompt expired unanswered; petitioning again later is legal
     TimedOut = 2,
@@ -1028,7 +1028,7 @@ pub enum Outcome {
     Unavailable = 3,
     /// in-range but refused by policy: durable rung without provenance, reserved flag set, unserved resource prefix, or a defined verb this deployment or resource does not serve (an out-of-range verb bit is instead fatal invalid_argument)
     Unsupported = 4,
-    /// the pending-petition admission cap for this verified identity (across all of its connections) was reached
+    /// the pending-petition admission cap for this verified identity (across all of its connections) was reached, or the human refused one of its prompts a moment ago; petitioning again later is legal
     Busy = 5,
     /// layout_arrange is already spoken for on this output, and there is at most one holder per output; the holder may be a live grant that carries the verb OR a petition still pending for it, because two petitions racing through a human's two approvals would otherwise mint two holders - so a petition that is only waiting really does hold the slot. A distinct entry rather than a reuse of busy, whose meaning is the consent-fatigue valve, and answered at admission rather than at use because contention is about who HOLDS the authority rather than about one use of it - it never reaches a prompt, so it costs the human nothing. Retrying once the holder's grant expires, is revoked, or its connection ends - or once the pending petition resolves to anything other than granted - is legal, and this outcome is the ONLY thing the core says about arbitration: choosing between two would-be holders is window-management policy and belongs outside the core
     LayoutHeld = 6,

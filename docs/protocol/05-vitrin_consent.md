@@ -76,8 +76,9 @@ Reports one transition in the consent prompt's visibility. The server emits
 before** that petition's [`vitrin_grant.resolved`](./04-vitrin_grant.md) event.
 The three transitions carry these meanings:
 
-- `queued` — the prompt is waiting behind another prompt or a policy decision;
-  the agent should keep waiting.
+- `queued` — the prompt is waiting behind another prompt or a policy decision,
+  which includes the wait after this identity's last prompt was refused
+  ([`vitrin_realm`](./03-vitrin_realm.md)); the agent should keep waiting.
 - `shown` — the prompt is visible. All physical input now routes exclusively to
   it (the input grab), and the agent knows to keep waiting. While its own prompt
   is shown, that principal's actuation is refused

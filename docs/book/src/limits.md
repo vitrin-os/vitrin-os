@@ -2157,6 +2157,12 @@ agent is never told why it sees black); and routing the lock through the
 enforcement chokepoint as a synthetic human principal (which invents a wire
 principal the identity layer does not have).
 
+**A raised file picker delays `--lock-idle`, by 90 seconds at most.** The card is
+yours to answer, so the idle lock does not take it away from you at once. But the
+90 seconds count from the end of your idle time, not from each picker, so agents
+that take turns asking cannot keep an empty chair's session unlocked
+(GHSA-c9c5-c4fp-93j7). `--blank-idle` has the same rule.
+
 The instrument for "stop everything" is unchanged and still works while locked:
 **hold the dead-man chord**, which revokes every grant in the session, denies
 every pending petition and clears the clipboard slot. The lock card says all of
@@ -2807,6 +2813,15 @@ until you have moved to a row with an arrow key (GHSA-q2hq-g3ff-m3ff). A person
 who stops for half a second and then presses an arrow and Enter, meaning both
 for the app and not looking at the card, still hands over the first file. **No
 issue tracks this**: any card that a key can answer has some such sequence.
+
+**An agent that holds nothing can still interrupt you, just not without end.**
+While a consent card is up, no key or click reaches any app, and asking for one
+takes no grant. When you refuse two cards in a row from one agent, or leave them
+until they time out, that identity waits 5 seconds for its next one, and twice as
+long after each further refusal, up to 10 minutes (GHSA-grcc-x9f6-j95q). Several registered
+agents each have their own wait. The dead-man chord ends it for all of them: it
+takes down whatever card is up, and no new one is shown for the rest of the
+session. **No issue tracks this**: an agent that may ask must be able to interrupt.
 
 **A designation reaches only a powerbox-aware app, and a legacy application
 that expects a path gets nothing.** What the picker delivers to a realm is a

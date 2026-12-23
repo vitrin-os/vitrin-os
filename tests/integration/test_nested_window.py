@@ -26,6 +26,12 @@ so nothing vitrind says about itself is the evidence.
 4. **A folder of 8192 look-alike names opens without stopping the core**
    (GHSA-qjrr-fvr4-g8hc), and an ask that can raise no card is not answered
    again at once.
+5. **A principal with no grant cannot hold the human's input**
+   (GHSA-grcc-x9f6-j95q): however often three connections ask again, the human's
+   keys reach the app between the cards, and one place on the screen denies every
+   card.
+6. **The dead-man chord ends cards for good** (the same advisory): a raised file
+   picker comes down, and a petition after it is `denied` with no card.
 
 The defect needs a repaint and the lock in the same frame, so (1) arranges it by
 holding the app back for a moment (`type_beside_a_repaint`). Run 14 times against
@@ -71,7 +77,7 @@ from harness import (  # noqa: E402
     shims_of,
     whole_realm_grant,
 )
-from vitrin_os import messages, protocol  # noqa: E402
+from vitrin_os import errors, messages, protocol  # noqa: E402
 
 WLR_ENV = {
     "WLR_BACKENDS": "headless",
@@ -160,27 +166,47 @@ class Screen:
         for name in reversed(names):
             self.key(name, False)
 
+    def click(self, x: int, y: int) -> None:
+        self._xtst.XTestFakeMotionEvent(self._dpy, -1, x, y, ctypes.c_ulong(0))
+        for down in (1, 0):
+            self._xtst.XTestFakeButtonEvent(self._dpy, 1, down, ctypes.c_ulong(0))
+        self._x.XSync(self._dpy, 0)
+
     def shares(self) -> collections.Counter:
         """Each colour's share of the screen, over a grid of every 8th pixel."""
+        seen = collections.Counter(self._grid().values())
+        total = sum(seen.values())
+        return collections.Counter({c: n / total for c, n in seen.items()})
+
+    def box(self, colour: tuple[int, int, int]) -> tuple[int, int, int, int]:
+        """The left, top, right and bottom of `colour`, to 8 pixels."""
+        at = [place for place, seen in self._grid().items() if seen == colour]
+        xs, ys = [x for x, _ in at], [y for _, y in at]
+        return min(xs), min(ys), max(xs), max(ys)
+
+    def _grid(self) -> dict[tuple[int, int], tuple[int, int, int]]:
         raw = self._fb.read_bytes()
         header = struct.unpack(">25I", raw[:100])  # XWDFileHeader
         width, height, stride, colours = header[4], header[5], header[12], header[19]
         base = header[0] + colours * 12
-        seen: collections.Counter = collections.Counter()
+        seen = {}
         for y in range(0, height, 8):
             for x in range(0, width, 8):
                 at = base + y * stride + x * 4
                 blue, green, red = raw[at:at + 3]
-                seen[(red, green, blue)] += 1
-        total = sum(seen.values())
-        return collections.Counter({c: n / total for c, n in seen.items()})
+                seen[(x, y)] = (red, green, blue)
+        return seen
 
     def close(self) -> None:
         self._server.terminate()
         self._server.wait()
 
 
-class NestedWindow(IntegrationTest):
+class NestedSession(IntegrationTest):
+    """The real nested session every gate here drives."""
+
+    CONSENT = "auto-approve"
+
     def setUp(self) -> None:
         super().setUp()
         named = os.environ.get("VITRIN_C_SHIM_BIN")
@@ -207,6 +233,7 @@ class NestedWindow(IntegrationTest):
         }
         self.session = self.core(
             nested=True,
+            consent=self.CONSENT,
             shim=self.shim_bin,
             command=app,
             args=["--run-ms", "120000"],
@@ -234,6 +261,18 @@ class NestedWindow(IntegrationTest):
             f"wanted {least:.0%}; most common {shares.most_common(3)}\n{self.session.output()}"
         )
 
+
+    def what_stays(self, colour: tuple[int, int, int]) -> tuple[float, float]:
+        """Wait for `colour` to leave the window: the share left, and the wait."""
+        began = time.monotonic()
+        while True:
+            left, waited = self.screen.shares()[colour], time.monotonic() - began
+            if left == 0 or waited > ARRIVES_S:
+                return left, waited
+            time.sleep(0.02)
+
+
+class NestedWindow(NestedSession):
     def type_beside_a_repaint(self, *keys: str) -> None:
         """Press `keys` so that the last one arrives while the core takes in a
         repaint of the app's, and one frame is drawn for both.
@@ -271,15 +310,6 @@ class NestedWindow(IntegrationTest):
             else:
                 return
         self.fail(f"the core never went {'idle' if idle else 'to work'}")
-
-    def what_stays(self, colour: tuple[int, int, int]) -> tuple[float, float]:
-        """Wait for `colour` to leave the window: the share left, and the wait."""
-        began = time.monotonic()
-        while True:
-            left, waited = self.screen.shares()[colour], time.monotonic() - began
-            if left == 0 or waited > ARRIVES_S:
-                return left, waited
-            time.sleep(0.02)
 
     def test_a_lock_and_an_unlock_reach_the_whole_window(self) -> None:
         slowest, n, began = 0.0, 0, time.monotonic()
@@ -399,6 +429,23 @@ class NestedWindow(IntegrationTest):
         self.assert_unanswered(asked, "a key pressed as the window came back")
         self.assert_given(self.answer(("Down", "Return"), asked))
 
+    def test_the_dead_man_chord_takes_the_picker_down_and_ends_the_asking(self) -> None:
+        conn = self.session.connect()
+        self.addCleanup(conn.close)
+        grant = whole_realm_grant(conn, verbs=("designate.file",))
+        thread, out = self.ask(conn, grant)
+        self.await_share(PICKER, 0.05, "the raised file picker")
+
+        self.screen.key("Escape", True)
+        thread.join(5.0)
+        self.screen.key("Escape", False)
+        self.assertTrue(out, "the chord did not end the ask\n" + self.session.output())
+        self.assertEqual(out[0].code, protocol.PowerboxRefusal.TIMED_OUT)
+        self.await_share(APP, 0.9, "the app, once the chord took the picker down")
+
+        with self.assertRaises(errors.GrantDenied):
+            conn.request_grant(verbs=("observe",)).await_consent()
+
     def test_a_folder_of_look_alikes_does_not_stop_the_core(self) -> None:
         self.file.unlink()
         for n in range(8192):
@@ -426,6 +473,79 @@ class NestedWindow(IntegrationTest):
             time.sleep(0.06)  # inside the grant's 20 a second
         self.assertGreater(codes[protocol.PowerboxRefusal.BUSY], 0, codes)
         self.assertLessEqual(codes[protocol.PowerboxRefusal.UNRESOLVABLE], 4, codes)
+
+
+class NestedConsent(NestedSession):
+    CONSENT = "interactive"
+    #: Room for the cards at 0, 0, 5 and 15 s; the next is at 35 s. Each also
+    #: takes about a second to answer.
+    FOR_S = 22.0
+
+    def test_an_agent_that_keeps_asking_does_not_keep_the_humans_input(self) -> None:
+        stop = threading.Event()
+        outcomes: collections.Counter = collections.Counter()
+
+        def keep_asking(persistence) -> None:
+            with self.session.connect() as conn:
+                while not stop.is_set():
+                    try:
+                        grant = conn.request_grant(verbs=("observe",), persistence=persistence)
+                        grant.await_consent()
+                        outcomes["granted"] += 1
+                    except errors.GrantResolutionError as refused:
+                        outcomes[type(refused).__name__] += 1
+                    stop.wait(1.1)  # the server allows one petition a second
+
+        # Two shapes of card, two buttons and three, in turn.
+        rungs = (
+            protocol.Persistence.ONCE,
+            protocol.Persistence.WHILE_RUNNING,
+            protocol.Persistence.ONCE,
+        )
+        agents = [
+            threading.Thread(target=keep_asking, args=(rung,), daemon=True) for rung in rungs
+        ]
+        for agent in agents:
+            agent.start()
+        self.await_share(PICKER, 0.05, "the first consent card")
+        _, _, right, bottom = self.screen.box(PICKER)
+        deny = (right - 180, bottom - 36)  # near the left edge of the button
+
+        denied, sent, until = 0, 0, time.monotonic() + self.FOR_S
+        while time.monotonic() < until:
+            if self.screen.shares()[PICKER] > 0.05:
+                time.sleep(0.6)  # the 500 ms guard interval
+                self.screen.click(*deny)
+                denied += 1
+                self.what_stays(PICKER)
+            self.screen.chord("x")
+            sent += 1
+            time.sleep(0.2)
+
+        # And the off-switch: no card, for longer than a wait could still be.
+        self.screen.key("Escape", True)
+        time.sleep(1.5)
+        self.screen.key("Escape", False)
+        before, cards = outcomes["GrantDenied"], 0
+        for _ in range(100):
+            cards += self.screen.shares()[PICKER] > 0.05
+            time.sleep(0.05)
+        stop.set()
+        for agent in agents:
+            agent.join(5.0)
+
+        typed = sum(
+            e["kind"] == "seat_delivered" and e["event"] == "key" for e in self.session.entries()
+        )
+        print(f"\n[nested-window] {denied} cards denied in {self.FOR_S:.0f} s, {typed} key "
+              f"events of {sent} keys typed reached the app, outcomes {dict(outcomes)}")
+        self.assertEqual(outcomes["granted"], 0, "a click where Deny was allowed something")
+        self.assertIn(denied, (2, 3, 4), "the waits between cards are 0, 5 and 10 s")
+        # Each key typed is two events. At least a quarter of them, and not a
+        # fixed number: a loaded machine types less in the same time.
+        self.assertGreater(typed, sent // 2, "the human's keys must reach the app between the cards")
+        self.assertEqual(cards, 0, "a card was shown after the dead-man chord")
+        self.assertGreater(outcomes["GrantDenied"], before, "petitions after it must be answered")
 
 
 if __name__ == "__main__":

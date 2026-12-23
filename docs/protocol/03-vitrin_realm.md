@@ -249,19 +249,28 @@ on delivery classification and ordering.
 - *Recoverable (an event is delivered, the connection lives).* Every
   well-formed petition that policy or consent turns down resolves through
   [`vitrin_grant.resolved`](./04-vitrin_grant.md#resolved) with a non-`granted`
-  outcome: `denied` (the human said no), `timed_out` (the prompt expired
+  outcome: `denied` (the human said no, to this petition or to all of them with
+  the dead-man switch), `timed_out` (the prompt expired
   unanswered — petitioning again later is legal), `unavailable` (the realm was
   unknown, vacant, or closed while the petition was pending), `unsupported`
   (well-formed but refused by policy: a durable rung without provenance, a set
   reserved flag, an unserved resource prefix or verb), or `busy` (the
-  identity's pending-petition admission cap was reached).
+  identity's pending-petition admission cap was reached, or the human refused one
+  of its prompts a moment ago).
 
 **Version 1 petition policy.** Pending-petition admission is capped **per
 verified identity, across all of that identity's connections** — not merely per
 connection, so opening many connections under one credential cannot multiply
 concurrent prompts — and the deployment additionally enforces a global ceiling
 on concurrent-plus-queued prompts. Excess petitions resolve `busy` — the
-consent-spam valve. A pending petition is withdrawn if the connection closes:
+consent-spam valve. A refused prompt is remembered too: after the human denies
+one, lets it time out on screen, or has it taken away by a disconnect, the server
+MAY answer that identity's petitions `busy` for a while and keep the ones already
+queued waiting, longer after each such prompt in a row. (This core: nothing
+after the first, 5 seconds after the second, doubling to 10 minutes; an approval
+starts it over.) After the human's dead-man
+switch every petition resolves `denied`, with no prompt. A pending petition is
+withdrawn if the connection closes:
 consent is in-context, so the prompt disappears with the petitioner. There is
 no wire message to withdraw a pending petition in version 1 (see
 [Growth](#growth)).
@@ -340,12 +349,13 @@ inert forever and the connection lives; the SDK raises a distinct typed error.
 
 ### Flow 4 — busy (excess petition)
 
-1. *(this identity's pending-petition admission cap is already reached)*
+1. *(this identity's pending-petition admission cap is already reached, or the
+   human refused one of its prompts a moment ago)*
 2. A→C `vitrin_realm.request_grant(…)` — an excess concurrent petition
-3. C→A `vitrin_grant.resolved(outcome=busy, verbs=0, persistence=once, expiry_ms=0)` — the identity's admission cap
+3. C→A `vitrin_grant.resolved(outcome=busy, verbs=0, persistence=once, expiry_ms=0)`
 
 The busy petition's co-minted objects remain inert; the principal may retry
-after its outstanding petition resolves.
+after its outstanding petition resolves, or later.
 
 ### Flow 5 — unavailable realm
 

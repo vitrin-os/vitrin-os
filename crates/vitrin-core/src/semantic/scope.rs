@@ -54,6 +54,9 @@
 //!   since its last push, the text lands where focus is now. The window is
 //!   one tree push, and an app that keeps its tree current keeps it shut.
 
+use std::collections::HashMap;
+use std::ops::Range;
+
 use vitrin_protocol::generated::vitrin_view::NodeState;
 use vitrin_protocol::tree::{Bounds, Tree};
 
@@ -70,68 +73,159 @@ pub(crate) struct PlacedSurface {
     pub height: u32,
 }
 
-/// One `node:` grant's reach in one view, at one use.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct NodeScope {
-    rects: Vec<ViewRect>,
-    focused_inside: bool,
+/// What judging a use needs of one tree, worked out once for that tree: every
+/// node's subtree as one range of a preorder, the bounds in the same order,
+/// and the tree's one focused node.
+///
+/// It is built where the tree is prepared, off the event loop, and lives and
+/// goes with that tree ([`crate::semantic::TreeSlot::index`]), so it is never
+/// an index of another one. Without it every use under a `node:` grant walked
+/// the subtree and scanned the whole tree for focus, and a refused use spends
+/// no token, so one client could make the core do that without end
+/// (GHSA-27vv-7chx-fj7h).
+#[derive(Debug, Default)]
+pub(crate) struct TreeIndex {
+    /// Every node's bounds, in preorder.
+    bounds: Vec<Option<Bounds>>,
+    /// Each node's subtree, by id: the range of `bounds` that starts at the
+    /// node itself.
+    subtrees: HashMap<u32, Range<usize>>,
+    focus: Option<u32>,
 }
 
-impl NodeScope {
-    /// The reach of `node` in `tree` (the view's tree now, `None` when it
-    /// holds none), with the surface at `surface` in a `view`-sized view.
-    /// Empty, covering nothing, when the node is not in the tree or no
-    /// surface is placed.
-    pub fn of(
-        tree: Option<&Tree>,
-        node: NodeSelector,
-        surface: Option<PlacedSurface>,
-        view: (u32, u32),
-    ) -> Self {
-        let Some(tree) = tree else {
-            return Self::default();
-        };
-        let ids = node.subtree(tree);
-        let rects = match surface {
-            Some(surface) => ids
-                .iter()
-                .filter_map(|id| tree.nodes[id].bounds)
-                .filter_map(|b| to_view(b, surface, view))
-                .collect(),
-            None => Vec::new(),
-        };
+impl TreeIndex {
+    pub fn of(tree: &Tree) -> Self {
+        enum Step {
+            Enter(u32),
+            Leave(u32, usize),
+        }
+        let mut bounds = Vec::with_capacity(tree.nodes.len());
+        let mut subtrees = HashMap::with_capacity(tree.nodes.len());
+        let mut steps = vec![Step::Enter(tree.root)];
+        while let Some(step) = steps.pop() {
+            match step {
+                Step::Enter(id) => {
+                    // Absent only for the empty tree's root, 0: the reader
+                    // refuses a tree that names a child it does not hold.
+                    let Some(node) = tree.nodes.get(&id) else {
+                        continue;
+                    };
+                    steps.push(Step::Leave(id, bounds.len()));
+                    bounds.push(node.bounds);
+                    steps.extend(node.children.iter().rev().map(|&c| Step::Enter(c)));
+                }
+                Step::Leave(id, start) => {
+                    subtrees.insert(id, start..bounds.len());
+                }
+            }
+        }
         let focused = NodeState::Focused as u32;
         let mut holders = tree
             .nodes
             .iter()
             .filter(|(_, n)| n.states.contains(&focused))
             .map(|(&id, _)| id);
-        let focused_inside = match (holders.next(), holders.next()) {
-            (Some(only), None) => ids.contains(&only),
-            _ => false,
+        let focus = match (holders.next(), holders.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
         };
         Self {
-            rects,
-            focused_inside,
+            bounds,
+            subtrees,
+            focus,
         }
+    }
+
+    /// The tree's one focused node. No focused node, or more than one (a tree
+    /// that states focus twice states it nowhere the core can trust), is
+    /// `None`.
+    pub fn focus(&self) -> Option<u32> {
+        self.focus
+    }
+}
+
+/// One `node:` grant's reach in one view, at one use.
+#[derive(Debug, Clone)]
+pub(crate) struct NodeScope<'a> {
+    /// The view's tree now, `None` when it holds none.
+    index: Option<&'a TreeIndex>,
+    /// The granted subtree; empty when the node is not in the tree.
+    subtree: Range<usize>,
+    surface: Option<PlacedSurface>,
+    view: (u32, u32),
+}
+
+impl<'a> NodeScope<'a> {
+    /// The reach of `node` in the tree `index` describes, with the surface at
+    /// `surface` in a `view`-sized view. Covers nothing when the node is not
+    /// in the tree or no surface is placed.
+    pub fn of(
+        index: Option<&'a TreeIndex>,
+        node: NodeSelector,
+        surface: Option<PlacedSurface>,
+        view: (u32, u32),
+    ) -> Self {
+        let subtree = index
+            .and_then(|i| i.subtrees.get(&node.id()))
+            .cloned()
+            .unwrap_or_default();
+        Self {
+            index,
+            subtree,
+            surface,
+            view,
+        }
+    }
+
+    fn bounds(&self) -> impl Iterator<Item = Bounds> + 'a {
+        let all = self.index.map_or(&[][..], |i| &i.bounds);
+        all[self.subtree.clone()].iter().copied().flatten()
     }
 
     /// The view rectangles the subtree's nodes are drawn into: what a
     /// capture keeps. Empty when the grant reaches nothing.
-    pub fn rects(&self) -> &[ViewRect] {
-        &self.rects
+    pub fn rects(&self) -> Vec<ViewRect> {
+        let Some(surface) = self.surface else {
+            return Vec::new();
+        };
+        self.bounds()
+            .filter_map(|b| to_view(b, surface, self.view))
+            .collect()
     }
 
-    /// Whether view point `(x, y)` lies on a node of the subtree.
+    /// Whether view point `(x, y)` lies on a node of the subtree: in one of
+    /// [`Self::rects`], decided in buffer coordinates so that a use builds
+    /// none of them.
     pub fn covers_point(&self, x: f64, y: f64) -> bool {
-        self.rects.iter().any(|r| r.contains(x, y))
+        let Some(surface) = self.surface else {
+            return false;
+        };
+        let within = |v: f64, lo: f64, len: u32| v >= lo && v < lo + f64::from(len);
+        // On the surface and in the view, `to_view`'s two clips...
+        let (bx, by) = (x - surface.x as f64, y - surface.y as f64);
+        within(x, 0.0, self.view.0)
+            && within(y, 0.0, self.view.1)
+            && within(bx, 0.0, surface.width)
+            && within(by, 0.0, surface.height)
+            // ...and on a node.
+            && self.bounds().any(|b| {
+                within(bx, f64::from(b.x), b.width) && within(by, f64::from(b.y), b.height)
+            })
     }
 
-    /// Whether the tree has exactly one focused node and it is in the
-    /// subtree. No focused node, or more than one (a tree that states focus
-    /// twice states it nowhere the core can trust), is `false`.
+    /// Whether `node` is in the subtree.
+    pub fn holds(&self, node: u32) -> bool {
+        self.index
+            .and_then(|i| i.subtrees.get(&node))
+            .is_some_and(|at| self.subtree.contains(&at.start))
+    }
+
+    /// Whether the tree's one focused node ([`TreeIndex::focus`]) is in the
+    /// subtree.
     pub fn holds_focus(&self) -> bool {
-        self.focused_inside
+        self.index
+            .and_then(TreeIndex::focus)
+            .is_some_and(|id| self.holds(id))
     }
 }
 
@@ -231,7 +325,8 @@ mod tests {
 
     #[test]
     fn a_subtrees_rects_are_its_nodes_bounds_placed_in_the_view() {
-        let scope = NodeScope::of(Some(&window(None)), sel(2), Some(AT), (400, 216));
+        let index = TreeIndex::of(&window(None));
+        let scope = NodeScope::of(Some(&index), sel(2), Some(AT), (400, 216));
         assert_eq!(
             scope.rects(),
             [
@@ -264,14 +359,18 @@ mod tests {
     #[test]
     fn a_node_that_is_gone_covers_nothing() {
         for tree in [None, Some(Tree::empty()), Some(window(Some(4)))] {
-            let scope = NodeScope::of(tree.as_ref(), sel(9), Some(AT), (400, 216));
-            assert_eq!(scope, NodeScope::default());
+            let index = tree.as_ref().map(TreeIndex::of);
+            let scope = NodeScope::of(index.as_ref(), sel(9), Some(AT), (400, 216));
+            assert!(scope.rects().is_empty());
+            assert!(!scope.holds(9) && !scope.holds(1));
             assert!(!scope.covers_point(150.0, 100.0));
             assert!(!scope.holds_focus());
         }
         // ...and so does any node, with no surface to place its bounds on.
-        let unplaced = NodeScope::of(Some(&window(None)), sel(1), None, (400, 216));
+        let index = TreeIndex::of(&window(None));
+        let unplaced = NodeScope::of(Some(&index), sel(1), None, (400, 216));
         assert!(unplaced.rects().is_empty());
+        assert!(!unplaced.covers_point(150.0, 100.0));
     }
 
     #[test]
@@ -283,7 +382,8 @@ mod tests {
             width: 5000,
             height: 5000,
         });
-        let scope = NodeScope::of(Some(&tree), sel(3), Some(AT), (400, 216));
+        let index = TreeIndex::of(&tree);
+        let scope = NodeScope::of(Some(&index), sel(3), Some(AT), (400, 216));
         assert_eq!(
             scope.rects(),
             [ViewRect {
@@ -299,10 +399,55 @@ mod tests {
         );
     }
 
+    /// The index answers what walking the tree answers: which nodes a subtree
+    /// holds, and which view points its rectangles cover, with bounds that
+    /// leave the surface and a surface that leaves the view.
+    #[test]
+    fn the_index_agrees_with_a_walk_of_the_tree() {
+        let mut tree = window(Some(3));
+        tree.nodes.get_mut(&2).unwrap().bounds = Some(Bounds {
+            x: -30,
+            y: 90,
+            width: 90,
+            height: 60,
+        });
+        tree.nodes.get_mut(&4).unwrap().bounds = None;
+        let index = TreeIndex::of(&tree);
+        let hanging = PlacedSurface {
+            x: -10,
+            y: 150,
+            ..AT
+        };
+        for surface in [AT, hanging] {
+            for granted in 1..=4 {
+                let scope = NodeScope::of(Some(&index), sel(granted), Some(surface), (400, 216));
+                let walked = sel(granted).subtree(&tree);
+                for id in 0..=5 {
+                    assert_eq!(
+                        scope.holds(id),
+                        walked.contains(&id),
+                        "{granted} holds {id}"
+                    );
+                }
+                let rects = scope.rects();
+                for y in (-8..440).map(|y| f64::from(y) / 2.0) {
+                    for x in (-8..810).map(|x| f64::from(x) / 2.0) {
+                        assert_eq!(
+                            scope.covers_point(x, y),
+                            rects.iter().any(|r| r.contains(x, y)),
+                            "node {granted} at ({x}, {y})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn focus_is_held_only_by_the_trees_one_focused_node() {
         let at = |focus, granted| {
-            NodeScope::of(Some(&window(focus)), sel(granted), Some(AT), (400, 216)).holds_focus()
+            let index = TreeIndex::of(&window(focus));
+            NodeScope::of(Some(&index), sel(granted), Some(AT), (400, 216)).holds_focus()
         };
         assert!(at(Some(3), 2), "a descendant's focus is the subtree's");
         assert!(at(Some(4), 4));
@@ -311,7 +456,8 @@ mod tests {
         assert!(!at(None, 1), "no focused node: nowhere to type");
         let mut twice = window(Some(3));
         twice.nodes.get_mut(&4).unwrap().states = vec![NodeState::Focused as u32];
-        let scope = NodeScope::of(Some(&twice), sel(1), Some(AT), (400, 216));
+        let index = TreeIndex::of(&twice);
+        let scope = NodeScope::of(Some(&index), sel(1), Some(AT), (400, 216));
         assert!(!scope.holds_focus(), "focus stated twice is stated nowhere");
     }
 }

@@ -370,7 +370,7 @@ typedef enum {
     VITRIN_HANDSHAKE_ERROR_AUTH_FAILED = 7,
     /* server-side failure that poisoned the connection */
     VITRIN_HANDSHAKE_ERROR_INTERNAL = 8,
-    /* a documented per-connection resource bound was breached: the petition-rate ceiling, the live-object cap, or object-id exhaustion; denial-of-service confinement, not a semantic judgement */
+    /* a documented per-connection resource bound was breached: the petition-rate ceiling, the refused-use ceiling, the live-object cap, or object-id exhaustion; denial-of-service confinement, not a semantic judgement */
     VITRIN_HANDSHAKE_ERROR_RESOURCE_EXHAUSTED = 9,
 } vitrin_handshake_error_t;
 

@@ -133,7 +133,8 @@
 //!       refused `not_granted`. After 5a, so a vacant realm still answers
 //!       `no_surface`; before 5b-5d, because whether the grant reaches the
 //!       target is the grant's own judgement, and an out-of-scope use spends
-//!       no token. A capture and a tree read are never refused for scope.
+//!       no token (it counts against the refused-use ceiling, below). A
+//!       capture and a tree read are never refused for scope.
 //!    a''. **the compare-and-swap** (P2.3.2, C3; "Compare-and-swap" below):
 //!       a node-addressed actuation (`click_node`, `type_into`) is performed
 //!       only if its target is as the agent observed it at
@@ -205,6 +206,19 @@
 //!    exemption really did suppress a refusal: a refused use never burns
 //!    it, exactly as a refused use never burns a `once` rung, and a use that
 //!    needed no exemption leaves it open for the one that does.
+//!
+//! # What a refused use costs (GHSA-27vv-7chx-fj7h)
+//!
+//! A use that is not performed spends no token, and that is deliberate: quota
+//! meters what would actually happen. It is still judged, so two things bound
+//! what a client can take from the core with uses it knows will be refused:
+//!
+//! - **each is cheap**: a scope and the tree's focus are read from an index
+//!   built once per latched tree ([`crate::semantic::TreeIndex`]), never by
+//!   walking the tree at the use;
+//! - **there are only so many**: [`Chokepoint::within_refused_use_ceiling`]
+//!   counts every refused and every `stale` use of the connection, and past
+//!   the ceiling the connection is closed `resource_exhausted`.
 //!
 //! # Compare-and-swap (P2.3.2)
 //!
@@ -342,7 +356,6 @@ use vitrin_ipc::TransportError;
 use vitrin_protocol::generated::vitrin_actuator_pointer::ButtonState;
 use vitrin_protocol::generated::vitrin_grant::{self as grant, Refusal, Verb};
 use vitrin_protocol::generated::vitrin_launcher as launcher;
-use vitrin_protocol::generated::vitrin_view::NodeState;
 
 use crate::capture::{self, RealmViewFrame};
 use crate::designation::{AskedFor, DesignationId};
@@ -356,6 +369,19 @@ use crate::semantic::{self, InvalidationCounts, Moved, NodeScope};
 
 /// Nanoseconds per second, for exact integer bucket arithmetic.
 const NANOS_PER_SEC: u64 = 1_000_000_000;
+
+/// The refused-use ceiling: how many uses one connection may have refused or
+/// answered `stale`, as a burst and per second after it, before the core
+/// closes it (`resource_exhausted`, IDL `vitrin_grant.refused`).
+///
+/// Such a use spends no token of its grant's rate, on purpose, and still
+/// costs the core a judgement, so without a bound of their own these uses
+/// were free without end (GHSA-27vv-7chx-fj7h). Fixed rather than the grant's
+/// `max_event_rate`: at a grant of one event per second that would throw out
+/// an honest agent for the second move of a drag that left its node. This one
+/// is above the 1000 Hz of the fastest pointer an agent could imitate, which
+/// is the floor the IDL promises.
+const REFUSED_USES_PER_SEC: NonZeroU32 = NonZeroU32::new(1024).unwrap();
 
 /// How long an admitted designation's terminal may stay owed (issue #343).
 ///
@@ -1348,11 +1374,31 @@ impl GrantUseState {
 #[derive(Debug, Default)]
 pub(crate) struct Chokepoint {
     states: BTreeMap<u32, GrantUseState>,
+    /// [`REFUSED_USES_PER_SEC`], over every grant of the connection.
+    refused_uses: Option<TokenBucket>,
 }
 
 impl Chokepoint {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Count one judged use against the refused-use ceiling
+    /// ([`REFUSED_USES_PER_SEC`]) if it was refused or `stale`. `false` when
+    /// the connection is past it: the caller closes it.
+    ///
+    /// Asked by [`Self::enforce_use`]'s one caller, of the outcome it just
+    /// recorded, so every refusal counts whichever step gave it and whether
+    /// or not it was voiced.
+    pub fn within_refused_use_ceiling(&mut self, outcome: &UseOutcome, now: Instant) -> bool {
+        match outcome {
+            UseOutcome::Refused { .. } | UseOutcome::Stale { .. } => self
+                .refused_uses
+                .get_or_insert_with(|| TokenBucket::full(REFUSED_USES_PER_SEC, now))
+                .take(REFUSED_USES_PER_SEC, now)
+                .is_ok(),
+            _ => true,
+        }
     }
 
     /// **THE enforcement chokepoint** (PRD Doc 2 §5; issue #28): every
@@ -1389,7 +1435,7 @@ impl Chokepoint {
         // A `node:` grant's reach at this use (P2.2.6), computed once at
         // step 5a' and read again by the operation it admits, so the use is
         // judged and performed against the same tree.
-        let mut scope: Option<NodeScope> = None;
+        let mut scope: Option<NodeScope<'_>> = None;
 
         // The decision chain (module docs). Every early exit is a typed
         // refusal -- fail closed: no path falls through to the operation
@@ -1457,10 +1503,7 @@ impl Chokepoint {
                     // exist. Its cost is named in the IDL: under a `node:`
                     // grant a removed target is answered `not_granted`
                     // where a whole-realm grant hears `stale`.
-                    UseKind::ClickNode(act) | UseKind::TypeInto(act, _) => env
-                        .realm_tree
-                        .and_then(semantic::TreeSlot::tree)
-                        .is_some_and(|tree| node.subtree(tree).contains(&act.node)),
+                    UseKind::ClickNode(act) | UseKind::TypeInto(act, _) => reach.holds(act.node),
                     // Admission serves `node:` only for the three verbs
                     // above, so nothing else reaches here; if it did, a
                     // selector that cannot narrow a use must not carry it.
@@ -1704,7 +1747,7 @@ impl Chokepoint {
                     Some(view) => {
                         let keep = scope.as_ref().map(|scope| {
                             if view.current {
-                                scope.rects().to_vec()
+                                scope.rects()
                             } else {
                                 Vec::new()
                             }
@@ -2341,10 +2384,10 @@ fn live_view<'v, 'p>(view: Option<&'v RealmViewFrame<'p>>) -> Option<&'v RealmVi
 /// A `node:` grant's reach in the grant's realm's view now (P2.2.6): the
 /// view's tree, the surface's placement and the view's size, from the same
 /// `env` the use is performed against.
-fn node_scope(node: NodeSelector, env: &UseEnv<'_>) -> NodeScope {
+fn node_scope<'a>(node: NodeSelector, env: &UseEnv<'a>) -> NodeScope<'a> {
     let view = live_view(env.realm_view);
     NodeScope::of(
-        env.realm_tree.and_then(semantic::TreeSlot::tree),
+        env.realm_tree.and_then(semantic::TreeSlot::index),
         node,
         view.and_then(|v| v.surface),
         view.map_or((0, 0), |v| (v.width, v.height)),
@@ -2433,18 +2476,10 @@ fn compare_and_swap(act: NodeAct, need: NodeNeed, env: &UseEnv<'_>) -> Cas {
                 None => stale(Moved::unpointable),
             }
         }
-        NodeNeed::Focus => {
-            let focused = NodeState::Focused as u32;
-            let mut holders = tree
-                .nodes
-                .iter()
-                .filter(|(_, n)| n.states.contains(&focused))
-                .map(|(&id, _)| id);
-            match (holders.next(), holders.next()) {
-                (Some(only), None) if only == act.node => Cas::Current { point: None },
-                _ => stale(Moved::unfocused),
-            }
-        }
+        NodeNeed::Focus => match slot.index().and_then(semantic::TreeIndex::focus) {
+            Some(only) if only == act.node => Cas::Current { point: None },
+            _ => stale(Moved::unfocused),
+        },
     }
 }
 
@@ -4406,6 +4441,35 @@ mod tests {
         refused_not_granted(&fx.use_(click(field, observed)));
         fx.push(None, false);
         refused_not_granted(&fx.use_(click(button, observed)));
+    }
+
+    /// GHSA-27vv-7chx-fj7h: the refused-use ceiling counts what was judged
+    /// and not performed -- out of scope and `stale` alike -- and nothing
+    /// that was performed.
+    #[test]
+    fn the_refused_use_ceiling_counts_refused_and_stale_uses_only() {
+        let mut fx = NodeFixture::new(None, NodeFixture::toolbar);
+        let observed = fx.slot.epoch();
+        let button = core_id(&fx.slot, "button");
+        let performed = fx.use_(click(button, observed));
+        admitted(&performed);
+        let outside = fx.use_(motion(0.0, 0.0));
+        refused_not_granted(&outside);
+        fx.slot.bump(EpochCause::Geometry);
+        let stale = fx.use_(click(button, observed));
+        assert!(matches!(stale.outcome, UseOutcome::Stale { .. }));
+
+        let now = Instant::now();
+        let ceiling = REFUSED_USES_PER_SEC.get();
+        let mut fresh = Chokepoint::new();
+        for i in 0..ceiling {
+            let one = if i % 2 == 0 { &outside } else { &stale };
+            assert!(fresh.within_refused_use_ceiling(&one.outcome, now), "{i}");
+            assert!(fresh.within_refused_use_ceiling(&performed.outcome, now));
+        }
+        assert!(!fresh.within_refused_use_ceiling(&stale.outcome, now));
+        assert!(!fresh.within_refused_use_ceiling(&outside.outcome, now));
+        assert!(fresh.within_refused_use_ceiling(&performed.outcome, now));
     }
 
     // -- P2.3.3: the compare-and-swap at the single chokepoint ----------------

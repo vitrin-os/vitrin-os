@@ -138,7 +138,9 @@ pub(crate) struct ViewRect {
 }
 
 impl ViewRect {
-    /// Whether view pixel `(x, y)` lies inside.
+    /// Whether view pixel `(x, y)` lies inside: what the scope tests hold
+    /// [`crate::semantic::NodeScope::covers_point`] to.
+    #[cfg(test)]
     pub fn contains(&self, x: f64, y: f64) -> bool {
         x >= f64::from(self.x)
             && y >= f64::from(self.y)

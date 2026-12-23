@@ -607,7 +607,7 @@ the only error enum, so all fatal codes are connection-global):
 | `version_unsupported` | 6 | `hello` offered a protocol version the server does not implement — i.e. above its maximum, since additive growth means a server implements every version up to its maximum; downgrade is refusal, not negotiation |
 | `auth_failed` | 7 | credential rejected: unknown identity, bad token, verifier failure, or `SO_PEERCRED` mismatch — never distinguished on the wire (uniform code, fixed message text, detail in the server log only, §7.1) |
 | `internal` | 8 | server-side failure that poisoned the connection |
-| `resource_exhausted` | 9 | a documented per-connection resource bound was breached: the petition-rate ceiling, the live-object cap, or object-id exhaustion — denial-of-service confinement, not a semantic judgement |
+| `resource_exhausted` | 9 | a documented per-connection resource bound was breached: the petition-rate ceiling, the [refused-use ceiling](04-vitrin_grant.md#the-refused-use-ceiling), the live-object cap, or object-id exhaustion — denial-of-service confinement, not a semantic judgement |
 
 **Shim log-only conditions** (defined here, but delivered as log-and-close, not
 as a wire code):

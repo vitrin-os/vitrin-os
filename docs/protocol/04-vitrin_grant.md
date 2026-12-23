@@ -376,6 +376,18 @@ and reading until `done`, raising on any `refused` seen.
 `retry_after_ms` is greater than zero **only** for `rate_limited`, where it
 hints when the token bucket refills; for every other code it is 0.
 
+#### The refused-use ceiling
+
+A use that is not performed spends no token of the grant's `max_event_rate`,
+but the core still judged it. So a server bounds, **per connection and across
+all its grants**, how many uses per second it answers with `refused` (sent or
+coalesced) or with [`stale`](#stale). A client past that bound is closed: fatal
+[`resource_exhausted`](01-vitrin_handshake.md). The bound is the server's, and
+never below 1000 uses in one second, so an agent that sends pointer moves at
+1000 Hz while every one is refused keeps its connection.
+
+> The shipped core allows a burst of 1024 and refills 1024 per second.
+
 Because `refused` is a use-time event, it may reference a facet whose grant has
 already gone dead. This is expected: `refused` remains the enforcement-bearing
 signal even for expired and revoked grants (`expired`, `revoked` codes), and
@@ -428,7 +440,8 @@ The facet pages state the whole order.
 fire-and-forget actuations was not performed. Unlike `refused` for the same
 requests, `stale` is **never coalesced**: every node-addressed actuation not
 performed is answered, in request order, so an agent that issues a
-[`sync`](01-vitrin_handshake.md) after its actuations knows of every one.
+[`sync`](01-vitrin_handshake.md) after its actuations knows of every one. Each
+counts against the connection's [refused-use ceiling](#the-refused-use-ceiling).
 
 **`current_epoch`** is the view's epoch when the use was judged: the version an
 [`observe_tree`](06-vitrin_view.md#observe_tree-since-2) at that moment would
@@ -759,7 +772,8 @@ The scope check sits right after `no_surface` in the chokepoint's chain, so a
 vacant realm still answers `no_surface`, and before the compare-and-swap
 comparison of the node-addressed requests, `consent_held`, `preempted` and the
 rate bucket: whether the grant reaches the target is the grant's own
-judgement, and a refused out-of-scope use spends no token.
+judgement, and a refused out-of-scope use spends no token. It counts against
+the connection's [refused-use ceiling](#the-refused-use-ceiling) instead.
 
 **A node that is gone covers nothing, forever.** The core's ids
 ([P2.2.1](12-semantic-nodes.md)) stay on one element for as long as the core

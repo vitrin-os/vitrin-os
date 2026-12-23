@@ -314,6 +314,29 @@ pub fn list_tree(n: u32) -> Vec<u8> {
     Tree { root: 1, nodes }.encode()
 }
 
+/// A tree of `count` nodes (at least 1): a root and its `count - 1`
+/// children, every node covering the whole `width` x `height` surface. The
+/// largest shape an app may push, for tests of what one use costs the core.
+pub fn wide_tree(count: u32, width: u32, height: u32) -> Vec<u8> {
+    use vitrin_protocol::generated::vitrin_view::NodeRole;
+    use vitrin_protocol::tree::{Bounds, Node, Tree};
+    let node = |role: NodeRole, children: Vec<u32>| Node {
+        role: role.to_wire(),
+        bounds: Some(Bounds {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }),
+        children,
+        ..Node::default()
+    };
+    let mut nodes =
+        std::collections::BTreeMap::from([(1, node(NodeRole::Window, (2..=count).collect()))]);
+    nodes.extend((2..=count).map(|id| (id, node(NodeRole::Label, Vec::new()))));
+    Tree { root: 1, nodes }.encode()
+}
+
 /// One of the costliest trees a shim may push (GHSA-xw4h-mw8h-qx9r): the
 /// most nodes a payload may hold and the most properties a tree may, all of
 /// them children of the root. Every property has an id no reader knows and an
@@ -640,6 +663,13 @@ impl MockShim {
         Ok(())
     }
 
+    /// Commit one frame with [`wide_tree`]`(count)` staged beside it.
+    pub fn commit_wide_tree(&mut self, count: u32) -> Result<(), MockShimError> {
+        self.attach_frame(0)?;
+        self.push_tree(&wide_tree(count, self.width, self.height))?;
+        self.commit()
+    }
+
     /// Block for the next core-to-shim event on the surface object.
     pub fn next_surface_event(&mut self) -> Result<SurfaceEvent, MockShimError> {
         let msg = self
@@ -900,6 +930,16 @@ mod tests {
             assert_eq!(name(keep), b"keep", "frame {n}");
             assert_eq!(name(keep + 1), format!("item {n}").into_bytes());
             assert_eq!(tree.nodes.len() as u32, keep + 1);
+        }
+    }
+
+    #[test]
+    fn wide_tree_is_a_well_formed_payload_of_that_many_nodes() {
+        use vitrin_protocol::tree::Tree;
+        for count in [1, 2, 500] {
+            let tree = Tree::decode(&wide_tree(count, 64, 48)).expect("a well-formed payload");
+            assert_eq!(tree.nodes.len() as u32, count);
+            assert_eq!(tree.nodes[&1].children.len() as u32, count - 1);
         }
     }
 

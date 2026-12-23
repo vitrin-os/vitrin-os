@@ -171,6 +171,7 @@ use vitrin_protocol::tree::Node;
 use super::delta::TreeHistory;
 use super::identity::{Identity, Tier};
 use super::naming::Namings;
+use super::scope::TreeIndex;
 use super::{ReadTree, Tree, EMPTY_TREE};
 
 /// What moved a view's epoch. Carried to the trace log only: every cause
@@ -593,6 +594,8 @@ struct Current {
     /// The span, in epochs, of the last transition of every other node that
     /// has had one, by core id.
     spans: BTreeMap<u32, u32>,
+    /// What judging a use reads of `tree`.
+    index: TreeIndex,
 }
 
 impl Current {
@@ -622,6 +625,7 @@ impl Drop for Current {
             std::mem::take(&mut self.transitions),
             std::mem::take(&mut self.settled),
             std::mem::take(&mut self.spans),
+            std::mem::take(&mut self.index),
         );
         // With no thread to be had, the closure is dropped here, and `parts`
         // with it: late, and still freed.
@@ -740,6 +744,7 @@ impl LatchBase {
             base: prev,
             identity,
             next: Some(Current {
+                index: TreeIndex::of(&rebound.tree),
                 tree: ReadTree {
                     bytes: rebound.tree.encode().into(),
                     tree: rebound.tree,
@@ -926,6 +931,12 @@ impl TreeSlot {
     /// what a `node:` grant is judged against at a use (P2.2.6).
     pub fn tree(&self) -> Option<&Tree> {
         self.current.as_ref().map(|c| &c.tree.tree)
+    }
+
+    /// The [`TreeIndex`] of [`Self::tree`]: built with the tree, off the event
+    /// loop, and dropped with it, so a use never pays for the tree's size.
+    pub fn index(&self) -> Option<&TreeIndex> {
+        self.current.as_ref().map(|c| &c.index)
     }
 
     /// The trees the view showed before this one.

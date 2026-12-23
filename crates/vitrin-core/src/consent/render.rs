@@ -123,7 +123,7 @@ const PANEL_THUMB_W: u32 = 4;
 /// Width of the **collision gutter**: the reserved column
 /// [`crate::picker::listing`]'s repair mark is drawn in.
 ///
-/// Wide enough for `#999`, the largest mark that module will emit, at
+/// Wide enough for `#8192`, the largest mark that module will emit, at
 /// [`NAME_PX`] — `every_gutter_mark_fits_its_reserved_column` measures that
 /// against the shipped face rather than trusting this sentence.
 ///
@@ -968,7 +968,9 @@ fn rows(prompt: &PromptContent, text: &mut Text) -> Vec<Row> {
             &[command.as_path().display().to_string()],
         );
     }
-    field(&mut rows, text, LABEL_REQUESTS, &verb_lines(prompt.verbs));
+    let mut requests = verb_lines(prompt.verbs);
+    requests.push(rate_line(prompt));
+    field(&mut rows, text, LABEL_REQUESTS, &requests);
     field(&mut rows, text, LABEL_EXPIRES, &[expiry_line(prompt)]);
 
     // The interactive panel, between the fields and the choice row: what is
@@ -1034,6 +1036,14 @@ fn verb_lines(verbs: Verb) -> Vec<String> {
         return vec!["- (no verbs)".to_string()];
     }
     lines
+}
+
+/// The last line of the requests: how often all of them together may be used.
+fn rate_line(prompt: &PromptContent) -> String {
+    match prompt.max_event_rate.get() {
+        1 => "- at most once a second in all".to_string(),
+        rate => format!("- at most {rate} times a second in all"),
+    }
 }
 
 /// The expiry field's text.
@@ -1226,9 +1236,12 @@ const FILTER_EMPTY: &str = "(type to filter)";
 /// pressing it. So the hint says which keys do work *and* says what Escape is
 /// instead — a card that silently swallowed the key a human reaches for to
 /// stop something would be the worst possible place to be quiet.
+///
+/// The first sentence is the guard: keys do nothing until the keyboard has
+/// been quiet for [`super::grab::GUARD_INTERVAL`].
 const PICKER_HINT: &str =
-    "Arrows move, Tab reaches the buttons, typing filters. Escape does not close this card - it \
-     is the emergency chord.";
+    "Stop typing for a moment first. Arrows choose a row and Enter takes it, typing filters, Tab \
+     reaches the buttons. Escape does not close this card - it is the emergency chord.";
 
 /// The picker card's rows, top to bottom.
 fn picker_rows(content: &PickerContent, text: &mut Text) -> Vec<Row> {
@@ -1317,7 +1330,7 @@ fn picker_rows(content: &PickerContent, text: &mut Text) -> Vec<Row> {
         },
     });
     rows.push(Row::Space(10));
-    for wrapped in text.wrap(PICKER_HINT, LABEL_PX, CONTENT_W, 2) {
+    for wrapped in text.wrap(PICKER_HINT, LABEL_PX, CONTENT_W, 3) {
         line(&mut rows, &wrapped, LABEL_PX, MUTED_FG);
     }
     rows
@@ -1884,6 +1897,16 @@ mod tests {
     }
 
     #[test]
+    fn the_card_says_how_often_the_grant_may_be_used() {
+        let mut prompt = prompt_fixture();
+        assert!(line_texts(&prompt, &mut Text::new())
+            .contains(&"- at most 20 times a second in all".to_string()));
+        prompt.max_event_rate = std::num::NonZeroU32::MIN;
+        assert!(line_texts(&prompt, &mut Text::new())
+            .contains(&"- at most once a second in all".to_string()));
+    }
+
+    #[test]
     fn durations_are_exact_never_rounded() {
         // Every case shows the true bound: no rounding in either direction.
         assert_eq!(duration_text(60_000), "1 min");
@@ -2339,8 +2362,10 @@ mod tests {
     #[test]
     fn every_gutter_mark_fits_its_reserved_column() {
         let mut text = Text::new();
-        // `#999` is the widest, by `crate::picker::listing::MAX_TAG`.
-        let widest = encode(b"#999");
+        // A mark is a place in a listing of at most `MAX_ENTRIES` rows, and
+        // this face's digits are equally wide.
+        let last = crate::picker::session::MAX_ENTRIES;
+        let widest = encode(format!("#{last}").as_bytes());
         let v = Vetted::new(&widest.text).expect("core-minted ASCII is drawable");
         assert!(
             text.width_vetted(&v) <= PANEL_GUTTER_W,
@@ -2685,7 +2710,7 @@ mod tests {
         let mut text = Text::new();
         let lines = line_texts_of(picker_rows(&picker_fixture(), &mut text)).join(" ");
         assert!(
-            lines.to_lowercase().contains("escape"),
+            lines.contains(PICKER_HINT),
             "the hint must survive wrapping onto the card: {lines}"
         );
     }

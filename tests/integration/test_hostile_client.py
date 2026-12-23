@@ -53,12 +53,14 @@ from harness import (
     MOCK_SHIM,
     IntegrationTest,
     capture_when_ready,
+    packed_xrgb,
     require_binaries,
     whole_realm_grant,
 )
 
 require_binaries()
 
+import vitrin_os  # noqa: E402  (needs PYTHONPATH)
 from vitrin_os import errors, messages, protocol, wire  # noqa: E402  (needs PYTHONPATH)
 
 #: `vitrin_handshake` is bound at this fixed object id on every principal
@@ -799,6 +801,195 @@ class IdleConnectionsDoNotExhaustTheCore(IntegrationTest):
         self.assertLess(size, 64 * 1024, "the core flooded its log")
         # Nobody has to poke it: once there is room it listens again.
         _assert_core_survives(core)
+
+
+class RefusedUsesDoNotStallTheCore(IntegrationTest):
+    """GHSA-27vv-7chx-fj7h: uses that are judged and never performed.
+
+    A use outside a `node:` grant's subtree, and a stale `click_node`, spend
+    no token of the grant's event rate. Each used to walk the realm's whole
+    tree for its answer, so a client holding one approved grant at one event
+    per second kept the core busy for as long as it liked.
+
+    Component tests, like the rest of this module: the large tree comes from
+    `vitrin-mock-shim --wide-tree`, confined in a real realm by the shipped
+    core.
+    """
+
+    NODES = 20_000
+    #: What one honest `sync` may take while the flood runs. Generous for a
+    #: slow runner; the unfixed core answers none in this time.
+    ANSWER_WITHIN_S = 5.0
+
+    def _core_with_a_wide_tree(self):
+        core = self.core(
+            shim=MOCK_SHIM,
+            command=MOCK_SHIM,
+            args=["--serve", "--seat", "--wide-tree", str(self.NODES)],
+        )
+        victim = core.connect()
+        grant = whole_realm_grant(victim)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                root = grant.observe_tree().tree.root
+            except errors.NoSurface:
+                root = None
+            if root is not None:
+                return core, victim, root.id
+            time.sleep(0.05)
+        self.fail("the realm's tree never arrived")
+
+    def _flood_and_probe(self, core, victim, attacker, one: bytes) -> None:
+        """Write `one` without pause on `attacker` while `victim` syncs, and
+        require both: the victim is answered, and the attacker is thrown out
+        by name."""
+        sock = attacker._transport._sock
+        sock.settimeout(None)
+        block = one * (65536 // len(one))
+        cut_off = threading.Event()
+
+        def write() -> None:
+            try:
+                while True:
+                    sock.sendall(block)
+            except OSError:
+                cut_off.set()
+
+        def drain() -> None:
+            # Read everything, so the slow-reader rule is not what ends this.
+            try:
+                while sock.recv(1 << 16):
+                    pass
+            except OSError:
+                pass
+
+        threads = [threading.Thread(target=t, daemon=True) for t in (write, drain)]
+        victim._transport._sock.settimeout(self.ANSWER_WITHIN_S)
+        for thread in threads:
+            thread.start()
+        waits = []
+        try:
+            for _ in range(10):
+                started = time.monotonic()
+                try:
+                    victim.sync()
+                except (OSError, errors.VitrinError) as exc:
+                    self.fail(f"an honest client's sync failed during the flood: {exc!r}")
+                waits.append(time.monotonic() - started)
+                self.assertLess(waits[-1], self.ANSWER_WITHIN_S)
+            print(f"[refused-uses] worst honest sync: {max(waits) * 1e3:.1f} ms", flush=True)
+            self.assertTrue(
+                cut_off.wait(self.ANSWER_WITHIN_S),
+                "a client flooding refused uses kept its connection",
+            )
+            victim.sync()
+            self.assertIsNone(core.proc.poll(), "the core must stay up")
+        finally:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # the core closed it first
+            for thread in threads:
+                thread.join(5)
+        core.terminate()
+        self.assertIn("resource_exhausted: refused-use ceiling exceeded", core.output())
+
+    def test_uses_outside_a_node_grant_starve_nobody(self):
+        core, victim, root = self._core_with_a_wide_tree()
+        attacker = core.connect()
+        # Text needs the tree's one focused node inside the subtree. This
+        # tree has none, so every `type` is out of scope, whatever the node.
+        grant = attacker.request_grant(
+            resource=f"node:{root}",
+            verbs=("actuate.pointer", "actuate.text"),
+            max_event_rate=1,
+            persistence=vitrin_os.Persistence.WHILE_RUNNING,
+        ).await_consent()
+        self._flood_and_probe(
+            core, victim, attacker, messages.encode_type(grant.text.id, text="x")
+        )
+
+    def test_stale_clicks_starve_nobody(self):
+        core, victim, _root = self._core_with_a_wide_tree()
+        attacker = core.connect()
+        grant = attacker.request_grant(
+            verbs=("actuate.pointer",),
+            max_event_rate=1,
+            persistence=vitrin_os.Persistence.WHILE_RUNNING,
+        ).await_consent()
+        # An id no tree holds, at an epoch the view has had: always stale.
+        click = messages.encode_click_node(
+            grant.pointer.id, node_id=4_000_000_000, expected_epoch=1
+        )
+        self._flood_and_probe(core, victim, attacker, click)
+
+
+#: The rows at the top of the view that are the core's own (`consent::TRUST_BAND_HEIGHT`).
+TRUST_BAND_ROWS = 8
+
+
+class NodeCapturesCostWhatTheViewCosts(IntegrationTest):
+    """GHSA-jp3x-2f3c-w6p2: what an app's tree says does not price a capture.
+
+    A capture under a `node:` grant is redacted outside the granted subtree's
+    rectangles. The core used to mark every pixel of every rectangle, so an app
+    whose tree is 65,536 nodes, each as large as the view, made one admitted
+    capture hold the core for seconds. The rate limit counts captures.
+
+    A component test: the tree comes from `vitrin-mock-shim --wide-tree`,
+    confined in a real realm by the shipped core.
+    """
+
+    NODES = 65_536
+    #: The advisory's size. The unfixed release build took 1 s a capture here.
+    SIZE = "1920x1080"
+
+    def test_overlapping_nodes_do_not_price_a_capture(self):
+        core = self.core(
+            size=self.SIZE,
+            shim=MOCK_SHIM,
+            command=MOCK_SHIM,
+            args=["--serve", "--seat", "--wide-tree", str(self.NODES)],
+        )
+        whole = whole_realm_grant(core.connect())
+        deadline = time.monotonic() + 60
+        root = None
+        while root is None:
+            self.assertLess(time.monotonic(), deadline, "the realm's tree never arrived")
+            try:
+                root = whole.observe_tree().tree.root
+            except errors.NoSurface:
+                pass
+            time.sleep(0.05)
+        scoped = core.connect().request_grant(
+            resource=f"node:{root.id}",
+            verbs=("observe",),
+            persistence=vitrin_os.Persistence.WHILE_RUNNING,
+        ).await_consent()
+
+        def timed(grant):
+            started = time.monotonic()
+            frame = grant.observe()
+            pixels = packed_xrgb(frame)
+            # The band the core keeps for itself is not the app's, so no node
+            # covers it and a scoped capture shows it black.
+            return time.monotonic() - started, pixels[TRUST_BAND_ROWS * frame.width * 4 :]
+
+        # Until the view is recomposed the scoped capture is black, whole.
+        _, reference = timed(whole)
+        while timed(scoped)[1] != reference:
+            self.assertLess(time.monotonic(), deadline, "the granted subtree is the whole "
+                            "surface, and its capture never became the whole view")
+            time.sleep(0.05)
+            _, reference = timed(whole)
+        plain = min(timed(whole)[0] for _ in range(5))
+        took = min(timed(scoped)[0] for _ in range(5))
+        print(f"[node-capture-cost] whole realm {plain * 1e3:.1f} ms, "
+              f"node: over {self.NODES} full-view nodes {took * 1e3:.1f} ms", flush=True)
+        # One more pass over the pixels, and each rectangle once.
+        self.assertLess(took, 4 * plain + 0.3)
+        core.terminate()
 
 
 class HeavyTreesDoNotStallTheCore(IntegrationTest):

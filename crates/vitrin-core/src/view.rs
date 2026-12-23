@@ -484,12 +484,12 @@ mod tests {
             damaged.take_damage_view(geom);
             damaged.commit_with_damage(
                 SurfaceContent::from_rgba(client, uw, uh).expect("a valid buffer"),
-                Some(crate::scene::DamageRect {
+                &[crate::scene::DamageRect {
                     x: 0,
                     y: 0,
                     width: 4,
                     height: 4,
-                }),
+                }],
             );
             let rect = damaged
                 .take_damage_view(geom)

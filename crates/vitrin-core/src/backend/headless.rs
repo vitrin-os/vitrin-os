@@ -1041,7 +1041,9 @@ impl HeadlessState {
                 format!(
                     "picker shown {} {} {} {} {selected}",
                     id.get(),
-                    session.cursor(),
+                    session
+                        .cursor()
+                        .map_or_else(|| "-".into(), |at| at.to_string()),
                     session.visible(),
                     match session.focus() {
                         crate::picker::session::Focus::Listing => "listing",
@@ -2535,7 +2537,7 @@ mod tests {
                 width: VW,
                 height: VH,
                 surface: None,
-                current: true,
+                undescribed: Some(&[]),
             },
             None,
         )
@@ -2755,7 +2757,7 @@ mod tests {
                     width: VW,
                     height: VH,
                     surface: None,
-                    current: true,
+                    undescribed: Some(&[]),
                 },
                 None,
             )
@@ -2921,7 +2923,7 @@ mod tests {
                 width: VW,
                 height: VH,
                 surface: None,
-                current: true,
+                undescribed: Some(&[]),
             },
             None,
         )
@@ -3077,7 +3079,7 @@ mod tests {
                 width: VW,
                 height: VH,
                 surface: None,
-                current: true,
+                undescribed: Some(&[]),
             },
             None,
         )
@@ -3282,7 +3284,7 @@ mod tests {
                 width: VW,
                 height: VH,
                 surface: None,
-                current: true,
+                undescribed: Some(&[]),
             },
             None,
         )
@@ -3443,7 +3445,7 @@ mod tests {
                 width: VW,
                 height: VH,
                 surface: None,
-                current: true,
+                undescribed: Some(&[]),
             },
             None,
         )

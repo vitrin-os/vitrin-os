@@ -93,11 +93,11 @@
 //! always a value the view's epoch has taken. A compare-and-swap (P2.3.3)
 //! compares an action's `expected_epoch` with it.
 //!
-//! What moves it is PRD Doc 2 §7's list, taken literally. That is Q1's v0
-//! posture: Q1 is the open question of how coarse node invalidation may be
-//! before it wrongly refuses good actions or admits stale ones. The plan
-//! says to start from the list and tune it by measurement (P2.3.7), so the
-//! list is not improved on here. **Target-invalidating** ([`Invalidation`]):
+//! What moves it is PRD Doc 2 §7's list, and one class a measurement added.
+//! That is Q1's v0 posture: Q1 is the open question of how coarse node
+//! invalidation may be before it wrongly refuses good actions or admits
+//! stale ones. The plan says to start from the list and tune it by
+//! measurement (P2.3.7). **Target-invalidating** ([`Invalidation`]):
 //!
 //! 1. the node's **geometry** (its bounds);
 //! 2. its **role**;
@@ -108,14 +108,20 @@
 //!    ([`TreeSlot::node_epoch`] is `None`), so every expected epoch fails
 //!    against it. A node identity could not carry is removed in the same
 //!    way and its replacement inserted under a fresh id, which starts at
-//!    the version that inserted it.
+//!    the version that inserted it;
+//! 6. **what names it** ([`super::naming`]): its own name, its ancestors'
+//!    names and headings, and the text of the row, list item or dialog it is
+//!    in. This one is not in PRD Doc 2 §7. Without it a list that draws
+//!    another row into the same toolkit objects kept its buttons' ids and
+//!    epochs, and on real Firefox a click aimed at the Delete of one row was
+//!    performed on another's (GHSA-xrf2-jw24-f5hh).
 //!
 //! **Non-invalidating**: an unrelated sibling's update, a cosmetic repaint (a
 //! frame with no tree change), and the animation of another node. None of
-//! them touches the target's own record or its parent, so none moves its
-//! epoch. A change the list does not name moves nothing either, such as a
-//! button's own name. It is counted as `unlisted` rather than guessed into a
-//! class.
+//! them touches the target's own record, its parent or what names it, so
+//! none moves its epoch. A change no class names moves nothing either, such
+//! as a node taking focus. It is counted as `unlisted` rather than guessed
+//! into a class.
 //!
 //! **Layout moves every node at once.** A geometry or stacking change
 //! (D-018(5)) invalidates every coordinate an agent holds for the view, so it
@@ -164,6 +170,8 @@ use vitrin_protocol::tree::Node;
 
 use super::delta::TreeHistory;
 use super::identity::{Identity, Tier};
+use super::naming::Namings;
+use super::scope::TreeIndex;
 use super::{ReadTree, Tree, EMPTY_TREE};
 
 /// What moved a view's epoch. Carried to the trace log only: every cause
@@ -200,8 +208,8 @@ impl ViewEpoch {
     }
 }
 
-/// One of PRD Doc 2 §7's target-invalidating classes: what moved a node's
-/// epoch (P2.3.1). Removal is not here: a removed node has no epoch left to
+/// A target-invalidating class, PRD Doc 2 §7's five and [`Self::Naming`]:
+/// what moved a node's epoch (P2.3.1). Removal is not here: a removed node has no epoch left to
 /// move, and is counted as `removed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Invalidation {
@@ -215,17 +223,21 @@ pub(crate) enum Invalidation {
     Text,
     /// Its parent changed.
     Reparent,
+    /// What names it changed: not on PRD Doc 2 §7's list, see
+    /// [`super::naming`].
+    Naming,
 }
 
 impl Invalidation {
-    /// Every class, in the order PRD Doc 2 §7 lists them.
+    /// Every class: PRD Doc 2 §7's in its order, then the one added to it.
     #[cfg(test)]
-    pub const ALL: [Invalidation; 5] = [
+    pub const ALL: [Invalidation; 6] = [
         Invalidation::Geometry,
         Invalidation::Role,
         Invalidation::EnabledVisible,
         Invalidation::Text,
         Invalidation::Reparent,
+        Invalidation::Naming,
     ];
 }
 
@@ -255,14 +267,15 @@ pub(crate) fn is_text_target(role: u32) -> bool {
     )
 }
 
-/// How a node changed from one latched tree to the next, by PRD Doc 2 §7's
-/// classes: each class that applies, so a node that moved and was disabled
+/// How a node changed from one latched tree to the next, by class, `renamed`
+/// being whether its naming did: each class that applies, so a node that moved and was disabled
 /// in one push counts under both.
 fn invalidations(
     old: &Node,
     old_parent: Option<u32>,
     new: &Node,
     new_parent: Option<u32>,
+    renamed: bool,
 ) -> Vec<Invalidation> {
     let mut out = Vec::new();
     if old.bounds != new.bounds {
@@ -287,6 +300,9 @@ fn invalidations(
     if old_parent != new_parent {
         out.push(Invalidation::Reparent);
     }
+    if renamed {
+        out.push(Invalidation::Naming);
+    }
     out
 }
 
@@ -304,9 +320,11 @@ pub(crate) struct InvalidationCounts {
     pub text: u64,
     /// ... because their parent changed.
     pub reparent: u64,
-    /// Nodes a latch carried whose record changed in a way the list does
-    /// not name (a button's name, a state such as `focused`, a value on a
-    /// node that is not a text target). Their epoch did not move.
+    /// ... because what names them changed ([`super::naming`]).
+    pub naming: u64,
+    /// Nodes a latch carried whose record changed in a way no class names
+    /// (a state such as `focused`, a clock's value). Their epoch did not
+    /// move.
     pub unlisted: u64,
     /// Nodes a latch carried unchanged.
     pub kept: u64,
@@ -332,6 +350,7 @@ impl InvalidationCounts {
             Invalidation::EnabledVisible => self.enabled_visible += 1,
             Invalidation::Text => self.text += 1,
             Invalidation::Reparent => self.reparent += 1,
+            Invalidation::Naming => self.naming += 1,
         }
     }
 
@@ -341,6 +360,7 @@ impl InvalidationCounts {
         self.enabled_visible += other.enabled_visible;
         self.text += other.text;
         self.reparent += other.reparent;
+        self.naming += other.naming;
         self.unlisted += other.unlisted;
         self.kept += other.kept;
         self.inserted += other.inserted;
@@ -352,7 +372,7 @@ impl InvalidationCounts {
 }
 
 /// Why a node is stale against an expected epoch (P2.3.7's attribution):
-/// which of PRD Doc 2 §7's classes moved it past that epoch, and what else
+/// which classes moved it past that epoch, and what else
 /// did. A set, since one push can move a node in several ways. Built for the
 /// flight recorder by [`TreeSlot::stale_cause`]; the compare-and-swap never
 /// decides on it.
@@ -362,25 +382,26 @@ pub(crate) struct Moved(u16);
 impl Moved {
     /// The node was inserted under a fresh id, so its epoch is its latch's:
     /// new to the page, or an element identity could not carry (P2.2.1).
-    const INSERTED: u16 = 1 << 5;
+    const INSERTED: u16 = 1 << 6;
     /// The view's geometry or stacking changed, which moves every node.
-    const LAYOUT: u16 = 1 << 6;
+    const LAYOUT: u16 = 1 << 7;
     /// The stored tree holds the node in transition (P2.3.4).
-    const TRANSITION: u16 = 1 << 7;
+    const TRANSITION: u16 = 1 << 8;
     /// No tree the core stores holds the node: it was removed, or the view
     /// has no tree.
-    const GONE: u16 = 1 << 8;
+    const GONE: u16 = 1 << 9;
     /// A click's target has no point in the view to click.
-    const UNPOINTABLE: u16 = 1 << 9;
+    const UNPOINTABLE: u16 = 1 << 10;
     /// A `type_into` target is not the tree's one focused node.
-    const UNFOCUSED: u16 = 1 << 10;
+    const UNFOCUSED: u16 = 1 << 11;
     /// Every member's label, in bit order.
-    const LABELS: [&'static str; 11] = [
+    const LABELS: [&'static str; 12] = [
         "geometry",
         "role",
         "enabled_visible",
         "text",
         "reparent",
+        "naming",
         "inserted",
         "layout",
         "in_transition",
@@ -477,6 +498,9 @@ fn node_epochs(
     };
     let old_tree = &prev.tree.tree;
     let old_parents = parents(old_tree);
+    let mut namings = Namings::default();
+    let old_naming = namings.of(old_tree);
+    let new_naming = namings.of(new);
     let mut out = BTreeMap::new();
     for (&id, node) in &new.nodes {
         let epoch = match (old_tree.nodes.get(&id), prev.node_epochs.get(&id)) {
@@ -486,6 +510,7 @@ fn node_epochs(
                     old_parents.get(&id).copied(),
                     node,
                     new_parents.get(&id).copied(),
+                    old_naming.get(&id) != new_naming.get(&id),
                 );
                 if classes.is_empty() {
                     if old == node {
@@ -569,6 +594,8 @@ struct Current {
     /// The span, in epochs, of the last transition of every other node that
     /// has had one, by core id.
     spans: BTreeMap<u32, u32>,
+    /// What judging a use reads of `tree`.
+    index: TreeIndex,
 }
 
 impl Current {
@@ -598,6 +625,7 @@ impl Drop for Current {
             std::mem::take(&mut self.transitions),
             std::mem::take(&mut self.settled),
             std::mem::take(&mut self.spans),
+            std::mem::take(&mut self.index),
         );
         // With no thread to be had, the closure is dropped here, and `parts`
         // with it: late, and still freed.
@@ -658,9 +686,18 @@ pub(crate) struct Prepared {
     /// every node id.
     next: Option<Current>,
     counts: InvalidationCounts,
+    /// [`Self::same_places`].
+    same_places: bool,
 }
 
 impl Prepared {
+    /// Whether it holds exactly the nodes of the tree it replaces, nested as
+    /// they were and with the bounds they had, so that every `node:` grant
+    /// covers what it covered. Worked out with the tree, off the event loop.
+    pub fn same_places(&self) -> bool {
+        self.same_places
+    }
+
     /// The tree's nodes and encoded bytes, for the log and the accounting.
     pub fn size(&self) -> (usize, usize) {
         self.next
@@ -690,6 +727,7 @@ impl LatchBase {
                     identity,
                     next: None,
                     counts,
+                    same_places: false,
                 };
             }
         };
@@ -712,10 +750,13 @@ impl LatchBase {
             .filter(|(id, _)| rebound.tree.nodes.contains_key(id) && !settled.contains_key(id))
             .collect();
         tracing::trace!(?counts, "node epochs");
+        let index = TreeIndex::of(&rebound.tree);
         Prepared {
+            same_places: prev.as_ref().is_some_and(|p| p.index.same_places(&index)),
             base: prev,
             identity,
             next: Some(Current {
+                index,
                 tree: ReadTree {
                     bytes: rebound.tree.encode().into(),
                     tree: rebound.tree,
@@ -902,6 +943,12 @@ impl TreeSlot {
     /// what a `node:` grant is judged against at a use (P2.2.6).
     pub fn tree(&self) -> Option<&Tree> {
         self.current.as_ref().map(|c| &c.tree.tree)
+    }
+
+    /// The [`TreeIndex`] of [`Self::tree`]: built with the tree, off the event
+    /// loop, and dropped with it, so a use never pays for the tree's size.
+    pub fn index(&self) -> Option<&TreeIndex> {
+        self.current.as_ref().map(|c| &c.index)
     }
 
     /// The trees the view showed before this one.
@@ -1624,7 +1671,11 @@ mod tests {
                 cell.class
             );
         }
-        assert_eq!(Invalidation::ALL.len(), 5);
+        assert_eq!(
+            Invalidation::ALL.len(),
+            6,
+            "PRD 7's five, and naming, which has its own tests"
+        );
     }
 
     #[test]
@@ -1674,7 +1725,7 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_moves_no_node_and_a_name_change_is_unlisted() {
+    fn a_frame_and_a_focus_move_no_node_and_a_rename_moves_it() {
         let mut slot = TreeSlot::default();
         let first = slot.latch(read(&base())).unwrap();
         let target = core_id(&slot, "target");
@@ -1684,18 +1735,63 @@ mod tests {
             Some(first),
             "a repaint is cosmetic"
         );
-        // Q1's literal posture: a button's own name is not on PRD 7's list,
-        // so it does not move the epoch, and it is counted for P2.3.7.
+        // Taking focus is in no class: counted, and the epoch stays.
         let mut tree = base();
+        tree.nodes.get_mut(&3).unwrap().states = vec![NodeState::Focused as u32];
+        slot.latch(read(&tree)).unwrap();
+        assert_eq!(slot.node_epoch(target), Some(first));
+        assert_eq!(slot.invalidation_counts().unlisted, 1);
+        // A button that now says something else is another button to whoever
+        // observed it: not on PRD 7's list, and stale all the same.
         tree.nodes
             .get_mut(&3)
             .unwrap()
             .properties
             .insert(NodeProperty::Name.to_wire(), b"Save".to_vec());
-        slot.latch(read(&tree)).unwrap();
+        let renamed = slot.latch(read(&tree)).unwrap();
         assert_eq!(core_id(&slot, "target"), target, "carried by its key");
-        assert_eq!(slot.node_epoch(target), Some(first));
-        assert_eq!(slot.invalidation_counts().unlisted, 1);
+        assert_eq!(slot.node_epoch(target), Some(renamed));
+        assert_eq!(slot.invalidation_counts().naming, 1);
+    }
+
+    /// GHSA-xrf2-jw24-f5hh, the second route: a virtual list draws another
+    /// row into the same toolkit objects, so every key and role is as it was
+    /// and the button did not move. Its id carries; an act at the epoch it
+    /// was observed at must be stale all the same.
+    #[test]
+    fn a_recycled_rows_button_is_stale_at_the_epoch_it_was_observed_at() {
+        let rows = |first: &str| {
+            let mut list = node(NodeRole::List, "list", (0, 0), &[]);
+            list.children = vec![2, 4];
+            let mut nodes = BTreeMap::new();
+            for (row, key, who) in [(2, "a", first), (4, "b", "Invoice from Carol")] {
+                let mut item = node(NodeRole::ListItem, &format!("row-{key}"), (0, 0), &[]);
+                item.properties
+                    .insert(NodeProperty::Name.to_wire(), who.as_bytes().to_vec());
+                item.children = vec![row + 1];
+                let mut del = node(NodeRole::Button, &format!("del-{key}"), (60, 0), &[]);
+                del.properties
+                    .insert(NodeProperty::Name.to_wire(), b"Delete".to_vec());
+                nodes.insert(row, item);
+                nodes.insert(row + 1, del);
+            }
+            nodes.insert(1, list);
+            Tree { root: 1, nodes }
+        };
+        let mut slot = TreeSlot::default();
+        let observed = slot.latch(read(&rows("Invoice from Alice"))).unwrap();
+        let (recycled, beside) = (core_id(&slot, "del-a"), core_id(&slot, "del-b"));
+        let now = slot.latch(read(&rows("Invoice from Bob"))).unwrap();
+        assert_eq!(core_id(&slot, "del-a"), recycled, "the object is the same");
+        assert_eq!(slot.node_epoch(recycled), Some(now));
+        assert_eq!(
+            slot.stale_cause(recycled, observed)
+                .labels()
+                .collect::<Vec<_>>(),
+            ["naming"]
+        );
+        assert_eq!(slot.node_epoch(beside), Some(observed), "another row");
+        assert_eq!(slot.invalidation_counts().naming, 2, "the row, its button");
     }
 
     #[test]

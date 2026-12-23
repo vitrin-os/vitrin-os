@@ -237,6 +237,42 @@ def check_push_tree(ctx, header):
                                         last["nodes"]))
 
 
+def check_described(ctx):
+    """GHSA-mfwp-6fhv-hw52: the bridge vouches for a frame only after a sweep
+    that began later, so no commit with changed pixels carries
+    `mark_described`; and once the app rests, it does vouch: the last commit is
+    a marked one, and none follows it."""
+    log = os.path.join(ctx["rt"], "core.log")
+    deadline = time.monotonic() + 10
+    while True:
+        with open(log, "rb") as f:
+            lines = f.read().decode("utf-8", "replace").splitlines()
+        commits = [dict(kv.split("=", 1) for kv in l.split()[2:])
+                   for l in lines if l.startswith("EV commit ")]
+        shown, early = None, []
+        for c in commits:
+            if c["buffer_id"] != "0":
+                if c["described"] == "1" and c["digest"] != shown:
+                    early.append(c["n"])
+                shown = c["digest"]
+        if early:
+            fail("%d commits carried new pixels and the bridge's mark, first n=%s"
+                 % (len(early), early[0]), ctx)
+        if commits and commits[-1]["described"] == "1":
+            # A mark that made the shim send another frame would never rest.
+            time.sleep(1.0)
+            with open(log, "rb") as f:
+                after = f.read().count(b"EV commit ")
+            if after == len(commits):
+                break
+        if time.monotonic() > deadline:
+            fail("the app rests, but its last frame was never marked described, or "
+                 "commits went on after the mark", ctx)
+        time.sleep(0.1)
+    print("OK: %d of %d commits marked described, none with new pixels, the last one is"
+          % (sum(c["described"] == "1" for c in commits), len(commits)))
+
+
 def run(ctx, args, core):
     deadline = time.monotonic() + 30
     while read_mirror(ctx["mirror"])[0] is None:
@@ -310,6 +346,7 @@ def run(ctx, args, core):
     print("OK: %d bursts coalesced: %s" % (len(bursts), ", ".join(
         "%d signals in %d pushes" % b for b in bursts)))
     check_push_tree(ctx, header)
+    check_described(ctx)
     d.send("quit")
     print("PASS: shim/tests/a11y_converge.py (COMPONENT test against mock_core.c "
           "and a repo-authored fixture; the gate for unmodified apps is P2.1.9)")

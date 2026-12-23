@@ -315,7 +315,7 @@ static inline vitrin_decode_status_t vitrin_frame_header_decode(
 /* test_header_compiles.c) checks its own list length against this with */
 /* _Static_assert, so a message added to the IDL cannot ship without a */
 /* compile-time proof that its marshal functions type-check. */
-#define VITRIN_MESSAGE_COUNT 65
+#define VITRIN_MESSAGE_COUNT 66
 
 /* Total number of enums (plain and bitfield) across every interface. */
 /* The same gate VITRIN_MESSAGE_COUNT gives the message list, for the */
@@ -370,7 +370,7 @@ typedef enum {
     VITRIN_HANDSHAKE_ERROR_AUTH_FAILED = 7,
     /* server-side failure that poisoned the connection */
     VITRIN_HANDSHAKE_ERROR_INTERNAL = 8,
-    /* a documented per-connection resource bound was breached: the petition-rate ceiling, the live-object cap, or object-id exhaustion; denial-of-service confinement, not a semantic judgement */
+    /* a documented per-connection resource bound was breached: the petition-rate ceiling, the refused-use ceiling, the live-object cap, or object-id exhaustion; denial-of-service confinement, not a semantic judgement */
     VITRIN_HANDSHAKE_ERROR_RESOURCE_EXHAUSTED = 9,
 } vitrin_handshake_error_t;
 
@@ -1914,9 +1914,9 @@ typedef enum {
     VITRIN_POWERBOX_REFUSAL_CANCELLED = 0,
     /* the picker was raised and expired unanswered, on the deployment's own deadline; distinct from cancelled because nobody decided anything */
     VITRIN_POWERBOX_REFUSAL_TIMED_OUT = 1,
-    /* no card could be raised for this principal right now, so nothing was put in front of the human and asking again later is legal. TWO conditions produce it and they are deliberately not distinguished: a card for this principal is already up (at most one at a time, because two stacked in front of one human is the consent-fatigue shape the busy petition outcome already names), or the deployment's designation ledger is at its own resource bound. Merging them keeps the retry advice identical - which it is - and refuses to widen a cross-principal observation, though it does not remove one: an agent with no ask of its own outstanding that hears busy learns that the deployment's designation capacity is exhausted by somebody else, one bit, at whatever rate its max_event_rate allows. That is named here rather than left to be discovered, on vitrin_grant.refusal.capacity's terms; a deployment that cannot afford it bounds its ledger per principal, which the one-card rule already very nearly does */
+    /* no card could be raised for this principal right now, so nothing was put in front of the human and asking again later is legal. THREE conditions produce it and they are deliberately not distinguished: a card for this principal is already up (at most one at a time, because two stacked in front of one human is the consent-fatigue shape the busy petition outcome already names), its previous ask ended a moment ago without any card, or the deployment's designation ledger is at its own resource bound. Merging them keeps the retry advice identical - which it is - and refuses to widen a cross-principal observation, though it does not remove one: an agent with no ask of its own outstanding that hears busy learns that the deployment's designation capacity is exhausted by somebody else, one bit, at whatever rate its max_event_rate allows. That is named here rather than left to be discovered, on vitrin_grant.refusal.capacity's terms; a deployment that cannot afford it bounds its ledger per principal, which the one-card rule already very nearly does */
     VITRIN_POWERBOX_REFUSAL_BUSY = 2,
-    /* the human chose, and the core would not designate it: the entry could not be resolved without following a symlink or losing a race between the confirmation and the open, or what a file ask named is not a regular file (a FIFO, a socket, a device, a directory), so the core refuses rather than delivering a descriptor that may not name what the human saw; says nothing about whether the entry exists */
+    /* the core would not designate anything: its picker folder could not be listed, so no card went up, or the human chose and the entry could not be resolved without following a symlink or losing a race between the confirmation and the open, or what a file ask named is not a regular file (a FIFO, a socket, a device, a directory), so the core refuses rather than delivering a descriptor that may not name what the human saw; says nothing about whether the entry exists */
     VITRIN_POWERBOX_REFUSAL_UNRESOLVABLE = 3,
 } vitrin_powerbox_refusal_t;
 
@@ -6392,6 +6392,95 @@ static inline vitrin_decode_status_t vitrin_shim_surface_req_set_tree_source_dec
     if (st_source != VITRIN_DECODE_OK) { return st_source; }
     if (!vitrin_shim_surface_tree_source_is_valid(source_raw)) { return VITRIN_DECODE_ERR_INVALID_ENUM; }
     out->source = (vitrin_shim_surface_tree_source_t)source_raw;
+    if (pos != in_len) {
+        return VITRIN_DECODE_ERR_TRAILING_BYTES;
+    }
+    *out_object_id = hdr.object_id;
+    return VITRIN_DECODE_OK;
+}
+
+/* Request `mark_described` (opcode 5) on `vitrin_shim_surface`.
+ *
+ * say the tree describes the next commit's content
+ */
+typedef struct {
+    /* no arguments -- a truly empty struct is not portable standard C */
+    char reserved;
+} vitrin_shim_surface_req_mark_described_t;
+
+#define VITRIN_SHIM_SURFACE_REQ_MARK_DESCRIBED_OPCODE ((uint8_t)5)
+#define VITRIN_SHIM_SURFACE_REQ_MARK_DESCRIBED_HAS_FD 0
+/* First protocol version at which this message is defined (`message/@since`); */
+/* this opcode is not defined on a connection whose negotiated version is    */
+/* lower, where using it is fatal `invalid_opcode`.                          */
+#define VITRIN_SHIM_SURFACE_REQ_MARK_DESCRIBED_SINCE 2u
+
+/* Encodes into a complete frame (header + argument payload). Returns the
+   number of bytes written (fits in an int32_t: the wire format's own u16
+   size field caps a frame at 65535 bytes), VITRIN_ENCODE_ERR_OVERFLOW if
+   out_capacity is too small or the frame would exceed 65535 bytes, or
+   VITRIN_ENCODE_ERR_STRING_TOO_LONG if a string argument exceeds its own
+   documented `(max N bytes)` bound. Nothing is written to `out` on either
+   error. Any fd argument is never written here -- send it out-of-band via
+   SCM_RIGHTS alongside these bytes. */
+static inline int32_t vitrin_shim_surface_req_mark_described_encode(const vitrin_shim_surface_req_mark_described_t *msg, uint32_t object_id, uint8_t *out, size_t out_capacity) {
+    uint64_t size = (uint64_t)VITRIN_HEADER_LEN;
+    if (size > 0xffffu || size > (uint64_t)out_capacity) {
+        return VITRIN_ENCODE_ERR_OVERFLOW;
+    }
+    vitrin_frame_header_t hdr;
+    hdr.object_id = object_id;
+    hdr.size = (uint16_t)size;
+    hdr.opcode = VITRIN_SHIM_SURFACE_REQ_MARK_DESCRIBED_OPCODE;
+    hdr.fd_count = (uint8_t)VITRIN_SHIM_SURFACE_REQ_MARK_DESCRIBED_HAS_FD;
+    vitrin_frame_header_encode(&hdr, out);
+    (void)msg;
+    return (int32_t)size;
+}
+
+/* Decodes one complete frame's bytes (in/in_len -- exactly one frame, e.g.
+   already delimited by a transport layer using the header's own size field,
+   out of scope here) plus, iff HAS_FD below, the fd received alongside it
+   out-of-band (fd = -1 if none). On success writes the frame's object_id to
+   *out_object_id and the decoded message to *out and returns
+   VITRIN_DECODE_OK; otherwise returns a negative vitrin_decode_status_t and
+   leaves *out_object_id and *out unspecified.
+
+   docs/protocol/00-conventions.md 2.4/5.2 define fd_violation as two
+   independent disjuncts, both checked here: the header's own fd_count byte
+   disagreeing with this message's signature, and the out-of-band fd
+   parameter disagreeing with it. A hostile or buggy peer can make either
+   one lie without the other, so neither check substitutes for the other.
+
+   The header's opcode and size fields are validated in the same
+   defense-in-depth spirit: the dispatcher already selected this message by
+   opcode and delimited the frame by size, but a dispatcher bug (or a
+   header whose size field lies about the delivered byte count, fatal
+   `oversized` per conventions 2.1) must surface as an error here, not as a
+   silently mis-decoded message. */
+static inline vitrin_decode_status_t vitrin_shim_surface_req_mark_described_decode(
+    const uint8_t *in, size_t in_len, int fd,
+    uint32_t *out_object_id, vitrin_shim_surface_req_mark_described_t *out) {
+    int fd_present = (fd >= 0) ? 1 : 0;
+    if (fd_present != VITRIN_SHIM_SURFACE_REQ_MARK_DESCRIBED_HAS_FD) {
+        return VITRIN_DECODE_ERR_FD_MISMATCH;
+    }
+    vitrin_frame_header_t hdr;
+    vitrin_decode_status_t hdr_st = vitrin_frame_header_decode(in, in_len, &hdr);
+    if (hdr_st != VITRIN_DECODE_OK) {
+        return hdr_st;
+    }
+    if (hdr.opcode != VITRIN_SHIM_SURFACE_REQ_MARK_DESCRIBED_OPCODE) {
+        return VITRIN_DECODE_ERR_OPCODE_MISMATCH;
+    }
+    if ((size_t)hdr.size != in_len) {
+        return VITRIN_DECODE_ERR_SIZE_MISMATCH;
+    }
+    if (hdr.fd_count != (uint8_t)VITRIN_SHIM_SURFACE_REQ_MARK_DESCRIBED_HAS_FD) {
+        return VITRIN_DECODE_ERR_FD_MISMATCH;
+    }
+    size_t pos = VITRIN_HEADER_LEN;
+    out->reserved = 0;
     if (pos != in_len) {
         return VITRIN_DECODE_ERR_TRAILING_BYTES;
     }

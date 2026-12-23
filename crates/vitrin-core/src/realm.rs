@@ -621,8 +621,8 @@ pub(crate) const CONFIG_FILE_NAME: &str = "realm.toml";
 ///
 /// The two sites count different things and must: the loader counts
 /// `[[realm]]` tables, because it is judging a file; the launch path counts
-/// realms that are **not** terminal, because an exited realm holds no shim,
-/// no descriptors and no pixels, and charging a session for the sixteen
+/// realms whose process has not been reaped, because an exited realm holds no
+/// shim, no descriptors and no pixels, and charging a session for the sixteen
 /// apps it has already closed would make the verb useless after one
 /// afternoon.
 pub(crate) const MAX_REALMS: usize = 16;
@@ -875,9 +875,16 @@ pub(crate) enum RealmState {
     /// the shim. Says nothing about whether the app has painted -- that
     /// stays the chokepoint's `no_surface` judgement, not a realm state.
     Running { pid: u32 },
-    /// **Terminal** (P1.5.3): the realm's shim is gone -- it crashed, its
-    /// connection died, or shutdown tore it down -- and nothing will bring
-    /// it back. `pid` is the process that was serving the realm, retained
+    /// **Over, but its process is not** (GHSA-63xq-4gp9-v9rw): the realm's
+    /// connection ended while `pid` had not been reaped. As vacant as
+    /// [`RealmState::Exited`] to a petition, and still charged against
+    /// [`MAX_REALMS`]: a shim that hangs up and lives on holds its processes,
+    /// and a session that stopped counting it could be made to hold any
+    /// number of them. [`crate::lifecycle`] bounds how long this lasts.
+    Ending { pid: u32 },
+    /// **Terminal** (P1.5.3): the realm's shim is gone and reaped -- it
+    /// crashed, its connection died, or shutdown tore it down -- and nothing
+    /// will bring it back. `pid` is the process that was serving the realm, retained
     /// so the log and a reader can tie this state to the `realm_died`
     /// entry; it names a process that no longer exists.
     ///
@@ -934,9 +941,10 @@ impl Realm {
     ///
     /// A template counts even though it holds no process: it is a row the
     /// operator declared, and the loader's cap already counted it. An
-    /// `Exited` realm does not -- it holds no shim, no descriptors and no
-    /// pixels, and keeping it in the cap would mean a session that launched
-    /// and closed sixteen apps could never launch again.
+    /// `Exited` realm does not -- its shim has been reaped and it holds no
+    /// descriptors and no pixels, and keeping it in the cap would mean a
+    /// session that launched and closed sixteen apps could never launch
+    /// again. An `Ending` one does: its process is still there.
     fn occupies_capacity(&self) -> bool {
         !matches!(self.state, RealmState::Exited { .. })
     }
@@ -1004,7 +1012,7 @@ impl Realm {
             // already issued over this realm keep refusing `no_surface` at
             // the chokepoint. Nothing here widens authority, and use-time
             // liveness stays exactly where it was.
-            RealmState::Exited { .. } => false,
+            RealmState::Ending { .. } | RealmState::Exited { .. } => false,
         }
     }
 }
@@ -1219,9 +1227,23 @@ impl RealmRegistry {
         }
     }
 
-    /// Record that this realm's shim is gone for good (P1.5.3): the realm
-    /// stops admitting petitions from here on ([`Realm::admits_petitions`]).
+    /// Record that this realm is over while its process `pid` is not yet
+    /// reaped ([`RealmState::Ending`]): it stops admitting petitions now and
+    /// goes on costing capacity until [`mark_exited`](Self::mark_exited).
     /// Returns whether the realm existed.
+    pub fn mark_ending(&mut self, id: &RealmId, pid: u32) -> bool {
+        match self.realms.get_mut(id) {
+            Some(realm) => {
+                realm.state = RealmState::Ending { pid };
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Record that this realm's shim is gone for good (P1.5.3): the realm
+    /// admits no petitions ([`Realm::admits_petitions`]) and its slot under
+    /// [`MAX_REALMS`] is free. Returns whether the realm existed.
     ///
     /// Deliberately **not** idempotence-enforcing: this writes a terminal
     /// state, so writing it twice writes the same thing, and a registry

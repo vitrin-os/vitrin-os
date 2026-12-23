@@ -64,6 +64,13 @@
 //! - `--linger SECS` — with `--serve`, paint one frame and then commit a
 //!   descriptor that takes `SECS` seconds to close
 //!   ([`MockShim::commit_lingering_dmabuf`]), then serve on.
+//! - `--wide-tree N` — with `--serve`, commit one frame whose tree is a root
+//!   and `N - 1` children, then serve: the largest trees an app may push,
+//!   for tests of what judging a use against one costs the core.
+//! - `--hang-up-and-stay` — with `--serve`, close the core connection after
+//!   bring-up and live on: the hostile shim that is over but does not leave.
+//!   It installs no signal handling, so it withstands `SIGTERM` only where
+//!   that is blocked for it, which is inside a confined realm.
 //! - `--heavy-trees staged|surfaces|commits [N]` — with `--serve`, paint one
 //!   frame and then send the costliest trees the format allows
 //!   ([`MockShim::send_heavy_trees`]): `N` of them on one surface, one on each
@@ -161,6 +168,13 @@ fn main() -> ExitCode {
         }
     };
 
+    if flag("--hang-up-and-stay") {
+        drop(shim);
+        loop {
+            std::thread::park();
+        }
+    }
+
     // `--seat`: mint the input-delivery object so the core has a seat to
     // address. Without it every routed seat event drops undelivered, and the
     // delivery-point audit entry (issue #83) never fires.
@@ -251,6 +265,15 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    // `--wide-tree N` (GHSA-27vv-7chx-fj7h): one frame and one tree of `N`
+    // nodes, once; the app then never changes.
+    if let Some(nodes) = value("--wide-tree") {
+        if let Err(err) = shim.commit_wide_tree(nodes) {
+            eprintln!("vitrin-mock-shim: --wide-tree failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
 
     // `--heavy-trees HOW N` (GHSA-xw4h-mw8h-qx9r).
     if let Some(at) = args.iter().position(|a| a == "--heavy-trees") {

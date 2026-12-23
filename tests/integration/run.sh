@@ -165,7 +165,11 @@ PROPERTY_GATES=(
                                 # both bound and served by the harness for the
                                 # whole run -- are unreachable from inside while
                                 # the --isolation=off app reaches both. No new CI
-                                # wiring and no cargo feature.
+                                # wiring and no cargo feature. And the two ways
+                                # a realm's start used to go wrong: a $HOME
+                                # behind a symlink was bound into the realm
+                                # (GHSA-hhg4-crvh-2v5q), and an app's `chmod 000`
+                                # stopped the next session (GHSA-9294-g328-r87w).
   test_real_seccomp.py          # P2.6.4 (#188): the TABLE-DRIVEN seccomp gate.
                                 # It reads the shipped filter table out of
                                 # `vitrind --print-seccomp` rather than
@@ -228,6 +232,19 @@ PROPERTY_GATES=(
                                 # exactly one slot when the cursor does.
                                 # Deliberately NOT a milestone gate: M2.5's is
                                 # ★P2.6.9 (test_real_ransomware.py), the milestone gate above.
+  test_real_node_text.py        # GHSA-5w2m-3xjh-843c: under a `node:` grant over
+                                # one entry of a real GTK form, a text with a
+                                # Tab in it is refused whole and no other entry
+                                # receives a character; the same Tab under a
+                                # whole-realm grant does reach the next entry.
+  test_real_node_capture.py     # GHSA-mfwp-6fhv-hw52: in real Firefox, on a page
+                                # that scrolls itself, no capture under a
+                                # `node:` grant holds one pixel of the element
+                                # that scrolled to where the granted one was,
+                                # and the granted one is served at both places.
+                                # The share redacted whole is printed. Needs
+                                # the pinned Firefox, so it runs in CI's own
+                                # step (skips here with VITRIN_SKIP_FIREFOX_GATE=1).
   test_real_in_transition.py    # P2.3.4: in real Firefox, an act on a node the
                                 # tree marks in_transition is refused stale with
                                 # a retry_after_epoch above the epoch it was
@@ -245,7 +262,10 @@ PROPERTY_GATES=(
                                 # while a real client repaints 32x32 px, and
                                 # the file picker is drawn while it takes the
                                 # keys. The one gate that runs `try_redraw`.
-                                # Needs Xvfb and libXtst; about 30 s.
+                                # GHSA-q2hq-g3ff-m3ff, GHSA-qjrr-fvr4-g8hc: a
+                                # typed line answers no picker, and a folder
+                                # of look-alikes does not stop the core.
+                                # Needs Xvfb and libXtst; about a minute.
 )
 # The rest of the suite: modules that are neither a milestone gate nor a named
 # property gate, but that `unittest discover` collects and this run is cited

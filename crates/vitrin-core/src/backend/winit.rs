@@ -1005,6 +1005,8 @@ pub(crate) enum NestedWinitEvent {
     Resized,
     /// The focus state of the window changed.
     Focus(bool),
+    /// Some of the window can be seen again after none of it could.
+    Uncovered,
     /// A non-keyboard input event: routed through [`input::intake_physical`]
     /// exactly as before, now instantiated over [`NestedInput`].
     Input(InputEvent<NestedInput>),
@@ -1048,6 +1050,12 @@ pub(crate) struct NestedWinitEvents {
     inner: NestedWinitEventsInner,
     fake_token: Option<Token>,
     pending_events: Vec<NestedWinitEvent>,
+    /// The latest moment at which no event was waiting: none that is read
+    /// from here on happened before it. winit gives an event no time of its
+    /// own, and the consent grab needs one ([`ConsentGrab::set_input_age`]).
+    nothing_waited: Instant,
+    /// [`Self::nothing_waited`] as it stood for [`Self::pending_events`].
+    pending_since: Instant,
     event_loop: Generic<HostEventLoop<()>>,
 }
 
@@ -1056,6 +1064,7 @@ impl NestedWinitEvents {
     where
         F: FnMut(NestedWinitEvent),
     {
+        self.nothing_waited = Instant::now();
         // SAFETY: mirrors Smithay's own `dispatch_new_events` — the wrapped
         // `EventLoop` is never dropped by us while this reference is live.
         let event_loop = unsafe { self.event_loop.get_mut() };
@@ -1071,7 +1080,8 @@ impl NestedWinitEvents {
 
 impl EventSource for NestedWinitEvents {
     type Event = NestedWinitEvent;
-    type Metadata = ();
+    /// The earliest moment the event can have happened.
+    type Metadata = Instant;
     type Ret = ();
     type Error = std::io::Error;
 
@@ -1080,6 +1090,9 @@ impl EventSource for NestedWinitEvents {
     fn before_sleep(&mut self) -> calloop::Result<Option<(Readiness, Token)>> {
         let mut pending_events = std::mem::take(&mut self.pending_events);
         let callback = |event| pending_events.push(event);
+        if self.pending_since < self.nothing_waited {
+            self.pending_since = self.nothing_waited;
+        }
         // Drain winit's own event loop before going to sleep, so a wakeup
         // from another thread is not missed — same ordering as Smithay's
         // own `before_sleep`.
@@ -1092,6 +1105,14 @@ impl EventSource for NestedWinitEvents {
         }
     }
 
+    /// The loop just woke, and wakes for the first event: whatever is read
+    /// now arrived during this poll, not before it.
+    fn before_handle_events(&mut self, _events: calloop::EventIterator<'_>) {
+        if self.pending_events.is_empty() {
+            self.nothing_waited = Instant::now();
+        }
+    }
+
     fn process_events<F>(
         &mut self,
         _readiness: Readiness,
@@ -1101,14 +1122,16 @@ impl EventSource for NestedWinitEvents {
     where
         F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
     {
-        let mut callback = |event| callback(event, &mut ());
         for event in self.pending_events.drain(..) {
-            callback(event);
+            callback(event, &mut self.pending_since);
         }
-        Ok(match self.dispatch_new_events(callback) {
-            PumpStatus::Continue => PostAction::Continue,
-            PumpStatus::Exit(_) => PostAction::Remove,
-        })
+        let mut since = self.nothing_waited;
+        Ok(
+            match self.dispatch_new_events(|event| callback(event, &mut since)) {
+                PumpStatus::Continue => PostAction::Continue,
+                PumpStatus::Exit(_) => PostAction::Remove,
+            },
+        )
     }
 
     fn register(
@@ -1176,6 +1199,9 @@ impl<F: FnMut(NestedWinitEvent)> ApplicationHandler for NestedWinitEventsApp<'_,
             }
             WindowEvent::Focused(focused) => {
                 (self.callback)(NestedWinitEvent::Focus(focused));
+            }
+            WindowEvent::Occluded(false) => {
+                (self.callback)(NestedWinitEvent::Uncovered);
             }
             WindowEvent::KeyboardInput {
                 event,
@@ -1400,6 +1426,8 @@ fn init_nested_winit(
             },
             fake_token: None,
             pending_events: Vec::new(),
+            nothing_waited: Instant::now(),
+            pending_since: Instant::now(),
             event_loop,
         },
     ))
@@ -1795,7 +1823,7 @@ fn run_inner(
     )?;
     info!(size = ?backend.window_size(), "nested backend initialized");
 
-    loop_handle.insert_source(winit_source, |event, _, state| match event {
+    loop_handle.insert_source(winit_source, |event, since, state| match event {
         NestedWinitEvent::Redraw => state.redraw(),
         NestedWinitEvent::Resized => {
             let size = state.view.backend.window_size();
@@ -1821,7 +1849,7 @@ fn run_inner(
         // P1.3.7 input intake: nested-mode host events ARE the human
         // principal's input, origin-tagged `physical` at this single point
         // of entry (B2) — see `crate::input`.
-        NestedWinitEvent::Input(event) => state.handle_input(&event),
+        NestedWinitEvent::Input(event) => state.handle_input(&event, *since),
         // #118: the one event class Smithay's own `WinitEvent` cannot
         // carry `logical_key` on. Routed straight to `input::physical_key`,
         // bypassing `intake_physical`'s scancode-only `Keyboard` arm — see
@@ -1830,11 +1858,14 @@ fn run_inner(
             evdev,
             host_keysym,
             state: key_state,
-        } => state.handle_key(evdev, host_keysym, key_state),
+        } => state.handle_key(evdev, host_keysym, key_state, *since),
         // Not ignorable: a key held when focus leaves produces no release
         // event on either backend, so the dead-man switch must be told the
         // hold is no longer verifiable (see `handle_focus`).
         NestedWinitEvent::Focus(focused) => state.handle_focus(focused),
+        NestedWinitEvent::Uncovered => {
+            session::screen_became_visible(&state.grab, Instant::now());
+        }
     })?;
 
     let grab = Rc::new(RefCell::new(ConsentGrab::new()));
@@ -2331,10 +2362,14 @@ impl NestedState {
     /// #118: [`input::intake_physical`]'s `Keyboard` arm is scancode-only,
     /// so it stays the generic-`InputBackend` path the unit tests drive,
     /// and this backend's own keyboard events bypass it entirely).
-    fn handle_input(&mut self, event: &smithay::backend::input::InputEvent<NestedInput>) {
+    fn handle_input(
+        &mut self,
+        event: &smithay::backend::input::InputEvent<NestedInput>,
+        since: Instant,
+    ) {
         let size = self.view.backend.window_size();
         let inputs = input::intake_physical(event, (size.w, size.h));
-        self.route_physical_inputs(inputs, size);
+        self.route_physical_inputs(inputs, size, since);
     }
 
     /// The #118 payload: one keyboard event admitted by [`admits_key_event`]
@@ -2349,10 +2384,16 @@ impl NestedState {
     /// the shared layout-invariant table ([`input::invariant_keysym`]) that
     /// keeps Esc/Enter/arrows working for dead-man regardless of which path
     /// reached it.
-    fn handle_key(&mut self, evdev: u32, host_keysym: Option<u32>, state: SeatKeyState) {
+    fn handle_key(
+        &mut self,
+        evdev: u32,
+        host_keysym: Option<u32>,
+        state: SeatKeyState,
+        since: Instant,
+    ) {
         let size = self.view.backend.window_size();
         let inputs = input::physical_key(evdev, host_keysym, state);
-        self.route_physical_inputs(inputs, size);
+        self.route_physical_inputs(inputs, size, since);
     }
 
     /// Shared tail of [`Self::handle_input`] and [`Self::handle_key`]: prime
@@ -2365,6 +2406,7 @@ impl NestedState {
         &mut self,
         inputs: impl IntoIterator<Item = input::SeatInput>,
         size: Size<i32, Physical>,
+        since: Instant,
     ) {
         let view = (size.w.max(0) as u32, size.h.max(0) as u32);
         // The consent grab hit-tests in this same view space, so it is fed
@@ -2379,6 +2421,9 @@ impl NestedState {
         // core follows). The grab and the dead-man watcher read it through
         // their hooks.
         self.now.set(Instant::now());
+        self.grab
+            .borrow_mut()
+            .set_input_age(self.now.get().saturating_duration_since(since));
         // The whole of the turn — bind the router's generation, map through
         // the target realm's geometry, route, drain the dead-man watcher's
         // replay, deliver — lives in `session::route_physical_turn`. It is
@@ -2474,8 +2519,17 @@ impl NestedState {
     /// progress is already cancelled when the releases go out. The chord's
     /// press was consumed by the gate and never delivered, so it is not in
     /// the router's table and the app is owed nothing for it.
+    ///
+    /// **Gaining focus restarts a raised card's guard** (GHSA-q2hq-g3ff-m3ff):
+    /// the human was in another window and may never have seen the card, so
+    /// their first click or key back here must not answer it. So does winit's
+    /// `Occluded(false)`. Neither decides whether a card may be raised, which
+    /// is the reading of `Occluded` D-030(4) declined: a host that never sends
+    /// it leaves only the focus half, and one that sends too many costs the
+    /// human half a second.
     fn handle_focus(&mut self, focused: bool) {
         if focused {
+            session::screen_became_visible(&self.grab, Instant::now());
             return;
         }
         debug!("host window lost keyboard focus; forgetting any dead-man hold in progress");
@@ -3682,7 +3736,7 @@ mod tests {
             }
             scene.commit_with_damage(
                 SurfaceContent::from_rgba(content, W, H).expect("content"),
-                Some(damage),
+                &[damage],
             );
             change(&mut on);
 

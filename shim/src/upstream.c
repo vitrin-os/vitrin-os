@@ -279,7 +279,10 @@ static bool send_frame(struct vitrin_shim *s, const uint8_t *bytes, int32_t len,
  * Past VITRIN_MAX_DAMAGE_RECTS the tail is folded into its bounding box:
  * damage is a hint the core MAY over-approximate, so a coarser rectangle is
  * always legal, and the alternative -- unbounded wire traffic driven by
- * however finely the app happened to damage -- is not. */
+ * however finely the app happened to damage -- is not.
+ *
+ * What it must never be is too small: the core serves a node: grant the pixels
+ * no rectangle covers as the ones its tree described (GHSA-mfwp-6fhv-hw52). */
 static void send_damage(struct vitrin_shim *s, const pixman_region32_t *damage,
 		uint32_t width, uint32_t height) {
 	struct vitrin_upstream *up = &s->up;
@@ -287,7 +290,19 @@ static void send_damage(struct vitrin_shim *s, const pixman_region32_t *damage,
 	int nrects = 0;
 	const pixman_box32_t *rects = NULL;
 
-	if (damage != NULL && pixman_region32_not_empty(damage)) {
+	if (damage != NULL && !pixman_region32_not_empty(damage)) {
+		/* The compositor did tell us, and it is nothing: an app asked for a
+		 * frame callback and drew no pixel. One empty rectangle says that;
+		 * no rectangle at all would say "unknown". */
+		vitrin_shim_surface_req_damage_t d = {0};
+		int32_t n = vitrin_shim_surface_req_damage_encode(&d, VITRIN_SURFACE_ID,
+			buf, sizeof(buf));
+		if (send_frame(s, buf, n, -1)) {
+			up->damage_rects_sent++;
+		}
+		return;
+	}
+	if (damage != NULL) {
 		rects = pixman_region32_rectangles((pixman_region32_t *)damage, &nrects);
 	}
 	if (rects == NULL || nrects <= 0) {
@@ -375,6 +390,34 @@ static bool send_tree(struct vitrin_shim *s) {
 	return ok;
 }
 
+/* `mark_described`, if the tree the core holds after this commit describes
+ * its pixels: always for a native tree, which the app set with the commit
+ * those pixels came from; for the bridge's, when the bridge says so. */
+static bool send_described(struct vitrin_shim *s) {
+	struct vitrin_upstream *up = &s->up;
+	if (!up->described && !vitrin_semantic_owns_tree(s)) {
+		return true;
+	}
+	up->described = false;
+	uint8_t frame[VITRIN_ENCODE_BUF];
+	vitrin_shim_surface_req_mark_described_t mark = {.reserved = 0};
+	int32_t n = vitrin_shim_surface_req_mark_described_encode(&mark, VITRIN_SURFACE_ID, frame,
+		sizeof(frame));
+	if (!send_frame(s, frame, n, -1)) {
+		return false;
+	}
+	up->marks_sent++;
+	return true;
+}
+
+void vitrin_upstream_set_described(struct vitrin_shim *s, bool described) {
+	struct vitrin_upstream *up = &s->up;
+	up->described = described && up->active && !vitrin_semantic_owns_tree(s);
+	if (up->described && s->output != NULL) {
+		wlr_output_schedule_frame(s->output);
+	}
+}
+
 int vitrin_upstream_tree_memfd(const uint8_t *data, size_t len) {
 	int fd = memfd_create("vitrin-tree", MFD_CLOEXEC | MFD_ALLOW_SEALING);
 	if (fd < 0) {
@@ -436,12 +479,13 @@ void vitrin_upstream_stage_tree(struct vitrin_shim *s, int fd, uint32_t size,
 }
 
 bool vitrin_upstream_tree_waiting(const struct vitrin_shim *s) {
-	return s->up.tree_fd >= 0 && s->up.frames_forwarded > 0 && vitrin_upstream_can_forward(s);
+	return (s->up.tree_fd >= 0 || s->up.described) && s->up.frames_forwarded > 0 &&
+	       vitrin_upstream_can_forward(s);
 }
 
 bool vitrin_upstream_commit_tree(struct vitrin_shim *s) {
 	struct vitrin_upstream *up = &s->up;
-	if (!send_tree(s)) {
+	if (!send_tree(s) || !send_described(s)) {
 		return false;
 	}
 	uint8_t frame[VITRIN_ENCODE_BUF];
@@ -564,7 +608,7 @@ bool vitrin_upstream_forward(struct vitrin_shim *s, struct wlr_buffer *buf,
 	/* The tree the collector staged rides this commit, so the core latches
 	 * it with these pixels: the buffer, its damage and its tree become
 	 * current together or not at all (push_tree's IDL). */
-	if (!send_tree(s)) {
+	if (!send_tree(s) || !send_described(s)) {
 		return false;
 	}
 
@@ -603,8 +647,8 @@ void vitrin_upstream_pace_locally(struct vitrin_shim *s) {
 static void upstream_resume(struct vitrin_shim *s) {
 	/* A staged tree is a reason to tick too: it was staged while a frame
 	 * was in flight, and only a commit carries it. */
-	if ((s->up.composite_deferred || s->up.tree_fd >= 0) && vitrin_upstream_can_forward(s) &&
-			s->output != NULL) {
+	if ((s->up.composite_deferred || s->up.tree_fd >= 0 || s->up.described) &&
+			vitrin_upstream_can_forward(s) && s->output != NULL) {
 		s->up.composite_deferred = false;
 		wlr_output_schedule_frame(s->output);
 	}

@@ -108,6 +108,13 @@ use std::time::Duration;
 /// constant may not be raised without moving that floor first.
 pub const HELPER_DEADLINE: Duration = Duration::from_millis(250);
 
+/// How long a shim gets between `SIGTERM` and `SIGKILL`.
+///
+/// Here because two processes run that rung: the core's shutdown ladder
+/// (`vitrin_core::lifecycle`, which argues the value), and the supervisor in
+/// this crate when the core has died and no ladder is left.
+pub const TERM_GRACE: Duration = Duration::from_secs(2);
+
 /// The realm's private runtime directory, *inside* the realm: a bind of the
 /// host directory the core created, purged and `flock`ed before the fork.
 ///

@@ -221,7 +221,12 @@ It is not an id, and nothing on the wire names a node by it.
   same element: a toolkit that reuses an object for another element, or an
   object path for another object, makes an equal key lie. So the core
   carries an id forward on an equal key only when the role is equal too,
-  and never on the key alone.
+  and never on the key alone. An object that shows another element of the
+  same role keeps its id, and its epoch moves when the text that names it
+  changes, so an act aimed at the element observed before is `stale`
+  ([`click_node`](07-vitrin_actuator_pointer.md#click_node-since-2)).
+  Two different keys say two different objects: the core never carries an id
+  from one to the other, however alike the two nodes are.
 - **Observers.** The core serves a tree as the shim committed it (P2.1.6),
   so an observer can see this property. It carries nothing an observer can
   use: an observer MUST skip it like any id it does not know, and MUST NOT

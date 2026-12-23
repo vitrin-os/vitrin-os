@@ -12,7 +12,7 @@
 //! Injectivity of the *transcript* is where this module's job ends. Two
 //! transcripts can still rasterize alike, and that is caught elsewhere: by
 //! [`super::script::DENIED_APPEARANCE`] for same-group confusables, and by
-//! the per-listing digest for everything else.
+//! the digest of the drawn rows for everything else.
 //!
 //! # Why the sigil is doubled unconditionally
 //!

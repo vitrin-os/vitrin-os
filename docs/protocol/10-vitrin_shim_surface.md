@@ -1,6 +1,6 @@
 # vitrin_shim_surface — the shim-to-core buffer path
 
-**Interface version:** 2 · **Connection class:** shim · **Messages:** 5 requests + 2 events (`push_tree` and `set_tree_source` since 2)
+**Interface version:** 2 · **Connection class:** shim · **Messages:** 6 requests + 2 events (`push_tree`, `set_tree_source` and `mark_described` since 2)
 
 > Framing, object-id rules, the error taxonomy, delivery classification, and versioning are defined once in [00-conventions.md](./00-conventions.md) and are not restated here. This page documents only what `vitrin_shim_surface` adds.
 
@@ -67,6 +67,8 @@ Adds one buffer-coordinate damage rectangle to pending state. The request is rep
 
 Damage is a hint — the core MAY repaint more than the damaged region. Out-of-bounds rectangles are clamped, not fatal.
 
+It may name too much and never too little. The core takes a pixel that the damage of a `commit`'s buffer leaves out for the one the surface already had, and serves it under a `node:` grant as such ([`mark_described`](#mark_described-since-2)). An empty rectangle names no pixel, so a buffer that changed nothing is committed with one. A buffer committed with no `damage` at all is taken for changed throughout.
+
 **Failure modes.** `damage` against a surface that has never been attached is the log-and-close condition `bad_order`. Out-of-bounds rectangles are a non-error (clamped).
 
 ### commit
@@ -126,6 +128,38 @@ Says who produced the tree that the **next** `push_tree` on this surface carries
 **Failure modes.** None of its own. A `source` that is not a `tree_source` entry fails decoding, as every out-of-range enum value does, and the core closes the connection as a malformed message.
 
 **Served status.** Served since P2.5.5. The reference shim sends it before every `push_tree`: `bridge` for a tree its accessibility bridge normalized, `native` for one an app set itself.
+
+### mark_described (since 2)
+
+```
+mark_described()
+```
+
+Says that, once the **next** `commit` on this surface has latched, the surface's current tree describes the surface's current pixels: every node is drawn where its bounds say. It is pending state like `attach` and `push_tree`, latched by that `commit`; a second one before the `commit` changes nothing.
+
+**Why the core has to be told.** A `commit` with no `push_tree` keeps the current tree, whether the tree did not need to change or is only late. The second is ordinary: an app reached through its accessibility stack draws a scroll first, and the shim learns where the nodes went by reading them again. So from a `commit` that carries the mark on, the core keeps what the [`damage`](#damage) of every later `commit` names, and takes those pixels as **not described** until a `commit` carries the mark again. The pixels left are the ones the tree was said to describe.
+
+**When nothing is described.** Before the first mark, and from any `commit` after which the core cannot tell what the tree still fits, the whole surface is not described until the next mark:
+
+| the `commit` latches | why |
+|---|---|
+| a buffer with no `damage` named | any pixel may have changed |
+| a buffer of another size than the last | the pixels are not the same ones |
+| a `dmabuf` buffer | the core holds no copy to compare the damage against |
+| a buffer that was not used (a `buffer_done` failure status) | the next frame's damage is against pixels the core never had |
+| a tree that does not hold the same nodes, nested alike and with the same `bounds`, as the one before | the new rectangles were never held against the pixels kept |
+
+A tree that changes only words or states leaves the description as it was.
+
+**On a commit of its own.** A `commit` that latches neither a buffer nor a tree may carry the mark. That is how a shim that learns where the nodes are after it sent the pixels says so. Such a `commit` re-presents the current buffer, changes no pixel and no tree, and does not move the view's [epoch](./06-vitrin_view.md#observe_tree-since-2), so it makes no agent's observation stale. A `commit` whose buffer was not used (a `buffer_done` failure status) is not described by its mark.
+
+**What depends on it.** A capture under a [`node:` grant](04-vitrin_grant.md#the-node-resource-prefix), and nothing else. The granted rectangles are cut from the tree, so over pixels the tree does not describe they may lie on another element; those pixels are redacted in such a capture, wherever they are in it. A blinking caret beside the granted element costs that capture nothing, and one inside it costs the caret's own rectangle. A shim that never sends the mark loses such captures and nothing more. Until 2026-12-22 there was no such statement, and a scrolling page's neighbouring element was served (GHSA-mfwp-6fhv-hw52).
+
+**It is the shim's statement**, exactly as the bounds are, and a shim MUST NOT send it for pixels its tree may be older than.
+
+**Failure modes.** None of its own.
+
+**Served status.** Served since 2026-12-22. The reference shim sends it with every `commit` while the app sets its own tree ([15 — vitrin-semantic-v1](15-vitrin-semantic-v1.md)), because the app sets that tree with the `commit` it describes. For a tree of its accessibility bridge it sends it once a re-read of every node's place, begun at least 100 ms after the last frame, finds none moved and none in transition (`shim/include/a11y.h`, DESCRIBED).
 
 ## Events
 
@@ -251,7 +285,7 @@ If the shim is killed mid-loop, the socketpair reaches EOF. The core closes ever
 
 Version 1 freezes the three request signatures and the two event signatures forever; growth is [additive](./00-conventions.md#74-growth-rules-wayland-style). The named version-2+ seams for this interface:
 
-- **The semantic tree** *(landed at version 2, P2.1.2)*. `push_tree` appended at request opcode 3, as double-buffered surface state that `commit` latches. E2.5's native path relays a native app's tree through this same request, so "one node model from two producers" is a byte comparison of two `push_tree` payloads (C6). The app hands its shim that tree over [`vitrin-semantic-v1`](./15-vitrin-semantic-v1.md) (P2.5.1), a Wayland extension the shim serves; nothing on this interface changes for it. The one thing the payload cannot say, which of the two producers wrote it, arrived beside it at P2.5.5: `set_tree_source`, appended at request opcode 4, with its `tree_source` enum.
+- **The semantic tree** *(landed at version 2, P2.1.2)*. `push_tree` appended at request opcode 3, as double-buffered surface state that `commit` latches. E2.5's native path relays a native app's tree through this same request, so "one node model from two producers" is a byte comparison of two `push_tree` payloads (C6). The app hands its shim that tree over [`vitrin-semantic-v1`](./15-vitrin-semantic-v1.md) (P2.5.1), a Wayland extension the shim serves; nothing on this interface changes for it. The one thing the payload cannot say, which of the two producers wrote it, arrived beside it at P2.5.5: `set_tree_source`, appended at request opcode 4, with its `tree_source` enum. Whether the tree fits the pixels, which the payload cannot say either, is `mark_described`, appended at request opcode 5.
 
 - **Explicit dmabuf modifiers and multi-planar formats.** Version 1's `attach` is single-plane with a linear modifier implied — deliberately no modifier or plane-count argument. Richer buffers arrive as a since-gated *parameter builder* request (linux-dmabuf precedent): a small object accumulates one fd per message, so the one-fd-per-message framing invariant never becomes a wall. `attach` itself is untouched.
 - **The `kind`, `format`, and `buffer_status` enums are open.** New fd kinds, pixel formats, and failure dispositions are appended with immutable values; nothing shifts. `format` is shared with `vitrin_view`, so a format added there is available here automatically.

@@ -100,12 +100,14 @@
 //! is why this ledger deliberately holds **no descriptor**: nothing here can
 //! pin a file open while it waits for a queue.
 //!
-//! **2. Whether a deferred use holds `consent_held` for its whole life.** No,
-//! and the code says so by omission that is checked:
+//! **2. Whether a deferred use holds `consent_held` for its whole life.** Yes
+//! for the asking principal's actuation and layout uses: the chokepoint is
+//! handed [`Ledger::owes`] with every use and refuses them until the ticket
+//! leaves the ledger (GHSA-pxmp-cjfm-w3pm: the IDL said so and nothing asked).
+//! No for a further *ask*:
 //! `UseKind::Designate` stays outside `contends_for_attention`, which is what
 //! `each_use_kind_answers_every_classification_predicate_as_documented` pins.
-//! A raised picker holds the human's *input* through the consent grab, which
-//! is a different mechanism from the chokepoint's `consent_held` gate. The
+//! The
 //! IDL left `preempted` and `consent_held` open for designation until P2.6.6
 //! closed the set: a designation ask is never refused either, and a second
 //! card for one human is answered by `busy` on the facet, after admission.
@@ -141,7 +143,7 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::grants::{GrantId, RealmId};
 use crate::identity::PrincipalIdentity;
@@ -344,6 +346,12 @@ pub(crate) enum OpenRefusal {
 /// handful of outstanding designations is not a session anyone is having.
 const MAX_OUTSTANDING: usize = 8;
 
+/// How long a principal waits after an ask that raised no card.
+///
+/// Long enough that such asks cost the loop next to nothing, short enough that
+/// a directory that has just been repaired can be asked for again.
+pub(crate) const UNRAISED_HOLD: Duration = Duration::from_secs(1);
+
 /// Why a redemption did not deliver.
 ///
 /// Every variant is a fact about the world at the instant of delivery, and
@@ -417,6 +425,9 @@ pub(crate) trait Liveness {
 #[derive(Debug, Default)]
 pub(crate) struct Ledger {
     open: BTreeMap<DesignationId, DesignationTicket>,
+    /// Principals whose last ask raised no card, and until when their next one
+    /// is answered [`OpenRefusal::Busy`]. See [`Self::hold`].
+    held: Vec<(PrincipalIdentity, Instant)>,
     next: u32,
     policy: TimeoutPolicy,
 }
@@ -425,9 +436,21 @@ impl Ledger {
     pub(crate) fn new(policy: TimeoutPolicy) -> Self {
         Self {
             open: BTreeMap::new(),
+            held: Vec::new(),
             next: 1,
             policy,
         }
+    }
+
+    /// **Keep this principal's slot taken for [`UNRAISED_HOLD`]**, because its
+    /// ask ended before any card was on screen (GHSA-qjrr-fvr4-g8hc).
+    ///
+    /// The one-card rule paces asks by the human's answer. An ask that fails
+    /// on the way to the screen has no such pace, and each one reads a
+    /// directory on the event loop.
+    pub(crate) fn hold(&mut self, principal: &PrincipalIdentity, now: Instant) {
+        self.held.retain(|(who, _)| who != principal);
+        self.held.push((principal.clone(), now + UNRAISED_HOLD));
     }
 
     pub(crate) fn timeout_policy(&self) -> TimeoutPolicy {
@@ -437,7 +460,8 @@ impl Ledger {
     /// **The one mint.**
     ///
     /// Refuses [`OpenRefusal::Busy`] when this principal already owes a
-    /// terminal, and [`OpenRefusal::Full`] at the resource bound.
+    /// terminal or is [held](Self::hold), and [`OpenRefusal::Full`] at the
+    /// resource bound.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         &mut self,
@@ -450,8 +474,10 @@ impl Ledger {
         ask: AskedFor,
         spent_once: bool,
         deadline: Instant,
+        now: Instant,
     ) -> Result<DesignationId, OpenRefusal> {
-        if self.owes(principal) {
+        self.held.retain(|(_, until)| now < *until);
+        if self.owes(principal) || self.held.iter().any(|(who, _)| who == principal) {
             return Err(OpenRefusal::Busy);
         }
         if self.open.len() >= MAX_OUTSTANDING {
@@ -512,7 +538,9 @@ impl Ledger {
         self.open.keys().next().copied()
     }
 
-    /// Whether this principal already owes a terminal.
+    /// Whether this principal is already owed a terminal: what refuses it a
+    /// second ask, and what holds its actuation and layout uses
+    /// `consent_held` (`enforcement`, step 5b).
     pub(crate) fn owes(&self, principal: &PrincipalIdentity) -> bool {
         self.open.values().any(|t| &t.principal == principal)
     }
@@ -639,8 +667,6 @@ impl Ledger {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     const IDENT_A: &str = "vitrin://local/principal/agent-a";
@@ -730,9 +756,42 @@ mod tests {
                     AskedFor::File { write: false },
                     spent_once,
                     self.now + Duration::from_secs(30),
+                    self.now,
                 )
                 .expect("the fixture ledger admits this ask")
         }
+    }
+
+    /// An ask that raised no card keeps its principal's slot for a moment, and
+    /// nobody else's (GHSA-qjrr-fvr4-g8hc).
+    #[test]
+    fn an_ask_that_raised_no_card_is_not_followed_at_once() {
+        let mut f = Fixture::new();
+        let id = f.open_for(IDENT_A, 1, "realm-0", false);
+        f.ledger.hold(&ident(IDENT_A), f.now);
+        assert!(f.ledger.take(id).is_some());
+        let ask = |ledger: &mut Ledger, connection, who, now| {
+            ledger.open(
+                connection,
+                7,
+                9,
+                grant(1),
+                &ident(who),
+                &RealmId::new("realm-0"),
+                AskedFor::Dir,
+                false,
+                now + Duration::from_secs(30),
+                now,
+            )
+        };
+        let (connection, now) = (f.connection, f.now);
+        let almost = now + UNRAISED_HOLD - Duration::from_millis(1);
+        assert_eq!(
+            ask(&mut f.ledger, connection, IDENT_A, almost),
+            Err(OpenRefusal::Busy)
+        );
+        assert!(ask(&mut f.ledger, connection, IDENT_B, almost).is_ok());
+        assert!(ask(&mut f.ledger, connection, IDENT_A, now + UNRAISED_HOLD).is_ok());
     }
 
     /// **One terminal per ask, and a second redemption is unreachable.**
@@ -877,6 +936,7 @@ mod tests {
             AskedFor::Dir,
             false,
             f.now + Duration::from_secs(30),
+            f.now,
         );
         assert_eq!(again, Err(OpenRefusal::Busy));
 
@@ -892,6 +952,7 @@ mod tests {
             AskedFor::Dir,
             false,
             f.now + Duration::from_secs(30),
+            f.now,
         );
         assert!(other.is_ok(), "busy is per principal, not per session");
     }
@@ -914,6 +975,7 @@ mod tests {
                     AskedFor::Dir,
                     false,
                     f.now + Duration::from_secs(30),
+                    f.now,
                 )
                 .expect("under the bound");
         }
@@ -927,6 +989,7 @@ mod tests {
             AskedFor::Dir,
             false,
             f.now + Duration::from_secs(30),
+            f.now,
         );
         assert_eq!(over, Err(OpenRefusal::Full));
     }
@@ -982,6 +1045,7 @@ mod tests {
                 AskedFor::Dir,
                 false,
                 f.now + Duration::from_secs(5),
+                f.now,
             )
             .expect("admitted");
         f.ledger
@@ -995,6 +1059,7 @@ mod tests {
                 AskedFor::Dir,
                 false,
                 f.now + Duration::from_secs(60),
+                f.now,
             )
             .expect("admitted");
 

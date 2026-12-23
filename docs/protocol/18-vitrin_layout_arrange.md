@@ -211,7 +211,7 @@ and the set is exactly
 | `rate_limited` | the grant's token bucket is empty; `retry_after_ms` > 0 |
 | `no_surface` | the granted realm has no live view |
 | `preempted` | physical human input owns the target right now — **conditional**, see below |
-| `consent_held` | this principal's own consent prompt is up |
+| `consent_held` | this principal's own consent prompt or [file picker](13-vitrin_powerbox.md#while-an-ask-is-pending) is up |
 | `internal` | a server-side failure carrying out the arrangement |
 
 `no_surface` here means what it says: an app that has committed nothing has

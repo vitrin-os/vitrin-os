@@ -79,8 +79,8 @@
     ERROR TAXONOMY. A failure is FATAL (the connection dies) when the client
     violated something it could have known - the grammar, the handshake
     order, or its own connection's object graph - or breached a documented
-    per-connection resource bound (the petition-rate ceiling, the live-object
-    cap, or id exhaustion: fatal "resource_exhausted", a denial-of-service
+    per-connection resource bound (the petition-rate ceiling, the
+    refused-use ceiling, the live-object cap, or id exhaustion: fatal "resource_exhausted", a denial-of-service
     confinement, not a semantic judgement). A failure is RECOVERABLE (an
     event is delivered and the connection lives) when a well-formed request's
     authority or target changed underneath it: consent outcome, expiry,
@@ -436,7 +436,7 @@
       <entry name="version_unsupported" value="6" summary="hello offered a protocol version the server does not implement - i.e. above its maximum, since additive growth means a server implements every version up to its maximum; downgrade is refusal, not negotiation"/>
       <entry name="auth_failed" value="7" summary="credential rejected: unknown identity, bad token, verifier failure, or SO_PEERCRED mismatch; the cause is never distinguished on the wire - uniform code, fixed message text, detail in the server log only"/>
       <entry name="internal" value="8" summary="server-side failure that poisoned the connection"/>
-      <entry name="resource_exhausted" value="9" summary="a documented per-connection resource bound was breached: the petition-rate ceiling, the live-object cap, or object-id exhaustion; denial-of-service confinement, not a semantic judgement"/>
+      <entry name="resource_exhausted" value="9" summary="a documented per-connection resource bound was breached: the petition-rate ceiling, the refused-use ceiling, the live-object cap, or object-id exhaustion; denial-of-service confinement, not a semantic judgement"/>
     </enum>
   </interface>
 
@@ -634,13 +634,18 @@
         descendants, each at its bounds placed in the realm view and
         clipped to the realm's surface. A capture_frame under it is the
         whole realm view at its full size with every pixel outside those
-        rectangles redacted to opaque black (frame bytes 00 00 00 ff); an
+        rectangles redacted to opaque black (frame bytes 00 00 00 ff), and
+        inside them every pixel drawn since the realm's shim last said its
+        tree describes the surface, or the whole frame when that is not
+        known (vitrin_shim_surface.mark_described); an
         observe_tree serves the subtree rooted at the node and nothing
         outside it, whole or as a delta; a pointer move outside those
         rectangles, a button or scroll unless the grant's own last
         admitted move is inside them now, and a type unless the tree's one
         focused node is in the subtree each refuse "not_granted" and
-        deliver nothing. An admitted button or scroll is delivered at that
+        deliver nothing. So does a type or type_into whose text could move
+        focus and go on: one holding a tab, or a newline with anything
+        after it (vitrin_actuator_text.type). An admitted button or scroll is delivered at that
         last admitted move. A node the view's tree no longer holds covers
         nothing, and because a view never reissues a node id it never
         covers anything again: every capture is wholly redacted, every
@@ -669,7 +674,10 @@
         "invalid_argument"). expiry_ms of 0 means bounded only by the
         persistence rung. max_event_rate is in events per second, governs
         observation and actuation alike, and 0 selects the server's default
-        ceiling - never unlimited. persistence is the requested rung; the
+        ceiling - never unlimited. A server MAY hold the grant to less than
+        was asked, and the reference core never grants more than 1000 a
+        second; the consent surface shows the human the ceiling the grant
+        will have. persistence is the requested rung; the
         durable rungs (until_revoked, always) exist in the enum from day
         one but resolve "unsupported" in version 1, pending provenance
         verification in a later phase. verbs obeys the same rule: a bit a
@@ -1026,6 +1034,15 @@
         refusals may be coalesced per the delivery classification.
         retry_after_ms is greater than zero only for rate_limited and
         hints when the token bucket refills.
+
+        THE REFUSED-USE CEILING. A use that is not performed spends no
+        token of the grant's max_event_rate, but the core still judged it.
+        So a server bounds, per connection and across all its grants, how
+        many uses per second it answers with refused (sent or coalesced) or
+        with stale; a client past that bound is closed, fatal
+        resource_exhausted. The bound is the server's, and never below
+        1000 uses in one second, so an agent that sends pointer moves at
+        1000 Hz while every one is refused keeps its connection.
       </description>
       <arg name="verb" type="uint" enum="verb" summary="the verb whose use was refused"/>
       <arg name="code" type="uint" enum="refusal" summary="why the use was refused"/>
@@ -1063,7 +1080,8 @@
         fire-and-forget actuations was not performed. stale is never
         coalesced: every node-addressed actuation not performed is
         answered, in request order, so an agent that issues a sync after
-        its actuations knows of every one.
+        its actuations knows of every one. Each counts against the
+        connection's refused-use ceiling (see refused).
 
         current_epoch is the view's epoch when the use was judged: the
         version an observe_tree at that moment would serve, so observing
@@ -1645,7 +1663,8 @@
 
         The request deliberately carries no arguments: a capture is
         always the whole realm view (under a node: grant, with every pixel
-        outside the node's subtree redacted - see request_grant), and the
+        outside the node's subtree redacted, and every pixel
+        its tree does not describe yet - see request_grant), and the
         pixel format is
         server-chosen, announced per-frame by frame_ready. Region
         selection, format negotiation, or a streaming subscription would
@@ -2273,10 +2292,14 @@
         epoch is the view epoch at which it last changed in a way that
         makes an act aimed at it stale - its bounds, its role, its
         disabled or hidden state, the value of a text target, its removal
-        or reparenting - and never earlier than the view's last geometry
-        or stacking change, which moves every node at once (PRD Doc 2 §7;
-        D-018(5)). A change outside that list, or to another node, leaves
-        it where it was. Otherwise nothing is delivered and the click is
+        or reparenting, or what names it - and never earlier than the
+        view's last geometry or stacking change, which moves every node at
+        once (PRD Doc 2 §7; D-018(5)). What names a node is its own name,
+        its ancestors' names and headings, and the text of the row, list
+        item or dialog it is in: an app may draw another row into the same
+        toolkit objects, and the node is then another element's although
+        its own record is as it was. Any other change, to it or to another
+        node, leaves it where it was. Otherwise nothing is delivered and the click is
         answered by vitrin_grant.stale. An expected_epoch above the view's
         current epoch names an epoch the view never had, which a correct
         client could not hold: fatal invalid_argument, decided after the
@@ -2307,7 +2330,9 @@
         not reach is not compared. no_surface is judged before the
         comparison. The comparison comes before consent_held, preempted
         and the rate bucket, so a stale click spends no token and is not
-        held back for a prompt or a hand it would still be stale after.
+        held back for a prompt or a hand it would still be stale after. It
+        counts against the connection's refused-use ceiling instead
+        (vitrin_grant.refused).
 
         Every other refusal is the actuation set on
         vitrin_grant.refused(actuate_pointer, ...), coalescible as for the
@@ -2356,6 +2381,19 @@
         C0 (U+0000-U+001F), DEL (U+007F), and C1 (U+0080-U+009F), i.e.
         the whole Unicode Cc category - is fatal "invalid_argument": a
         correct client never emits them.
+
+        UNDER A node: GRANT A TEXT MAY NOT MOVE FOCUS AND GO ON. Focus is
+        judged once, for the whole string, so a text holding a tab
+        anywhere, or a newline anywhere but as its last character, is
+        refused "not_granted" and none of it is delivered: a Tab leaves the
+        element, a Return may, and what followed would land in an element
+        the grant does not reach. Such an agent sends one line per request,
+        and each is judged against the focus of its own moment. A newline
+        that ends the text is delivered, and RETURN ACTS ON THE FOCUSED
+        ELEMENT: it may submit the form around it, which is wider than the
+        node, so a node: grant with actuate_text over a field is authority
+        to submit what that field submits. A whole-realm grant's text is
+        not restricted by any of this.
       </description>
       <arg name="text" type="string" summary="UTF-8 text to deliver (max 4096 bytes)"/>
     </request>
@@ -2367,7 +2405,8 @@
         on expected_epoch. The text rules are type's, unchanged: at most
         4096 bytes of UTF-8, newline rendered as Return and tab as Tab,
         and every other Unicode Cc control character fatal
-        invalid_argument. Fire-and-forget: an admitted type_into produces
+        invalid_argument, and under a node: grant a tab, or a newline
+        before the end, refused not_granted. Fire-and-forget: an admitted type_into produces
         no wire acknowledgement.
 
         node_id and expected_epoch mean what they mean on
@@ -3097,6 +3136,13 @@
         travel per-rectangle on the wire so damage-only updates are
         verifiable in logs. Damage is a hint - the core may repaint more -
         and out-of-bounds rectangles are clamped, not fatal.
+
+        It may name too much and never too little: the core takes a pixel
+        that the damage of a commit's buffer leaves out for the one the
+        surface already had, and serves it under a node: grant as such
+        (mark_described). An empty rectangle names no pixel, so a buffer
+        that changed nothing is committed with one. A buffer committed with
+        no damage at all is taken for changed throughout.
       </description>
       <arg name="x" type="int" summary="rectangle x in buffer coordinates"/>
       <arg name="y" type="int" summary="rectangle y in buffer coordinates"/>
@@ -3204,6 +3250,46 @@
         before every push_tree.
       </description>
       <arg name="source" type="uint" enum="tree_source" summary="who produced the next push_tree's tree"/>
+    </request>
+
+    <request name="mark_described" since="2">
+      <description summary="say the tree describes the next commit's content">
+        Says that, once the next commit on this surface has latched, the
+        surface's current tree describes the surface's current pixels: every
+        node is drawn where its bounds say. It is pending state like attach
+        and push_tree, latched by that commit. A second one before the commit
+        changes nothing.
+
+        The core cannot tell a tree that did not need to change from one that
+        is late, because a commit with no push_tree keeps the current tree
+        either way. So from a commit that carries the mark on, it keeps
+        what the damage of every later commit names, and takes those pixels
+        as not described until a commit carries the mark again. The pixels
+        left are the ones the tree was said to describe. It takes the whole
+        surface as not described, until the next mark, before the first one
+        and from any commit after which it cannot tell: one whose buffer
+        names no damage, is of another size than the last, is a dmabuf, or
+        was not used (a buffer_done failure status), and one whose tree does
+        not hold the same nodes, nested alike and with the same bounds, as
+        the tree before. A commit that latches neither may carry it: that
+        is how a shim that learns where the nodes are after it sent the
+        pixels says so. It then re-presents the current buffer, changes no
+        pixel and no tree, and does not move the view's epoch. A commit whose
+        buffer was not used (a buffer_done failure status) is not described
+        by its mark.
+
+        What depends on it: a capture under a node: grant. The pixels that
+        are not described are redacted in it, because the granted rectangles
+        are cut from the tree and may lie over another element's pixels
+        there. Nothing else does, so a shim that never sends it loses that
+        and nothing more. It is the shim's statement, as the bounds are. A
+        shim MUST NOT send it for pixels its tree may be older than.
+
+        Served status: served since 2026-12-22 (GHSA-mfwp-6fhv-hw52). The
+        reference shim sends it with every commit while the app sets its own
+        tree, and for a tree of its accessibility bridge once a re-read of
+        every node's place, begun after the last frame, finds none moved.
+      </description>
     </request>
 
     <event name="frame_done">
@@ -4214,7 +4300,8 @@
         max_event_rate like every other use of a grant, which is what stops
         an agent from raising pickers faster than a human can dismiss them;
         the per-principal single-card rule (refused "busy") is the other
-        half of the same protection.
+        half of the same protection. An ask that ended before any card was
+        up is paced too: the server MAY answer "busy" for a moment after it.
 
         REQUEST-ORDER PAIRING IS NORMATIVE AND IS A KNOWN OPEN GAP HERE.
         The rule above binds every implementation, and the reference
@@ -4442,8 +4529,8 @@
       </description>
       <entry name="cancelled" value="0" summary="the human dismissed the picker without choosing; the ordinary answer, and asking again later is legal"/>
       <entry name="timed_out" value="1" summary="the picker was raised and expired unanswered, on the deployment's own deadline; distinct from cancelled because nobody decided anything"/>
-      <entry name="busy" value="2" summary="no card could be raised for this principal right now, so nothing was put in front of the human and asking again later is legal. TWO conditions produce it and they are deliberately not distinguished: a card for this principal is already up (at most one at a time, because two stacked in front of one human is the consent-fatigue shape the busy petition outcome already names), or the deployment's designation ledger is at its own resource bound. Merging them keeps the retry advice identical - which it is - and refuses to widen a cross-principal observation, though it does not remove one: an agent with no ask of its own outstanding that hears busy learns that the deployment's designation capacity is exhausted by somebody else, one bit, at whatever rate its max_event_rate allows. That is named here rather than left to be discovered, on vitrin_grant.refusal.capacity's terms; a deployment that cannot afford it bounds its ledger per principal, which the one-card rule already very nearly does"/>
-      <entry name="unresolvable" value="3" summary="the human chose, and the core would not designate it: the entry could not be resolved without following a symlink or losing a race between the confirmation and the open, or what a file ask named is not a regular file (a FIFO, a socket, a device, a directory), so the core refuses rather than delivering a descriptor that may not name what the human saw; says nothing about whether the entry exists"/>
+      <entry name="busy" value="2" summary="no card could be raised for this principal right now, so nothing was put in front of the human and asking again later is legal. THREE conditions produce it and they are deliberately not distinguished: a card for this principal is already up (at most one at a time, because two stacked in front of one human is the consent-fatigue shape the busy petition outcome already names), its previous ask ended a moment ago without any card, or the deployment's designation ledger is at its own resource bound. Merging them keeps the retry advice identical - which it is - and refuses to widen a cross-principal observation, though it does not remove one: an agent with no ask of its own outstanding that hears busy learns that the deployment's designation capacity is exhausted by somebody else, one bit, at whatever rate its max_event_rate allows. That is named here rather than left to be discovered, on vitrin_grant.refusal.capacity's terms; a deployment that cannot afford it bounds its ledger per principal, which the one-card rule already very nearly does"/>
+      <entry name="unresolvable" value="3" summary="the core would not designate anything: its picker folder could not be listed, so no card went up, or the human chose and the entry could not be resolved without following a symlink or losing a race between the confirmation and the open, or what a file ask named is not a regular file (a FIFO, a socket, a device, a directory), so the core refuses rather than delivering a descriptor that may not name what the human saw; says nothing about whether the entry exists"/>
     </enum>
   </interface>
 

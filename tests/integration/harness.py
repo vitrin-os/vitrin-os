@@ -800,8 +800,8 @@ class ConsentInjector:
         `visible`, `focus` (`listing`/`confirm`/`cancel`) and `selected` --
         the selected row's raw filename BYTES, hex-encoded, because a filename
         is arbitrary bytes and this channel is printable ASCII by the core's
-        own parse rule. `selected` is `None` when nothing is selected (an
-        empty directory, or a filter matching no row).
+        own parse rule. `cursor` and `selected` are `None` when nothing is
+        selected: always on a fresh picker, until a motion chooses a row.
 
         Deliberately no verb asks for the whole listing: a directory of ten
         thousand entries would be an unbounded reply on a channel whose every
@@ -815,7 +815,7 @@ class ConsentInjector:
         return {
             "state": state,
             "designation": None if designation == "-" else designation,
-            "cursor": int(cursor),
+            "cursor": None if cursor == "-" else int(cursor),
             "visible": int(visible),
             "focus": None if focus == "-" else focus,
             "selected": None if selected == "-" else bytes.fromhex(selected),

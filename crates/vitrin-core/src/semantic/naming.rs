@@ -1,0 +1,383 @@
+// SPDX-License-Identifier: MPL-2.0
+//! What names a node: the text that tells an observer *which* "Delete" this
+//! is (GHSA-xrf2-jw24-f5hh).
+//!
+//! An app may keep a toolkit object and draw another element into it. A
+//! virtual list draws the next row into the elements of a row that scrolled
+//! out; a framework that patches a list by index does it on every insert.
+//! The object is the same, so its source key and role are, and node identity
+//! carries the id; the button moved nowhere and is still called "Delete". An
+//! agent that observed "Delete" beside "Row 5" would press it beside "Row 4".
+//! Nothing on the button's own record says so. What changed is the text that
+//! named it.
+//!
+//! So each node has a **naming**, and a node whose naming changed between
+//! two trees is stale ([`Invalidation::Naming`](super::epoch::Invalidation)).
+//! It is made of:
+//!
+//! 1. the node's own name;
+//! 2. the name of every ancestor;
+//! 3. the text of every heading that is a child of an ancestor: the title of
+//!    the pane or section the node is in;
+//! 4. all the text of every **item** the node is or is in. An item is a node
+//!    whose role says it is one of several alike or a unit of its own (a
+//!    row, a list item, an option, a dialog: [`is_item`]), or a container
+//!    with a sibling of the same role whose children have the same roles, in
+//!    the same order: a list built of plain containers.
+//!
+//! A node's text is its name and its value, and its children's. The value of
+//! a node that takes typed text is left out, since it is what the user put
+//! there, and so is a range's (a progress bar's, a slider's), which is a
+//! reading and names nothing. The names of the application, its windows and
+//! its documents are left out of 1 and 2: a title counts unread mail or
+//! names the current tab, and it would make every node in the view stale.
+//!
+//! **What it cannot see.** Text outside all four: a line of plain text that
+//! names a button beside it, in a container that is no item. A clock beside
+//! a button has the same shape, and counting it would leave the button
+//! stale for as long as the clock runs. `docs/book/src/limits.md` says so.
+//!
+//! It errs towards stale. A row that gains a badge changes its text, and an
+//! act aimed at it is refused and has to be observed again.
+
+use std::collections::HashMap;
+
+use vitrin_protocol::generated::vitrin_view::{NodeProperty, NodeRole};
+use vitrin_protocol::tree::{Node, Tree};
+
+use super::epoch::is_text_target;
+
+/// Roles of a node that is one of several alike, or a unit of its own.
+fn is_item(role: u32) -> bool {
+    matches!(
+        NodeRole::from_wire(role),
+        Ok(NodeRole::Row
+            | NodeRole::LayoutTableRow
+            | NodeRole::ListItem
+            | NodeRole::TreeItem
+            | NodeRole::ListBoxOption
+            | NodeRole::MenuListOption
+            | NodeRole::MenuItem
+            | NodeRole::Article
+            | NodeRole::Comment
+            | NodeRole::Alert
+            | NodeRole::Dialog
+            | NodeRole::AlertDialog)
+    )
+}
+
+/// Roles of the surfaces a whole view hangs from.
+fn is_surface(role: u32) -> bool {
+    matches!(
+        NodeRole::from_wire(role),
+        Ok(NodeRole::Application
+            | NodeRole::Window
+            | NodeRole::Document
+            | NodeRole::RootWebArea
+            | NodeRole::Iframe
+            | NodeRole::IframePresentational)
+    )
+}
+
+/// Roles whose value is a reading on a range.
+fn is_range(role: u32) -> bool {
+    matches!(
+        NodeRole::from_wire(role),
+        Ok(NodeRole::ProgressIndicator
+            | NodeRole::Meter
+            | NodeRole::Slider
+            | NodeRole::SpinButton
+            | NodeRole::ScrollBar
+            | NodeRole::Splitter)
+    )
+}
+
+fn property(node: &Node, id: NodeProperty) -> &[u8] {
+    node.properties
+        .get(&id.to_wire())
+        .map_or(&[], Vec::as_slice)
+}
+
+/// A node's own name and value, and its children's texts.
+type Text<'a> = (&'a [u8], &'a [u8], Vec<u32>);
+/// What the node's parent hands down, its own name, the headings among its
+/// children, and its text if it is an item.
+type Path<'a> = (u32, &'a [u8], Vec<u32>, u32);
+
+/// Exact interning, as node identity does it: equal keys get equal numbers,
+/// different keys different ones. The two trees of one latch share it, so
+/// their numbers compare. `0` is "nothing there".
+#[derive(Default)]
+pub(super) struct Namings<'a> {
+    texts: HashMap<Text<'a>, u32>,
+    paths: HashMap<Path<'a>, u32>,
+}
+
+fn intern<K: std::hash::Hash + Eq>(map: &mut HashMap<K, u32>, key: K) -> u32 {
+    let next = map.len() as u32 + 1;
+    *map.entry(key).or_insert(next)
+}
+
+impl<'a> Namings<'a> {
+    /// Every node's naming, by id.
+    pub fn of(&mut self, tree: &'a Tree) -> HashMap<u32, u32> {
+        // Parents before their children, without recursion: a tree is as
+        // deep as its app makes it.
+        let mut order: Vec<(u32, Option<u32>)> = Vec::with_capacity(tree.nodes.len());
+        if tree.nodes.contains_key(&tree.root) {
+            order.push((tree.root, None));
+        }
+        let mut at = 0;
+        while let Some(&(id, _)) = order.get(at) {
+            order.extend(tree.nodes[&id].children.iter().map(|&c| (c, Some(id))));
+            at += 1;
+        }
+
+        let mut text: HashMap<u32, u32> = HashMap::with_capacity(order.len());
+        for &(id, _) in order.iter().rev() {
+            let node = &tree.nodes[&id];
+            let value = if is_text_target(node.role) || is_range(node.role) {
+                &[]
+            } else {
+                property(node, NodeProperty::Value)
+            };
+            let name = property(node, NodeProperty::Name);
+            let kids: Vec<u32> = node
+                .children
+                .iter()
+                .map(|c| text[c])
+                .filter(|&t| t != 0)
+                .collect();
+            // A node with no text of its own is its children's, so a wrapper
+            // that comes or goes around one changes nothing.
+            let own = match (name.is_empty() && value.is_empty(), kids.as_slice()) {
+                (true, []) => 0,
+                (true, &[only]) => only,
+                _ => intern(&mut self.texts, (name, value, kids)),
+            };
+            text.insert(id, own);
+        }
+
+        // Containers that repeat: more than one child of a parent with this
+        // role and these children's roles.
+        let shape = |id: u32| {
+            let node = &tree.nodes[&id];
+            let kids: Vec<u32> = node.children.iter().map(|c| tree.nodes[c].role).collect();
+            (node.role, kids)
+        };
+        let mut repeats: HashMap<u32, bool> = HashMap::new();
+        for node in tree.nodes.values() {
+            let mut count: HashMap<(u32, Vec<u32>), u32> = HashMap::new();
+            let containers = || {
+                node.children
+                    .iter()
+                    .filter(|c| !tree.nodes[c].children.is_empty())
+            };
+            for &c in containers() {
+                *count.entry(shape(c)).or_default() += 1;
+            }
+            for &c in containers() {
+                repeats.insert(c, count[&shape(c)] > 1);
+            }
+        }
+
+        // What each node hands down to its children, and its own naming.
+        let mut down: HashMap<u32, u32> = HashMap::with_capacity(order.len());
+        let mut out = HashMap::with_capacity(order.len());
+        for &(id, parent) in &order {
+            let node = &tree.nodes[&id];
+            let above = parent.map_or(0, |p| down[&p]);
+            let surface = is_surface(node.role);
+            let name = if surface {
+                &[]
+            } else {
+                property(node, NodeProperty::Name)
+            };
+            let item = !surface && (is_item(node.role) || repeats.get(&id) == Some(&true));
+            let item = if item { text[&id] } else { 0 };
+            out.insert(id, self.path(above, name, vec![], item));
+            let headings = node
+                .children
+                .iter()
+                .filter(|c| tree.nodes[c].role == NodeRole::Heading.to_wire())
+                .map(|c| text[c])
+                .collect();
+            down.insert(id, self.path(above, name, headings, item));
+        }
+        out
+    }
+
+    fn path(&mut self, above: u32, name: &'a [u8], headings: Vec<u32>, item: u32) -> u32 {
+        if name.is_empty() && headings.is_empty() && item == 0 {
+            return above;
+        }
+        intern(&mut self.paths, (above, name, headings, item))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use NodeRole::{
+        Button, Cell, Dialog, GenericContainer, Group, Heading, List, ListItem, Paragraph,
+        ProgressIndicator, RootWebArea, Row, Section, Table, TextInput, TextRun, Window,
+    };
+
+    /// (depth, role, name, value) lines in preorder, ids from 1.
+    type Spec = Vec<(usize, NodeRole, &'static str, &'static str)>;
+
+    fn tree(spec: &Spec) -> Tree {
+        let mut nodes: BTreeMap<u32, Node> = BTreeMap::new();
+        let mut stack: Vec<u32> = Vec::new();
+        for (i, &(depth, role, name, value)) in spec.iter().enumerate() {
+            let id = i as u32 + 1;
+            stack.truncate(depth);
+            let mut node = Node {
+                role: role.to_wire(),
+                ..Node::default()
+            };
+            for (p, v) in [(NodeProperty::Name, name), (NodeProperty::Value, value)] {
+                if !v.is_empty() {
+                    node.properties.insert(p.to_wire(), v.as_bytes().to_vec());
+                }
+            }
+            if let Some(p) = stack.last() {
+                nodes.get_mut(p).unwrap().children.push(id);
+            }
+            nodes.insert(id, node);
+            stack.push(id);
+        }
+        Tree { root: 1, nodes }
+    }
+
+    /// Whether line `at`'s naming differs between the two trees.
+    fn renamed(old: &Spec, new: &Spec, at: usize) -> bool {
+        let (old, new) = (tree(old), tree(new));
+        let mut namings = Namings::default();
+        let id = at as u32 + 1;
+        let was = namings.of(&old)[&id];
+        was != namings.of(&new)[&id]
+    }
+
+    /// `spec` with line `at`'s name and value replaced.
+    fn with(spec: &Spec, at: usize, name: &'static str, value: &'static str) -> Spec {
+        let mut out = spec.clone();
+        (out[at].2, out[at].3) = (name, value);
+        out
+    }
+
+    #[test]
+    fn another_row_in_the_same_elements_renames_its_button() {
+        let list: Spec = vec![
+            (0, Window, "w", ""),
+            (1, List, "", ""),
+            (2, ListItem, "", ""),
+            (3, TextRun, "", "Row 5"),
+            (3, Button, "Delete", ""),
+            (2, ListItem, "", ""),
+            (3, TextRun, "", "Row 6"),
+            (3, Button, "Delete", ""),
+        ];
+        let next = with(&list, 3, "", "Row 4");
+        assert!(renamed(&list, &next, 4), "its own row");
+        assert!(!renamed(&list, &next, 7), "not the row beside it");
+        assert!(!renamed(&list, &next, 1), "nor the list");
+    }
+
+    #[test]
+    fn a_table_rows_text_names_a_button_in_another_cell() {
+        let table: Spec = vec![
+            (0, Table, "", ""),
+            (1, Row, "", ""),
+            (2, Cell, "", "Ann"),
+            (2, Cell, "", ""),
+            (3, Button, "Remove", ""),
+        ];
+        assert!(renamed(&table, &with(&table, 2, "", "Bob"), 4));
+    }
+
+    #[test]
+    fn containers_that_repeat_are_rows_whatever_their_role() {
+        for role in [GenericContainer, Section, Group] {
+            let list: Spec = vec![
+                (0, Window, "w", ""),
+                (1, role, "", ""),
+                (2, TextRun, "", "Row 5"),
+                (2, Button, "Delete", ""),
+                (1, role, "", ""),
+                (2, TextRun, "", "Row 6"),
+                (2, Button, "Delete", ""),
+            ];
+            let next = with(&list, 2, "", "Row 4");
+            assert!(renamed(&list, &next, 3), "{role:?}");
+            assert!(!renamed(&list, &next, 6), "{role:?}");
+        }
+    }
+
+    #[test]
+    fn a_dialogs_text_and_a_panes_heading_name_the_buttons_in_them() {
+        let dialog: Spec = vec![
+            (0, Dialog, "Confirm", ""),
+            (1, Group, "", ""),
+            (2, Paragraph, "", "Delete draft.txt?"),
+            (1, Group, "", ""),
+            (2, Button, "Cancel", ""),
+            (2, Button, "Delete", ""),
+        ];
+        let next = with(&dialog, 2, "", "Delete thesis.txt?");
+        assert!(renamed(&dialog, &next, 5));
+        let pane: Spec = vec![
+            (0, Window, "w", ""),
+            (1, Section, "", ""),
+            (2, Heading, "Ann", ""),
+            (2, Group, "", ""),
+            (3, Button, "Delete contact", ""),
+        ];
+        assert!(renamed(&pane, &with(&pane, 2, "Bob", ""), 4));
+        assert!(
+            renamed(&pane, &with(&pane, 4, "Call", ""), 4),
+            "its own name"
+        );
+        assert!(
+            renamed(&pane, &with(&pane, 1, "Card", ""), 4),
+            "an ancestor's"
+        );
+    }
+
+    #[test]
+    fn a_clock_a_title_and_what_a_user_typed_rename_nothing() {
+        let page: Spec = vec![
+            (0, Window, "Inbox (3)", ""),
+            (1, RootWebArea, "Inbox (3)", ""),
+            (2, Paragraph, "", "10:31:07"),
+            (2, Button, "Play", ""),
+            (2, ListItem, "", ""),
+            (3, TextInput, "Note", "a"),
+            (3, ProgressIndicator, "Upload", "10"),
+            (3, Button, "Save", ""),
+        ];
+        assert!(!renamed(&page, &with(&page, 2, "", "10:31:08"), 3));
+        assert!(!renamed(&page, &with(&page, 0, "Inbox (4)", ""), 3));
+        assert!(!renamed(&page, &with(&page, 1, "Inbox (4)", ""), 3));
+        assert!(!renamed(&page, &with(&page, 5, "Note", "ab"), 7));
+        assert!(!renamed(&page, &with(&page, 6, "Upload", "11"), 7));
+    }
+
+    #[test]
+    fn an_unnamed_wrapper_renames_nothing() {
+        let bare: Spec = vec![
+            (0, ListItem, "", ""),
+            (1, TextRun, "", "Row 5"),
+            (1, Button, "Delete", ""),
+        ];
+        let wrapped: Spec = vec![
+            (0, ListItem, "", ""),
+            (1, TextRun, "", "Row 5"),
+            (1, Button, "Delete", ""),
+            (1, GenericContainer, "", ""),
+        ];
+        assert!(!renamed(&bare, &wrapped, 2));
+    }
+}

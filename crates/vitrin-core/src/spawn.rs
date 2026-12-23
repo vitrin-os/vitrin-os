@@ -254,7 +254,9 @@
 //!   verified-parent + `O_NOFOLLOW` purge rather than a second delete path,
 //!   so "the core recursively deletes a directory" stays one routine with
 //!   one set of proofs. What this task already guaranteed is unchanged: a
-//!   crashed run is self-healing at the next start (the purge above), and a
+//!   crashed run is self-healing at the next start (the purge above, which the
+//!   app cannot veto with a `chmod`: access is restored, and a tree that still
+//!   will not go is renamed aside), and a
 //!   *failed* spawn leaves nothing behind ([`RuntimeDirGuard`]) -- fail-closed
 //!   means no half-prepared realm.
 //!
@@ -886,8 +888,9 @@ pub(crate) struct IsolationFacts {
     pub namespaces_verified: Vec<&'static str>,
     /// Whether `stat("/proc/<shim>/root")`'s `st_dev` differed from `/`'s.
     pub root_dev_differs: Option<bool>,
-    /// How many canary paths were probed through `/proc/<shim>/root`, and
-    /// whether every one of them was unreachable. The count is journaled so a
+    /// How many canary paths were probed through `/proc/<shim>/root` (one whose
+    /// configured path goes through a symlink counts twice, once per spelling),
+    /// and whether every one of them was unreachable. The count is journaled so a
     /// shrinking canary list is visible in the log rather than only in a test.
     pub canaries_probed: usize,
     pub canaries_unreachable: Option<bool>,
@@ -3274,12 +3277,16 @@ fn verify_root_view(
     // own inode reachable by its own name. The same comparison also *narrows*
     // the check, because a mount table that shadowed a canary with a decoy of
     // the same name no longer passes by accident.
+    // Each canary is probed under every spelling the host has for it. Probing
+    // only the operator's own missed a home bound at its resolved path while
+    // `$HOME` went through a symlink, and journaled that realm as confined
+    // (GHSA-hhg4-crvh-2v5q).
     let mut probed = 0usize;
     for canary in &conf.canaries {
         // Resolved now rather than at startup: this is the identity the realm
         // must not be able to reach *at this instant*, and the whole point of
         // running the probe on every spawn is that startup was a while ago.
-        let host = fs::symlink_metadata(canary).map_err(|e| {
+        let spellings = canary_spellings(canary).map_err(|e| {
             refuse(
                 ConfinementFault::RootView,
                 format!(
@@ -3290,38 +3297,44 @@ fn verify_root_view(
                 ),
             )
         })?;
-        let probe = format!("{root}{}", canary.display());
-        probed += 1;
-        match fs::symlink_metadata(&probe) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(refuse(
-                    ConfinementFault::RootView,
-                    format!(
-                        "probing {} through the realm's root failed with {e} rather than \
-                         `not found`. Fail closed: an error is not evidence of absence",
-                        canary.display()
-                    ),
-                ))
+        for (path, _) in &spellings {
+            let probe = format!("{root}{}", path.display());
+            probed += 1;
+            match fs::symlink_metadata(&probe) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(refuse(
+                        ConfinementFault::RootView,
+                        format!(
+                            "probing {} through the realm's root failed with {e} rather than \
+                             `not found`. Fail closed: an error is not evidence of absence",
+                            path.display()
+                        ),
+                    ))
+                }
+                Ok(inside)
+                    if spellings
+                        .iter()
+                        .any(|(_, host)| *host == (inside.dev(), inside.ino())) =>
+                {
+                    return Err(refuse(
+                        ConfinementFault::RootView,
+                        format!(
+                            "{} is REACHABLE from inside the realm -- same device {} and same \
+                             inode {}, so it is the host's own file and not a same-named stub. \
+                             This is the check that catches a helper which unshared its \
+                             namespaces and mounted nothing",
+                            path.display(),
+                            inside.dev(),
+                            inside.ino()
+                        ),
+                    ))
+                }
+                // Present, but a different inode: the mount table's own stub
+                // directory, which holds nothing and leads nowhere the rest of
+                // the table does not already permit.
+                Ok(_) => {}
             }
-            Ok(inside) if (inside.dev(), inside.ino()) == (host.dev(), host.ino()) => {
-                return Err(refuse(
-                    ConfinementFault::RootView,
-                    format!(
-                        "{} is REACHABLE from inside the realm -- same device {} and same inode \
-                         {}, so it is the host's own file and not a same-named stub. This is the \
-                         check that catches a helper which unshared its namespaces and mounted \
-                         nothing",
-                        canary.display(),
-                        host.dev(),
-                        host.ino()
-                    ),
-                ))
-            }
-            // Present, but a different inode: the mount table's own stub
-            // directory, which holds nothing and leads nowhere the rest of
-            // the table does not already permit.
-            Ok(_) => {}
         }
     }
 
@@ -3340,6 +3353,20 @@ fn verify_root_view(
         canaries_unreachable: true,
         writable,
     })
+}
+
+/// Every spelling of `canary` worth probing inside the realm, each with the
+/// host identity behind it: the path as configured, and the path it resolves to
+/// when that differs.
+fn canary_spellings(canary: &Path) -> io::Result<Vec<(PathBuf, (u64, u64))>> {
+    let id = |m: fs::Metadata| (m.dev(), m.ino());
+    let mut spellings = vec![(canary.to_path_buf(), id(fs::symlink_metadata(canary)?))];
+    let resolved = fs::canonicalize(canary)?;
+    if resolved != canary {
+        let host = id(fs::symlink_metadata(&resolved)?);
+        spellings.push((resolved, host));
+    }
+    Ok(spellings)
 }
 
 /// The mount points the realm can write, from the child's own `mountinfo`.
@@ -3414,8 +3441,15 @@ fn verify_shim_exe(shim_host_pid: i32) -> Result<(), SpawnError> {
 ///
 /// `/usr` and `/etc` are in the table at their own paths, so an app under
 /// either needs nothing. Anything else needs its containing directory, bound
-/// at the same in-realm path -- and three of those are refused outright,
-/// because binding them would undo the table rather than extend it.
+/// at the same in-realm path -- and any directory that is, or contains, `/home`
+/// or the operator's home is refused outright, because binding it would undo
+/// the table rather than extend it.
+///
+/// `app` arrives canonical, so the trees it is held against have to be compared
+/// in that spelling too. Against the raw text of `$HOME`, a `/home` that is a
+/// symlink (to `/data/home`, or `/var/home` on an ostree system) never matched
+/// and the whole home was bound (GHSA-hhg4-crvh-2v5q). The inode comparison
+/// covers the alias no spelling shows: the same tree bind-mounted elsewhere.
 fn app_dir_to_bind(
     app: &Path,
     binds: &[PathBuf],
@@ -3434,18 +3468,30 @@ fn app_dir_to_bind(
     if binds.iter().any(|b| dir.starts_with(b)) {
         return Ok(None);
     }
-    let forbidden: Vec<PathBuf> = ["/", "/home"]
+    let mut hidden: Vec<PathBuf> = ["/", "/home"]
         .iter()
         .map(PathBuf::from)
-        .chain(home.map(PathBuf::from))
+        .chain(home.filter(|h| !h.is_empty()).map(PathBuf::from))
         .collect();
-    if forbidden.iter().any(|f| f == dir) {
+    // A path that does not resolve has nothing behind it to expose; its raw
+    // spelling stays in the list either way.
+    let resolved: Vec<PathBuf> = hidden
+        .iter()
+        .filter_map(|h| fs::canonicalize(h).ok())
+        .collect();
+    hidden.extend(resolved);
+    let identity = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    let bound = identity(dir);
+    let exposes = |h: &PathBuf| {
+        h.starts_with(dir) || (bound.is_some() && h.ancestors().any(|a| identity(a) == bound))
+    };
+    if hidden.iter().any(exposes) {
         return Err(refuse(
             ConfinementFault::MountTable,
             format!(
                 "the app {} lives directly in {}, so confining it would mean binding that \
-                 whole directory into the realm -- which is the tree this confinement exists \
-                 to hide. Move the binary, or declare a narrower `binds` entry in realm.toml",
+                 whole directory into the realm -- which is, or contains, the tree this \
+                 confinement exists to hide. Move the binary, or declare a narrower `binds` entry in realm.toml",
                 app.display(),
                 dir.display()
             ),
@@ -3490,10 +3536,15 @@ fn prepare_realm_storage(root: &Path, realm_id: &str) -> Result<(PathBuf, bool),
     // Reopened through the verified parent, `O_NOFOLLOW`, and confirmed to be
     // a directory this euid owns -- so a symlink planted at the realm's name
     // cannot redirect the realm's HOME somewhere the operator did not choose.
+    //
+    // `O_PATH`, because the realm's app owns this directory and may have left it
+    // at any mode, `000` included: a read open of that fails before the chmod
+    // below can repair it, and this directory outlives a reboot, so one app's
+    // chmod stopped every later session (GHSA-9294-g328-r87w).
     let dir_fd = rustix::fs::openat(
         &root_fd,
         realm_id,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(|e| fault(format!("cannot open {} ({e})", dir.display())))?;
@@ -3508,9 +3559,20 @@ fn prepare_realm_storage(root: &Path, realm_id: &str) -> Result<(PathBuf, bool),
             st.st_uid
         )));
     }
-    rustix::fs::fchmod(&dir_fd, Mode::from_bits_truncate(RUNTIME_DIR_MODE))
+    chmod_path_fd(&dir_fd, RUNTIME_DIR_MODE)
         .map_err(|e| fault(format!("cannot chmod {} ({e})", dir.display())))?;
     Ok((dir, existed))
+}
+
+/// `fchmod` for an `O_PATH` descriptor, which `fchmod(2)` itself refuses.
+///
+/// The `/proc/self/fd` link leads to the inode the descriptor holds, not to a
+/// name, so the chmod lands on exactly what the caller verified.
+fn chmod_path_fd(fd: &OwnedFd, mode: u32) -> rustix::io::Result<()> {
+    rustix::fs::chmod(
+        format!("/proc/self/fd/{}", fd.as_raw_fd()),
+        Mode::from_bits_truncate(mode),
+    )
 }
 
 /// P2. `audit_program_at_spawn`'s rule, applied to a **bind source**.
@@ -3809,7 +3871,7 @@ impl RuntimeDirGuard {
         match rustix::fs::mkdirat(&parent_fd, name, Mode::from_bits_truncate(RUNTIME_DIR_MODE)) {
             Ok(()) => {}
             Err(rustix::io::Errno::EXIST) => {
-                purge_stale_runtime_dir(&parent_fd, name, path).map_err(refuse)?;
+                clear_stale_runtime_dir(&parent_fd, name, path).map_err(refuse)?;
                 rustix::fs::mkdirat(&parent_fd, name, Mode::from_bits_truncate(RUNTIME_DIR_MODE))
                     .map_err(|e| {
                         refuse(format!("cannot recreate after purging a stale one: {e}"))
@@ -3992,6 +4054,32 @@ pub(crate) fn remove_runtime_dir(runtime_dir: &Path) -> Result<(), String> {
     purge_stale_runtime_dir(&parent_fd, name, runtime_dir)
 }
 
+/// [`remove_runtime_dir`] for a realm whose lock this core has let go of
+/// ([`crate::lifecycle::RealmRemains`]): win the lock again first, because a
+/// tree nobody holds may have been purged and claimed by another core since.
+/// If one has, the tree is that core's and this is an error, not a delete.
+pub(crate) fn remove_released_runtime_dir(
+    runtime_dir: &Path,
+    realm_id: &str,
+) -> Result<(), String> {
+    let parent = runtime_dir
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", runtime_dir.display()))?;
+    // `$XDG_RUNTIME_DIR/vitrin-0/<realm>`, so the base is one level further up.
+    let lock_path = parent
+        .parent()
+        .ok_or_else(|| format!("{} has no runtime base", runtime_dir.display()))
+        .and_then(|base| {
+            paths::realm_lock_path_in(base, realm_id).map_err(|e| format!("has no lock path: {e}"))
+        })?;
+    let lock_name = lock_path
+        .file_name()
+        .ok_or_else(|| format!("{} has no final component", lock_path.display()))?;
+    let _lock = lock_realm(&open_owned_dir(parent)?, lock_name, &lock_path, realm_id)
+        .map_err(|e| format!("was not removed: {e}"))?;
+    remove_runtime_dir(runtime_dir)
+}
+
 impl Drop for RuntimeDirGuard {
     fn drop(&mut self) {
         if self.armed {
@@ -4005,7 +4093,8 @@ impl Drop for RuntimeDirGuard {
 
 /// Recursively remove a realm runtime directory -- after proving it *is* a
 /// directory this core owns. The crate's single recursive delete, with two
-/// callers: [`RuntimeDirGuard::create`], purging a tree this realm's `flock`
+/// callers: [`RuntimeDirGuard::create`] (through [`clear_stale_runtime_dir`]),
+/// purging a tree this realm's `flock`
 /// has just proven belongs to a run that is gone, and [`remove_runtime_dir`],
 /// clearing this run's own tree at an orderly exit. Both hold the realm lock
 /// across the call, which is what excludes the only same-uid process with
@@ -4016,6 +4105,10 @@ impl Drop for RuntimeDirGuard {
 /// someone's home directory. It is an `openat` through the caller's verified
 /// parent descriptor, so the only component still resolved by name is the
 /// last one.
+///
+/// The tree's contents were the app's to arrange, modes included, so a delete
+/// refused for permission is retried once [`restore_owner_access`] has given
+/// the owner its access back.
 ///
 /// The residual, stated rather than implied: std offers no `remove_dir_all`
 /// rooted at a descriptor, so the delete re-resolves that last component. It
@@ -4049,9 +4142,115 @@ fn purge_stale_runtime_dir(parent_fd: &OwnedFd, name: &OsStr, path: &Path) -> Re
             st.st_uid
         ));
     }
-    drop(fd);
-    fs::remove_dir_all(path).map_err(|e| format!("cannot remove the directory: {e}"))
+    // The realm's app owned this tree and may have taken the owner's own
+    // access away from any directory in it (GHSA-9294-g328-r87w). Repaired
+    // only once the plain delete has been refused, so the ordinary purge
+    // changes no mode.
+    let removed = match fs::remove_dir_all(path) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            restore_owner_access(&fd, euid, MAX_REPAIR_DEPTH);
+            fs::remove_dir_all(path)
+        }
+        other => other,
+    };
+    removed.map_err(|e| format!("cannot remove the directory: {e}"))
 }
+
+/// How deep [`restore_owner_access`] descends. It holds a descriptor or two
+/// per level, and the depth is the app's to choose; a tree it hid deeper than
+/// this is set aside instead ([`clear_stale_runtime_dir`]).
+const MAX_REPAIR_DEPTH: usize = 64;
+
+/// Give the owner `rwx` back on `dir` and every directory below it that this
+/// euid owns, so a recursive delete can enter them.
+///
+/// `dir` is an `O_PATH` descriptor, and every step below is an `openat` with
+/// `O_NOFOLLOW` through the one above, so no symlink the app planted can lead
+/// a chmod out of the tree. Best effort: the delete that follows is what
+/// reports whether it was enough.
+fn restore_owner_access(dir: &OwnedFd, euid: u32, depth: usize) {
+    let Ok(st) = rustix::fs::fstat(dir) else {
+        return;
+    };
+    if st.st_uid != euid || chmod_path_fd(dir, (st.st_mode & 0o7777) | 0o700).is_err() {
+        return;
+    }
+    let Some(depth) = depth.checked_sub(1) else {
+        return;
+    };
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let Ok(entries) = rustix::fs::openat(dir, ".", OFlags::RDONLY | flags, Mode::empty())
+        .and_then(rustix::fs::Dir::new)
+    else {
+        return;
+    };
+    // `Unknown` is a filesystem that does not say; the `O_DIRECTORY` below asks.
+    let children: Vec<_> = entries
+        .flatten()
+        .filter(|e| matches!(e.file_type(), FileType::Directory | FileType::Unknown))
+        .map(|e| e.file_name().to_owned())
+        .filter(|name| !matches!(name.to_bytes(), b"." | b".."))
+        .collect();
+    for name in children {
+        if let Ok(child) = rustix::fs::openat(dir, &name, OFlags::PATH | flags, Mode::empty()) {
+            restore_owner_access(&child, euid, depth);
+        }
+    }
+}
+
+/// Free `name` for a new run: purge the stale directory there or, where the
+/// purge fails, rename it out of the way.
+///
+/// What the last run's app left behind must not decide whether this session
+/// starts, and there are trees the delete cannot finish: one nested deeper than
+/// this process has descriptors for, or one an orphaned app is still changing.
+/// Moving it is as good as deleting it for the new run, whose directory is
+/// created fresh either way; the leftover sits on the session's tmpfs and goes
+/// with it. The refusals inside [`purge_stale_runtime_dir`] stay refusals: only
+/// a directory this euid owns is moved.
+fn clear_stale_runtime_dir(parent_fd: &OwnedFd, name: &OsStr, path: &Path) -> Result<(), String> {
+    let Err(detail) = purge_stale_runtime_dir(parent_fd, name, path) else {
+        return Ok(());
+    };
+    let st = rustix::fs::statat(parent_fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|_| detail.clone())?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory
+        || st.st_uid != rustix::process::geteuid().as_raw()
+    {
+        return Err(detail);
+    }
+    // `~` is in no realm id, so this can be neither a realm's directory nor its
+    // lock. `NOREPLACE` steps past what earlier starts set aside.
+    for n in 0..MAX_SET_ASIDE {
+        let mut aside = name.to_os_string();
+        aside.push(format!("~stale-{n}"));
+        match rustix::fs::renameat_with(
+            parent_fd,
+            name,
+            parent_fd,
+            &aside,
+            rustix::fs::RenameFlags::NOREPLACE,
+        ) {
+            Ok(()) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    aside = %path.with_file_name(&aside).display(),
+                    "could not purge the last run's realm runtime directory ({detail}); it was \
+                     renamed aside so this session can start, and can be deleted by hand"
+                );
+                return Ok(());
+            }
+            Err(rustix::io::Errno::EXIST) => {}
+            Err(e) => return Err(format!("{detail}; and it cannot be renamed aside: {e}")),
+        }
+    }
+    Err(format!(
+        "{detail}; and {MAX_SET_ASIDE} earlier ones are already set aside"
+    ))
+}
+
+/// How many directories [`clear_stale_runtime_dir`] leaves beside one realm's.
+const MAX_SET_ASIDE: usize = 1024;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -5735,6 +5934,91 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    /// Skips where a mode cannot lock this process out, as root's cannot: the
+    /// chmod tests would pass there whatever the code did.
+    fn modes_bind_this_process() -> vitrin_skip::Verdict {
+        let dir = scratch();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let locked = fs::read_dir(&dir).is_err();
+        fs::remove_dir(&dir).unwrap();
+        vitrin_skip::Verdict::capable_if(
+            locked,
+            "this process reads a mode-000 directory (CAP_DAC_OVERRIDE), so no chmod can lock \
+             it out",
+        )
+    }
+
+    fn lock(dir: &Path) {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+
+    #[test]
+    fn a_stale_directory_the_app_locked_with_chmod_is_still_purged() {
+        // GHSA-9294-g328-r87w: the app owns this directory and everything in
+        // it, and Landlock does not gate chmod, so `chmod 000` on any of it
+        // used to stop every later session from starting.
+        vitrin_skip::skip_unless!(vitrin_skip::HOST_TOOLING, modes_bind_this_process());
+        let _fd = fd_lock();
+        let base = scratch();
+        let (realm_dir, lock_path) = dir_and_lock(&base);
+        // A directory outside the tree, reachable from it only by symlink.
+        let outside = base.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o500)).unwrap();
+
+        for locked in ["", "d", "d/e"] {
+            fs::create_dir_all(realm_dir.join("d/e")).unwrap();
+            fs::write(realm_dir.join("d/e/f"), b"x").unwrap();
+            std::os::unix::fs::symlink(&outside, realm_dir.join("d/link")).unwrap();
+            lock(&realm_dir.join(locked));
+
+            let guard = RuntimeDirGuard::create(&realm_dir, &lock_path, "realm-0")
+                .unwrap_or_else(|e| panic!("chmod 000 on {locked:?} stopped the next start: {e}"));
+            assert_eq!(fs::read_dir(&realm_dir).unwrap().count(), 0, "{locked:?}");
+            drop(guard);
+        }
+        // Repaired and deleted, so nothing was set aside; and the repair did
+        // not follow the symlink out of the tree.
+        let left: Vec<_> = fs::read_dir(realm_dir.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["realm-0.lock"]);
+        assert_eq!(
+            fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o500
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_stale_directory_that_cannot_be_purged_is_set_aside() {
+        // The app chooses how deep it hides a locked directory, so the repair
+        // is bounded, and past the bound the session still has to start.
+        vitrin_skip::skip_unless!(vitrin_skip::HOST_TOOLING, modes_bind_this_process());
+        let _fd = fd_lock();
+        let base = scratch();
+        let (realm_dir, lock_path) = dir_and_lock(&base);
+        let deep = "d/".repeat(MAX_REPAIR_DEPTH + 1);
+        for n in 0..2 {
+            fs::create_dir_all(realm_dir.join(&deep).join("in")).unwrap();
+            lock(&realm_dir.join(&deep));
+
+            let guard = RuntimeDirGuard::create(&realm_dir, &lock_path, "realm-0")
+                .expect("a tree that cannot be deleted must not stop the session");
+            assert_eq!(fs::read_dir(&realm_dir).unwrap().count(), 0);
+            let aside = realm_dir.with_file_name(format!("realm-0~stale-{n}"));
+            assert!(aside.is_dir(), "start {n} did not set the tree aside");
+            assert!(
+                paths::shim_runtime_dir_in(&base, &format!("realm-0~stale-{n}")).is_err(),
+                "the set-aside name must be one no realm can have"
+            );
+            drop(guard);
+            fs::set_permissions(aside.join(&deep), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn a_symlink_where_the_runtime_directory_belongs_is_refused_never_followed() {
         // The reason the purge opens O_NOFOLLOW|O_DIRECTORY: a recursive
@@ -7043,6 +7327,101 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_app_directory_bind_refuses_a_home_reached_through_a_symlink() {
+        // GHSA-hhg4-crvh-2v5q. `launch_confined` hands this function a
+        // canonical program path, and `$HOME` used to be compared as raw text:
+        // with `$HOME` spelled through a symlink the two never matched, and an
+        // app sitting in the home directory got the whole home bound.
+        let base = fs::canonicalize(scratch()).unwrap();
+        let real = base.join("data/home/op");
+        fs::create_dir_all(real.join("bin")).unwrap();
+        std::os::unix::fs::symlink("data/home", base.join("home")).unwrap();
+        let spelled = base.join("home/op").to_str().unwrap().to_string();
+
+        // In the home itself, and in each directory above it that would carry
+        // the home along.
+        for dir in ["data/home/op", "data/home", "data"] {
+            let err = app_dir_to_bind(&base.join(dir).join("app"), &[], Some(spelled.clone()))
+                .expect_err("a directory exposing the home must be refused");
+            assert_eq!(err.cause_class(), "mount_table", "{dir}: {err}");
+        }
+        // Non-vacuity: a directory below the home, and one beside it, still bind.
+        for dir in ["data/home/op/bin", "opt"] {
+            let dir = base.join(dir);
+            assert_eq!(
+                app_dir_to_bind(&dir.join("app"), &[], Some(spelled.clone())).ok(),
+                Some(Some(dir))
+            );
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_canary_spelled_through_a_symlink_is_probed_at_its_resolved_path_too() {
+        // The other half of GHSA-hhg4-crvh-2v5q: the realm that had the home
+        // bound at its resolved path was journaled `canaries_unreachable`,
+        // because only the operator's spelling was probed.
+        let base = fs::canonicalize(scratch()).unwrap();
+        let real = base.join("real");
+        fs::create_dir(&real).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink("real", &link).unwrap();
+        let identity = |p: &Path| {
+            let m = fs::symlink_metadata(p).unwrap();
+            (m.dev(), m.ino())
+        };
+
+        assert_eq!(
+            canary_spellings(&link).unwrap(),
+            vec![
+                (link.clone(), identity(&link)),
+                (real.clone(), identity(&real))
+            ]
+        );
+        assert_eq!(
+            canary_spellings(&real).unwrap(),
+            vec![(real.clone(), identity(&real))],
+            "a canary with one spelling is probed once"
+        );
+        fs::remove_dir(&real).unwrap();
+        assert!(
+            canary_spellings(&link).is_err(),
+            "a canary that resolves to nothing proves nothing, so it must not pass"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_home_bound_at_its_resolved_path_is_a_reachable_canary() {
+        // End to end through a real confined spawn: the operator's own `binds`
+        // entry skips `app_dir_to_bind`, so the canary is the only thing left
+        // to notice that the home is in the realm.
+        let _fd = fd_lock();
+        vitrin_skip::skip_unless!(vitrin_skip::CONFINEMENT, namespaces());
+        vitrin_skip::skip_unless!(vitrin_skip::HOST_TOOLING, reachable_canary_present());
+        let mut h = Harness::new("symlinked-canary");
+        let link = h.base.join("home");
+        std::os::unix::fs::symlink("/usr/bin", &link).unwrap();
+        let mut confinement = h.confinement();
+        let scratch = confinement.canaries[0].clone();
+        confinement.canaries.push(link);
+        let bin = mock_shim_bin();
+        let realm = realm_with_spawn("realm-0", &bin, &["--serve".to_string()], &[]);
+        let paths = h.paths().confined(confinement);
+        let err = spawn_realm_with_env(
+            &realm,
+            &paths,
+            &mut h.recorder,
+            SpawnOrigin::Startup,
+            |_| None,
+        )
+        .expect_err("a canary reachable at its resolved path must refuse the spawn");
+        assert_eq!(err.cause_class(), "root_view", "{err}");
+        assert!(err.to_string().contains("REACHABLE"), "{err}");
+        let _ = fs::remove_file(&scratch);
+    }
+
+    #[test]
     fn a_bind_source_is_audited_exactly_as_the_program_is() {
         // The owner's decision put `binds` in realm.toml beside the app, so
         // that file now carries confinement-relevant configuration -- and a
@@ -7182,6 +7561,40 @@ pub(crate) mod tests {
         assert_eq!(
             fs::metadata(&second).unwrap().permissions().mode() & 0o777,
             0o700
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn realm_storage_the_app_locked_with_chmod_is_repaired() {
+        // GHSA-9294-g328-r87w, the half that survives a reboot: storage is the
+        // app's own HOME, on disk, never purged.
+        vitrin_skip::skip_unless!(vitrin_skip::HOST_TOOLING, modes_bind_this_process());
+        let dir = scratch();
+        let root = dir.join("storage");
+        let (storage, _) = prepare_realm_storage(&root, "realm-0").expect("first");
+        fs::write(storage.join("state"), b"the app's data").unwrap();
+        lock(&storage);
+
+        let (again, reused) = prepare_realm_storage(&root, "realm-0")
+            .expect("chmod 000 on its own HOME must not stop the next start");
+        assert!(reused);
+        assert_eq!(
+            fs::metadata(&again).unwrap().permissions().mode() & 0o7777,
+            RUNTIME_DIR_MODE
+        );
+        assert!(again.join("state").exists(), "repaired, never recreated");
+
+        // The verification in front of the repair still stands: a symlink at
+        // the realm's name is refused and its target keeps its mode.
+        let target = dir.join("target");
+        fs::create_dir(&target).unwrap();
+        lock(&target);
+        std::os::unix::fs::symlink(&target, root.join("realm-1")).unwrap();
+        prepare_realm_storage(&root, "realm-1").expect_err("a symlink is refused");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0
         );
         let _ = fs::remove_dir_all(&dir);
     }

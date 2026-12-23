@@ -1044,7 +1044,11 @@ class RealPowerboxDesignation(IntegrationTest):
         snap0 = injector.await_picker(timeout=20.0)
         self.assertEqual(snap0["state"], "shown")
         self.assertEqual(snap0["focus"], "listing", "a fresh picker starts on the listing")
-        self.assertEqual(snap0["cursor"], 0)
+        self.assertIsNone(snap0["cursor"], "nothing is selected until the human moves to a row")
+        self.assertIsNone(snap0["selected"])
+        self.assertEqual(injector.confirm(), "queued")  # takes nothing: no row is chosen
+        self.assertEqual(injector.navigate("down"), "queued")
+        snap0 = self._await_cursor(injector, 0)
         self.assertEqual(
             snap0["visible"],
             len(names),
@@ -1214,7 +1218,7 @@ class RealPowerboxDesignation(IntegrationTest):
         fds_before_b = _fd_set()
         ask_b = _Ask(actor, grant)
         snap_b = injector.await_picker(timeout=20.0)
-        self.assertEqual(snap_b["cursor"], 0, "a fresh picker starts at the top again")
+        self.assertIsNone(snap_b["cursor"], "a fresh picker starts with nothing selected again")
         self.assertNotEqual(
             snap_b["designation"], designation, "each ask gets its own designation id"
         )
@@ -1244,7 +1248,9 @@ class RealPowerboxDesignation(IntegrationTest):
         # == ASK C: a read-write designation, written through =================
         fds_before_c = _fd_set()
         ask_c = _Ask(actor, grant, write=True)
-        snap_c = injector.await_picker(timeout=20.0)
+        injector.await_picker(timeout=20.0)
+        self.assertEqual(injector.navigate("first"), "queued")
+        snap_c = self._await_cursor(injector, 0)
         self.assertEqual(snap_c["selected"], names[0])
         self.assertEqual(injector.confirm(), "queued")
         rw = ask_c.result(self)
@@ -1469,6 +1475,66 @@ class RealPowerboxDesignation(IntegrationTest):
             f"read back {body!r}. A cancel answered refused(cancelled) and a symlink row "
             "refused(unresolvable), neither delivering a descriptor; a write=True designation "
             "was written through and read back."
+        )
+
+
+    def test_an_agent_cannot_act_while_its_own_picker_is_up(self):
+        """GHSA-pxmp-cjfm-w3pm: a designation of this principal's own that is
+        still waiting on the human holds its clicks, its text and its layout
+        uses `consent_held`, and not its captures.
+
+        The app is the witness: `click-target` prints `HIT` for a click that
+        reached it. The same click after the picker closes is the control.
+        """
+        core = self.real_core()
+        injector = self._assert_instrumented(core)
+        self._spine(core)
+        self._settle()
+
+        def granted(conn, verbs):
+            grant = conn.request_grant(
+                verbs=verbs, persistence=vitrin_os.Persistence.WHILE_RUNNING
+            )
+            petition, token = injector.await_raised()
+            self.assertEqual(injector.decide(token, "allow-while-running"), "queued")
+            injector.await_lowered(petition)
+            return grant.await_consent()
+
+        # Two connections of one principal, for the reason the test above gives.
+        asker = core.connect()
+        asking = granted(asker, ("designate.file",))
+        actor = core.connect()
+        acting = granted(
+            actor, ("observe", "actuate.pointer", "actuate.text", "layout.focus")
+        )
+        x, y, green = locate_colour(acting.observe(), self.TARGET)
+        self.assertGreaterEqual(green, MIN_TARGET_PIXELS)
+
+        def hits():
+            return [ln for ln in core.app_output().splitlines() if ln.startswith("HIT ")]
+
+        ask = _Ask(asker, asking)
+        self.assertEqual(injector.await_picker(timeout=20.0)["state"], "shown")
+        with self.assertRaises(errors.ConsentHeld):
+            acting.pointer.click(x, y)
+        with self.assertRaises(errors.ConsentHeld):
+            acting.text.type("x")
+        acting.focus()
+        with self.assertRaises(errors.ConsentHeld):
+            actor.sync(acting)
+        acting.observe()
+
+        self.assertEqual(injector.cancel(), "queued")
+        self.assertEqual(ask.result(self).code, protocol.PowerboxRefusal.CANCELLED)
+        time.sleep(0.5)
+        self.assertEqual(hits(), [], "a held click must never reach the app")
+
+        acting.pointer.click(x, y)
+        deadline = time.monotonic() + 10.0
+        while not hits() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(
+            len(hits()), 1, "the same click must land once the picker is gone"
         )
 
 

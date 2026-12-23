@@ -198,6 +198,67 @@ impl DamageRect {
         self.width = x2.saturating_sub(self.x);
         self.height = y2.saturating_sub(self.y);
     }
+
+    fn area(&self) -> i64 {
+        i64::from(self.width) * i64::from(self.height)
+    }
+
+    /// Whether `other` lies wholly inside. Both already clipped to a surface.
+    fn holds(&self, other: &DamageRect) -> bool {
+        self.x <= other.x
+            && self.y <= other.y
+            && self.x + self.width >= other.x + other.width
+            && self.y + self.height >= other.y + other.height
+    }
+}
+
+/// Where the committed surface was drawn on since its tree last described it
+/// ([`Scene::drawn_since_described`]), in the surface's own coordinates.
+///
+/// It holds at least what was drawn and may hold more: past
+/// [`Self::MAX_RECTS`] a rectangle is folded into the one whose box grows
+/// least by it, so an app that never stops drawing costs a bounded list and
+/// two things it draws far apart stay two rectangles.
+#[derive(Debug, Default)]
+struct DrawnRegion(Vec<DamageRect>);
+
+impl DrawnRegion {
+    const MAX_RECTS: usize = 64;
+
+    /// Add `rect`, clipped to a `size` surface. The clip is what makes the
+    /// arithmetic below exact, whatever the shim named.
+    fn add(&mut self, rect: DamageRect, size: (u32, u32)) {
+        let clip = |lo: i32, len: i32, max: u32| {
+            let max = i64::from(max.min(i32::MAX as u32));
+            let end = i64::from(lo) + i64::from(len.max(0));
+            let lo = i64::from(lo).clamp(0, max);
+            (lo as i32, (end.clamp(lo, max) - lo) as i32)
+        };
+        let (x, width) = clip(rect.x, rect.width, size.0);
+        let (y, height) = clip(rect.y, rect.height, size.1);
+        let rect = DamageRect {
+            x,
+            y,
+            width,
+            height,
+        };
+        if width == 0 || height == 0 || self.0.iter().any(|held| held.holds(&rect)) {
+            return;
+        }
+        self.0.retain(|held| !rect.holds(held));
+        if self.0.len() < Self::MAX_RECTS {
+            self.0.push(rect);
+            return;
+        }
+        let growth = |held: &DamageRect| {
+            let mut both = *held;
+            both.union(rect);
+            both.area() - held.area()
+        };
+        if let Some(nearest) = self.0.iter_mut().min_by_key(|held| growth(held)) {
+            nearest.union(rect);
+        }
+    }
 }
 
 /// What has changed in the scene since the last [`Scene::take_damage_view`],
@@ -267,6 +328,10 @@ pub(crate) struct Scene {
     /// [`realms::RealmScenes`] makes. Not part of [`Self::generation`]: a
     /// tree changes no composed pixel, and a bind is not a repaint.
     tree: crate::semantic::TreeSlot,
+    /// What was drawn since the shim last said that `tree` describes the
+    /// pixels committed here ([`Self::mark_described`]); `None` when it
+    /// describes none of them.
+    drawn_since_described: Option<DrawnRegion>,
 }
 
 impl Scene {
@@ -277,14 +342,49 @@ impl Scene {
             generation: 0,
             pending_damage: PendingDamage::Clean,
             tree: crate::semantic::TreeSlot::default(),
+            drawn_since_described: None,
         }
+    }
+
+    /// The part of the committed pixels the committed tree does **not**
+    /// describe, in surface coordinates: what was drawn since the shim last
+    /// said the two fit (`vitrin_shim_surface.mark_described`). Empty when it
+    /// describes them all, `None` when it describes none.
+    ///
+    /// An app that scrolls draws first and is re-read later, and until then
+    /// the tree's bounds lie over other elements (GHSA-mfwp-6fhv-hw52). But a
+    /// pixel nothing drew on since is the pixel the tree described, and the
+    /// tree's rectangles are still the ones it was described by, so cutting it
+    /// by them serves what a capture at the mark would have served. Whatever
+    /// breaks either half makes this `None` until the next mark: pixels not
+    /// known to be the described ones (the first buffer, a buffer of another
+    /// size, one with no damage named, a dmabuf, one the core refused, whose
+    /// damage the next frame does not repeat) and a tree that puts any node
+    /// elsewhere ([`crate::semantic::Prepared::same_places`]).
+    pub fn drawn_since_described(&self) -> Option<&[DamageRect]> {
+        self.drawn_since_described.as_ref().map(|d| d.0.as_slice())
+    }
+
+    /// The commit just latched carried the shim's `mark_described`.
+    pub fn mark_described(&mut self) {
+        self.drawn_since_described = Some(DrawnRegion::default());
+    }
+
+    /// The tree describes none of the pixels until the next mark.
+    pub fn undescribe(&mut self) {
+        self.drawn_since_described = None;
     }
 
     /// Latch a committed semantic tree (the shim server's `commit`, when a
     /// `push_tree` was staged). Returns the version it is served at; `None`
     /// only when the view's clock is spent ([`crate::semantic::TreeSlot::finish`]).
     pub fn commit_tree(&mut self, tree: crate::semantic::Prepared) -> Option<u32> {
-        self.tree.finish(tree)
+        let same_places = tree.same_places();
+        let version = self.tree.finish(tree);
+        if !same_places || version.is_none() {
+            self.undescribe();
+        }
+        version
     }
 
     /// The view's tree slot, which answers an `observe_tree` (P2.2.4): the
@@ -309,8 +409,13 @@ impl Scene {
     }
 
     /// Move this view's epoch for a change made outside the scene: its
-    /// geometry or its stacking, which [`realms::RealmScenes`] owns.
+    /// geometry or its stacking, which [`realms::RealmScenes`] owns, or new
+    /// frame content held outside it (a retained dmabuf), which the tree then
+    /// describes nothing of.
     pub fn bump_epoch(&mut self, cause: crate::semantic::EpochCause) {
+        if matches!(cause, crate::semantic::EpochCause::Frame) {
+            self.undescribe();
+        }
         self.tree.bump(cause);
     }
 
@@ -321,14 +426,14 @@ impl Scene {
     /// ([`crate::shim`], P1.3.4), which does, calls the full form directly.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn commit(&mut self, content: SurfaceContent) {
-        self.commit_with_damage(content, None);
+        self.commit_with_damage(content, &[]);
     }
 
     /// Commit new surface content — the seam the shim protocol server
     /// ([`crate::shim`], P1.3.4) feeds after its shm copy-in — together with
-    /// the bounding box of the wire `damage` rectangles that produced it, in
+    /// the wire `damage` rectangles that produced it, in
     /// the *surface's own* coordinates (buffer-local, exactly as the shim
-    /// sent them). `None` means the commit named no boundable damage — a
+    /// sent them). None at all means the commit named no boundable damage — a
     /// legal but coarse shim, or none of the callers that do not track
     /// damage at all — and is treated exactly like a change this scene
     /// cannot bound to a rectangle. The caller is responsible for
@@ -340,16 +445,31 @@ impl Scene {
     /// surface within the view moves too ([`ViewGeometry::place`] is a function of
     /// both sizes), so a rectangle bounded in the old geometry could name
     /// the wrong pixels in the new one.
-    pub fn commit_with_damage(&mut self, content: SurfaceContent, damage: Option<DamageRect>) {
+    ///
+    /// The rectangles are kept one by one for
+    /// [`Self::drawn_since_described`], and folded to one bounding box for
+    /// the upload hint.
+    pub fn commit_with_damage(&mut self, content: SurfaceContent, damage: &[DamageRect]) {
         let same_geometry = self
             .surface
             .as_ref()
             .is_some_and(|prev| prev.width == content.width && prev.height == content.height);
+        let size = (content.width, content.height);
         self.surface = Some(content);
         self.generation = self.generation.wrapping_add(1);
         self.tree.bump(crate::semantic::EpochCause::Frame);
+        match &mut self.drawn_since_described {
+            Some(drawn) if same_geometry && !damage.is_empty() => {
+                damage.iter().for_each(|&rect| drawn.add(rect, size));
+            }
+            _ => self.undescribe(),
+        }
         self.pending_damage = if same_geometry {
-            self.pending_damage.fold(damage)
+            self.pending_damage
+                .fold(damage.iter().copied().reduce(|mut acc, r| {
+                    acc.union(r);
+                    acc
+                }))
         } else {
             PendingDamage::Unbounded
         };
@@ -365,7 +485,7 @@ impl Scene {
         // would be serving a stale view. The epoch is kept, and moves: the
         // view now shows the background.
         self.tree.clear();
-        self.tree.bump(crate::semantic::EpochCause::Frame);
+        self.bump_epoch(crate::semantic::EpochCause::Frame);
         self.generation = self.generation.wrapping_add(1);
         // The whole view changes (background replaces whatever was there),
         // which no surface-local rectangle from before this call could name.
@@ -854,12 +974,12 @@ pub(crate) mod tests {
         // No prior surface at all.
         scene.commit_with_damage(
             SurfaceContent::from_rgba(client_pixels(8, 8), 8, 8).unwrap(),
-            Some(DamageRect {
+            &[DamageRect {
                 x: 0,
                 y: 0,
                 width: 8,
                 height: 8,
-            }),
+            }],
         );
         assert_eq!(
             scene.take_damage_view((64u32, 64u32).into()),
@@ -871,22 +991,22 @@ pub(crate) mod tests {
         // placement in the view moved.
         scene.commit_with_damage(
             SurfaceContent::from_rgba(client_pixels(8, 8), 8, 8).unwrap(),
-            Some(DamageRect {
+            &[DamageRect {
                 x: 0,
                 y: 0,
                 width: 8,
                 height: 8,
-            }),
+            }],
         );
         scene.take_damage_view((64u32, 64u32).into()); // drain, so the next take is clean
         scene.commit_with_damage(
             SurfaceContent::from_rgba(client_pixels(16, 8), 16, 8).unwrap(),
-            Some(DamageRect {
+            &[DamageRect {
                 x: 0,
                 y: 0,
                 width: 16,
                 height: 8,
-            }),
+            }],
         );
         assert_eq!(
             scene.take_damage_view((64u32, 64u32).into()),
@@ -902,7 +1022,7 @@ pub(crate) mod tests {
         scene.take_damage_view((64u32, 64u32).into()); // drain the initial unbounded state
         scene.commit_with_damage(
             SurfaceContent::from_rgba(client_pixels(8, 8), 8, 8).unwrap(),
-            None,
+            &[],
         );
         assert_eq!(
             scene.take_damage_view((64u32, 64u32).into()),
@@ -922,12 +1042,12 @@ pub(crate) mod tests {
         // A 10x6 rectangle at (2, 3) in the surface's own coordinates.
         scene.commit_with_damage(
             SurfaceContent::from_rgba(client_pixels(sw, sh), sw, sh).unwrap(),
-            Some(DamageRect {
+            &[DamageRect {
                 x: 2,
                 y: 3,
                 width: 10,
                 height: 6,
-            }),
+            }],
         );
         let placement = ViewGeometry::from((vw, vh)).place((sw, sh));
         assert_eq!(
@@ -965,12 +1085,12 @@ pub(crate) mod tests {
         assert!(margin > 0);
         scene.commit_with_damage(
             SurfaceContent::from_rgba(client_pixels(sw, sh), sw, sh).unwrap(),
-            Some(DamageRect {
+            &[DamageRect {
                 x: 0,
                 y: 0,
                 width: margin,
                 height: 1,
-            }),
+            }],
         );
         let rect = scene.take_damage_view((vw, vh).into()).expect("bounded");
         assert_eq!((rect.width, rect.height), (0, 0));
@@ -994,21 +1114,21 @@ pub(crate) mod tests {
 
         scene.commit_with_damage(
             SurfaceContent::from_rgba(client_pixels(64, 64), 64, 64).unwrap(),
-            Some(DamageRect {
+            &[DamageRect {
                 x: 0,
                 y: 0,
                 width: 4,
                 height: 4,
-            }),
+            }],
         );
         scene.commit_with_damage(
             SurfaceContent::from_rgba(client_pixels(64, 64), 64, 64).unwrap(),
-            Some(DamageRect {
+            &[DamageRect {
                 x: 20,
                 y: 20,
                 width: 4,
                 height: 4,
-            }),
+            }],
         );
         // The union, translated by the same placement the composite draws
         // with — read off `ViewGeometry::place` rather than restated, so a
@@ -1025,6 +1145,175 @@ pub(crate) mod tests {
             "two commits coalesced by one take must union, exactly as a coalesced dispatch \
              round presents them"
         );
+    }
+
+    fn rect(x: i32, y: i32, width: i32, height: i32) -> DamageRect {
+        DamageRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn pixels(width: u32, height: u32) -> SurfaceContent {
+        SurfaceContent::from_rgba(client_pixels(width, height), width, height).unwrap()
+    }
+
+    /// What a `node:` capture may not be cut from (GHSA-mfwp-6fhv-hw52): every
+    /// rectangle drawn since the mark, over all the commits since, and the
+    /// whole surface as soon as one of them does not say what it drew.
+    #[test]
+    fn what_was_drawn_since_the_mark_accumulates_until_it_is_not_known() {
+        let marked = || {
+            let mut scene = Scene::new();
+            scene.commit(pixels(64, 64));
+            assert_eq!(scene.drawn_since_described(), None, "never described");
+            scene.mark_described();
+            assert_eq!(scene.drawn_since_described(), Some(&[][..]));
+            scene
+        };
+
+        let mut scene = marked();
+        scene.commit_with_damage(pixels(64, 64), &[rect(0, 0, 4, 4), rect(50, 50, 4, 4)]);
+        scene.commit_with_damage(pixels(64, 64), &[rect(1, 1, 2, 2), rect(60, -5, 90, 9)]);
+        // A redraw takes the upload hint and leaves this alone.
+        scene.take_damage_view((64u32, 92u32).into());
+        assert_eq!(
+            scene.drawn_since_described(),
+            Some(&[rect(0, 0, 4, 4), rect(50, 50, 4, 4), rect(60, 0, 4, 4)][..]),
+            "one by one, clipped to the surface, and none twice"
+        );
+        scene.mark_described();
+        assert_eq!(scene.drawn_since_described(), Some(&[][..]));
+
+        for (why, end) in [
+            (
+                "no damage named",
+                (|s| s.commit_with_damage(pixels(64, 64), &[])) as fn(&mut Scene),
+            ),
+            ("another size", |s| {
+                s.commit_with_damage(pixels(32, 64), &[rect(0, 0, 1, 1)])
+            }),
+            ("a dmabuf", |s| {
+                s.bump_epoch(crate::semantic::EpochCause::Frame)
+            }),
+            ("no surface", Scene::clear_surface),
+        ] {
+            let mut scene = marked();
+            end(&mut scene);
+            assert_eq!(scene.drawn_since_described(), None, "{why}");
+            // Only a mark brings it back, not a frame that says what it drew.
+            scene.commit(pixels(64, 64));
+            scene.commit_with_damage(pixels(64, 64), &[rect(0, 0, 1, 1)]);
+            assert_eq!(scene.drawn_since_described(), None, "{why}, one frame on");
+        }
+    }
+
+    /// The list of drawn rectangles is bounded however long an app draws, and
+    /// what it covers never shrinks for it; two places far apart stay two.
+    #[test]
+    fn the_drawn_region_is_bounded_and_covers_everything_drawn() {
+        const SIDE: i32 = 400;
+        let mut scene = Scene::new();
+        scene.commit(pixels(SIDE as u32, SIDE as u32));
+        scene.mark_described();
+        let mut state = 0x2f3c_u32;
+        let mut next = |below: i32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) as i32 % below
+        };
+        // Two corners, 1,000 small rectangles each.
+        let mut all = Vec::new();
+        for i in 0..2_000 {
+            let at = if i % 2 == 0 { 0 } else { SIDE - 80 };
+            all.push(rect(at + next(70), at + next(70), 1 + next(9), 1 + next(9)));
+        }
+        for frame in all.chunks(20) {
+            scene.commit_with_damage(pixels(SIDE as u32, SIDE as u32), frame);
+        }
+        let drawn = scene.drawn_since_described().unwrap();
+        assert!(drawn.len() <= DrawnRegion::MAX_RECTS, "{}", drawn.len());
+        for (x, y) in all.iter().flat_map(|r| {
+            (r.y..r.y + r.height).flat_map(move |y| (r.x..r.x + r.width).map(move |x| (x, y)))
+        }) {
+            assert!(
+                drawn.iter().any(|d| d.holds(&rect(x, y, 1, 1))),
+                "({x},{y}) was drawn"
+            );
+        }
+        assert!(
+            !drawn.iter().any(|d| d.holds(&rect(200, 200, 1, 1))),
+            "nothing was drawn between the corners: {drawn:?}"
+        );
+    }
+
+    /// A new tree leaves the pixels described only if every `node:` grant
+    /// still covers what it covered. If a node moved, came or went, the new
+    /// rectangles would be cut from pixels the shim never held them against,
+    /// and going back to the old places does not undo that.
+    #[test]
+    fn a_tree_that_moves_a_node_ends_the_description() {
+        use crate::semantic::ReadTree;
+        use vitrin_protocol::tree::{Bounds, Node, Tree};
+        let node = |x: i32, key: u8, children: &[u32]| Node {
+            role: 18,
+            bounds: Some(Bounds {
+                x,
+                y: 0,
+                width: 10,
+                height: 10,
+            }),
+            states: Vec::new(),
+            children: children.to_vec(),
+            properties: [(1, format!("node {key}").into_bytes())].into(),
+        };
+        let tree = |x: i32, name: u8, second: bool| Tree {
+            root: 1,
+            nodes: if second {
+                [
+                    (1, node(0, 0, &[2, 3])),
+                    (2, node(x, name, &[])),
+                    (3, node(40, 9, &[])),
+                ]
+                .into()
+            } else {
+                [(1, node(0, 0, &[2])), (2, node(x, name, &[]))].into()
+            },
+        };
+        let latch = |scene: &mut Scene, tree: Tree| {
+            let read = ReadTree::read(tree.encode().into_boxed_slice()).unwrap();
+            let prepared = scene.tree_slot().latch_base().prepare(read);
+            scene.commit_tree(prepared).unwrap();
+        };
+        let described = || {
+            let mut scene = Scene::new();
+            scene.commit(pixels(64, 64));
+            latch(&mut scene, tree(20, 1, true));
+            assert_eq!(scene.drawn_since_described(), None, "never described");
+            scene.mark_described();
+            scene.commit_with_damage(pixels(64, 64), &[rect(1, 2, 3, 4)]);
+            scene
+        };
+
+        let mut scene = described();
+        latch(&mut scene, tree(20, 1, true));
+        assert_eq!(
+            scene.drawn_since_described(),
+            Some(&[rect(1, 2, 3, 4)][..]),
+            "the same places: what was drawn stays what is not described"
+        );
+
+        for (why, other) in [
+            ("a node moved", tree(21, 1, true)),
+            ("a node went", tree(20, 1, false)),
+        ] {
+            let mut scene = described();
+            latch(&mut scene, other);
+            assert_eq!(scene.drawn_since_described(), None, "{why}");
+            latch(&mut scene, tree(20, 1, true));
+            assert_eq!(scene.drawn_since_described(), None, "{why}, and back");
+        }
     }
 
     #[test]

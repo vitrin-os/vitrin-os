@@ -49,6 +49,12 @@
 //!   the granted rectangles (a popup, an overlapping sibling) is visible
 //!   there and a pointer there reaches it. The rectangles are where the
 //!   granted elements are, not a mask of their pixels.
+//! - **The bounds are the last tree's, and a capture waits for them.** An
+//!   app's pixels can be newer than its tree. A capture is cut from the bounds
+//!   only while the shim has said they fit the pixels
+//!   ([`crate::scene::Scene::described`]) and is redacted whole otherwise
+//!   (GHSA-mfwp-6fhv-hw52). A pointer has no such wait: it lands where the
+//!   last tree has the element.
 //! - **Focus is as of the last tree the app pushed.** Text is admitted when
 //!   the tree's one focused node is in the subtree; if the app moved focus
 //!   since its last push, the text lands where focus is now. The window is

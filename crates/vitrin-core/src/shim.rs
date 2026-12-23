@@ -399,6 +399,9 @@ struct SurfaceState {
     next_tree_source: Option<shim_surface::TreeSource>,
     /// The producer named for the staged tree, latched with it.
     staged_tree_source: Option<shim_surface::TreeSource>,
+    /// `mark_described` arrived since the last commit: the next one's content
+    /// is described by the tree current after it.
+    pending_described: bool,
 }
 
 /// What this connection's latched trees came from, by the producer the shim
@@ -939,6 +942,15 @@ impl ShimServer {
                         .next_tree_source = Some(req.source);
                     Ok(false)
                 }
+                shim_surface::requests::MarkDescribed::OPCODE => {
+                    shim_surface::requests::MarkDescribed::decode(&msg.bytes, msg.fd)
+                        .map_err(ShimViolation::from)?;
+                    self.surfaces
+                        .get_mut(&object_id)
+                        .expect("dispatch routed on a known surface id")
+                        .pending_described = true;
+                    Ok(false)
+                }
                 _ => Err(ShimViolation::UnknownOpcode { object_id, opcode }.into()),
             }
         } else if self.seat_id == Some(object_id) {
@@ -1369,6 +1381,7 @@ impl ShimServer {
         // this commit — a legal but coarse shim) folds to `None`, which the
         // scene treats as "cannot be bounded", never as "nothing changed".
         let damage_rects = std::mem::take(&mut state.pending_damage);
+        let mut described = std::mem::take(&mut state.pending_described);
         let damage_hint = damage_rects.iter().copied().reduce(|mut acc, r| {
             acc.union(r);
             acc
@@ -1396,6 +1409,8 @@ impl ShimServer {
                 if let Some(status) =
                     self.apply_buffer(surface_id, pending, damage_hint, scene, importer, send)?
                 {
+                    // The mark was about pixels that did not latch.
+                    described &= status == shim_surface::BufferStatus::Released;
                     let event = shim_surface::events::BufferDone { buffer_id, status };
                     send(&event.encode(surface_id))?;
                 }
@@ -1431,6 +1446,12 @@ impl ShimServer {
                      ids are spent); serving the empty tree rather than reusing one"
                 ),
             }
+        }
+
+        // After both, because each of them ends what an earlier commit's mark
+        // said (`Scene::described`).
+        if described {
+            scene.mark_described();
         }
 
         // Exactly one frame_done owed per commit — even when the buffer
@@ -3379,6 +3400,96 @@ pub(crate) mod tests {
         server.presented(1, &mut send).unwrap();
         finish(&mut server, &mut scene, &mut core).unwrap();
         assert!(scene.tree().version > first);
+    }
+
+    /// GHSA-mfwp-6fhv-hw52: pixels and a tree are each taken for one the other
+    /// does not match until a commit carries `mark_described`, which holds for
+    /// that commit's content and not for the next one's.
+    #[test]
+    fn only_a_marked_commit_leaves_the_surface_described() {
+        let _fd = crate::capture::tests::fd_lock();
+        let (mut server, mut scene, mut core, mut shim) = setup_attached(&[SURFACE_ID]);
+        let mark = |shim: &mut Connection| {
+            let mark = shim_surface::requests::MarkDescribed {};
+            shim.send_message(&mark.encode(SURFACE_ID), None).unwrap();
+        };
+        let attach = |shim: &mut Connection, id: u32| {
+            let format = vitrin_protocol::generated::vitrin_view::Format::Xrgb8888;
+            send_attach(
+                shim,
+                SURFACE_ID,
+                id,
+                memfd(&[0; 4]),
+                Kind::Shm,
+                format,
+                1,
+                1,
+                4,
+            );
+        };
+        let tree = vitrin_mock_shim::button_tree("one");
+
+        // Pixels and a tree, unmarked.
+        send_tree(&mut shim, SURFACE_ID, 1, &tree);
+        send_commit(&mut shim, SURFACE_ID);
+        process_n(&mut server, &mut scene, &mut core, 2).unwrap();
+        assert!(!scene.described());
+
+        // The mark waits for its commit, and that commit changes nothing else.
+        let (epoch, generation) = (scene.epoch(), scene.generation());
+        mark(&mut shim);
+        process_n(&mut server, &mut scene, &mut core, 1).unwrap();
+        assert!(!scene.described(), "pending until the commit");
+        send_commit(&mut shim, SURFACE_ID);
+        process_n(&mut server, &mut scene, &mut core, 1).unwrap();
+        assert!(scene.described());
+        assert_eq!((scene.epoch(), scene.generation()), (epoch, generation));
+
+        // A repaint of the same content does not end it; new pixels do.
+        send_commit(&mut shim, SURFACE_ID);
+        process_n(&mut server, &mut scene, &mut core, 1).unwrap();
+        assert!(scene.described());
+        attach(&mut shim, 7);
+        send_commit(&mut shim, SURFACE_ID);
+        process_n(&mut server, &mut scene, &mut core, 2).unwrap();
+        assert!(!scene.described(), "the pixels are newer than the tree");
+
+        // Marked with the pixels themselves, then ended by a tree alone.
+        attach(&mut shim, 8);
+        mark(&mut shim);
+        send_commit(&mut shim, SURFACE_ID);
+        process_n(&mut server, &mut scene, &mut core, 3).unwrap();
+        assert!(scene.described());
+        // A commit waits with its tree until the last one was presented.
+        server.presented(1, &mut |_| Ok(())).unwrap();
+        send_tree(&mut shim, SURFACE_ID, 2, &tree);
+        send_commit(&mut shim, SURFACE_ID);
+        process_n(&mut server, &mut scene, &mut core, 2).unwrap();
+        assert!(!scene.described(), "the tree is newer than the pixels");
+
+        // A mark for a buffer the core could not use describes nothing.
+        mark(&mut shim);
+        send_commit(&mut shim, SURFACE_ID);
+        process_n(&mut server, &mut scene, &mut core, 2).unwrap();
+        assert!(scene.described());
+        let too_wide = MAX_SURFACE_DIM + 1;
+        send_attach(
+            &mut shim,
+            SURFACE_ID,
+            9,
+            memfd(&vec![0; too_wide as usize * 4]),
+            Kind::Shm,
+            vitrin_protocol::generated::vitrin_view::Format::Xrgb8888,
+            too_wide,
+            1,
+            too_wide * 4,
+        );
+        server.presented(2, &mut |_| Ok(())).unwrap();
+        send_tree(&mut shim, SURFACE_ID, 3, &tree);
+        mark(&mut shim);
+        send_commit(&mut shim, SURFACE_ID);
+        process_n(&mut server, &mut scene, &mut core, 4).unwrap();
+        assert!(!scene.described());
     }
 
     /// A tree the reader refuses takes its whole commit with it.

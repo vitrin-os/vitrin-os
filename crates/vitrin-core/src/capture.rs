@@ -38,7 +38,10 @@
 //! - **Cost isolation.** Compositing cost stays on the compositor's own
 //!   damage/frame cadence and can never be driven by agent request rate;
 //!   the per-grant rate limit (the chokepoint's token bucket, P1.4.4) then
-//!   bounds only the copy cost of capture itself.
+//!   bounds only the copy cost of capture itself. That cost is a function of
+//!   the view's size and the tree's node count, never of what the app's tree
+//!   says: redacting a `node:` capture costs its rectangles plus its pixels,
+//!   however the rectangles overlap (`redact_outside`).
 //!
 //! # Mechanics only — enforcement lives at the chokepoint (P1.4.4)
 //!
@@ -118,12 +121,13 @@ pub(crate) struct RealmViewFrame<'a> {
     /// `node:` grant maps the tree's buffer-coordinate bounds through
     /// (P2.2.6, [`crate::semantic::NodeScope`]).
     pub surface: Option<crate::semantic::PlacedSurface>,
-    /// Whether `rgba` is a composition of the surface content the scene
-    /// holds now. The view is refreshed at redraw, so inside one dispatch
-    /// round it can still show the previous commit while the tree (latched
-    /// at that commit) is already the next one. A `node:` grant's capture of
-    /// a frame that is not current is redacted whole, never redacted by a
-    /// tree that does not describe it.
+    /// Whether the scene's tree describes `rgba`. Two things can part them:
+    /// the view is refreshed at redraw, so inside one dispatch round it can
+    /// still show the previous commit while the tree is already the next
+    /// one; and the pixels can be newer than the tree, which the core learns
+    /// only from the shim ([`crate::scene::Scene::described`]). A `node:`
+    /// grant's capture of a frame that is not current is redacted whole,
+    /// never redacted by a tree that does not describe it.
     pub current: bool,
 }
 
@@ -247,22 +251,44 @@ pub(crate) fn render_frame(
 }
 
 /// Replace every pixel of a `width`-wide `xrgb8888` frame that lies outside
-/// all of `rects` with [`REDACTED_XRGB8888`]. Row by row: a row's kept
-/// spans are the rects that cross it, and everything else in the row is
-/// written over.
+/// all of `rects` with [`REDACTED_XRGB8888`].
+///
+/// The rectangles come from the app's tree, so their number and how much they
+/// overlap are the app's to choose. Each is therefore touched twice, on the
+/// row it starts at and the row it ends at, in one row's difference array:
+/// `edges[x]` is how many more rectangles cover column `x` than column
+/// `x - 1`. The cost is the rectangles (sorted) plus the pixels, whatever the
+/// overlap (GHSA-jp3x-2f3c-w6p2).
 fn redact_outside(pixels: &mut [u8], width: u32, rects: &[ViewRect]) {
     let row_bytes = width as usize * BYTES_PER_PIXEL;
+    let span = |r: &ViewRect| {
+        let end = r.x.saturating_add(r.width).min(width);
+        (r.x.min(end) as usize, end as usize)
+    };
+    let mut starts: Vec<(u32, &ViewRect)> = rects.iter().map(|r| (r.y, r)).collect();
+    let mut ends: Vec<(u32, &ViewRect)> = rects
+        .iter()
+        .map(|r| (r.y.saturating_add(r.height), r))
+        .collect();
+    starts.sort_unstable_by_key(|&(y, _)| y);
+    ends.sort_unstable_by_key(|&(y, _)| y);
+    let (mut starts, mut ends) = (starts.into_iter().peekable(), ends.into_iter().peekable());
+    let mut edges = vec![0i64; width as usize + 1];
     for (y, row) in pixels.chunks_exact_mut(row_bytes).enumerate() {
-        let y = y as u32;
-        let mut keep = vec![false; width as usize];
-        for r in rects.iter().filter(|r| y >= r.y && y - r.y < r.height) {
-            let end = (r.x.saturating_add(r.width)).min(width) as usize;
-            for k in keep.iter_mut().take(end).skip(r.x as usize) {
-                *k = true;
-            }
+        while let Some((_, r)) = starts.next_if(|&(at, _)| at as usize <= y) {
+            let (x0, x1) = span(r);
+            edges[x0] += 1;
+            edges[x1] -= 1;
         }
-        for (px, kept) in row.chunks_exact_mut(BYTES_PER_PIXEL).zip(keep) {
-            if !kept {
+        while let Some((_, r)) = ends.next_if(|&(at, _)| at as usize <= y) {
+            let (x0, x1) = span(r);
+            edges[x0] -= 1;
+            edges[x1] += 1;
+        }
+        let mut covering = 0;
+        for (px, edge) in row.chunks_exact_mut(BYTES_PER_PIXEL).zip(&edges) {
+            covering += edge;
+            if covering == 0 {
                 px.copy_from_slice(&REDACTED_XRGB8888);
             }
         }
@@ -710,6 +736,68 @@ pub(crate) mod tests {
         assert!(bytes
             .chunks_exact(BYTES_PER_PIXEL)
             .all(|px| px == REDACTED_XRGB8888));
+    }
+
+    /// **GHSA-jp3x-2f3c-w6p2.** The app chooses how many rectangles its tree
+    /// has and how far they overlap, and not what a capture costs by it: a
+    /// full tree of full-view nodes is redacted in about the time of one.
+    /// Before the fix this was one mark per rectangle per pixel, 3.7 billion
+    /// here, which takes far longer than the bound on any machine.
+    #[test]
+    fn redaction_costs_the_same_however_the_rects_overlap() {
+        const W: u32 = 320;
+        const H: u32 = 180;
+        let full = ViewRect {
+            x: 0,
+            y: 0,
+            width: W,
+            height: H,
+        };
+        let mut pixels = vec![0x77u8; (W * H) as usize * BYTES_PER_PIXEL];
+        let before = pixels.clone();
+        let started = std::time::Instant::now();
+        redact_outside(&mut pixels, W, &vec![full; 65_536]);
+        let took = started.elapsed();
+        assert_eq!(
+            pixels, before,
+            "every pixel is covered, so none is redacted"
+        );
+        assert!(
+            took < std::time::Duration::from_secs(3),
+            "65536 full-view rectangles took {took:?} to redact by"
+        );
+    }
+
+    /// The mask is the union of the rectangles, held to the definition pixel
+    /// by pixel over 300 sets: overlapping, touching, empty, and past the
+    /// frame's edges.
+    #[test]
+    fn redaction_keeps_exactly_the_union_of_the_rects() {
+        const W: u32 = 23;
+        const H: u32 = 17;
+        let mut state = 0x2f3c_u32;
+        let mut next = |below: u32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) % below
+        };
+        for round in 0..300 {
+            let rects: Vec<ViewRect> = (0..next(9))
+                .map(|_| ViewRect {
+                    x: next(W + 4),
+                    y: next(H + 4),
+                    width: next(W),
+                    height: next(H),
+                })
+                .collect();
+            let mut pixels = vec![0x77u8; (W * H) as usize * BYTES_PER_PIXEL];
+            redact_outside(&mut pixels, W, &rects);
+            for (i, px) in pixels.chunks_exact(BYTES_PER_PIXEL).enumerate() {
+                let (x, y) = (i as u32 % W, i as u32 / W);
+                let kept = rects.iter().any(|r| r.contains(f64::from(x), f64::from(y)));
+                let want = if kept { [0x77; 4] } else { REDACTED_XRGB8888 };
+                assert_eq!(px, want, "round {round}, pixel ({x},{y}), {rects:?}");
+            }
+        }
     }
 
     /// M1.1 golden: a rendered capture is byte-for-byte the xrgb8888

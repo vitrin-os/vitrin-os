@@ -237,6 +237,14 @@ PROPERTY_GATES=(
                                 # Tab in it is refused whole and no other entry
                                 # receives a character; the same Tab under a
                                 # whole-realm grant does reach the next entry.
+  test_real_node_capture.py     # GHSA-mfwp-6fhv-hw52: in real Firefox, on a page
+                                # that scrolls itself, no capture under a
+                                # `node:` grant holds one pixel of the element
+                                # that scrolled to where the granted one was,
+                                # and the granted one is served at both places.
+                                # The share redacted whole is printed. Needs
+                                # the pinned Firefox, so it runs in CI's own
+                                # step (skips here with VITRIN_SKIP_FIREFOX_GATE=1).
   test_real_in_transition.py    # P2.3.4: in real Firefox, an act on a node the
                                 # tree marks in_transition is refused stale with
                                 # a retry_after_epoch above the epoch it was

@@ -127,6 +127,7 @@ static int sink = 0;
     X(vitrin_shim_surface_req_commit)                                        \
     X(vitrin_shim_surface_req_push_tree)                                     \
     X(vitrin_shim_surface_req_set_tree_source)                              \
+    X(vitrin_shim_surface_req_mark_described)                                \
     X(vitrin_shim_surface_evt_frame_done)                                    \
     X(vitrin_shim_surface_evt_buffer_done)                                   \
     X(vitrin_shim_seat_evt_motion)                                           \

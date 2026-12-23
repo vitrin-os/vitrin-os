@@ -148,11 +148,31 @@ static void output_frame(struct wl_listener *listener, void *data) {
 		return;
 	}
 
+	/* Whether the app has changed a pixel since the last frame. The scene
+	 * composes a buffer for every tick it is asked for, damage or none, so a
+	 * new buffer does not say so. */
+	bool drew = (st.committed & WLR_OUTPUT_STATE_BUFFER) != 0 &&
+		((st.committed & WLR_OUTPUT_STATE_DAMAGE) == 0 ||
+			pixman_region32_not_empty(&st.damage));
+	if (!drew && vitrin_upstream_tree_waiting(s)) {
+		/* This tick was asked for by a staged semantic tree (P2.1.5), or by
+		 * the bridge finding that its tree describes the last frame. It goes
+		 * up on a commit of its own, which re-presents the current buffer and
+		 * is answered by a frame_done like any commit -- so it paces the app
+		 * through the core, as a forwarded frame does. Sending the same
+		 * pixels again for it would be a new frame the tree has to be
+		 * checked against, whose mark would ask for the next one. A failure
+		 * here is a lost link, which has already ended the display. */
+		vitrin_upstream_commit_tree(s);
+		wlr_output_state_finish(&st);
+		return;
+	}
+
 	bool forwarded = true;
 	if ((st.committed & WLR_OUTPUT_STATE_BUFFER) != 0) {
 		/* New pixels from the app, from any of its surfaces: a node may have
 		 * moved without a word (a11y.h, MOVED WITHOUT A WORD). */
-		vitrin_a11y_frame_drawn(s);
+		vitrin_a11y_frame_drawn(s, drew);
 		/* The scene reports damage in output-buffer-local coordinates --
 		 * the same space as the buffer we are about to attach -- so it
 		 * travels upstream verbatim. When it is absent the forwarder falls
@@ -160,12 +180,6 @@ static void output_frame(struct wl_listener *listener, void *data) {
 		const pixman_region32_t *damage =
 			(st.committed & WLR_OUTPUT_STATE_DAMAGE) != 0 ? &st.damage : NULL;
 		forwarded = vitrin_upstream_forward(s, st.buffer, damage);
-	} else if (vitrin_upstream_tree_waiting(s)) {
-		/* No new pixels, but a semantic tree is staged (P2.1.5): it goes up
-		 * on a commit of its own, which re-presents the current buffer and
-		 * is answered by a frame_done like any commit -- so this branch
-		 * paces the app through the core, as the forwarded one does. */
-		forwarded = vitrin_upstream_commit_tree(s);
 	} else if (s->up.active) {
 		/* The scene wanted a frame but produced no new buffer -- an app
 		 * commit that requested a frame callback while changing no pixels.

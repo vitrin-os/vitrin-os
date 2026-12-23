@@ -629,7 +629,9 @@
         descendants, each at its bounds placed in the realm view and
         clipped to the realm's surface. A capture_frame under it is the
         whole realm view at its full size with every pixel outside those
-        rectangles redacted to opaque black (frame bytes 00 00 00 ff); an
+        rectangles redacted to opaque black (frame bytes 00 00 00 ff), and
+        the whole frame while the realm's shim has not said its tree
+        describes it (vitrin_shim_surface.mark_described); an
         observe_tree serves the subtree rooted at the node and nothing
         outside it, whole or as a delta; a pointer move outside those
         rectangles, a button or scroll unless the grant's own last
@@ -1655,7 +1657,8 @@
 
         The request deliberately carries no arguments: a capture is
         always the whole realm view (under a node: grant, with every pixel
-        outside the node's subtree redacted - see request_grant), and the
+        outside the node's subtree redacted, and the whole frame while the
+        tree does not describe it - see request_grant), and the
         pixel format is
         server-chosen, announced per-frame by frame_ready. Region
         selection, format negotiation, or a streaming subscription would
@@ -3234,6 +3237,39 @@
         before every push_tree.
       </description>
       <arg name="source" type="uint" enum="tree_source" summary="who produced the next push_tree's tree"/>
+    </request>
+
+    <request name="mark_described" since="2">
+      <description summary="say the tree describes the next commit's content">
+        Says that, once the next commit on this surface has latched, the
+        surface's current tree describes the surface's current pixels: every
+        node is drawn where its bounds say. It is pending state like attach
+        and push_tree, latched by that commit. A second one before the commit
+        changes nothing.
+
+        The core cannot tell a tree that did not need to change from one that
+        is late, because a commit with no push_tree keeps the current tree
+        either way. So it takes the surface as not described from every
+        commit that latches a buffer or a tree without this mark, until a
+        commit carries it. A commit that latches neither may carry it: that
+        is how a shim that learns where the nodes are after it sent the
+        pixels says so. It then re-presents the current buffer, changes no
+        pixel and no tree, and does not move the view's epoch. A commit whose
+        buffer was not used (a buffer_done failure status) is not described
+        by its mark.
+
+        What depends on it: a capture under a node: grant. While the surface
+        is not described the capture is redacted whole, because the granted
+        rectangles are cut from the tree and may lie over another element's
+        pixels. Nothing else does, so a shim that never sends it loses that
+        and nothing more. It is the shim's statement, as the bounds are. A
+        shim MUST NOT send it for pixels its tree may be older than.
+
+        Served status: served since 2026-12-22 (GHSA-mfwp-6fhv-hw52). The
+        reference shim sends it with every commit while the app sets its own
+        tree, and for a tree of its accessibility bridge once a re-read of
+        every node's place, begun after the last frame, finds none moved.
+      </description>
     </request>
 
     <event name="frame_done">

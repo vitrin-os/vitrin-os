@@ -375,6 +375,34 @@ static bool send_tree(struct vitrin_shim *s) {
 	return ok;
 }
 
+/* `mark_described`, if the tree the core holds after this commit describes
+ * its pixels: always for a native tree, which the app set with the commit
+ * those pixels came from; for the bridge's, when the bridge says so. */
+static bool send_described(struct vitrin_shim *s) {
+	struct vitrin_upstream *up = &s->up;
+	if (!up->described && !vitrin_semantic_owns_tree(s)) {
+		return true;
+	}
+	up->described = false;
+	uint8_t frame[VITRIN_ENCODE_BUF];
+	vitrin_shim_surface_req_mark_described_t mark = {.reserved = 0};
+	int32_t n = vitrin_shim_surface_req_mark_described_encode(&mark, VITRIN_SURFACE_ID, frame,
+		sizeof(frame));
+	if (!send_frame(s, frame, n, -1)) {
+		return false;
+	}
+	up->marks_sent++;
+	return true;
+}
+
+void vitrin_upstream_set_described(struct vitrin_shim *s, bool described) {
+	struct vitrin_upstream *up = &s->up;
+	up->described = described && up->active && !vitrin_semantic_owns_tree(s);
+	if (up->described && s->output != NULL) {
+		wlr_output_schedule_frame(s->output);
+	}
+}
+
 int vitrin_upstream_tree_memfd(const uint8_t *data, size_t len) {
 	int fd = memfd_create("vitrin-tree", MFD_CLOEXEC | MFD_ALLOW_SEALING);
 	if (fd < 0) {
@@ -436,12 +464,13 @@ void vitrin_upstream_stage_tree(struct vitrin_shim *s, int fd, uint32_t size,
 }
 
 bool vitrin_upstream_tree_waiting(const struct vitrin_shim *s) {
-	return s->up.tree_fd >= 0 && s->up.frames_forwarded > 0 && vitrin_upstream_can_forward(s);
+	return (s->up.tree_fd >= 0 || s->up.described) && s->up.frames_forwarded > 0 &&
+	       vitrin_upstream_can_forward(s);
 }
 
 bool vitrin_upstream_commit_tree(struct vitrin_shim *s) {
 	struct vitrin_upstream *up = &s->up;
-	if (!send_tree(s)) {
+	if (!send_tree(s) || !send_described(s)) {
 		return false;
 	}
 	uint8_t frame[VITRIN_ENCODE_BUF];
@@ -564,7 +593,7 @@ bool vitrin_upstream_forward(struct vitrin_shim *s, struct wlr_buffer *buf,
 	/* The tree the collector staged rides this commit, so the core latches
 	 * it with these pixels: the buffer, its damage and its tree become
 	 * current together or not at all (push_tree's IDL). */
-	if (!send_tree(s)) {
+	if (!send_tree(s) || !send_described(s)) {
 		return false;
 	}
 
@@ -603,8 +632,8 @@ void vitrin_upstream_pace_locally(struct vitrin_shim *s) {
 static void upstream_resume(struct vitrin_shim *s) {
 	/* A staged tree is a reason to tick too: it was staged while a frame
 	 * was in flight, and only a commit carries it. */
-	if ((s->up.composite_deferred || s->up.tree_fd >= 0) && vitrin_upstream_can_forward(s) &&
-			s->output != NULL) {
+	if ((s->up.composite_deferred || s->up.tree_fd >= 0 || s->up.described) &&
+			vitrin_upstream_can_forward(s) && s->output != NULL) {
 		s->up.composite_deferred = false;
 		wlr_output_schedule_frame(s->output);
 	}

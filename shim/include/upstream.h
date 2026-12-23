@@ -202,7 +202,12 @@ struct vitrin_upstream {
 	 * reached the served tree by producer. */
 	enum vitrin_tree_source tree_source;
 	uint32_t tree_serial;
+	/* The bridge has said its tree describes the pixels the core holds (or
+	 * will, once the staged tree is there): the next commit carries
+	 * `mark_described`. */
+	bool described;
 	uint64_t trees_sent;
+	uint64_t marks_sent;
 	uint64_t tree_only_commits;
 	/* Trees staged, from either source, so semantic.c can tell that nothing
 	 * was staged since its own last one (its unchanged-tree rule). */
@@ -274,18 +279,25 @@ void vitrin_upstream_pace_locally(struct vitrin_shim *s);
 void vitrin_upstream_stage_tree(struct vitrin_shim *s, int fd, uint32_t size,
 	enum vitrin_tree_source source);
 
+/* The bridge's word on whether its tree describes the pixels last composed
+ * (a11y.h, DESCRIBED). True sends `mark_described` on the next commit, one of
+ * its own if the app draws nothing; false takes back one not yet sent. While
+ * a native tree owns the surface this says nothing: that tree is set with the
+ * app's own commit, so every commit is marked (semantic.h). */
+void vitrin_upstream_set_described(struct vitrin_shim *s, bool described);
+
 /* A memfd holding `len` bytes of `data`, sealed against shrinking, growing,
  * writing and further sealing, as push_tree's IDL requires; or -1, errno set.
  * The one way either source makes the fd it stages. */
 int vitrin_upstream_tree_memfd(const uint8_t *data, size_t len);
 
-/* True when a staged tree can only go up on a commit of its own: one is
- * staged, the frame path is free, and the core has a buffer to re-present
+/* True when a staged tree, or a mark, can only go up on a commit of its own:
+ * one is staged, the frame path is free, and the core has a buffer to re-present
  * (a commit before any attach is a protocol violation). */
 bool vitrin_upstream_tree_waiting(const struct vitrin_shim *s);
 
-/* Send the staged tree on a commit with no new buffer: `push_tree` then
- * `commit`, which the core answers like any commit, with one `frame_done`.
+/* Send the staged tree, the mark, or both on a commit with no new buffer:
+ * `push_tree`, `mark_described`, then `commit`, which the core answers like any commit, with one `frame_done`.
  * For a tick that composed no new pixels (output.c). False when the link
  * failed. */
 bool vitrin_upstream_commit_tree(struct vitrin_shim *s);

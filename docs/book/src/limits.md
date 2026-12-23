@@ -1892,6 +1892,21 @@ and would leave the button refused for as long as it runs. And a `node:` grant
 stays on the button through such a change: a grant given for one row of a list
 that recycles its rows covers whichever row is drawn there next.
 
+**An agent that may see one element does not see what was just drawn on it.**
+Most apps do not say when an element moves, so after every frame the sandbox
+reads each element's place again before it shows a `node:` grant what that
+frame drew. That takes at least a tenth of a second after the last frame, and
+longer after a scroll. Until then whatever was drawn since is black in the
+capture: a blinking text cursor blacks out itself, a scroll everything that
+scrolled. If any element of the window has moved, appeared or gone, the
+capture is black throughout until the readings are done, and they are not done
+while the app keeps drawing. And some small changes are reported as the whole
+window redrawn, which blacks out all of it: Firefox does that for an animated
+element. So a page with a spinner anywhere in it is black for such a grant
+nearly all the time. An app that lays a move out and draws it late,
+later than those readings take, can still show the neighbouring element for
+that moment.
+
 <!-- limit: agent-cursor-visible-realm-only -->
 **The agent cursor is drawn only for the visible realm.** The core paints a
 small crosshair where an agent is pointing, so a human can see that an agent
@@ -2047,7 +2062,10 @@ as those fifteen apps keep running, and revocation will not get one back.
 it.** The cap counts *live* realms, not launches: `Realm::occupies_capacity`
 excludes the terminal state and `capacity_used` — not `len` — is what a launch
 is refused against, so when a realm's app exits its slot returns and the
-session can launch again. Sixteen *simultaneously live* realms is the limit,
+session can launch again. The slot returns when the core has **reaped** the
+realm's process, not when the realm stops answering: a shim that closes its
+core connection and stays is asked to leave with `SIGTERM`, killed with
+`SIGKILL` two to three seconds later, and counted until then. Sixteen *simultaneously live* realms is the limit,
 not sixteen launches per session. Both halves have to be published together or
 each becomes a lie: **no principal and no wire request can end a realm** —
 revocation, disconnect and the dead-man switch all leave the process running
@@ -2061,10 +2079,18 @@ whether to approve one.
 **Launched realms accumulate for the life of a session.** An exited realm
 keeps its row so `unavailable` keeps meaning *not ever*, so a session that
 launches continuously grows a table of dead names it never frees. It costs no
-process, no descriptor and no pixels — a name and a spawn config — and it is
-bounded only by the grant's rate ceiling and expiry, not by a count. A
+process, no descriptor and no pixels — a name, a spawn config, and the realm's
+runtime directory, which is kept as evidence and removed when the session
+ends — and it is bounded only by the grant's rate ceiling and expiry, not by a count. A
 long-lived session driven by an agent launching on a timer will grow that
 table without limit.
+
+**With `--isolation=off`, what the core kills is the shim and nothing under
+it.** There is no pid namespace to die with it, so a killed shim's app lives on
+under init, uncounted; and if the core itself is killed, a shim that ignores
+its closed connection lives on too. At the default isolation neither happens:
+the app dies with its shim, and a realm whose core has died is ended within
+about two seconds.
 
 <!-- limit: clipboard-is-a-bounded-channel -->
 **A human can now move text between two realms, and that is a channel with a

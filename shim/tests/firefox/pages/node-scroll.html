@@ -1,0 +1,44 @@
+<!doctype html>
+<!--
+  GHSA-mfwp-6fhv-hw52: a page that scrolls itself. Two 240 px bands, one above
+  the other: "Granted" is green and "Secret" is magenta. Every scroll of 240 px
+  puts Secret exactly where Granted was, and Firefox sends no accessibility
+  signal for it, so between that frame and the shim's next re-read the tree
+  still has Granted there. `?scroll=0` leaves out the scrolling, `?caret` adds
+  a focused field with a blinking caret, `?spin` an animation that never stops.
+-->
+<meta charset="utf-8">
+<title>vitrin node scroll</title>
+<style>
+  body { margin: 0; }
+  .pad { height: 120px; }
+  .band { height: 240px; }
+  .tail { height: 1800px; }
+  #extra { position: fixed; right: 20px; top: 20px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .spin { width: 40px; height: 40px; background: #0000ff; animation: spin 1s linear infinite; }
+</style>
+<div class="pad"></div>
+<div class="band" role="group" aria-label="Granted" style="background:#00a000"></div>
+<div class="band" role="group" aria-label="Secret" style="background:#ff00ff"></div>
+<div class="tail"></div>
+<div id="extra"></div>
+<script>
+  const ask = new URLSearchParams(location.search);
+  const every = Number(ask.get('scroll') ?? 3000);
+  let down = false;
+  if (every > 0) {
+    setInterval(() => {
+      down = !down;
+      window.scrollTo({ top: down ? 240 : 0, behavior: 'instant' });
+    }, every);
+  }
+  const extra = document.getElementById('extra');
+  if (ask.has('caret')) {
+    extra.innerHTML = '<input aria-label="Field">';
+    extra.firstChild.focus();
+  }
+  if (ask.has('spin')) {
+    extra.innerHTML = '<div class="spin"></div>';
+  }
+</script>

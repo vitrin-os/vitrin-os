@@ -171,6 +171,20 @@ total_commits="$(summary_field "$CORE_LOG" commits)"
 	|| fail "only $small_commits of $total_commits commits were damage-only; expected a majority"
 ok "$small_commits of $total_commits commits forwarded <=5% of the surface ($small were exactly 32x32)"
 
+# A frame in which the app drew nothing says so, with one empty rectangle. The
+# core takes what a frame's damage leaves out for unchanged and what it names
+# for changed, so the whole surface here would black out a node: capture for
+# nothing, and no rectangle would do the same.
+run_scenario still "--run-ms 5000" timeout 6 "$DAMAGE_CLIENT" --run-ms 2500 --still
+nothing="$(grep -c '^EV damage x=0 y=0 w=0 h=0$' "$CORE_LOG" || true)"
+whole="$(sed '1,/^EV damage x=0 y=0 w=0 h=0$/d' "$CORE_LOG" \
+	| grep -c "^EV damage x=0 y=0 w=$VIEW_W h=$VIEW_H$" || true)"
+(( nothing >= 5 )) || fail "expected empty damage for the frames that drew nothing, saw $nothing:
+$(grep '^EV damage' "$CORE_LOG" | sort | uniq -c | sort -rn | head)"
+# The window closing is the one frame left that does change all of it.
+(( whole <= 1 )) || fail "$whole frames after the window's first claimed the whole surface"
+ok "$nothing frames that drew nothing said so"
+
 echo "== (C) the app is paced by the core, not by the shim =="
 # Baseline: a fast core. The client draws on frame callbacks, so this is the
 # rate the shim's own output timer allows.

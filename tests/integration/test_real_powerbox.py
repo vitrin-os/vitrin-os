@@ -1478,6 +1478,66 @@ class RealPowerboxDesignation(IntegrationTest):
         )
 
 
+    def test_an_agent_cannot_act_while_its_own_picker_is_up(self):
+        """GHSA-pxmp-cjfm-w3pm: a designation of this principal's own that is
+        still waiting on the human holds its clicks, its text and its layout
+        uses `consent_held`, and not its captures.
+
+        The app is the witness: `click-target` prints `HIT` for a click that
+        reached it. The same click after the picker closes is the control.
+        """
+        core = self.real_core()
+        injector = self._assert_instrumented(core)
+        self._spine(core)
+        self._settle()
+
+        def granted(conn, verbs):
+            grant = conn.request_grant(
+                verbs=verbs, persistence=vitrin_os.Persistence.WHILE_RUNNING
+            )
+            petition, token = injector.await_raised()
+            self.assertEqual(injector.decide(token, "allow-while-running"), "queued")
+            injector.await_lowered(petition)
+            return grant.await_consent()
+
+        # Two connections of one principal, for the reason the test above gives.
+        asker = core.connect()
+        asking = granted(asker, ("designate.file",))
+        actor = core.connect()
+        acting = granted(
+            actor, ("observe", "actuate.pointer", "actuate.text", "layout.focus")
+        )
+        x, y, green = locate_colour(acting.observe(), self.TARGET)
+        self.assertGreaterEqual(green, MIN_TARGET_PIXELS)
+
+        def hits():
+            return [ln for ln in core.app_output().splitlines() if ln.startswith("HIT ")]
+
+        ask = _Ask(asker, asking)
+        self.assertEqual(injector.await_picker(timeout=20.0)["state"], "shown")
+        with self.assertRaises(errors.ConsentHeld):
+            acting.pointer.click(x, y)
+        with self.assertRaises(errors.ConsentHeld):
+            acting.text.type("x")
+        acting.focus()
+        with self.assertRaises(errors.ConsentHeld):
+            actor.sync(acting)
+        acting.observe()
+
+        self.assertEqual(injector.cancel(), "queued")
+        self.assertEqual(ask.result(self).code, protocol.PowerboxRefusal.CANCELLED)
+        time.sleep(0.5)
+        self.assertEqual(hits(), [], "a held click must never reach the app")
+
+        acting.pointer.click(x, y)
+        deadline = time.monotonic() + 10.0
+        while not hits() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(
+            len(hits()), 1, "the same click must land once the picker is gone"
+        )
+
+
 class PowerboxWithoutAPickerRoot(IntegrationTest):
     """The positive control for the whole file: no `[[picker]]` table, no
     designation.

@@ -376,6 +376,18 @@ and reading until `done`, raising on any `refused` seen.
 `retry_after_ms` is greater than zero **only** for `rate_limited`, where it
 hints when the token bucket refills; for every other code it is 0.
 
+#### The refused-use ceiling
+
+A use that is not performed spends no token of the grant's `max_event_rate`,
+but the core still judged it. So a server bounds, **per connection and across
+all its grants**, how many uses per second it answers with `refused` (sent or
+coalesced) or with [`stale`](#stale). A client past that bound is closed: fatal
+[`resource_exhausted`](01-vitrin_handshake.md). The bound is the server's, and
+never below 1000 uses in one second, so an agent that sends pointer moves at
+1000 Hz while every one is refused keeps its connection.
+
+> The shipped core allows a burst of 1024 and refills 1024 per second.
+
 Because `refused` is a use-time event, it may reference a facet whose grant has
 already gone dead. This is expected: `refused` remains the enforcement-bearing
 signal even for expired and revoked grants (`expired`, `revoked` codes), and
@@ -428,7 +440,8 @@ The facet pages state the whole order.
 fire-and-forget actuations was not performed. Unlike `refused` for the same
 requests, `stale` is **never coalesced**: every node-addressed actuation not
 performed is answered, in request order, so an agent that issues a
-[`sync`](01-vitrin_handshake.md) after its actuations knows of every one.
+[`sync`](01-vitrin_handshake.md) after its actuations knows of every one. Each
+counts against the connection's [refused-use ceiling](#the-refused-use-ceiling).
 
 **`current_epoch`** is the view's epoch when the use was judged: the version an
 [`observe_tree`](06-vitrin_view.md#observe_tree-since-2) at that moment would
@@ -748,18 +761,19 @@ realm's surface.
 
 | use | under a `node:` grant |
 |---|---|
-| `capture_frame` | the whole realm view at its full size, with **every pixel outside those rectangles redacted** to opaque black (frame bytes `00 00 00 ff`); a frame the tree does not yet describe is redacted whole |
+| `capture_frame` | the whole realm view at its full size, with **every pixel outside those rectangles redacted** to opaque black (frame bytes `00 00 00 ff`); so is every pixel inside them that was drawn since the realm's shim last said its tree describes the surface, and the whole frame when the core cannot tell which those are ([`mark_described`](10-vitrin_shim_surface.md#mark_described-since-2)) |
 | `observe_tree` | the subtree rooted at the node; nothing outside it is served, whole or as a delta, and a delta is the difference between two subtrees |
 | pointer `move` | delivered if the point (after clamping) is in those rectangles; otherwise refused `not_granted` and nothing is delivered |
 | pointer `button`, `scroll` | delivered at **this grant's own last admitted move**, re-asserted first, if that point is in those rectangles now; otherwise (or before any move) refused `not_granted` and nothing is delivered |
-| text `type` | delivered if the tree has exactly one focused node and it is in the subtree; otherwise refused `not_granted` and nothing is delivered |
-| pointer `click_node`, text `type_into` *(since 2)* | compared only if the target is in the subtree now; a target outside it, or no longer in the tree, is refused `not_granted` and never compared, so never answered [`stale`](#stale). A target in the subtree is then judged as under any grant: `stale` if it is not as observed (for `type_into`, including not being the tree's one focused node) |
+| text `type` | delivered if the tree has exactly one focused node and it is in the subtree, and the text cannot move focus and go on (below); otherwise refused `not_granted` and nothing is delivered |
+| pointer `click_node`, text `type_into` *(since 2)* | compared only if the target is in the subtree now; a target outside it, or no longer in the tree, is refused `not_granted` and never compared, so never answered [`stale`](#stale). A target in the subtree is then judged as under any grant: `stale` if it is not as observed (for `type_into`, including not being the tree's one focused node). A `type_into` whose text could move focus and go on is refused `not_granted` as a `type` is |
 
 The scope check sits right after `no_surface` in the chokepoint's chain, so a
 vacant realm still answers `no_surface`, and before the compare-and-swap
 comparison of the node-addressed requests, `consent_held`, `preempted` and the
 rate bucket: whether the grant reaches the target is the grant's own
-judgement, and a refused out-of-scope use spends no token.
+judgement, and a refused out-of-scope use spends no token. It counts against
+the connection's [refused-use ceiling](#the-refused-use-ceiling) instead.
 
 **A node that is gone covers nothing, forever.** The core's ids
 ([P2.2.1](12-semantic-nodes.md)) stay on one element for as long as the core
@@ -779,6 +793,18 @@ page re-renders asks for a new grant.
 
 Consequences worth stating rather than deriving:
 
+- **A capture is black where the app has just drawn.** For an app read through
+  its accessibility stack, the shim can say that the tree fits a frame only
+  after it has read every node again, at least 100 ms after that frame, and an
+  app that moved something is read twice more. Until then every pixel drawn
+  since is redacted. A blinking caret costs its own rectangle, a scroll the
+  whole scrolled area, and a frame reported as wholly redrawn, as Firefox's
+  are while an element is animated, everything. The capture is redacted **whole** once any element of
+  the window has moved, come or gone, until the shim has said the new tree
+  fits; so an app that moves one and never stops drawing is not served to a
+  `node:` grant at all, and neither is one that has not once stopped since it
+  started. An agent that gets black where it expected the element captures
+  again. An app that sets its own tree has no such wait.
 - **Whole-realm authority covers every node; a node covers no wider.** A
   null-or-empty `resource` covers any `node:`; a `node:` covers itself and its
   descendants, never the whole realm, never a `net:` endpoint, never a sibling.
@@ -799,6 +825,14 @@ Consequences worth stating rather than deriving:
 - **Focus is as of the app's last tree.** Text is admitted against the focused
   node the app last stated; if the app moved focus since, the text lands where
   focus is when it arrives. The window is one tree push.
+- **A text may not move focus and go on.** Focus is judged once for a whole
+  text, so one holding a tab, or a newline anywhere but at its end, is refused
+  `not_granted` whole: the rest of it would land in whichever element the key
+  moved focus to. The rule is
+  [`type`](08-vitrin_actuator_text.md#under-a-node-grant)'s.
+- **Return acts on the focused element, and may reach past it.** A closing
+  newline is delivered, and in many apps it submits the form around the field.
+  `actuate_text` over a field is authority to do that.
 - **The consent card does not name the node.** It names the principal, the
   realm and the verbs, so what the human approves reads as the whole realm and
   the grant is narrower than the card: the safe direction, and still a card

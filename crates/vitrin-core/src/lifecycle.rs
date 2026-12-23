@@ -61,7 +61,7 @@
 //!
 //! | | fd 3 closed | fd 3 open |
 //! |---|---|---|
-//! | **process alive** | EOF only: a shim that hung up but lives. Marked dead, asked to leave, reaped by the following `SIGCHLD`. | alive |
+//! | **process alive** | EOF only: a shim that hung up but lives. Marked dead, asked to leave, `SIGKILL`ed if it stays ("A shim that hangs up and stays" below), reaped by the following `SIGCHLD`. | alive |
 //! | **process dead** | the ordinary case: EOF *and* `SIGCHLD`, in either order | `SIGCHLD` only: the shim leaked fd 3 to another process before dying, so nothing closes it. Without the signal this realm would look alive forever. |
 //!
 //! That bottom-right cell is the entire reason the `SIGCHLD` source is not
@@ -168,6 +168,28 @@
 //! reset every realm this core spawns would take rung 3 every time, and
 //! the ladder would be decorative.
 //!
+//! # A shim that hangs up and stays (GHSA-63xq-4gp9-v9rw)
+//!
+//! The ladder above runs at the *session's* end. A realm can also end in the
+//! middle of one, with its connection closed and its process alive, and that
+//! path used to send one `SIGTERM` and never look again: a shim that ignored
+//! it lived on with its app, unseen by the realm cap, for the rest of the
+//! session. The same rungs now apply without the blocking:
+//!
+//! - [`RealmLifecycle::note_connection_closed`] sends the `SIGTERM` and
+//!   remembers when.
+//! - The session's one-second sweep calls [`RealmLifecycle::chase`], which
+//!   sends `SIGKILL` once [`ShutdownTiming::term_grace`] has passed. So a
+//!   stubborn shim is gone about three seconds after it hung up.
+//! - Until its process is reaped the realm is
+//!   [`Ending`](crate::realm::RealmState::Ending), which costs capacity.
+//!
+//! **And if the core itself dies**, by `SIGKILL` or a crash, no ladder runs.
+//! At `--isolation=default` the supervisor is told by the kernel
+//! (`PR_SET_PDEATHSIG`) and runs rungs 2 and 3 itself, on the same grace
+//! period (`vitrin_realm_init::TERM_GRACE`). At `--isolation=off` there is no
+//! supervisor: a shim that ignores its core's hang-up outlives it.
+//!
 //! # The orphan residual, and its closure at `--isolation=default`
 //!
 //! This section used to publish a gap: rung 3 killed the shim, a shim killed
@@ -238,6 +260,15 @@
 //! decide this realm is stale and start purging a tree this one is still
 //! taking apart.
 //!
+//! **A realm that ends mid-session keeps its tree but not its descriptors.**
+//! Once it is reaped the embedder drops the [`RealmLifecycle`], and with it
+//! the `flock`; holding both for every realm a session ever launched ran the
+//! core out of descriptors after about 500 launches (GHSA-63xq-4gp9-v9rw).
+//! What is left is [`RealmRemains`], a path. Its tree may be purged by
+//! another core from then on, which is correct, because it *is* stale; so
+//! [`RealmRemains::remove`] wins the lock again before it deletes, and leaves
+//! a tree somebody else has claimed alone.
+//!
 //! # Clocks and blocking
 //!
 //! Unlike the grant table, the petition registry, and the chokepoint --
@@ -295,7 +326,9 @@ impl Default for ShutdownTiming {
     fn default() -> Self {
         Self {
             hangup_grace: Duration::from_millis(250),
-            term_grace: Duration::from_secs(2),
+            // Shared with the supervisor, which runs the same rung by itself
+            // when this core is no longer there to.
+            term_grace: vitrin_realm_init::TERM_GRACE,
         }
     }
 }
@@ -720,6 +753,10 @@ pub(crate) struct RealmLifecycle {
     /// Recorded only on a `kill(2)` that *succeeded*: a signal the kernel
     /// refused was never delivered and must not be claimed.
     core_signals: Vec<i32>,
+    /// When the core asked a shim that had hung up to leave, which is when
+    /// its grace period started. `None` for a realm that is alive, and for
+    /// one that was already reaped when its connection ended.
+    asked_to_leave: Option<Instant>,
     /// Whether the runtime tree has already been removed, so a second
     /// [`RealmLifecycle::shutdown`] does not log a failure to delete
     /// something that is correctly gone.
@@ -795,6 +832,7 @@ impl RealmLifecycle {
             death: None,
             exit: None,
             core_signals: Vec::new(),
+            asked_to_leave: None,
             runtime_dir_removed: false,
         })
     }
@@ -932,7 +970,7 @@ impl RealmLifecycle {
             // A shim that outlived its core connection can never paint
             // again and must not keep holding the realm's runtime tree.
             // Asked, not killed: it may be mid-teardown of its own app,
-            // and the ladder escalates later if it is not.
+            // and [`Self::chase`] insists later if it is not.
             //
             // "not been reaped", NOT "is still running": reaching here does
             // not mean the shim is alive. The kernel releases a dying
@@ -948,8 +986,61 @@ impl RealmLifecycle {
                 "shim connection ended and its process has not been reaped; asking it to exit"
             );
             self.signal(libc::SIGTERM);
+            self.asked_to_leave.get_or_insert_with(Instant::now);
         }
         died
+    }
+
+    /// Whether the realm is over while its process has not been reaped --
+    /// the state [`Self::chase`] exists to end.
+    pub fn is_ending(&self) -> bool {
+        self.death.is_some() && self.child.is_some()
+    }
+
+    /// Follow up on a shim that outlived its connection: reap it if it has
+    /// gone, and `SIGKILL` it if `grace` has passed since it was asked to
+    /// leave (module docs, "A shim that hangs up and stays"). Never blocks;
+    /// the `SIGCHLD` the kill causes, or the next call, collects the corpse.
+    ///
+    /// Harmless on any other realm: one that is alive or already reaped is
+    /// left alone.
+    pub fn chase<H: PreemptionHook>(
+        &mut self,
+        now: Instant,
+        grace: Duration,
+        teardown: &mut RealmTeardown<'_, '_, H>,
+    ) {
+        if !self.is_ending() || self.poll_exit(teardown) {
+            return;
+        }
+        let overdue = self
+            .asked_to_leave
+            .is_some_and(|asked| now.saturating_duration_since(asked) >= grace);
+        // Once is enough: `SIGKILL` cannot be refused, and a `kill(2)` that
+        // failed is not in the set, so that one is tried again.
+        if !overdue || self.core_signals.contains(&libc::SIGKILL) {
+            return;
+        }
+        tracing::warn!(
+            realm = %self.realm_id,
+            pid = self.pid,
+            grace_ms = grace.as_millis(),
+            "shim closed its core connection and ignored SIGTERM for the whole grace period; \
+             sending SIGKILL"
+        );
+        self.signal(libc::SIGKILL);
+    }
+
+    /// What a reaped realm leaves on disk, for the embedder that is about to
+    /// drop this lifecycle and its descriptors. `None` while the process is
+    /// unreaped, and once the tree has been removed.
+    pub fn remains(&self) -> Option<RealmRemains> {
+        (self.death.is_some() && self.child.is_none() && !self.runtime_dir_removed).then(|| {
+            RealmRemains {
+                realm_id: self.realm_id.clone(),
+                runtime_dir: self.runtime_dir.clone(),
+            }
+        })
     }
 
     /// A `SIGCHLD` hint arrived (or the caller wants to check anyway):
@@ -1165,8 +1256,15 @@ impl RealmLifecycle {
 
         // 2. The realm stops admitting petitions, through the single
         //    vacancy predicate (`Realm::admits_petitions`). No restart
-        //    policy: this state is terminal.
-        if !teardown.realms.mark_exited(&self.realm_id, self.pid) {
+        //    policy: nothing leads back from here. Its slot under the realm
+        //    cap comes back only once the process is reaped, which
+        //    `collect_exit` may already have done.
+        let known = if self.child.is_none() {
+            teardown.realms.mark_exited(&self.realm_id, self.pid)
+        } else {
+            teardown.realms.mark_ending(&self.realm_id, self.pid)
+        };
+        if !known {
             // A realm the registry does not know is a wiring bug, not a
             // runtime condition -- but the surface is already down, which
             // is the fail-closed half.
@@ -1223,6 +1321,8 @@ impl RealmLifecycle {
         // first is not buried twice, and one whose SIGCHLD arrived first
         // is buried here.
         self.die(DeathCause::ProcessExit, teardown);
+        // A realm that died before its process did was `Ending` until now.
+        teardown.realms.mark_exited(&self.realm_id, self.pid);
 
         teardown.recorder.record(Event::RealmExited {
             realm: &self.realm_id,
@@ -1367,6 +1467,32 @@ impl RealmLifecycle {
                 path = %self.runtime_dir.display(),
                 "realm runtime directory {detail}; the next start's stale purge will collect it"
             ),
+        }
+    }
+}
+
+/// The runtime tree of a realm that ended mid-session: all that is kept of
+/// it once its process is reaped and its descriptors are closed (module docs,
+/// "The runtime tree").
+#[derive(Debug)]
+pub(crate) struct RealmRemains {
+    realm_id: RealmId,
+    runtime_dir: PathBuf,
+}
+
+impl RealmRemains {
+    /// Remove the tree at the session's orderly end. Best effort with a loud
+    /// failure, exactly like the tree of a realm that was still running.
+    pub fn remove(self) {
+        if let Err(detail) =
+            spawn::remove_released_runtime_dir(&self.runtime_dir, self.realm_id.as_str())
+        {
+            tracing::warn!(
+                realm = %self.realm_id,
+                path = %self.runtime_dir.display(),
+                "ended realm's runtime directory {detail}; the next start's stale purge will \
+                 collect it"
+            );
         }
     }
 }
@@ -1995,7 +2121,7 @@ mod tests {
             width: VIEW_W,
             height: VIEW_H,
             surface: None,
-            current: true,
+            undescribed: Some(&[]),
         }));
         assert!(
             matches!(
@@ -2023,7 +2149,7 @@ mod tests {
                 width: VIEW_W,
                 height: VIEW_H,
                 surface: None,
-                current: true,
+                undescribed: Some(&[]),
             },
         ));
         assert_eq!(

@@ -1041,7 +1041,9 @@ impl HeadlessState {
                 format!(
                     "picker shown {} {} {} {} {selected}",
                     id.get(),
-                    session.cursor(),
+                    session
+                        .cursor()
+                        .map_or_else(|| "-".into(), |at| at.to_string()),
                     session.visible(),
                     match session.focus() {
                         crate::picker::session::Focus::Listing => "listing",

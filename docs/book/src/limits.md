@@ -2047,7 +2047,10 @@ as those fifteen apps keep running, and revocation will not get one back.
 it.** The cap counts *live* realms, not launches: `Realm::occupies_capacity`
 excludes the terminal state and `capacity_used` — not `len` — is what a launch
 is refused against, so when a realm's app exits its slot returns and the
-session can launch again. Sixteen *simultaneously live* realms is the limit,
+session can launch again. The slot returns when the core has **reaped** the
+realm's process, not when the realm stops answering: a shim that closes its
+core connection and stays is asked to leave with `SIGTERM`, killed with
+`SIGKILL` two to three seconds later, and counted until then. Sixteen *simultaneously live* realms is the limit,
 not sixteen launches per session. Both halves have to be published together or
 each becomes a lie: **no principal and no wire request can end a realm** —
 revocation, disconnect and the dead-man switch all leave the process running
@@ -2061,10 +2064,18 @@ whether to approve one.
 **Launched realms accumulate for the life of a session.** An exited realm
 keeps its row so `unavailable` keeps meaning *not ever*, so a session that
 launches continuously grows a table of dead names it never frees. It costs no
-process, no descriptor and no pixels — a name and a spawn config — and it is
-bounded only by the grant's rate ceiling and expiry, not by a count. A
+process, no descriptor and no pixels — a name, a spawn config, and the realm's
+runtime directory, which is kept as evidence and removed when the session
+ends — and it is bounded only by the grant's rate ceiling and expiry, not by a count. A
 long-lived session driven by an agent launching on a timer will grow that
 table without limit.
+
+**With `--isolation=off`, what the core kills is the shim and nothing under
+it.** There is no pid namespace to die with it, so a killed shim's app lives on
+under init, uncounted; and if the core itself is killed, a shim that ignores
+its closed connection lives on too. At the default isolation neither happens:
+the app dies with its shim, and a realm whose core has died is ended within
+about two seconds.
 
 <!-- limit: clipboard-is-a-bounded-channel -->
 **A human can now move text between two realms, and that is a channel with a
@@ -2753,25 +2764,34 @@ two brackets. Say that plainly rather than let a reader infer that only rare
 ideographs are affected. **No issue tracks the subset**: it is a decided bound
 with a written derivation beside the asset, not a gap somebody forgot to fill.
 
-**Row distinctness is per listing, not global: two files in *different*
-directories may render alike.** Global pixel-injectivity is impossible and it
-is worth saying so plainly rather than letting the stronger claim be assumed —
-a row is a bounded raster, so there are finitely many images it can be, while
-the set of legal filenames is not finite. Some pair of names must collide. What
-the picker guarantees instead is the property that protects the human in front
-of it: **no two rows of one listing render alike.** The core rasterizes each
-row's name field, digests those pixels, and where two rows digest alike it marks
-them apart in a reserved gutter (`#1`, `#2`) that elision cannot eat — and a
-collision group bigger than the gutter can label refuses the listing outright
-rather than drawing two rows it cannot tell apart. Filtering as you type
-inherits that, because distinctness survives taking a subset. What is *not*
-claimed: that a name is unique across the filesystem, or that a name you
-approved in one directory cannot be imitated in another one you visit later.
-The half that *is* global is weaker than pixels and is proven: distinct bytes
-produce distinct transcript *text*, witnessed by a decoder that inverts the
-encoder for every input. **No issue tracks this**, because it is a boundary
-rather than a gap — there is no version of this picker in which the global
-property holds.
+**Row distinctness is about the rows on screen, not global: two files that are
+never on the card together may render alike.** Global pixel-injectivity is
+impossible and it is worth saying so plainly rather than letting the stronger
+claim be assumed — a row is a bounded raster, so there are finitely many images
+it can be, while the set of legal filenames is not finite. Some pair of names
+must collide. What the picker guarantees instead is the property that protects
+the human in front of it: **no two rows on the card at the same time render
+alike.** The core rasterizes the name field of each row it is about to draw, and
+of one more on each side, digests those pixels, and where two rows digest alike
+it marks them apart in a reserved gutter that elision cannot eat. The mark is
+the row's place in the whole folder (`#1`, `#2`, …), so it stays with the file
+while you scroll or filter. Until GHSA-qjrr-fvr4-g8hc the whole folder was
+compared, which stopped the core for a second on a large one. What is *not*
+claimed: that a name is unique across the filesystem or across one long folder,
+or that a name you approved in one directory cannot be imitated in another one
+you visit later. The half that *is* global is weaker than pixels and is proven:
+distinct bytes produce distinct transcript *text*, witnessed by a decoder that
+inverts the encoder for every input. **No issue tracks this**, because it is a
+boundary rather than a gap — there is no version of this picker in which the
+global property holds.
+
+**A file picker can appear while you type, and what protects you is a pause and
+a choice.** The agent decides when to ask. So the picker ignores the keyboard
+until no key has been pressed for half a second, and Enter hands over nothing
+until you have moved to a row with an arrow key (GHSA-q2hq-g3ff-m3ff). A person
+who stops for half a second and then presses an arrow and Enter, meaning both
+for the app and not looking at the card, still hands over the first file. **No
+issue tracks this**: any card that a key can answer has some such sequence.
 
 **A designation reaches only a powerbox-aware app, and a legacy application
 that expects a path gets nothing.** What the picker delivers to a realm is a

@@ -4054,6 +4054,32 @@ pub(crate) fn remove_runtime_dir(runtime_dir: &Path) -> Result<(), String> {
     purge_stale_runtime_dir(&parent_fd, name, runtime_dir)
 }
 
+/// [`remove_runtime_dir`] for a realm whose lock this core has let go of
+/// ([`crate::lifecycle::RealmRemains`]): win the lock again first, because a
+/// tree nobody holds may have been purged and claimed by another core since.
+/// If one has, the tree is that core's and this is an error, not a delete.
+pub(crate) fn remove_released_runtime_dir(
+    runtime_dir: &Path,
+    realm_id: &str,
+) -> Result<(), String> {
+    let parent = runtime_dir
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", runtime_dir.display()))?;
+    // `$XDG_RUNTIME_DIR/vitrin-0/<realm>`, so the base is one level further up.
+    let lock_path = parent
+        .parent()
+        .ok_or_else(|| format!("{} has no runtime base", runtime_dir.display()))
+        .and_then(|base| {
+            paths::realm_lock_path_in(base, realm_id).map_err(|e| format!("has no lock path: {e}"))
+        })?;
+    let lock_name = lock_path
+        .file_name()
+        .ok_or_else(|| format!("{} has no final component", lock_path.display()))?;
+    let _lock = lock_realm(&open_owned_dir(parent)?, lock_name, &lock_path, realm_id)
+        .map_err(|e| format!("was not removed: {e}"))?;
+    remove_runtime_dir(runtime_dir)
+}
+
 impl Drop for RuntimeDirGuard {
     fn drop(&mut self) {
         if self.armed {

@@ -133,7 +133,7 @@ The pointer **stays where the click put it**, so a later `move`, `button` or `sc
 - `revoked` — the grant was revoked (hold-Esc, panel, or policy); effective on the very next request.
 - `rate_limited` — the grant's `max_event_rate` token bucket is empty; `retry_after_ms` hints the refill.
 - `preempted` — physical human input owns the target right now. *(What "the target" is with several realms is the server's to decide and the IDL does not fix it; see [`vitrin_grant`](04-vitrin_grant.md#refusal) for what the reference core answers.)*
-- `consent_held` — a consent prompt is up; agent actuation is refused, never delivered to the app.
+- `consent_held` — a prompt of this principal's own is up, its pending petition's or its own [file picker](13-vitrin_powerbox.md#while-an-ask-is-pending)'s; agent actuation is refused, never delivered to the app.
 - `no_surface` — the realm has no surface (its shim crashed or exited).
 - `internal` — a server-side failure during this use.
 

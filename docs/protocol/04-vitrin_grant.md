@@ -765,8 +765,8 @@ realm's surface.
 | `observe_tree` | the subtree rooted at the node; nothing outside it is served, whole or as a delta, and a delta is the difference between two subtrees |
 | pointer `move` | delivered if the point (after clamping) is in those rectangles; otherwise refused `not_granted` and nothing is delivered |
 | pointer `button`, `scroll` | delivered at **this grant's own last admitted move**, re-asserted first, if that point is in those rectangles now; otherwise (or before any move) refused `not_granted` and nothing is delivered |
-| text `type` | delivered if the tree has exactly one focused node and it is in the subtree; otherwise refused `not_granted` and nothing is delivered |
-| pointer `click_node`, text `type_into` *(since 2)* | compared only if the target is in the subtree now; a target outside it, or no longer in the tree, is refused `not_granted` and never compared, so never answered [`stale`](#stale). A target in the subtree is then judged as under any grant: `stale` if it is not as observed (for `type_into`, including not being the tree's one focused node) |
+| text `type` | delivered if the tree has exactly one focused node and it is in the subtree, and the text cannot move focus and go on (below); otherwise refused `not_granted` and nothing is delivered |
+| pointer `click_node`, text `type_into` *(since 2)* | compared only if the target is in the subtree now; a target outside it, or no longer in the tree, is refused `not_granted` and never compared, so never answered [`stale`](#stale). A target in the subtree is then judged as under any grant: `stale` if it is not as observed (for `type_into`, including not being the tree's one focused node). A `type_into` whose text could move focus and go on is refused `not_granted` as a `type` is |
 
 The scope check sits right after `no_surface` in the chokepoint's chain, so a
 vacant realm still answers `no_surface`, and before the compare-and-swap
@@ -813,6 +813,14 @@ Consequences worth stating rather than deriving:
 - **Focus is as of the app's last tree.** Text is admitted against the focused
   node the app last stated; if the app moved focus since, the text lands where
   focus is when it arrives. The window is one tree push.
+- **A text may not move focus and go on.** Focus is judged once for a whole
+  text, so one holding a tab, or a newline anywhere but at its end, is refused
+  `not_granted` whole: the rest of it would land in whichever element the key
+  moved focus to. The rule is
+  [`type`](08-vitrin_actuator_text.md#under-a-node-grant)'s.
+- **Return acts on the focused element, and may reach past it.** A closing
+  newline is delivered, and in many apps it submits the form around the field.
+  `actuate_text` over a field is authority to do that.
 - **The consent card does not name the node.** It names the principal, the
   realm and the verbs, so what the human approves reads as the whole realm and
   the grant is narrower than the card: the safe direction, and still a card

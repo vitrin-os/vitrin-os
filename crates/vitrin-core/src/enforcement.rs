@@ -146,8 +146,11 @@
 //!       token.
 //!    b. `consent_held` (attention-contending -- actuation *and* layout, see
 //!       [`UseKind::contends_for_attention`]): the principal's own prompt is
-//!       up ([`PetitionRegistry::prompt_up_for`] -- the mapping is
-//!       documented in [`crate::petitions`]). Layout joined at WS-E.1.4
+//!       up. Two prompts count: its pending petition
+//!       ([`PetitionRegistry::prompt_up_for`] -- the mapping is
+//!       documented in [`crate::petitions`]) and a designation of its own
+//!       still waiting on the human ([`UseEnv::own_designation_pending`]).
+//!       Layout joined at WS-E.1.4
 //!       because a principal that could fullscreen over its own pending
 //!       card would be arranging the decision it is waiting on.
 //!    c. `preempted` (attention-contending, same set): physical human input
@@ -254,7 +257,9 @@
 //!   delivered at the grant's last admitted move, re-asserted first through
 //!   the same single mint, because the principal's pointer is moved by its
 //!   other grants on the realm too.
-//! - **text**: admitted while the tree's one focused node is in the subtree.
+//! - **text**: admitted while the tree's one focused node is in the subtree,
+//!   and only if no key in it can move focus before the rest of it arrives
+//!   ([`text_stays_put`]): focus is judged once, for the whole string.
 //!
 //! Every one of these reads the tree **at the use**. A node the tree no
 //! longer holds gives the empty scope, and node ids are never reissued
@@ -317,10 +322,12 @@
 //! **`consent_held` mapping**: decided and documented in
 //! [`crate::petitions`] (prompt *shown* holds, `queued` does not; keyed by
 //! verified identity across its connections; the hold ends when the
-//! petition leaves the pending table). This module only consults
-//! [`PetitionRegistry::prompt_up_for`], so P1.7.2's renderer inherits the
-//! enforcement semantics by calling `mark_prompt_shown` -- no chokepoint
-//! change.
+//! petition leaves the pending table). For petitions this module only
+//! consults [`PetitionRegistry::prompt_up_for`], so P1.7.2's renderer
+//! inherits the enforcement semantics by calling `mark_prompt_shown` -- no
+//! chokepoint change. The second prompt, a file picker, holds from the ask's
+//! admission to its terminal (IDL `vitrin_powerbox`), drawn yet or not: the
+//! designation ledger answers it, through [`UseEnv::own_designation_pending`].
 //!
 //! # One natural emission site (the P1.4.5 seam, now consumed)
 //!
@@ -759,6 +766,12 @@ impl UseKind {
 /// message: everything the chokepoint's use-context judgements and the
 /// admitted operation need, borrowed for the call.
 pub(crate) struct UseEnv<'a> {
+    /// Whether the asking principal has a designation of its own still
+    /// waiting on the human: the second prompt behind `consent_held` (step
+    /// 5b). Answered by [`crate::designation::Ledger::owes`], which keys on
+    /// the principal, so an ask on one of its connections holds its uses on
+    /// all of them.
+    pub own_designation_pending: bool,
     /// The realm's latest completed view, `None` while the realm has no
     /// surface (shim never attached, crashed, or exited): the
     /// `no_surface` judgement (capture and actuation alike) and the
@@ -1493,7 +1506,9 @@ impl Chokepoint {
                         .get(&req.grant_wire_id)
                         .and_then(|state| state.node_point)
                         .is_some_and(|(x, y)| reach.covers_point(x, y)),
-                    UseKind::Text(SeatInputKind::Text { .. }) => reach.holds_focus(),
+                    UseKind::Text(SeatInputKind::Text { text }) => {
+                        reach.holds_focus() && text_stays_put(text)
+                    }
                     // A node-addressed actuation (P2.3.2) is in scope iff
                     // its target is in the granted subtree now. A target
                     // the tree no longer holds is in no subtree, so it is
@@ -1503,7 +1518,8 @@ impl Chokepoint {
                     // exist. Its cost is named in the IDL: under a `node:`
                     // grant a removed target is answered `not_granted`
                     // where a whole-realm grant hears `stale`.
-                    UseKind::ClickNode(act) | UseKind::TypeInto(act, _) => reach.holds(act.node),
+                    UseKind::ClickNode(act) => reach.holds(act.node),
+                    UseKind::TypeInto(act, text) => reach.holds(act.node) && text_stays_put(text),
                     // Admission serves `node:` only for the three verbs
                     // above, so nothing else reaches here; if it did, a
                     // selector that cannot narrow a use must not carry it.
@@ -1586,8 +1602,10 @@ impl Chokepoint {
                 // it -- would be arranging the very decision it is waiting
                 // on. (Invariant 3 makes the card itself untouchable
                 // whatever this gate does; this gate is the layer above,
-                // and both exist.)
-                if petitions.prompt_up_for(req.principal) {
+                // and both exist.) Its own file picker is such a prompt too:
+                // the human's keyboard is in it, and nobody would see what
+                // the agent did behind it.
+                if petitions.prompt_up_for(req.principal) || env.own_designation_pending {
                     break 'decide Err(Denial::Refuse(Refuse::code(Refusal::ConsentHeld)));
                 }
                 // 5c, preempted (attention-contending uses only): physical
@@ -2392,6 +2410,19 @@ fn node_scope<'a>(node: NodeSelector, env: &UseEnv<'a>) -> NodeScope<'a> {
         view.and_then(|v| v.surface),
         view.map_or((0, 0), |v| (v.width, v.height)),
     )
+}
+
+/// Whether every character of `text` lands where its first one does, as far
+/// as the core can tell (IDL `vitrin_actuator_text.type`, node scope).
+///
+/// Focus is judged once for the whole string, so under a `node:` grant
+/// nothing in it may follow a key that can move focus. A tab is delivered as
+/// Tab, whose purpose is to leave the element, so it is refused anywhere. A
+/// newline is delivered as Return, which acts on the focused element: allowed
+/// as the last character, where nothing follows it, and refused before that.
+fn text_stays_put(text: &str) -> bool {
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    !body.contains('\n') && !text.contains('\t')
 }
 
 /// Linux evdev `BTN_LEFT`, the primary button `click_node` clicks (IDL).
@@ -3515,6 +3546,7 @@ mod tests {
                     &mut self.grants,
                     &self.registry,
                     UseEnv {
+                        own_designation_pending: false,
                         realm_view: Some(&view),
                         realm_tree: Some(&self.slot),
                         tree_observer: Some(&mut observer),
@@ -3835,6 +3867,50 @@ mod tests {
         assert_eq!(used.delivered, [SeatInputKind::Text { text: "ok".into() }]);
     }
 
+    /// **One text may not carry itself out of the subtree**
+    /// (GHSA-5w2m-3xjh-843c). Focus is judged once for the whole string, and
+    /// a tab in it, or a newline with text behind it, is a key that can move
+    /// focus before the rest arrives. Both requests refuse such a text
+    /// `not_granted` with the focus where it should be, and deliver none of
+    /// it. A newline that ends the text is delivered, and a whole-realm
+    /// grant's text is not affected.
+    #[test]
+    fn a_node_grants_text_may_not_move_focus_and_go_on() {
+        let _fd = crate::capture::tests::fd_lock();
+        let into = |node, epoch, text: &str| {
+            UseKind::TypeInto(
+                NodeAct {
+                    node,
+                    expected_epoch: epoch,
+                },
+                text.into(),
+            )
+        };
+        let mut fx = NodeFixture::new(Some("button"), NodeFixture::toolbar);
+        let (button, epoch) = (core_id(&fx.slot, "button"), fx.slot.epoch());
+        for text in [
+            "x\ty", "\ty", "x\t", "\t", "x\ny", "\n\n", "x\n\t", "x\ty\n",
+        ] {
+            refused_not_granted(&fx.use_(type_(text)));
+            refused_not_granted(&fx.use_(into(button, epoch, text)));
+        }
+        for text in ["x", "x\n", "\n", ""] {
+            for kind in [type_(text), into(button, epoch, text)] {
+                let used = fx.use_(kind);
+                admitted(&used);
+                assert_eq!(used.delivered, [SeatInputKind::Text { text: text.into() }]);
+            }
+        }
+
+        let mut fx = NodeFixture::new(Some("button"), whole_realm);
+        let text = "a\tb\nc";
+        for kind in [type_(text), into(button, epoch, text)] {
+            let used = fx.use_(kind);
+            admitted(&used);
+            assert_eq!(used.delivered, [SeatInputKind::Text { text: text.into() }]);
+        }
+    }
+
     /// **The tree, under a `node:` grant**: the subtree rooted at the
     /// toolbar, and nothing else, and the empty tree once it is gone.
     #[test]
@@ -3991,6 +4067,7 @@ mod tests {
                 &mut grants,
                 &registry,
                 UseEnv {
+                    own_designation_pending: false,
                     // No view: a designation is not refused by a vacant realm
                     // (`refused_by_a_vacant_realm` is false for it), and a
                     // test that supplied one could not tell the difference.

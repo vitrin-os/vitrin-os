@@ -1145,6 +1145,10 @@ against an unrelated pending prompt.
   is the server's own); a later version's proof-of-possession exchange keeps
   the deadline armed inside VERIFYING while the server awaits the client's
   response (Appendix A). A BOUND connection may idle indefinitely.
+- **The unauthenticated phase is also bounded in number**: the server SHOULD
+  cap how many connections it holds, and MAY close any that has not reached
+  BOUND to make room, administratively as above. A client sends its `hello` as
+  soon as it is connected, and one closed before `bound` MAY connect again.
 - The `credential` is secret material: the server MUST NOT write credential
   bytes into logs, `error.message` text, or the flight recorder — at most
   `credential_type` and the byte length may be recorded.

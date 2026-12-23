@@ -69,6 +69,10 @@
 //! prompt (no display, no physical input device) and so is refused with
 //! `--consent=interactive` at startup; auto-approve is the headless policy.
 
+/// How many principal connections the core holds, and how much of its
+/// descriptor table they may use: the bounds that keep peers nobody has
+/// authenticated from costing a realm its next buffer.
+mod admission;
 /// The human's attention key (WS-E.1.7, issue #232): the core's **second**
 /// physical chord — a tapped, consumed Super that opens a short, single-use
 /// window in which the two layout verbs are not refused `preempted`, and that

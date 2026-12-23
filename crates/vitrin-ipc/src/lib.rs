@@ -102,6 +102,11 @@
 //!   [`error::PeerViolation::UnclaimedFdOverflow`]; more than that in a
 //!   single `sendmsg` is [`error::PeerViolation::AncillaryTruncated`]. Both
 //!   are transport-level fd-bomb backstops; the graduated policy is P1.2.3.
+//!   A peer with no fd-bearing message at all is held to none, before the
+//!   kernel installs any ([`Connection::refuse_fds`]).
+//! - **Running out of descriptors here is not the peer's fault.** The kernel
+//!   then drops the fd and says `MSG_CTRUNC`, which is
+//!   [`error::TransportError::OutOfDescriptors`] and never a violation.
 //! - **A peer's descriptor is never closed on the receiving thread** unless
 //!   it is plain memory, because `close(2)` can sleep for as long as the
 //!   sender likes. [`ReceivedFd`] owns every received fd and hands its close
@@ -167,7 +172,8 @@ pub use error::{LocalMisuse, PeerViolation, TransportError};
 #[cfg(feature = "server")]
 pub use event_loop::{
     reply, ConnectionEvent, ConnectionSource, DisconnectReason, ListenerEvent, ListenerSource,
-    Outbox, Waker, MAX_FRAMES_PER_DISPATCH, MAX_OUTBOX_FRAMES, MAX_RECEIVE_TIME_PER_DISPATCH,
+    Outbox, Waker, ACCEPT_RETRY_DELAY, MAX_ACCEPTS_PER_DISPATCH, MAX_FRAMES_PER_DISPATCH,
+    MAX_OUTBOX_FRAMES, MAX_RECEIVE_TIME_PER_DISPATCH,
 };
 #[cfg(feature = "client")]
 pub use listener::Listener;

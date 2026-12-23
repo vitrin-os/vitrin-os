@@ -88,9 +88,13 @@ Two properties of the machine are load-bearing for security:
   deadline armed inside VERIFYING while the server awaits the client's response (see
   [Growth](#growth)); a BOUND connection may idle indefinitely (e.g. awaiting a pending consent
   resolution).
+- **It is bounded in number too.** The server SHOULD cap how many connections it holds, and MAY
+  close any that has not reached BOUND to make room, administratively as above. A client sends
+  its `hello` as soon as it is connected, and one closed before `bound` MAY connect again.
 
 Every pre-BOUND death has its reason logged server-side: `pre_handshake` traffic, refused
-verification, deadline expiry, unframeable garbage, and backpressure alike.
+verification, deadline expiry, unframeable garbage, and backpressure alike. Closes made for
+want of room may be logged together.
 
 `hello` is legal **exactly once** per connection: its opcode is defined only in the CONNECTED
 state, so a second `hello` — in VERIFYING or BOUND — is fatal `invalid_opcode`.

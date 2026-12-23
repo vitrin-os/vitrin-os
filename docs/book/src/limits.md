@@ -2917,15 +2917,24 @@ the relay either: the same limit sits under the core's own `SCM_RIGHTS`
 delivery to the agent. It is named here because the relay is a new victim of
 it, not because the relay introduced it.
 
-**A descriptor that is slow to close holds a slot in the core's table until
-it has closed.** `close(2)` can sleep for as long as the sender chose, so the
-core never closes a peer's descriptor on its own thread, and it drops a
-connection that has 32 of them waiting. That count is per connection. A
-realm's shim has one connection and cannot start over; a process that reaches
-the core's socket can reconnect, and so can still use up the core's
-`RLIMIT_NOFILE`. A core with no slot left accepts nobody, and a descriptor the
-kernel then cannot deliver is closed by the kernel on the core's thread after
-all.
+**A hostile realm can still take descriptors the other realms need.** The core
+has one descriptor table (`RLIMIT_NOFILE`, usually 1024). Principals cannot
+fill it: the core holds at most 128 of their connections, 32 of them
+unauthenticated, takes no descriptor from them at all, and keeps a share of
+the table they may not use. A realm's shim does send descriptors, up to 253 in
+one message. The core ends such a shim, but `close(2)` can sleep for as long as
+the sender chose, so what it sent may stay in the table for that long. A few
+realms doing this together can fill it. A realm whose next buffer then finds no
+slot dies, and the journal says `core_out_of_descriptors`, so it is not taken
+for its own fault.
+
+**The connection limits can be used to keep others out.** When 32 connections
+are waiting to authenticate, the oldest is closed to make room, so a client
+that sends its `hello` at once gets in past any number of silent ones, but one
+that is slow to send it can lose its place to a flood and has to connect again.
+A holder of valid credentials can open as many as the core will hold (128, or
+about a hundred where `RLIMIT_NOFILE` is 1024) and shut everybody else out
+until it closes some.
 
 <!-- limit: no-x11 -->
 **No X11 shim.** Wayland only. Per-app X11 with an embedded WM is Phase 3.

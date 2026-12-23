@@ -14,7 +14,7 @@
 use std::collections::VecDeque;
 use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::path::Path;
 
 use rustix::net::{
@@ -153,6 +153,16 @@ pub struct Connection {
     /// Set on the first peer violation; replayed on every later receive so
     /// a caller can never read desynchronized frames past a violation.
     poisoned: Option<PeerViolation>,
+    /// Set when this process had no room for an fd the peer sent. Sticky like
+    /// `poisoned`, because the fd is gone and matching would be off by one
+    /// from here on, but not the peer's doing.
+    lost_fds: bool,
+    /// Whether this peer may send fds at all
+    /// ([`refuse_fds`](Self::refuse_fds)).
+    takes_fds: bool,
+    /// Where this connection's share of the fd table ends
+    /// ([`set_fd_ceiling`](Self::set_fd_ceiling)).
+    fd_ceiling: RawFd,
     /// Outgoing frames the non-blocking send path has parked, oldest first
     /// (FIFO preserves wire order). Empty on the blocking client path.
     send_queue: VecDeque<QueuedFrame>,
@@ -239,6 +249,9 @@ impl Connection {
             pending_fds: VecDeque::new(),
             consumed: 0,
             poisoned: None,
+            lost_fds: false,
+            takes_fds: true,
+            fd_ceiling: RawFd::MAX,
             send_queue: VecDeque::new(),
             queued_send_bytes: 0,
             queued_send_fds: 0,
@@ -281,6 +294,34 @@ impl Connection {
         let addr = SocketAddrUnix::new(path.as_ref())?;
         net::connect(&fd, &addr)?;
         Self::from_fd(fd)
+    }
+
+    /// Accept no fd from this peer, for one that has no message to put an fd
+    /// in. The first one it sends is a
+    /// [`PeerViolation::UnsolicitedFd`], and it is refused *before* the kernel
+    /// installs it: neither a slot in this process's table nor a close is
+    /// spent on it. Without this, one `sendmsg` puts up to 253 fds in the
+    /// table before anything can judge them.
+    pub fn refuse_fds(&mut self) {
+        self.takes_fds = false;
+    }
+
+    /// Park no fd for this peer whose number would be `ceiling` or higher.
+    /// The kernel hands out the lowest free number, so this leaves everything
+    /// from `ceiling` up to others, whatever filled the table below it. A
+    /// send that would cross it ends like one that crosses
+    /// [`MAX_SEND_QUEUE_FDS`].
+    pub fn set_fd_ceiling(&mut self, ceiling: RawFd) {
+        self.fd_ceiling = ceiling;
+    }
+
+    /// Whether the next fd this process opens would get a number below
+    /// `ceiling`: the check to make before giving a peer another one, for the
+    /// reason [`set_fd_ceiling`](Self::set_fd_ceiling) gives.
+    pub fn next_fd_is_below(&self, ceiling: RawFd) -> bool {
+        // Asking for the lowest free number is the only way to learn it. A
+        // failure means there is none.
+        rustix::io::fcntl_dupfd_cloexec(&self.fd, 0).is_ok_and(|next| next.as_raw_fd() < ceiling)
     }
 
     /// The peer credentials captured when this connection was created.
@@ -526,7 +567,8 @@ impl Connection {
     /// Park an unsent (tail of a) frame, enforcing both queue caps: bytes
     /// ([`MAX_SEND_QUEUE_BYTES`]) and parked duplicate fds
     /// ([`MAX_SEND_QUEUE_FDS`] -- without it, small fd-bearing frames would
-    /// let a non-reading peer pin thousands of fds inside the byte cap). On
+    /// let a non-reading peer pin thousands of fds inside the byte cap), the
+    /// latter also held below [`set_fd_ceiling`](Self::set_fd_ceiling). On
     /// overflow nothing is queued, the sticky overflow flag is set, and the
     /// dropped duplicate fd (if any) closes here -- the connection is about
     /// to die anyway.
@@ -534,6 +576,9 @@ impl Connection {
         debug_assert!(!bytes.is_empty());
         if self.queued_send_bytes + bytes.len() > MAX_SEND_QUEUE_BYTES
             || self.queued_send_fds + usize::from(fd.is_some()) > MAX_SEND_QUEUE_FDS
+            || fd
+                .as_ref()
+                .is_some_and(|fd| fd.as_raw_fd() >= self.fd_ceiling)
         {
             self.send_overflowed = true;
             return Err(TransportError::SendQueueFull {
@@ -560,6 +605,9 @@ impl Connection {
     pub fn recv_message(&mut self) -> Result<Option<Message>, TransportError> {
         if let Some(v) = self.poisoned {
             return Err(v.into());
+        }
+        if self.lost_fds {
+            return Err(TransportError::OutOfDescriptors);
         }
         loop {
             if self.unread().len() >= HEADER_LEN {
@@ -661,7 +709,7 @@ impl Connection {
     #[cfg(feature = "server")]
     pub(crate) fn has_buffered_message(&self) -> bool {
         let unread = self.unread();
-        if self.poisoned.is_some() {
+        if self.poisoned.is_some() || self.lost_fds {
             return true;
         }
         if unread.len() < HEADER_LEN {
@@ -676,6 +724,9 @@ impl Connection {
     /// and append payload bytes to the reassembly buffer. Returns the byte
     /// count (0 = EOF).
     fn fill(&mut self) -> Result<usize, TransportError> {
+        if !self.takes_fds {
+            return self.fill_without_fds();
+        }
         let mut space =
             [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(KERNEL_MAX_FDS))];
         let mut cmsg = RecvAncillaryBuffer::new(&mut space);
@@ -709,8 +760,14 @@ impl Connection {
             .flatten()
             .map(|fd| self.closer.guard(fd))
             .collect();
-        if flags.contains(ReturnFlags::CTRUNC) || received.len() > MAX_UNCLAIMED_FDS {
+        if received.len() > MAX_UNCLAIMED_FDS {
             return Err(self.poison(PeerViolation::AncillaryTruncated));
+        }
+        // The buffer has room for the most fds one message can carry, so the
+        // kernel cut this short because it could not install one *here*.
+        if flags.contains(ReturnFlags::CTRUNC) {
+            self.lost_fds = true;
+            return Err(TransportError::OutOfDescriptors);
         }
         if !received.is_empty() && self.closer.outstanding() >= MAX_DEFERRED_CLOSES {
             return Err(self.poison(PeerViolation::DeferredCloseOverflow));
@@ -725,13 +782,49 @@ impl Connection {
                 span_end,
                 fd,
             }));
+        self.append_scratch(bytes);
+        Ok(bytes)
+    }
+
+    /// [`fill`](Self::fill) for a peer that may send no fds.
+    ///
+    /// Looks before it takes. A `MSG_PEEK` with no ancillary buffer reports
+    /// attached fds as `MSG_CTRUNC` and leaves them in the socket, where they
+    /// belong to nobody's table; the socket's own closer disposes of them. The
+    /// bytes it did see carry none, so taking exactly those cannot bring one.
+    fn fill_without_fds(&mut self) -> Result<usize, TransportError> {
+        let seen = {
+            let mut iov = [IoSliceMut::new(&mut self.scratch)];
+            let msg = retry_eintr(|| {
+                net::recvmsg(
+                    &self.fd,
+                    &mut iov,
+                    &mut RecvAncillaryBuffer::default(),
+                    RecvFlags::PEEK,
+                )
+            })?;
+            if msg.flags.contains(ReturnFlags::CTRUNC) {
+                return Err(self.poison(PeerViolation::UnsolicitedFd));
+            }
+            msg.bytes
+        };
+        if seen == 0 {
+            return Ok(0);
+        }
+        let (bytes, _) =
+            retry_eintr(|| net::recv(&self.fd, &mut self.scratch[..seen], RecvFlags::empty()))?;
+        self.append_scratch(bytes);
+        Ok(bytes)
+    }
+
+    /// Move what a `recvmsg` left in `scratch` to the reassembly buffer.
+    fn append_scratch(&mut self, bytes: usize) {
         // Reclaim the consumed prefix. `recv_message` only gets here with
         // less than one whole frame unread, so this moves at most one partial
         // frame per `recvmsg` and the buffer stays bounded by two frames.
         self.recv_buf.drain(..self.recv_pos);
         self.recv_pos = 0;
         self.recv_buf.extend_from_slice(&self.scratch[..bytes]);
-        Ok(bytes)
     }
 
     fn poison(&mut self, v: PeerViolation) -> TransportError {

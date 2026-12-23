@@ -3682,7 +3682,7 @@ mod tests {
             }
             scene.commit_with_damage(
                 SurfaceContent::from_rgba(content, W, H).expect("content"),
-                Some(damage),
+                &[damage],
             );
             change(&mut on);
 

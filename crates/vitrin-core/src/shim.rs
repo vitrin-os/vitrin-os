@@ -1375,17 +1375,11 @@ impl ShimServer {
             .expect("dispatch routed on a known surface id");
         // Damage is latched (and logged — per-rectangle wire travel exists
         // so damage-only updates are verifiable in the core log) whether or
-        // not a new buffer is pending. Folded to one bounding box here — the
-        // one hint [`Scene::commit_with_damage`] wants — rather than handing
-        // the whole `Vec` further down; an empty `Vec` (no `damage` request
-        // this commit — a legal but coarse shim) folds to `None`, which the
-        // scene treats as "cannot be bounded", never as "nothing changed".
+        // not a new buffer is pending. An empty `Vec` (no `damage` request
+        // this commit — a legal but coarse shim) is what the scene treats as
+        // "cannot be bounded", never as "nothing changed".
         let damage_rects = std::mem::take(&mut state.pending_damage);
         let mut described = std::mem::take(&mut state.pending_described);
-        let damage_hint = damage_rects.iter().copied().reduce(|mut acc, r| {
-            acc.union(r);
-            acc
-        });
         tracing::trace!(
             surface = surface_id,
             damage_rects = damage_rects.len(),
@@ -1407,10 +1401,15 @@ impl ShimServer {
                 // module docs' release semantics); any deferred release it
                 // triggered has already been sent, in attach order.
                 if let Some(status) =
-                    self.apply_buffer(surface_id, pending, damage_hint, scene, importer, send)?
+                    self.apply_buffer(surface_id, pending, &damage_rects, scene, importer, send)?
                 {
-                    // The mark was about pixels that did not latch.
-                    described &= status == shim_surface::BufferStatus::Released;
+                    // The mark was about pixels that did not latch. And the
+                    // next frame's damage will be against those pixels, so it
+                    // will not say all that differs from the ones held here.
+                    if status != shim_surface::BufferStatus::Released {
+                        described = false;
+                        scene.undescribe();
+                    }
                     let event = shim_surface::events::BufferDone { buffer_id, status };
                     send(&event.encode(surface_id))?;
                 }
@@ -1448,8 +1447,8 @@ impl ShimServer {
             }
         }
 
-        // After both, because each of them ends what an earlier commit's mark
-        // said (`Scene::described`).
+        // After both, because each of them adds to or ends what an earlier
+        // commit's mark said (`Scene::drawn_since_described`).
         if described {
             scene.mark_described();
         }
@@ -1475,7 +1474,7 @@ impl ShimServer {
         &mut self,
         surface_id: u32,
         pending: PendingBuffer,
-        damage_hint: Option<DamageRect>,
+        damage: &[DamageRect],
         scene: &mut Scene,
         importer: Option<&mut dyn DmabufImporter>,
         send: &mut F,
@@ -1534,7 +1533,14 @@ impl ShimServer {
         // half-applied commit.
         let content = SurfaceContent::from_rgba(rgba, pending.width, pending.height)
             .map_err(|e| ShimViolation::InvalidBuffer(e.to_string()))?;
-        scene.commit_with_damage(content, damage_hint);
+        // Damage against a retained dmabuf is against pixels the scene never
+        // held.
+        let damage = if self.retained_dmabuf.is_some() {
+            &[]
+        } else {
+            damage
+        };
+        scene.commit_with_damage(content, damage);
 
         // CPU content replaced any retained zero-copy buffer: retire the
         // GPU side (synced — GPU-done is proven, not assumed) and send the
@@ -3403,8 +3409,9 @@ pub(crate) mod tests {
     }
 
     /// GHSA-mfwp-6fhv-hw52: pixels and a tree are each taken for one the other
-    /// does not match until a commit carries `mark_described`, which holds for
-    /// that commit's content and not for the next one's.
+    /// does not match until a commit carries `mark_described`. After it, what
+    /// the next commits say they drew is what does not match, and nothing does
+    /// once a commit does not say, or moves a node, or has its buffer refused.
     #[test]
     fn only_a_marked_commit_leaves_the_surface_described() {
         let _fd = crate::capture::tests::fd_lock();
@@ -3427,56 +3434,88 @@ pub(crate) mod tests {
                 4,
             );
         };
+        let whole = |scene: &Scene| scene.drawn_since_described() == Some(&[]);
+        let nothing = |scene: &Scene| scene.drawn_since_described().is_none();
         let tree = vitrin_mock_shim::button_tree("one");
+        // The same button one pixel to the right: its `x` is the word at 32.
+        let mut moved = tree.clone();
+        moved[32] += 1;
 
         // Pixels and a tree, unmarked.
         send_tree(&mut shim, SURFACE_ID, 1, &tree);
         send_commit(&mut shim, SURFACE_ID);
         process_n(&mut server, &mut scene, &mut core, 2).unwrap();
-        assert!(!scene.described());
+        assert!(nothing(&scene));
 
         // The mark waits for its commit, and that commit changes nothing else.
         let (epoch, generation) = (scene.epoch(), scene.generation());
         mark(&mut shim);
         process_n(&mut server, &mut scene, &mut core, 1).unwrap();
-        assert!(!scene.described(), "pending until the commit");
+        assert!(nothing(&scene), "pending until the commit");
         send_commit(&mut shim, SURFACE_ID);
         process_n(&mut server, &mut scene, &mut core, 1).unwrap();
-        assert!(scene.described());
+        assert!(whole(&scene));
         assert_eq!((scene.epoch(), scene.generation()), (epoch, generation));
 
         // A repaint of the same content does not end it; new pixels do.
         send_commit(&mut shim, SURFACE_ID);
         process_n(&mut server, &mut scene, &mut core, 1).unwrap();
-        assert!(scene.described());
+        assert!(whole(&scene));
         attach(&mut shim, 7);
         send_commit(&mut shim, SURFACE_ID);
         process_n(&mut server, &mut scene, &mut core, 2).unwrap();
-        assert!(!scene.described(), "the pixels are newer than the tree");
+        assert!(nothing(&scene), "the frame did not say what it drew");
 
-        // Marked with the pixels themselves, then ended by a tree alone.
+        // Marked with the pixels themselves, then ended by a tree alone, if it
+        // moves the button and not if it is the same again.
         attach(&mut shim, 8);
         mark(&mut shim);
         send_commit(&mut shim, SURFACE_ID);
         process_n(&mut server, &mut scene, &mut core, 3).unwrap();
-        assert!(scene.described());
+        assert!(whole(&scene));
         // A commit waits with its tree until the last one was presented.
         server.presented(1, &mut |_| Ok(())).unwrap();
         send_tree(&mut shim, SURFACE_ID, 2, &tree);
         send_commit(&mut shim, SURFACE_ID);
         process_n(&mut server, &mut scene, &mut core, 2).unwrap();
-        assert!(!scene.described(), "the tree is newer than the pixels");
+        assert!(whole(&scene), "every node is where it was");
+        server.presented(2, &mut |_| Ok(())).unwrap();
+        send_tree(&mut shim, SURFACE_ID, 3, &moved);
+        send_commit(&mut shim, SURFACE_ID);
+        process_n(&mut server, &mut scene, &mut core, 2).unwrap();
+        assert!(nothing(&scene), "the tree is newer than the pixels");
+
+        // A frame that says what it drew adds that, commit after commit.
+        mark(&mut shim);
+        send_commit(&mut shim, SURFACE_ID);
+        process_n(&mut server, &mut scene, &mut core, 2).unwrap();
+        for id in [9, 10] {
+            attach(&mut shim, id);
+            send_damage(&mut shim, SURFACE_ID, 0, 0, 0, 0);
+            if id == 10 {
+                send_damage(&mut shim, SURFACE_ID, 0, 0, 1, 1);
+            }
+            send_commit(&mut shim, SURFACE_ID);
+            let n = if id == 10 { 4 } else { 3 };
+            process_n(&mut server, &mut scene, &mut core, n).unwrap();
+            let drawn = scene.drawn_since_described().map(<[_]>::len);
+            assert_eq!(
+                drawn,
+                Some(id as usize - 9),
+                "a zero rectangle drew nothing"
+            );
+        }
 
         // A mark for a buffer the core could not use describes nothing.
         mark(&mut shim);
         send_commit(&mut shim, SURFACE_ID);
         process_n(&mut server, &mut scene, &mut core, 2).unwrap();
-        assert!(scene.described());
+        assert!(whole(&scene));
         let too_wide = MAX_SURFACE_DIM + 1;
         send_attach(
             &mut shim,
             SURFACE_ID,
-            9,
+            11,
             memfd(&vec![0; too_wide as usize * 4]),
             Kind::Shm,
             vitrin_protocol::generated::vitrin_view::Format::Xrgb8888,
@@ -3484,12 +3523,11 @@ pub(crate) mod tests {
             1,
             too_wide * 4,
         );
-        server.presented(2, &mut |_| Ok(())).unwrap();
-        send_tree(&mut shim, SURFACE_ID, 3, &tree);
+        send_damage(&mut shim, SURFACE_ID, 0, 0, 1, 1);
         mark(&mut shim);
         send_commit(&mut shim, SURFACE_ID);
         process_n(&mut server, &mut scene, &mut core, 4).unwrap();
-        assert!(!scene.described());
+        assert!(nothing(&scene));
     }
 
     /// A tree the reader refuses takes its whole commit with it.

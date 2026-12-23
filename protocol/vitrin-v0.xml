@@ -630,8 +630,9 @@
         clipped to the realm's surface. A capture_frame under it is the
         whole realm view at its full size with every pixel outside those
         rectangles redacted to opaque black (frame bytes 00 00 00 ff), and
-        the whole frame while the realm's shim has not said its tree
-        describes it (vitrin_shim_surface.mark_described); an
+        inside them every pixel drawn since the realm's shim last said its
+        tree describes the surface, or the whole frame when that is not
+        known (vitrin_shim_surface.mark_described); an
         observe_tree serves the subtree rooted at the node and nothing
         outside it, whole or as a delta; a pointer move outside those
         rectangles, a button or scroll unless the grant's own last
@@ -1654,8 +1655,8 @@
 
         The request deliberately carries no arguments: a capture is
         always the whole realm view (under a node: grant, with every pixel
-        outside the node's subtree redacted, and the whole frame while the
-        tree does not describe it - see request_grant), and the
+        outside the node's subtree redacted, and every pixel
+        its tree does not describe yet - see request_grant), and the
         pixel format is
         server-chosen, announced per-frame by frame_ready. Region
         selection, format negotiation, or a streaming subscription would
@@ -3127,6 +3128,13 @@
         travel per-rectangle on the wire so damage-only updates are
         verifiable in logs. Damage is a hint - the core may repaint more -
         and out-of-bounds rectangles are clamped, not fatal.
+
+        It may name too much and never too little: the core takes a pixel
+        that the damage of a commit's buffer leaves out for the one the
+        surface already had, and serves it under a node: grant as such
+        (mark_described). An empty rectangle names no pixel, so a buffer
+        that changed nothing is committed with one. A buffer committed with
+        no damage at all is taken for changed throughout.
       </description>
       <arg name="x" type="int" summary="rectangle x in buffer coordinates"/>
       <arg name="y" type="int" summary="rectangle y in buffer coordinates"/>
@@ -3246,19 +3254,26 @@
 
         The core cannot tell a tree that did not need to change from one that
         is late, because a commit with no push_tree keeps the current tree
-        either way. So it takes the surface as not described from every
-        commit that latches a buffer or a tree without this mark, until a
-        commit carries it. A commit that latches neither may carry it: that
+        either way. So from a commit that carries the mark on, it keeps
+        what the damage of every later commit names, and takes those pixels
+        as not described until a commit carries the mark again. The pixels
+        left are the ones the tree was said to describe. It takes the whole
+        surface as not described, until the next mark, before the first one
+        and from any commit after which it cannot tell: one whose buffer
+        names no damage, is of another size than the last, is a dmabuf, or
+        was not used (a buffer_done failure status), and one whose tree does
+        not hold the same nodes, nested alike and with the same bounds, as
+        the tree before. A commit that latches neither may carry it: that
         is how a shim that learns where the nodes are after it sent the
         pixels says so. It then re-presents the current buffer, changes no
         pixel and no tree, and does not move the view's epoch. A commit whose
         buffer was not used (a buffer_done failure status) is not described
         by its mark.
 
-        What depends on it: a capture under a node: grant. While the surface
-        is not described the capture is redacted whole, because the granted
-        rectangles are cut from the tree and may lie over another element's
-        pixels. Nothing else does, so a shim that never sends it loses that
+        What depends on it: a capture under a node: grant. The pixels that
+        are not described are redacted in it, because the granted rectangles
+        are cut from the tree and may lie over another element's pixels
+        there. Nothing else does, so a shim that never sends it loses that
         and nothing more. It is the shim's statement, as the bounds are. A
         shim MUST NOT send it for pixels its tree may be older than.
 

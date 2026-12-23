@@ -3234,7 +3234,7 @@ pub(crate) mod tests {
                         width: *width,
                         height: *height,
                         surface: None,
-                        current: true,
+                        undescribed: Some(&[]),
                     })
             };
             // No picker in the harness -- the shipped core has one since

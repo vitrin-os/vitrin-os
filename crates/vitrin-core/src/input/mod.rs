@@ -5717,7 +5717,7 @@ pub(crate) mod tests {
             width: VIEW_W,
             height: VIEW_H,
             surface: None,
-            current: true,
+            undescribed: Some(&[]),
         };
         let presence = PhysicalPresenceMap::new();
         // The realm the grant row names, and so the realm an admitted

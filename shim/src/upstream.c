@@ -279,7 +279,10 @@ static bool send_frame(struct vitrin_shim *s, const uint8_t *bytes, int32_t len,
  * Past VITRIN_MAX_DAMAGE_RECTS the tail is folded into its bounding box:
  * damage is a hint the core MAY over-approximate, so a coarser rectangle is
  * always legal, and the alternative -- unbounded wire traffic driven by
- * however finely the app happened to damage -- is not. */
+ * however finely the app happened to damage -- is not.
+ *
+ * What it must never be is too small: the core serves a node: grant the pixels
+ * no rectangle covers as the ones its tree described (GHSA-mfwp-6fhv-hw52). */
 static void send_damage(struct vitrin_shim *s, const pixman_region32_t *damage,
 		uint32_t width, uint32_t height) {
 	struct vitrin_upstream *up = &s->up;
@@ -287,7 +290,19 @@ static void send_damage(struct vitrin_shim *s, const pixman_region32_t *damage,
 	int nrects = 0;
 	const pixman_box32_t *rects = NULL;
 
-	if (damage != NULL && pixman_region32_not_empty(damage)) {
+	if (damage != NULL && !pixman_region32_not_empty(damage)) {
+		/* The compositor did tell us, and it is nothing: an app asked for a
+		 * frame callback and drew no pixel. One empty rectangle says that;
+		 * no rectangle at all would say "unknown". */
+		vitrin_shim_surface_req_damage_t d = {0};
+		int32_t n = vitrin_shim_surface_req_damage_encode(&d, VITRIN_SURFACE_ID,
+			buf, sizeof(buf));
+		if (send_frame(s, buf, n, -1)) {
+			up->damage_rects_sent++;
+		}
+		return;
+	}
+	if (damage != NULL) {
 		rects = pixman_region32_rectangles((pixman_region32_t *)damage, &nrects);
 	}
 	if (rects == NULL || nrects <= 0) {

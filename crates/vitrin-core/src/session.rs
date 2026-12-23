@@ -3927,10 +3927,11 @@ fn dispatch_principal<H: RuntimeHost>(
                 // (P2.2.6), both read from the realm's own scene on the same
                 // line: where its surface sits in the view now (the
                 // placement the compositor and the router share), and
-                // whether the tree a node grant is judged against describes
-                // the cached bytes. It does when they are a composition of
-                // the content the scene holds now, and the shim has said its
-                // tree describes that content.
+                // which of the cached bytes the tree a node grant is judged
+                // against does not describe: all of them unless they are a
+                // composition of the content the scene holds now, and then
+                // what was drawn since the shim said its tree describes that
+                // content.
                 let geom = view.view_geometry();
                 let realm_view = |realm_id: &RealmId| {
                     view_cache.get(realm_id).map(|cached| {
@@ -3948,14 +3949,15 @@ fn dispatch_principal<H: RuntimeHost>(
                                     height: size.1,
                                 }
                             }),
-                            current: scene.is_some_and(|scene| {
-                                scene.described()
-                                    && cached.key
+                            undescribed: scene
+                                .filter(|scene| {
+                                    cached.key
                                         == ViewKey {
                                             generation: scene.generation(),
                                             size: (width, height),
                                         }
-                            }),
+                                })
+                                .and_then(Scene::drawn_since_described),
                         }
                     })
                 };

@@ -1995,7 +1995,7 @@ mod tests {
             width: VIEW_W,
             height: VIEW_H,
             surface: None,
-            current: true,
+            undescribed: Some(&[]),
         }));
         assert!(
             matches!(
@@ -2023,7 +2023,7 @@ mod tests {
                 width: VIEW_W,
                 height: VIEW_H,
                 surface: None,
-                current: true,
+                undescribed: Some(&[]),
             },
         ));
         assert_eq!(

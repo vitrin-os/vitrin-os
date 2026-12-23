@@ -139,8 +139,11 @@
  * that changes only words or states does not end it. So a frame is described about
  * VITRIN_A11Y_RELAYOUT_MS plus one sweep after it was drawn, a jump
  * VITRIN_A11Y_SETTLE_READS sweeps later still, and an app that never stops
- * drawing is never described. What it cannot see: an app that has laid a move
- * out, answers for it, and draws it later than those still sweeps take.
+ * drawing is never described. The core keeps what the last mark said for every
+ * pixel no frame has drawn on since, until a pushed tree moves a node, so
+ * between marks it is the damage upstream.c sends that a node: grant is cut
+ * by. What this cannot see: an app that has laid a move out, answers for it,
+ * and draws it later than those still sweeps take.
  *
  * LATE RE-READ. Every adopted node also owes one more re-read of its states,
  * extents and text VITRIN_A11Y_LATE_MS after the app first answered for it,

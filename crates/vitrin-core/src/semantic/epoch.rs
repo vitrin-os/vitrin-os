@@ -686,9 +686,18 @@ pub(crate) struct Prepared {
     /// every node id.
     next: Option<Current>,
     counts: InvalidationCounts,
+    /// [`Self::same_places`].
+    same_places: bool,
 }
 
 impl Prepared {
+    /// Whether it holds exactly the nodes of the tree it replaces, nested as
+    /// they were and with the bounds they had, so that every `node:` grant
+    /// covers what it covered. Worked out with the tree, off the event loop.
+    pub fn same_places(&self) -> bool {
+        self.same_places
+    }
+
     /// The tree's nodes and encoded bytes, for the log and the accounting.
     pub fn size(&self) -> (usize, usize) {
         self.next
@@ -718,6 +727,7 @@ impl LatchBase {
                     identity,
                     next: None,
                     counts,
+                    same_places: false,
                 };
             }
         };
@@ -740,11 +750,13 @@ impl LatchBase {
             .filter(|(id, _)| rebound.tree.nodes.contains_key(id) && !settled.contains_key(id))
             .collect();
         tracing::trace!(?counts, "node epochs");
+        let index = TreeIndex::of(&rebound.tree);
         Prepared {
+            same_places: prev.as_ref().is_some_and(|p| p.index.same_places(&index)),
             base: prev,
             identity,
             next: Some(Current {
-                index: TreeIndex::of(&rebound.tree),
+                index,
                 tree: ReadTree {
                     bytes: rebound.tree.encode().into(),
                     tree: rebound.tree,

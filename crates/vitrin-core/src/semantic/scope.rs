@@ -51,10 +51,10 @@
 //!   granted elements are, not a mask of their pixels.
 //! - **The bounds are the last tree's, and a capture waits for them.** An
 //!   app's pixels can be newer than its tree. A capture is cut from the bounds
-//!   only while the shim has said they fit the pixels
-//!   ([`crate::scene::Scene::described`]) and is redacted whole otherwise
-//!   (GHSA-mfwp-6fhv-hw52). A pointer has no such wait: it lands where the
-//!   last tree has the element.
+//!   only where nothing was drawn since the shim said they fit the pixels
+//!   ([`crate::scene::Scene::drawn_since_described`]) and is redacted
+//!   elsewhere (GHSA-mfwp-6fhv-hw52). A pointer has no such wait: it lands
+//!   where the last tree has the element.
 //! - **Focus is as of the last tree the app pushed.** Text is admitted when
 //!   the tree's one focused node is in the subtree; if the app moved focus
 //!   since its last push, the text lands where focus is now. The window is
@@ -68,6 +68,7 @@ use vitrin_protocol::tree::{Bounds, Tree};
 
 use crate::capture::ViewRect;
 use crate::grants::NodeSelector;
+use crate::scene::DamageRect;
 
 /// Where a realm's surface sits in its view: the view pixel its buffer's
 /// `(0, 0)` lands on, and its size in buffer pixels.
@@ -142,6 +143,12 @@ impl TreeIndex {
         }
     }
 
+    /// Whether every node of either tree is in the other, nested alike and
+    /// with the same bounds. Focus is no part of it.
+    pub fn same_places(&self, other: &Self) -> bool {
+        self.bounds == other.bounds && self.subtrees == other.subtrees
+    }
+
     /// The tree's one focused node. No focused node, or more than one (a tree
     /// that states focus twice states it nowhere the core can trust), is
     /// `None`.
@@ -196,6 +203,25 @@ impl<'a> NodeScope<'a> {
         };
         self.bounds()
             .filter_map(|b| to_view(b, surface, self.view))
+            .collect()
+    }
+
+    /// `damage`, in surface coordinates as a node's bounds are, as the view
+    /// rectangles it was drawn into: placed and clipped as [`Self::rects`]
+    /// are, so the two name the same pixels.
+    pub fn drawn_into(&self, damage: &[DamageRect]) -> Vec<ViewRect> {
+        let Some(surface) = self.surface else {
+            return Vec::new();
+        };
+        let bounds = |d: &DamageRect| Bounds {
+            x: d.x,
+            y: d.y,
+            width: d.width.max(0) as u32,
+            height: d.height.max(0) as u32,
+        };
+        damage
+            .iter()
+            .filter_map(|d| to_view(bounds(d), surface, self.view))
             .collect()
     }
 

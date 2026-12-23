@@ -121,14 +121,24 @@ pub(crate) struct RealmViewFrame<'a> {
     /// `node:` grant maps the tree's buffer-coordinate bounds through
     /// (P2.2.6, [`crate::semantic::NodeScope`]).
     pub surface: Option<crate::semantic::PlacedSurface>,
-    /// Whether the scene's tree describes `rgba`. Two things can part them:
-    /// the view is refreshed at redraw, so inside one dispatch round it can
-    /// still show the previous commit while the tree is already the next
-    /// one; and the pixels can be newer than the tree, which the core learns
-    /// only from the shim ([`crate::scene::Scene::described`]). A `node:`
-    /// grant's capture of a frame that is not current is redacted whole,
-    /// never redacted by a tree that does not describe it.
-    pub current: bool,
+    /// The part of `rgba` the scene's tree does not describe, in surface
+    /// coordinates; `None` when it describes none of it. Two things can part
+    /// them: the view is refreshed at redraw, so inside one dispatch round it
+    /// can still show the previous commit while the tree is already the next
+    /// one (`None`); and the pixels can be newer than the tree, which the core
+    /// learns only from the shim
+    /// ([`crate::scene::Scene::drawn_since_described`]). A `node:` grant's
+    /// capture is redacted there too, never cut by a tree that does not
+    /// describe the pixels.
+    pub undescribed: Option<&'a [crate::scene::DamageRect]>,
+}
+
+/// What a `node:` grant's capture keeps of the frame: every pixel in one of
+/// `rects` and in none of `except`. The default keeps nothing.
+#[derive(Debug, Default)]
+pub(crate) struct Kept {
+    pub rects: Vec<ViewRect>,
+    pub except: Vec<ViewRect>,
 }
 
 /// One rectangle of a realm view, in view pixels, already clipped to the
@@ -207,13 +217,13 @@ impl fmt::Display for CaptureError {
 /// disagree (module docs).
 ///
 /// `keep` is a `node:` grant's view of the frame (P2.2.6): `None` serves
-/// every pixel; `Some(rects)` replaces every pixel outside the union of
-/// `rects` with [`REDACTED_XRGB8888`], before the digest and the copy, so
-/// the frame keeps its size and coordinate space and what is outside the
-/// grant never reaches the memfd. `Some(&[])` redacts the whole frame.
+/// every pixel; `Some(kept)` replaces every pixel it does not keep with
+/// [`REDACTED_XRGB8888`], before the digest and the copy, so the frame keeps
+/// its size and coordinate space and what is outside the grant never reaches
+/// the memfd. A default [`Kept`] redacts the whole frame.
 pub(crate) fn render_frame(
     view: &RealmViewFrame<'_>,
-    keep: Option<&[ViewRect]>,
+    keep: Option<&Kept>,
 ) -> Result<(FrameReady, ObservationDigest), CaptureError> {
     if view.width == 0 || view.height == 0 {
         return Err(CaptureError::DegenerateView {
@@ -229,8 +239,8 @@ pub(crate) fn render_frame(
         });
     }
     let mut pixels = rgba_to_xrgb8888(view.rgba);
-    if let Some(rects) = keep {
-        redact_outside(&mut pixels, view.width, rects);
+    if let Some(kept) = keep {
+        redact_outside(&mut pixels, view.width, kept);
     }
     let digest = ObservationDigest::of(&pixels);
     let fd = sealed_frame_memfd(&pixels).map_err(CaptureError::Memfd)?;
@@ -250,45 +260,64 @@ pub(crate) fn render_frame(
     ))
 }
 
-/// Replace every pixel of a `width`-wide `xrgb8888` frame that lies outside
-/// all of `rects` with [`REDACTED_XRGB8888`].
+/// How many of a set of rectangles cover each pixel, asked row by row from
+/// the top.
 ///
-/// The rectangles come from the app's tree, so their number and how much they
-/// overlap are the app's to choose. Each is therefore touched twice, on the
-/// row it starts at and the row it ends at, in one row's difference array:
-/// `edges[x]` is how many more rectangles cover column `x` than column
-/// `x - 1`. The cost is the rectangles (sorted) plus the pixels, whatever the
-/// overlap (GHSA-jp3x-2f3c-w6p2).
-fn redact_outside(pixels: &mut [u8], width: u32, rects: &[ViewRect]) {
+/// The rectangles come from the app's tree and its drawing, so their number
+/// and how much they overlap are the app's to choose. Each is therefore
+/// touched twice, on the row it starts at and the row it ends at, in one row's
+/// difference array: `edges[x]` is how many more rectangles cover column `x`
+/// than column `x - 1`. The cost is the rectangles (sorted) plus the pixels,
+/// whatever the overlap (GHSA-jp3x-2f3c-w6p2).
+struct Cover<'a> {
+    width: u32,
+    /// By the row each starts at, last first; and by the row it ends at.
+    starts: Vec<(u32, &'a ViewRect)>,
+    ends: Vec<(u32, &'a ViewRect)>,
+    edges: Vec<i64>,
+}
+
+impl<'a> Cover<'a> {
+    fn of(rects: &'a [ViewRect], width: u32) -> Self {
+        let by_row = |row: fn(&ViewRect) -> u32| {
+            let mut rows: Vec<(u32, &ViewRect)> = rects.iter().map(|r| (row(r), r)).collect();
+            rows.sort_unstable_by_key(|&(y, _)| std::cmp::Reverse(y));
+            rows
+        };
+        Self {
+            width,
+            starts: by_row(|r| r.y),
+            ends: by_row(|r| r.y.saturating_add(r.height)),
+            edges: vec![0; width as usize + 1],
+        }
+    }
+
+    /// The difference array of row `y`. Rows are asked for in order.
+    fn row(&mut self, y: usize) -> &[i64] {
+        for (rows, by) in [(&mut self.starts, 1), (&mut self.ends, -1)] {
+            while let Some((_, r)) = rows.pop_if(|(at, _)| *at as usize <= y) {
+                let end = r.x.saturating_add(r.width).min(self.width);
+                self.edges[r.x.min(end) as usize] += by;
+                self.edges[end as usize] -= by;
+            }
+        }
+        &self.edges
+    }
+}
+
+/// Replace every pixel of a `width`-wide `xrgb8888` frame that `kept` does
+/// not keep with [`REDACTED_XRGB8888`].
+fn redact_outside(pixels: &mut [u8], width: u32, kept: &Kept) {
     let row_bytes = width as usize * BYTES_PER_PIXEL;
-    let span = |r: &ViewRect| {
-        let end = r.x.saturating_add(r.width).min(width);
-        (r.x.min(end) as usize, end as usize)
-    };
-    let mut starts: Vec<(u32, &ViewRect)> = rects.iter().map(|r| (r.y, r)).collect();
-    let mut ends: Vec<(u32, &ViewRect)> = rects
-        .iter()
-        .map(|r| (r.y.saturating_add(r.height), r))
-        .collect();
-    starts.sort_unstable_by_key(|&(y, _)| y);
-    ends.sort_unstable_by_key(|&(y, _)| y);
-    let (mut starts, mut ends) = (starts.into_iter().peekable(), ends.into_iter().peekable());
-    let mut edges = vec![0i64; width as usize + 1];
+    let mut rects = Cover::of(&kept.rects, width);
+    let mut except = Cover::of(&kept.except, width);
     for (y, row) in pixels.chunks_exact_mut(row_bytes).enumerate() {
-        while let Some((_, r)) = starts.next_if(|&(at, _)| at as usize <= y) {
-            let (x0, x1) = span(r);
-            edges[x0] += 1;
-            edges[x1] -= 1;
-        }
-        while let Some((_, r)) = ends.next_if(|&(at, _)| at as usize <= y) {
-            let (x0, x1) = span(r);
-            edges[x0] -= 1;
-            edges[x1] += 1;
-        }
-        let mut covering = 0;
-        for (px, edge) in row.chunks_exact_mut(BYTES_PER_PIXEL).zip(&edges) {
-            covering += edge;
-            if covering == 0 {
+        let edges = rects.row(y).iter().zip(except.row(y));
+        let (mut inside, mut excepted) = (0, 0);
+        for (px, (kept, not)) in row.chunks_exact_mut(BYTES_PER_PIXEL).zip(edges) {
+            inside += kept;
+            excepted += not;
+            if inside == 0 || excepted != 0 {
                 px.copy_from_slice(&REDACTED_XRGB8888);
             }
         }
@@ -619,7 +648,7 @@ pub(crate) mod tests {
                 width,
                 height,
                 surface: None,
-                current: true,
+                undescribed: Some(&[]),
             },
             None,
         )
@@ -677,7 +706,7 @@ pub(crate) mod tests {
         let rgba: Vec<u8> = (0..H)
             .flat_map(|y| (0..W).flat_map(move |x| [x as u8 | 0x40, y as u8 | 0x40, 0x99, 0xff]))
             .collect();
-        let keep = [
+        let rects = vec![
             ViewRect {
                 x: 3,
                 y: 2,
@@ -698,12 +727,16 @@ pub(crate) mod tests {
                 height: 20,
             },
         ];
+        let keep = Kept {
+            rects,
+            ..Kept::default()
+        };
         let view = RealmViewFrame {
             rgba: &rgba,
             width: W,
             height: H,
             surface: None,
-            current: true,
+            undescribed: Some(&[]),
         };
         let (frame, digest) = render_frame(&view, Some(&keep)).unwrap();
         assert_eq!(
@@ -720,7 +753,11 @@ pub(crate) mod tests {
             for x in 0..W {
                 let i = (y * W + x) as usize * BYTES_PER_PIXEL;
                 let px = &bytes[i..i + BYTES_PER_PIXEL];
-                if keep.iter().any(|r| r.contains(f64::from(x), f64::from(y))) {
+                if keep
+                    .rects
+                    .iter()
+                    .any(|r| r.contains(f64::from(x), f64::from(y)))
+                {
                     assert_eq!(px, &whole[i..i + BYTES_PER_PIXEL], "kept pixel ({x},{y})");
                     kept += 1;
                 } else {
@@ -731,7 +768,7 @@ pub(crate) mod tests {
         }
         assert!(kept > 0 && redacted > 0, "both halves were exercised");
 
-        let (frame, _) = render_frame(&view, Some(&[])).unwrap();
+        let (frame, _) = render_frame(&view, Some(&Kept::default())).unwrap();
         let bytes = read_memfd(frame.fd, len);
         assert!(bytes
             .chunks_exact(BYTES_PER_PIXEL)
@@ -756,7 +793,11 @@ pub(crate) mod tests {
         let mut pixels = vec![0x77u8; (W * H) as usize * BYTES_PER_PIXEL];
         let before = pixels.clone();
         let started = std::time::Instant::now();
-        redact_outside(&mut pixels, W, &vec![full; 65_536]);
+        let kept = Kept {
+            rects: vec![full; 65_536],
+            except: vec![ViewRect { height: 0, ..full }; 65_536],
+        };
+        redact_outside(&mut pixels, W, &kept);
         let took = started.elapsed();
         assert_eq!(
             pixels, before,
@@ -768,11 +809,11 @@ pub(crate) mod tests {
         );
     }
 
-    /// The mask is the union of the rectangles, held to the definition pixel
-    /// by pixel over 300 sets: overlapping, touching, empty, and past the
-    /// frame's edges.
+    /// The mask is the union of the rectangles less the union of the excepted
+    /// ones, held to the definition pixel by pixel over 300 pairs of sets:
+    /// overlapping, touching, empty, and past the frame's edges.
     #[test]
-    fn redaction_keeps_exactly_the_union_of_the_rects() {
+    fn redaction_keeps_exactly_the_rects_less_the_excepted_ones() {
         const W: u32 = 23;
         const H: u32 = 17;
         let mut state = 0x2f3c_u32;
@@ -781,21 +822,28 @@ pub(crate) mod tests {
             (state >> 16) % below
         };
         for round in 0..300 {
-            let rects: Vec<ViewRect> = (0..next(9))
-                .map(|_| ViewRect {
-                    x: next(W + 4),
-                    y: next(H + 4),
-                    width: next(W),
-                    height: next(H),
-                })
-                .collect();
+            let mut some = |most| -> Vec<ViewRect> {
+                (0..next(most))
+                    .map(|_| ViewRect {
+                        x: next(W + 4),
+                        y: next(H + 4),
+                        width: next(W),
+                        height: next(H),
+                    })
+                    .collect()
+            };
+            let keep = Kept {
+                rects: some(9),
+                except: some(4),
+            };
             let mut pixels = vec![0x77u8; (W * H) as usize * BYTES_PER_PIXEL];
-            redact_outside(&mut pixels, W, &rects);
+            redact_outside(&mut pixels, W, &keep);
             for (i, px) in pixels.chunks_exact(BYTES_PER_PIXEL).enumerate() {
                 let (x, y) = (i as u32 % W, i as u32 / W);
-                let kept = rects.iter().any(|r| r.contains(f64::from(x), f64::from(y)));
+                let on = |r: &ViewRect| r.contains(f64::from(x), f64::from(y));
+                let kept = keep.rects.iter().any(on) && !keep.except.iter().any(on);
                 let want = if kept { [0x77; 4] } else { REDACTED_XRGB8888 };
-                assert_eq!(px, want, "round {round}, pixel ({x},{y}), {rects:?}");
+                assert_eq!(px, want, "round {round}, pixel ({x},{y}), {keep:?}");
             }
         }
     }
@@ -1097,7 +1145,7 @@ pub(crate) mod tests {
                         width: 32, // claims more pixels than the buffer holds
                         height: 32,
                         surface: None,
-                        current: true,
+                        undescribed: Some(&[]),
                     },
                     None,
                 );
@@ -1115,7 +1163,7 @@ pub(crate) mod tests {
                         width: 0,
                         height: 0,
                         surface: None,
-                        current: true,
+                        undescribed: Some(&[]),
                     },
                     None,
                 );

@@ -9,15 +9,17 @@ A `node:` grant's capture is cut from the tree's bounds, and Firefox moves
 elements without a word: the pixels of a scroll arrive first and the tree that
 fits them when the shim has re-read it. Here every scroll puts a magenta band
 exactly where the granted green one was, so a capture cut from the old bounds
-is magenta. The core redacts a frame whole until the shim has said its tree
-describes it (`vitrin_shim_surface.mark_described`).
+is magenta. The core redacts what was drawn since the shim last said its tree
+describes the surface (`vitrin_shim_surface.mark_described`), and the whole
+frame once an element has moved.
 
 Two claims, and the second keeps the first honest: no capture holds one magenta
 pixel, and the granted element is still served between scrolls, at both places
 it scrolls to. A core that redacts everything fails the second.
 
-The share of captures redacted whole is printed, not asserted: it is a cost,
-and it depends on the machine. `VITRIN_NODE_CAPTURE_QUERY` adds page options
+Two shares are printed, not asserted, because they are a cost and depend on the
+machine: of captures with nothing of the element, and of the element's pixels
+that were black over all captures. `VITRIN_NODE_CAPTURE_QUERY` adds page options
 (`scroll=0`, `caret`, `spin`) to measure that cost in other conditions; the
 gate itself runs without it.
 
@@ -76,7 +78,10 @@ class RealNodeCapture(FirefoxRealm):
         ).await_consent()
 
         frames = black = leaked = most = 0
-        dark_since, longest_dark, tops = None, 0.0, set()
+        dark_since, longest_dark = None, 0.0
+        # The element's pixels in each capture that has any, by the row the
+        # first of them is on. The element is whole in the fullest of a row's.
+        served: dict[int, list[int]] = {}
         started = time.monotonic()
         while (now := time.monotonic()) - started < WATCH_S:
             frame = self._capture(scoped)
@@ -87,18 +92,21 @@ class RealNodeCapture(FirefoxRealm):
             most = max(most, shown)
             at = data.find(GRANTED)
             if at >= 0:
-                tops.add(at // (frame.width * 4))
+                served.setdefault(at // (frame.width * 4), []).append(data.count(GRANTED))
                 dark_since = None
             else:
                 black += 1
                 dark_since = dark_since or now
                 longest_dark = max(longest_dark, time.monotonic() - dark_since)
             time.sleep(0.01)
+        shown_share = sum(sum(n) / max(n) for n in served.values())
+        tops = sorted(served)
         print(
             f"\n[node-capture] {query or 'scrolling every 3 s'}: {frames} captures in "
             f"{WATCH_S:.0f} s; {leaked} showed the neighbour (most pixels in one: {most}); "
             f"{black} ({100.0 * black / frames:.1f}%) redacted whole, "
-            f"longest {longest_dark:.2f} s; the element was served at rows {sorted(tops)}"
+            f"longest {longest_dark:.2f} s; {100.0 * (1 - shown_share / frames):.1f}% of the "
+            f"element's pixels black over all; it was served at rows {tops}"
         )
         self.assertEqual(
             leaked, 0, f"{leaked} of {frames} captures under node:{granted.id} held pixels of "

@@ -19,6 +19,9 @@
  *   frame n>0  draw one 32x32 square at a moving position and damage ONLY
  *              those 32x32 pixels
  *
+ * With --still every second frame draws nothing at all: it only asks for its
+ * callback, which the shim must not forward as a surface that changed.
+ *
  * and it requests a new `wl_surface.frame` callback every frame, so its
  * frame rate is whatever the compositor chain allows -- which, with the
  * upstream link live, is the core's presentation cadence. It prints its
@@ -93,6 +96,8 @@ struct client {
 	 * queueing frames, which is the "no unbounded buffering" criterion seen
 	 * from the app's side rather than the core's. */
 	bool free_run;
+	bool still;     /* --still */
+	bool was_still; /* the last frame drew nothing */
 
 	uint64_t frames;  /* wl_surface.frame callbacks received */
 	uint64_t commits; /* wl_surface.commit calls that carried a buffer */
@@ -272,6 +277,15 @@ static void draw(struct client *c) {
 		return;
 	}
 
+	if (c->still && c->commits > 0 && !c->was_still) {
+		c->was_still = true;
+		struct wl_callback *cb = wl_surface_frame(c->surface);
+		wl_callback_add_listener(cb, &frame_listener, c);
+		wl_surface_commit(c->surface);
+		return;
+	}
+	c->was_still = false;
+
 	if (c->commits == 0) {
 		/* The full-surface frame: everything changed, so say so. */
 		wl_surface_attach(c->surface, b->wl, 0, 0);
@@ -309,20 +323,23 @@ static void draw(struct client *c) {
 int main(int argc, char **argv) {
 	int run_ms = 3000;
 	bool free_run = false;
+	bool still = false;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--run-ms") == 0 && i + 1 < argc) {
 			run_ms = atoi(argv[++i]);
 		} else if (strcmp(argv[i], "--free-run") == 0) {
 			free_run = true;
+		} else if (strcmp(argv[i], "--still") == 0) {
+			still = true;
 		} else {
-			fprintf(stderr, "usage: %s [--run-ms MS] [--free-run]\n", argv[0]);
+			fprintf(stderr, "usage: %s [--run-ms MS] [--free-run] [--still]\n", argv[0]);
 			return 2;
 		}
 	}
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 
-	struct client c = {.width = 0, .height = 0, .free_run = free_run};
+	struct client c = {.width = 0, .height = 0, .free_run = free_run, .still = still};
 	c.display = wl_display_connect(NULL);
 	if (c.display == NULL) {
 		fprintf(stderr, "cannot connect to the Wayland display\n");

@@ -247,10 +247,10 @@
 //! - **capture**: [`capture::render_frame`] is given the scope's
 //!   rectangles and redacts every other pixel before the digest and the
 //!   copy, so the frame keeps its size and coordinates and what is outside
-//!   never reaches the memfd. A frame the tree does not yet describe
-//!   ([`RealmViewFrame::current`] false: the view not recomposed since the
-//!   commit the tree latched at, or pixels the shim has not said its tree
-//!   describes) is redacted whole.
+//!   never reaches the memfd. The pixels the tree does not yet describe
+//!   ([`RealmViewFrame::undescribed`]) are redacted too: what was drawn since
+//!   the shim last said its tree describes the surface, or the whole frame
+//!   when that is not known.
 //! - **observe_tree**: [`semantic::render_tree`] answers over the subtree
 //!   ([`crate::semantic::TreeSlot::answer_scoped`]), whole or as a delta.
 //! - **pointer**: a move is admitted at the point it is delivered to (after
@@ -1760,17 +1760,17 @@ impl Chokepoint {
             UseKind::Capture => {
                 let rendered = match live_view(env.realm_view) {
                     // A `node:` grant keeps its subtree's rectangles and
-                    // nothing else; of a frame the tree does not describe
-                    // (`RealmViewFrame::current`) it keeps nothing.
+                    // nothing else, less the pixels the tree does not
+                    // describe (`RealmViewFrame::undescribed`).
                     Some(view) => {
-                        let keep = scope.as_ref().map(|scope| {
-                            if view.current {
-                                scope.rects()
-                            } else {
-                                Vec::new()
-                            }
+                        let keep = scope.as_ref().map(|scope| match view.undescribed {
+                            Some(drawn) => capture::Kept {
+                                rects: scope.rects(),
+                                except: scope.drawn_into(drawn),
+                            },
+                            None => capture::Kept::default(),
                         });
-                        capture::render_frame(view, keep.as_deref())
+                        capture::render_frame(view, keep.as_ref())
                     }
                     // Unreachable: the chain refused `no_surface` above at
                     // the same `now`. Surface typed and fail-closed --
@@ -2843,7 +2843,7 @@ mod tests {
             width: 64,
             height: 48,
             surface: None,
-            current: true,
+            undescribed: Some(&[]),
         };
         let clamped = clamp_to_view(
             SeatInputKind::Motion { x: 1e6, y: -3.0 },
@@ -2900,14 +2900,14 @@ mod tests {
             width: 8,
             height: 6,
             surface: None,
-            current: true,
+            undescribed: Some(&[]),
         };
         let realm_a = RealmViewFrame {
             rgba: &large,
             width: 64,
             height: 48,
             surface: None,
-            current: true,
+            undescribed: Some(&[]),
         };
         let far = || SeatInputKind::Motion { x: 1e6, y: 1e6 };
         assert_eq!(
@@ -3420,9 +3420,8 @@ mod tests {
         chokepoint: Chokepoint,
         slot: TreeSlot,
         rgba: Vec<u8>,
-        /// Whether the view's pixels are a composition of the commit the
-        /// tree latched at.
-        current: bool,
+        /// What the tree does not describe of the view's pixels.
+        undescribed: Option<Vec<crate::scene::DamageRect>>,
     }
 
     /// What one use did: its outcome, every seat input handed to the
@@ -3492,7 +3491,7 @@ mod tests {
                 chokepoint: Chokepoint::new(),
                 slot,
                 rgba,
-                current: true,
+                undescribed: Some(Vec::new()),
             }
         }
 
@@ -3527,7 +3526,7 @@ mod tests {
                 width: VIEW.0,
                 height: VIEW.1,
                 surface: Some(SURFACE),
-                current: self.current,
+                undescribed: self.undescribed.as_deref(),
             };
             let mut delivered = Vec::new();
             let mut payload = None;
@@ -3663,9 +3662,10 @@ mod tests {
 
     /// **Capture under a `node:` grant, per pixel**: the toolbar's rectangle
     /// placed in the view (8, 12, 48, 8; its button is inside it) is the
-    /// source's, every other pixel is redacted; a frame the tree does not
-    /// describe is redacted whole; and once the toolbar is gone, so is
-    /// everything.
+    /// source's, every other pixel is redacted; so is what was drawn since
+    /// the tree described the surface, placed as the toolbar is; a frame the
+    /// tree describes nothing of is redacted whole; and once the toolbar is
+    /// gone, so is everything.
     #[test]
     fn a_node_grants_capture_is_redacted_outside_its_subtree_pixel_by_pixel() {
         let _fd = crate::capture::tests::fd_lock();
@@ -3674,12 +3674,28 @@ mod tests {
         admitted(&used);
         assert_redacted(&fx, used.payload.as_deref().unwrap(), &[(8, 12, 48, 8)]);
 
-        fx.current = false;
+        // View x 20 to 30 over the toolbar's full height, and a spot off it.
+        let drawn = |x, y, width, height| crate::scene::DamageRect {
+            x: x - SURFACE.x as i32,
+            y: y - SURFACE.y as i32,
+            width,
+            height,
+        };
+        fx.undescribed = Some(vec![drawn(20, 9, 10, 20), drawn(8, 30, 4, 4)]);
+        let used = fx.use_(UseKind::Capture);
+        admitted(&used);
+        assert_redacted(
+            &fx,
+            used.payload.as_deref().unwrap(),
+            &[(8, 12, 12, 8), (30, 12, 26, 8)],
+        );
+
+        fx.undescribed = None;
         let used = fx.use_(UseKind::Capture);
         admitted(&used);
         assert_redacted(&fx, used.payload.as_deref().unwrap(), &[]);
 
-        fx.current = true;
+        fx.undescribed = Some(Vec::new());
         fx.push(None, false);
         let used = fx.use_(UseKind::Capture);
         admitted(&used);

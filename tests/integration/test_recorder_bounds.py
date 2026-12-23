@@ -28,8 +28,13 @@ require_binaries()
 from vitrin_os import messages  # noqa: E402  (needs PYTHONPATH)
 
 #: Frames per flood, and per write to the socket.
-FLOOD = 20_000
-BATCH = 500
+FLOOD = 6_000
+BATCH = 200
+
+#: Below `enforcement.rs`'s REFUSED_USES_PER_SEC (1024): past that the core
+#: closes the connection, so this is the flood that can go on, and the one the
+#: recorder has to bound.
+USES_PER_SECOND = 900
 
 #: `recorder.rs`'s MAX_RUNS_PER_CONNECTION: two lines per run and second, and
 #: one for everything that fits no run.
@@ -37,9 +42,11 @@ LINES_PER_SECOND = 2 * 16 + 1
 
 
 def _flood(conn, frames: list[bytes]) -> float:
-    """Send `frames` over and over until FLOOD are sent; the seconds it took."""
+    """Send `frames` over and over until FLOOD are sent, as fast as a connection
+    may be refused and live; the seconds it took."""
     started = time.monotonic()
     for at in range(0, FLOOD, BATCH):
+        time.sleep(max(0.0, started + at / USES_PER_SECOND - time.monotonic()))
         conn._send(b"".join(frames[i % len(frames)] for i in range(at, at + BATCH)))
         conn.sync()
     return time.monotonic() - started

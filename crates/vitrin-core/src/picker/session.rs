@@ -33,15 +33,15 @@
 //!
 //! # What the human sees is what the digest saw
 //!
-//! [`super::listing::build`] wants the digest of the pixels a row draws, so
+//! [`super::listing::marks`] wants the digest of the pixels a row draws, so
 //! that two rows which *render* alike get told apart in the gutter. This
-//! module supplies that by actually rasterizing each row — the transcript,
-//! elided to the name field's width, drawn through [`crate::paint::text`] and
-//! hashed. Digesting the transcript *text* instead would have been far
-//! cheaper and would have made the whole repair vacuous: transcripts are
-//! globally injective by [`crate::paint::transcript`]'s own proof, so a
-//! text-keyed digest finds no collisions ever and the gutter would stay empty
-//! by construction while claiming to protect against look-alikes.
+//! module supplies that by actually rasterizing the rows the card is about to
+//! draw — the transcript, elided to the name field's width, drawn through
+//! [`crate::paint::text`] and hashed. Digesting the transcript *text* instead
+//! would have been far cheaper and would have made the whole repair vacuous:
+//! transcripts are globally injective by [`crate::paint::transcript`]'s own
+//! proof, so a text-keyed digest finds no collisions ever and the gutter would
+//! stay empty by construction while claiming to protect against look-alikes.
 //!
 //! **That obligation used to be owed and unmet**, and it is met now.
 //! [`NAME_FIELD_PX`] is the width this module elides and digests at, and
@@ -82,7 +82,7 @@ use crate::paint::transcript::{encode, Transcript};
 use crate::scene::BYTES_PER_PIXEL;
 
 use super::keys::{Motion, PickerStep};
-use super::listing::{self, Listing, ListingError, RowDigest};
+use super::listing::{self, Listing, RowDigest};
 use super::resolve::{self, EffectiveMode, ResolveError};
 
 /// The width, in pixels, of the name field a row is drawn in.
@@ -111,13 +111,14 @@ const ROW_BASELINE: i32 = 22;
 
 /// The most entries this module will list in one directory.
 ///
-/// A bound on work, not a policy: every entry is transcribed **and
-/// rasterized**, so an unbounded directory is an unbounded amount of the
-/// trusted core's time inside one dispatch turn. Directories larger than this
+/// A bound on work, not a policy: every entry is read, sorted and transcribed,
+/// so an unbounded directory is an unbounded amount of the trusted core's time
+/// inside one dispatch turn. (Rasterizing is bounded by the card instead, see
+/// [`super::listing`].) Directories larger than this
 /// are refused rather than truncated — showing a human the first 8192 of
 /// 40000 entries, with no way to reach the rest and nothing saying so, is the
 /// silent-narrowing failure this repository's docs are written to avoid.
-const MAX_ENTRIES: usize = 8192;
+pub(crate) const MAX_ENTRIES: usize = 8192;
 
 /// Where the keyboard's next step lands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,8 +155,6 @@ pub(crate) enum PickerError {
     Unreadable(ResolveError),
     /// More entries than [`MAX_ENTRIES`].
     TooManyEntries(usize),
-    /// The listing could not be made pairwise distinguishable.
-    Indistinguishable(ListingError),
 }
 
 /// The row the human is on, resolved into everything an `openat2` needs.
@@ -265,7 +264,6 @@ impl PickerRoot {
 }
 
 /// One raised picker.
-#[derive(Debug)]
 pub(crate) struct PickerSession {
     id: DesignationId,
     ask: AskedFor,
@@ -280,10 +278,16 @@ pub(crate) struct PickerSession {
     listing: Listing,
     /// Indices into `listing.rows` currently shown, after the filter.
     shown: Vec<usize>,
-    /// Index into `shown`, never into `listing.rows`.
-    cursor: usize,
+    /// Index into `shown`, never into `listing.rows`; `None` until the human
+    /// moves to a row.
+    ///
+    /// A picker that opened with a row selected handed that row to the first
+    /// Return, whatever the human was typing (GHSA-q2hq-g3ff-m3ff). So only a
+    /// motion selects, and a new listing starts with nothing selected again.
+    cursor: Option<usize>,
     query: String,
     focus: Focus,
+    ink: RowInk,
 }
 
 impl PickerSession {
@@ -299,7 +303,7 @@ impl PickerSession {
         let here = root
             .try_clone_to_owned()
             .map_err(|_| PickerError::Unreadable(ResolveError::Denied))?;
-        let (entries, listing) = read_and_build(here.as_fd())?;
+        let (entries, listing) = read_listing(here.as_fd())?;
         let shown = listing.filter("");
         Ok(Self {
             id,
@@ -310,9 +314,10 @@ impl PickerSession {
             entries,
             listing,
             shown,
-            cursor: 0,
+            cursor: None,
             query: String::new(),
             focus: Focus::Listing,
+            ink: RowInk::new(),
         })
     }
 
@@ -337,8 +342,9 @@ impl PickerSession {
         self.shown.len()
     }
 
-    /// The selected row's index within the visible set.
-    pub(crate) fn cursor(&self) -> usize {
+    /// The selected row's index within the visible set, once the human has
+    /// chosen one.
+    pub(crate) fn cursor(&self) -> Option<usize> {
         self.cursor
     }
 
@@ -355,18 +361,19 @@ impl PickerSession {
         self.selected().map(|e| e.name.as_slice())
     }
 
-    /// The selected row, if the filter is showing anything.
+    /// The selected row, if there is one.
     fn selected(&self) -> Option<&Entry> {
-        let row = *self.shown.get(self.cursor)?;
+        let row = *self.shown.get(self.cursor?)?;
         let name = &self.listing.rows.get(row)?.name;
         self.entries.iter().find(|e| &e.name == name)
     }
 
     /// The row the human is on, resolved into what an `openat2` needs.
     ///
-    /// `None` when nothing is selected — an empty directory, or a filter that
-    /// matches no row. A confirm in that state designates nothing rather than
-    /// designating the directory the human happens to be standing in.
+    /// `None` when nothing is selected — a listing the human has not moved in
+    /// yet, or a filter that hid the row they were on. A confirm in that state
+    /// designates nothing rather than designating the directory the human
+    /// happens to be standing in.
     ///
     /// Also `None` if the held directory descriptor cannot be duplicated,
     /// which is an fd-limit failure and nothing else. Refusing there is the
@@ -416,7 +423,9 @@ impl PickerSession {
     /// from here, because this type never learns them: a picker walks
     /// directories and knows nothing about who asked, which is the separation
     /// that keeps [`super::resolve`] free of any notion of authority.
-    pub(crate) fn card(&self, principal: &PrincipalIdentity, realm: &RealmId) -> PickerContent {
+    ///
+    /// `&mut` for the glyph cache alone.
+    pub(crate) fn card(&mut self, principal: &PrincipalIdentity, realm: &RealmId) -> PickerContent {
         PickerContent {
             principal: principal.clone(),
             realm: realm.clone(),
@@ -447,25 +456,32 @@ impl PickerSession {
     /// What it costs: scrolling down keeps the cursor pinned to the last
     /// visible row rather than letting it travel to the middle. That is a
     /// legible behaviour, and it is the cheaper half of the trade.
-    fn panel(&self) -> PanelContent {
+    fn panel(&mut self) -> PanelContent {
         let window = PANEL_ROWS as usize;
-        let offset = self.cursor.saturating_sub(window.saturating_sub(1));
-        let rows: Vec<PanelRow> = self
-            .shown
+        let offset = self
+            .cursor
+            .map_or(0, |cursor| cursor.saturating_sub(window.saturating_sub(1)));
+        // One row more on each side for the marks -- see `listing`'s docs.
+        let from = offset.saturating_sub(1);
+        let to = (offset + window + 1).min(self.shown.len());
+        let near = &self.shown[from..to];
+        let ink = &mut self.ink;
+        let marks = listing::marks(&self.listing, near, |t| ink.digest(t));
+        let rows: Vec<PanelRow> = near
             .iter()
-            .skip(offset)
+            .zip(marks)
+            .skip(offset - from)
             .take(window)
-            .filter_map(|&row| self.listing.rows.get(row))
-            .map(|row| PanelRow {
-                name: row.transcript.clone(),
-                // The mark is core-minted (`#1`..`#999`) and goes through
+            .map(|(&row, mark)| PanelRow {
+                name: self.listing.rows[row].transcript().clone(),
+                // The mark is core-minted (`#1`..`#8192`) and goes through
                 // `encode` anyway -- see `PanelRow::tag` on why one exception
                 // would cost the claim the field types make.
-                tag: row.tag.as_ref().map(|tag| encode(tag.as_bytes())),
+                tag: mark.map(|mark| encode(mark.as_bytes())),
             })
             .collect();
         PanelContent {
-            highlight: (!rows.is_empty()).then_some((self.cursor - offset) as u16),
+            highlight: self.cursor.map(|cursor| (cursor - offset) as u16),
             rows,
             offset: offset as u32,
             total: self.shown.len() as u32,
@@ -521,9 +537,9 @@ impl PickerSession {
     /// A confirm on the listing or the Confirm button.
     fn confirm(&mut self) -> Applied {
         let Some(entry) = self.selected().cloned() else {
-            // Nothing selected: an empty directory, or a filter matching
-            // nothing. Confirming designates nothing rather than falling back
-            // to something the human did not point at.
+            // Nothing selected: the human has not moved to a row, or a filter
+            // hid the one they were on. Confirming designates nothing rather
+            // than falling back to something the human did not point at.
             return Applied::Unchanged;
         };
         match (self.ask, entry.dir) {
@@ -545,16 +561,23 @@ impl PickerSession {
         if self.focus != Focus::Listing && !matches!(motion, Motion::Out | Motion::In) {
             return Applied::Unchanged;
         }
-        let last = self.shown.len().saturating_sub(1);
+        let Some(last) = self.shown.len().checked_sub(1) else {
+            return match motion {
+                Motion::Out => self.ascend(),
+                _ => Applied::Unchanged,
+            };
+        };
         let page = 8usize;
         let before = self.cursor;
+        // The first motion selects the first row, or the last one for `Last`.
+        let to = |step: &dyn Fn(usize) -> usize| Some(before.map_or(0, step).min(last));
         match motion {
-            Motion::Up => self.cursor = self.cursor.saturating_sub(1),
-            Motion::Down => self.cursor = (self.cursor + 1).min(last),
-            Motion::PageUp => self.cursor = self.cursor.saturating_sub(page),
-            Motion::PageDown => self.cursor = (self.cursor + page).min(last),
-            Motion::First => self.cursor = 0,
-            Motion::Last => self.cursor = last,
+            Motion::Up => self.cursor = to(&|at| at.saturating_sub(1)),
+            Motion::Down => self.cursor = to(&|at| at + 1),
+            Motion::PageUp => self.cursor = to(&|at| at.saturating_sub(page)),
+            Motion::PageDown => self.cursor = to(&|at| at + page),
+            Motion::First => self.cursor = Some(0),
+            Motion::Last => self.cursor = Some(last),
             Motion::Out => return self.ascend(),
             Motion::In => {
                 let Some(entry) = self.selected().cloned() else {
@@ -591,8 +614,8 @@ impl PickerSession {
                 return Applied::Unchanged;
             }
         };
-        let (entries, listing) = match read_and_build(next.as_fd()) {
-            Ok(built) => built,
+        let (entries, listing) = match read_listing(next.as_fd()) {
+            Ok(read) => read,
             Err(err) => {
                 tracing::debug!(?err, "picker cannot list the selected directory");
                 return Applied::Unchanged;
@@ -603,8 +626,8 @@ impl PickerSession {
         self.entries = entries;
         self.listing = listing;
         self.query.clear();
-        self.refilter();
-        self.cursor = 0;
+        self.shown = self.listing.filter("");
+        self.cursor = None;
         Applied::Changed
     }
 
@@ -639,8 +662,8 @@ impl PickerSession {
                 }
             }
         };
-        let (entries, listing) = match read_and_build(next.as_fd()) {
-            Ok(built) => built,
+        let (entries, listing) = match read_listing(next.as_fd()) {
+            Ok(read) => read,
             Err(err) => {
                 tracing::debug!(?err, "picker cannot list the parent directory");
                 return Applied::Unchanged;
@@ -651,24 +674,26 @@ impl PickerSession {
         self.entries = entries;
         self.listing = listing;
         self.query.clear();
-        self.refilter();
+        self.shown = self.listing.filter("");
         // Land on the directory just left, so a human stepping out and back
         // in does not lose their place.
         self.cursor = self
             .shown
             .iter()
-            .position(|&row| self.listing.rows[row].name == left.as_bytes())
-            .unwrap_or(0);
+            .position(|&row| self.listing.rows[row].name == left.as_bytes());
         Applied::Changed
     }
 
+    /// Apply the query. The selection stays on the row it was on, or goes:
+    /// it never lands on a row the human did not move to.
     fn refilter(&mut self) {
+        let on = self.cursor.map(|cursor| self.shown[cursor]);
         self.shown = self.listing.filter(&self.query);
-        self.cursor = self.cursor.min(self.shown.len().saturating_sub(1));
+        self.cursor = on.and_then(|row| self.shown.iter().position(|&shown| shown == row));
     }
 }
 
-/// **Test seam.** The digest [`listing::build`] would key `name`'s row on.
+/// **Test seam.** The digest [`listing::marks`] would judge `name`'s row by.
 ///
 /// Exists so [`crate::consent::render`]'s tests can ask *this* module whether
 /// two names collide, instead of reimplementing the elide-and-rasterize
@@ -700,13 +725,10 @@ fn joined(components: &[OsString]) -> Vec<u8> {
     out
 }
 
-/// Read one directory and build its distinguishable listing.
-fn read_and_build(dir: BorrowedFd<'_>) -> Result<(Vec<Entry>, Listing), PickerError> {
+/// Read one directory. Nothing is rasterized here (GHSA-qjrr-fvr4-g8hc).
+fn read_listing(dir: BorrowedFd<'_>) -> Result<(Vec<Entry>, Listing), PickerError> {
     let entries = read_entries(dir)?;
-    let names: Vec<Vec<u8>> = entries.iter().map(|e| e.name.clone()).collect();
-    let mut ink = RowInk::new();
-    let listing =
-        listing::build(&names, |t| ink.digest(t)).map_err(PickerError::Indistinguishable)?;
+    let listing = Listing::new(entries.iter().map(|entry| entry.name.clone()));
     Ok((entries, listing))
 }
 
@@ -770,11 +792,10 @@ fn resolve_error_of(err: rustix::io::Errno) -> ResolveError {
     }
 }
 
-/// The row rasterizer [`super::listing::build`] asks for: real pixels, real
+/// The row rasterizer [`super::listing::marks`] asks for: real pixels, real
 /// digest.
 ///
-/// Holds the font cache and one scratch buffer across a whole listing, so a
-/// directory of N entries pays one allocation rather than N.
+/// Holds the font cache and one scratch buffer for the picker's whole life.
 struct RowInk {
     text: Text,
     buf: Vec<u8>,
@@ -903,7 +924,7 @@ mod tests {
         let (hold, mut s) = session(&root, AskedFor::File { write: false });
         // Rows are sorted: decoy, real.
         assert_eq!(names_shown(&s), vec!["decoy", "real"]);
-        s.apply(PickerStep::Move(Motion::Down));
+        s.apply(PickerStep::Move(Motion::Last));
         assert_eq!(s.apply(PickerStep::Move(Motion::In)), Applied::Changed);
         assert_eq!(names_shown(&s), vec!["inside.txt"]);
 
@@ -923,7 +944,7 @@ mod tests {
             Err(ResolveError::Contained) => {}
             Ok(fd) => {
                 let (_e, listing) =
-                    read_and_build(fd.as_fd()).expect("the re-resolved directory lists");
+                    read_listing(fd.as_fd()).expect("the re-resolved directory lists");
                 assert!(
                     listing
                         .rows
@@ -938,7 +959,7 @@ mod tests {
 
         // The picker is still inside the directory it opened, because it
         // holds that directory's descriptor and never re-resolves its name.
-        let (_e, listing) = read_and_build(s.here.as_fd()).expect("the held directory still lists");
+        let (_e, listing) = read_listing(s.here.as_fd()).expect("the held directory still lists");
         assert_eq!(listing.rows.len(), 1);
         assert_eq!(listing.rows[0].name, b"inside.txt".to_vec());
         fs::remove_dir_all(&root).ok();
@@ -957,6 +978,7 @@ mod tests {
             "there is nothing above the root the deployment chose"
         );
         assert!(s.path().is_empty());
+        s.apply(PickerStep::Move(Motion::Down));
         s.apply(PickerStep::Move(Motion::In));
         assert_eq!(s.path().len(), 1);
         assert_eq!(s.apply(PickerStep::Move(Motion::Out)), Applied::Changed);
@@ -997,17 +1019,26 @@ mod tests {
         fs::write(root.join("folder/leaf.txt"), b"x").unwrap();
 
         let (_h1, mut file_ask) = session(&root, AskedFor::File { write: false });
+        file_ask.apply(PickerStep::Move(Motion::Down));
         assert_eq!(
             file_ask.apply(PickerStep::Confirm),
             Applied::Changed,
             "a file ask on a folder row descends rather than designating the folder"
         );
         assert_eq!(file_ask.path().len(), 1);
+        assert_eq!(
+            file_ask.apply(PickerStep::Confirm),
+            Applied::Unchanged,
+            "the Return that entered a folder must not take a file when it is pressed twice"
+        );
+        file_ask.apply(PickerStep::Move(Motion::Down));
         assert_eq!(file_ask.apply(PickerStep::Confirm), Applied::Confirmed);
 
         let (_h2, mut dir_ask) = session(&root, AskedFor::Dir);
+        dir_ask.apply(PickerStep::Move(Motion::Down));
         assert_eq!(dir_ask.apply(PickerStep::Confirm), Applied::Confirmed);
         dir_ask.apply(PickerStep::Move(Motion::In));
+        dir_ask.apply(PickerStep::Move(Motion::Down));
         assert_eq!(
             dir_ask.apply(PickerStep::Confirm),
             Applied::Unchanged,
@@ -1033,6 +1064,123 @@ mod tests {
             "an empty result must not fall back to designating something the human did not \
              point at"
         );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// **Return takes nothing until the human has chosen a row**
+    /// (GHSA-q2hq-g3ff-m3ff): not on a fresh picker, not after letters that
+    /// were meant for the app, and not from the Confirm button.
+    #[test]
+    fn a_confirm_before_a_row_is_chosen_designates_nothing() {
+        let root = scratch("unchosen");
+        fs::write(root.join("a.txt"), b"x").unwrap();
+        let (_hold, mut s) = session(&root, AskedFor::File { write: false });
+        assert_eq!(s.apply(PickerStep::Confirm), Applied::Unchanged);
+        s.apply(PickerStep::Filter('a'));
+        assert_eq!(s.visible(), 1);
+        assert_eq!(s.apply(PickerStep::Confirm), Applied::Unchanged);
+        s.apply(PickerStep::FocusNext);
+        assert_eq!(s.focus(), Focus::Confirm);
+        assert_eq!(s.apply(PickerStep::Confirm), Applied::Unchanged);
+        assert!(s.chosen().is_none());
+
+        s.apply(PickerStep::FocusPrev);
+        s.apply(PickerStep::Move(Motion::Down));
+        assert_eq!(s.selected_name(), Some(&b"a.txt"[..]));
+        assert_eq!(s.apply(PickerStep::Confirm), Applied::Confirmed);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// **A full directory of look-alikes opens, and its card marks them**
+    /// (GHSA-qjrr-fvr4-g8hc).
+    ///
+    /// It used to be refused, after every one of its rows had been drawn on
+    /// the event loop, with no card for the human to see. The mark a file has
+    /// is the same wherever the window stands.
+    #[test]
+    fn a_full_directory_of_look_alikes_still_opens() {
+        let root = scratch("alike");
+        for i in 0..MAX_ENTRIES {
+            fs::write(root.join(format!("{}{i:05}", "il.".repeat(80))), b"").unwrap();
+        }
+        let (_hold, mut s) = session(&root, AskedFor::File { write: false });
+        fs::remove_dir_all(&root).ok();
+        assert_eq!(s.visible(), MAX_ENTRIES);
+
+        let who = PrincipalIdentity::parse("vitrin://local/agent/demo").expect("identity");
+        let realm = RealmId::new("realm-0");
+        let marks = |s: &mut PickerSession| -> Vec<String> {
+            let rows = s.card(&who, &realm).panel.rows;
+            let mark = |row: &PanelRow| {
+                row.tag
+                    .as_ref()
+                    .expect("a look-alike is marked")
+                    .text
+                    .clone()
+            };
+            rows.iter().map(mark).collect()
+        };
+        assert_eq!(
+            marks(&mut s),
+            ["#1", "#2", "#3", "#4", "#5", "#6", "#7", "#8"]
+        );
+        for _ in 0..10 {
+            s.apply(PickerStep::Move(Motion::Down));
+        }
+        assert_eq!(
+            marks(&mut s),
+            ["#3", "#4", "#5", "#6", "#7", "#8", "#9", "#10"]
+        );
+        s.apply(PickerStep::Move(Motion::Last));
+        assert_eq!(marks(&mut s)[7], "#8192");
+        for ch in "08190".chars() {
+            s.apply(PickerStep::Filter(ch));
+        }
+        assert_eq!(s.visible(), 1);
+        assert_eq!(s.selected_name(), None, "the filter hid the selected row");
+    }
+
+    /// A row alike with the one just outside the window is marked already, so
+    /// the mark does not appear only once the human scrolls.
+    #[test]
+    fn a_look_alike_just_outside_the_window_is_marked() {
+        let root = scratch("edge");
+        for i in 0..7 {
+            fs::write(root.join(format!("a{i}")), b"").unwrap();
+        }
+        for i in 0..2 {
+            fs::write(root.join(format!("{}{i}", "b".repeat(200))), b"").unwrap();
+        }
+        let (_hold, mut s) = session(&root, AskedFor::File { write: false });
+        let who = PrincipalIdentity::parse("vitrin://local/agent/demo").expect("identity");
+        let rows = s.card(&who, &RealmId::new("realm-0")).panel.rows;
+        assert_eq!(rows.len(), 8);
+        assert_eq!(
+            rows[7].tag.as_ref().map(|tag| tag.text.as_str()),
+            Some("#8")
+        );
+        assert!(rows[..7].iter().all(|row| row.tag.is_none()));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// The selection is a file, not a position: typing keeps it while its row
+    /// is shown and drops it when the row goes, never passing it to another.
+    #[test]
+    fn a_filter_never_moves_the_selection_to_another_row() {
+        let root = scratch("follow");
+        for name in ["apple", "banana", "cherry"] {
+            fs::write(root.join(name), b"x").unwrap();
+        }
+        let (_hold, mut s) = session(&root, AskedFor::File { write: false });
+        s.apply(PickerStep::Move(Motion::Down));
+        s.apply(PickerStep::Move(Motion::Down));
+        assert_eq!(s.selected_name(), Some(&b"banana"[..]));
+        s.apply(PickerStep::Filter('n'));
+        assert_eq!(s.selected_name(), Some(&b"banana"[..]));
+        s.apply(PickerStep::FilterBackspace);
+        s.apply(PickerStep::Filter('p'));
+        assert_eq!(names_shown(&s), vec!["apple"]);
+        assert_eq!(s.selected_name(), None);
         fs::remove_dir_all(&root).ok();
     }
 
@@ -1062,7 +1210,9 @@ mod tests {
         fs::create_dir(root.join("d")).unwrap();
         fs::write(root.join("d/target.txt"), b"the chosen bytes").unwrap();
         let (_hold, mut s) = session(&root, AskedFor::File { write: false });
+        s.apply(PickerStep::Move(Motion::Down));
         s.apply(PickerStep::Move(Motion::In));
+        s.apply(PickerStep::Move(Motion::Down));
         let chosen = s.chosen().expect("a row is selected");
         assert_eq!(chosen.name, b"target.txt".to_vec());
         assert_eq!(
@@ -1109,8 +1259,10 @@ mod tests {
         fs::write(root.join("decoy/target.txt"), b"the attacker's bytes").unwrap();
 
         let (hold, mut s) = session(&root, AskedFor::File { write: false });
+        s.apply(PickerStep::Move(Motion::First));
         s.apply(PickerStep::Move(Motion::In));
         assert_eq!(s.path(), [OsString::from("d")].as_slice());
+        s.apply(PickerStep::Move(Motion::First));
         let chosen = s.chosen().expect("a row is selected");
         assert_eq!(chosen.name, b"target.txt".to_vec());
         // The picker itself is gone by the time the funnel runs: the card
@@ -1187,7 +1339,7 @@ mod tests {
         );
     }
 
-    /// The digest is a pure function of the text, as `listing::build`'s
+    /// The digest is a pure function of the text, as `listing::marks`'s
     /// contract requires: the same transcript must digest the same however
     /// many rows came before it.
     #[test]
@@ -1317,12 +1469,14 @@ mod tests {
         let who = PrincipalIdentity::parse("vitrin://local/agent/demo").expect("identity");
         let realm = RealmId::new("realm-0");
 
+        assert_eq!(s.card(&who, &realm).panel.highlight, None);
         for _ in 0..4 {
+            s.apply(PickerStep::Move(Motion::Down));
             let card = s.card(&who, &realm);
             let highlight = card
                 .panel
                 .highlight
-                .expect("a non-empty listing highlights a row");
+                .expect("the row the human moved to is highlighted");
             let drawn = &card.panel.rows[highlight as usize].name;
             let chosen = s.chosen().expect("something is selected");
             assert_eq!(
@@ -1331,7 +1485,6 @@ mod tests {
                 "the highlighted row's drawn text must transcribe exactly the bytes a \
                  confirm would open"
             );
-            s.apply(PickerStep::Move(Motion::Down));
         }
     }
 
@@ -1351,6 +1504,7 @@ mod tests {
         let who = PrincipalIdentity::parse("vitrin://local/agent/demo").expect("identity");
         let realm = RealmId::new("realm-0");
 
+        s.apply(PickerStep::Move(Motion::First));
         for step in 0..40 {
             let card = s.card(&who, &realm);
             let panel = &card.panel;
@@ -1362,7 +1516,7 @@ mod tests {
             );
             let highlight = panel
                 .highlight
-                .expect("a non-empty listing highlights a row")
+                .expect("the row the human moved to is highlighted")
                 as usize;
             assert!(
                 highlight < panel.rows.len(),
@@ -1387,7 +1541,7 @@ mod tests {
     #[test]
     fn an_empty_listing_highlights_no_row() {
         let root = scratch("card-empty");
-        let (_hold, s) = session(&root, AskedFor::File { write: false });
+        let (_hold, mut s) = session(&root, AskedFor::File { write: false });
         let card = s.card(
             &PrincipalIdentity::parse("vitrin://local/agent/demo").expect("identity"),
             &RealmId::new("realm-0"),
@@ -1415,6 +1569,7 @@ mod tests {
             "",
             "at the root there is no path to name"
         );
+        s.apply(PickerStep::Move(Motion::Down));
         assert_eq!(s.apply(PickerStep::Move(Motion::In)), Applied::Changed);
         let card = s.card(&who, &realm);
         assert_eq!(
@@ -1438,7 +1593,7 @@ mod tests {
         let stem = "quarterly-report-for-the-board-of-directors-2026-draft";
         fs::write(root.join(format!("{stem}-a.pdf")), b"x").unwrap();
         fs::write(root.join(format!("{stem}-b.pdf")), b"x").unwrap();
-        let (_hold, s) = session(&root, AskedFor::File { write: false });
+        let (_hold, mut s) = session(&root, AskedFor::File { write: false });
         let card = s.card(
             &PrincipalIdentity::parse("vitrin://local/agent/demo").expect("identity"),
             &RealmId::new("realm-0"),

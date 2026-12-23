@@ -1044,7 +1044,11 @@ class RealPowerboxDesignation(IntegrationTest):
         snap0 = injector.await_picker(timeout=20.0)
         self.assertEqual(snap0["state"], "shown")
         self.assertEqual(snap0["focus"], "listing", "a fresh picker starts on the listing")
-        self.assertEqual(snap0["cursor"], 0)
+        self.assertIsNone(snap0["cursor"], "nothing is selected until the human moves to a row")
+        self.assertIsNone(snap0["selected"])
+        self.assertEqual(injector.confirm(), "queued")  # takes nothing: no row is chosen
+        self.assertEqual(injector.navigate("down"), "queued")
+        snap0 = self._await_cursor(injector, 0)
         self.assertEqual(
             snap0["visible"],
             len(names),
@@ -1214,7 +1218,7 @@ class RealPowerboxDesignation(IntegrationTest):
         fds_before_b = _fd_set()
         ask_b = _Ask(actor, grant)
         snap_b = injector.await_picker(timeout=20.0)
-        self.assertEqual(snap_b["cursor"], 0, "a fresh picker starts at the top again")
+        self.assertIsNone(snap_b["cursor"], "a fresh picker starts with nothing selected again")
         self.assertNotEqual(
             snap_b["designation"], designation, "each ask gets its own designation id"
         )
@@ -1244,7 +1248,9 @@ class RealPowerboxDesignation(IntegrationTest):
         # == ASK C: a read-write designation, written through =================
         fds_before_c = _fd_set()
         ask_c = _Ask(actor, grant, write=True)
-        snap_c = injector.await_picker(timeout=20.0)
+        injector.await_picker(timeout=20.0)
+        self.assertEqual(injector.navigate("first"), "queued")
+        snap_c = self._await_cursor(injector, 0)
         self.assertEqual(snap_c["selected"], names[0])
         self.assertEqual(injector.confirm(), "queued")
         rw = ask_c.result(self)

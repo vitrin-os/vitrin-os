@@ -407,7 +407,9 @@ does not spend a weekend on something the project already says out loud:
   The hit test, the 500 ms guard interval, the press-arms/release-commits
   ladder and the origin check that stops an agent answering its own prompt are
   held only by `crates/vitrin-core/src/consent/grab.rs`'s own tests and by a
-  human at a mouse (`shim/docs/firefox.md` §9). Nor does the gate say anything
+  human at a mouse (`shim/docs/firefox.md` §9). The file picker's keyboard is
+  the exception: `test_nested_window.py` types at the shipped binary's window
+  and shows that a line being typed, Enter included, hands over nothing. Nor does the gate say anything
   about whether the card is framed in a colour a confined app cannot forge —
   that is [#139](https://github.com/vitrin-os/vitrin-os/issues/139)'s half of
   [#85](https://github.com/vitrin-os/vitrin-os/issues/85), adjudicated as not

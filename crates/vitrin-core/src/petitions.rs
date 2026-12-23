@@ -59,6 +59,8 @@
 //! unlimited"; 20/s is the PRD's own example grant constraint (Doc 2
 //! section 5.2 usage example) and rows never state "unlimited"
 //! ([`crate::grants::Constraints::max_event_rate`] is non-zero by type).
+//! A petition that asks for more than [`MAX_EVENT_RATE`] gets that, and the
+//! card shows the ceiling it will really have.
 //! The default is resolved to a concrete ceiling **at admission**, so a
 //! pending petition already carries the effective rate its row will state.
 //!
@@ -66,7 +68,8 @@
 //! [`ConsentPolicy::AutoApprove`] (the walking skeleton and headless CI;
 //! plan risk R6) the effective authority equals the requested authority
 //! with wire defaults resolved (`expiry_ms = 0` to no time bound,
-//! `max_event_rate = 0` to the default ceiling). Narrowing is what the
+//! `max_event_rate = 0` to the default ceiling, and the ceiling's own bound
+//! applied). Narrowing is what the
 //! consent surface is *for*; a policy that has no human has nobody to
 //! choose a narrower shape on the human's behalf. Every auto-approval is
 //! loudly logged (`tracing::warn!`) per approval, on top of the startup
@@ -296,6 +299,13 @@ pub(crate) enum ConsentPolicy {
     /// per grant.
     AutoApprove,
 }
+
+/// The highest event-rate ceiling a petition can hold, whatever it asks for.
+///
+/// 1000 a second is what the fastest mice report, so no honest use meets it;
+/// a wire value of 4294967295 used to be stored as asked, which is no limit
+/// at all (GHSA-qjrr-fvr4-g8hc).
+pub(crate) const MAX_EVENT_RATE: NonZeroU32 = NonZeroU32::new(1000).unwrap();
 
 /// Deployment-tunable petition policy. Defaults are the settled values in
 /// the module docs.
@@ -1047,6 +1057,7 @@ impl PetitionRegistry {
             verbs: pending.requested.verbs,
             persistence: pending.requested.persistence,
             expiry_ms: pending.requested.expiry_ms,
+            max_event_rate: pending.requested.max_event_rate,
             // Resolved at admission, from the registry, for `realm_launch`
             // petitions only -- see [`PendingPetition::launch_command`].
             command: pending.launch_command.clone(),
@@ -1219,9 +1230,11 @@ impl PetitionRegistry {
     }
 
     /// The wire's `0 = server default, never unlimited` resolved to a
-    /// concrete ceiling.
+    /// concrete ceiling, which is never above [`MAX_EVENT_RATE`].
     fn resolve_rate(&self, requested: u32) -> NonZeroU32 {
-        NonZeroU32::new(requested).unwrap_or(self.config.default_max_event_rate)
+        NonZeroU32::new(requested)
+            .unwrap_or(self.config.default_max_event_rate)
+            .min(MAX_EVENT_RATE)
     }
 
     /// Build-gated: pending petition ids in admission order, so a harness
@@ -2029,6 +2042,25 @@ mod tests {
             assert!(reg.prompt_content(*id).is_none());
         }
         assert!(reg.prompt_content(PetitionId(u64::MAX)).is_none());
+    }
+
+    /// The card and the row carry the same ceiling, and no petition gets one
+    /// above the core's own (GHSA-qjrr-fvr4-g8hc).
+    #[test]
+    fn the_event_rate_is_bounded_and_shown() {
+        for (asked, effective) in [(0, 20), (5, 5), (1000, 1000), (u32::MAX, 1000)] {
+            let mut reg = registry(ConsentPolicy::Interactive);
+            let conn = reg.register_connection();
+            let realms = crate::realm::tests::registry_with(&["kiosk"]);
+            let mut req = request(DEMO, conn, 10);
+            req.realm_name = "kiosk".into();
+            req.max_event_rate = asked;
+            let Admission::Pending { petition } = reg.admit(req, t0(), &realms, false) else {
+                panic!("interactive petition must pend");
+            };
+            let shown = reg.prompt_content(petition).expect("pending");
+            assert_eq!(shown.max_event_rate.get(), effective, "asked for {asked}");
+        }
     }
 
     #[test]

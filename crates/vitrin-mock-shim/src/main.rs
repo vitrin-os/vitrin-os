@@ -67,6 +67,10 @@
 //! - `--wide-tree N` — with `--serve`, commit one frame whose tree is a root
 //!   and `N - 1` children, then serve: the largest trees an app may push,
 //!   for tests of what judging a use against one costs the core.
+//! - `--hang-up-and-stay` — with `--serve`, close the core connection after
+//!   bring-up and live on: the hostile shim that is over but does not leave.
+//!   It installs no signal handling, so it withstands `SIGTERM` only where
+//!   that is blocked for it, which is inside a confined realm.
 //! - `--heavy-trees staged|surfaces|commits [N]` — with `--serve`, paint one
 //!   frame and then send the costliest trees the format allows
 //!   ([`MockShim::send_heavy_trees`]): `N` of them on one surface, one on each
@@ -163,6 +167,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if flag("--hang-up-and-stay") {
+        drop(shim);
+        loop {
+            std::thread::park();
+        }
+    }
 
     // `--seat`: mint the input-delivery object so the core has a seat to
     // address. Without it every routed seat event drops undelivered, and the

@@ -831,7 +831,13 @@ class RealRansomwareContainment(IntegrationTest):
         actor = core.connect()
         grant = self._drive_grant(core, injector, actor)
         ask = _Ask(actor, grant, write=False)
-        self.assertEqual(injector.await_picker(timeout=20.0)["selected"], self.link_name)
+        injector.await_picker(timeout=20.0)
+        injector.navigate("first")
+        deadline = time.monotonic() + 10.0
+        while (first := injector.picker()["selected"]) is None:
+            self.assertLess(time.monotonic(), deadline, "no row was ever selected")
+            time.sleep(0.03)
+        self.assertEqual(first, self.link_name)
         self.assertEqual(injector.cancel(), "queued")
         ask.result(self)
         core.terminate()

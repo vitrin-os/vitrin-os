@@ -207,7 +207,10 @@ death.
   nothing is a client bug, not a world change (see failure modes below).
 - `expiry_ms` of `0` defers the lifetime to the persistence rung.
 - `max_event_rate` is one ceiling for observation and actuation together; `0`
-  selects the server's default ceiling, which is never unlimited.
+  selects the server's default ceiling, which is never unlimited. A server MAY
+  hold the grant to less than was asked, and the reference core never grants
+  more than 1000 a second. The consent surface shows the human the ceiling the
+  grant will have.
 - `persistence` names the requested rung. The durable rungs (`until_revoked`,
   `always`) exist in the [enum](./04-vitrin_grant.md#persistence) from day one
   but resolve `unsupported` in version 1, pending provenance verification in a

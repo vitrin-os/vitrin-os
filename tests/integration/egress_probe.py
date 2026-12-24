@@ -89,8 +89,8 @@ def ask(order: dict) -> dict:
         refused += answers[-1]["refused"] is not None
         if refused > order.get("after_refusal", order["count"]):
             break
-        if time.monotonic() < order.get("flat_out", 0.0):
-            time.sleep(GAP_S)
+        # Never past the instant: the sleep would then be measured with it.
+        time.sleep(min(GAP_S, max(0.0, order.get("flat_out", 0.0) - time.monotonic())))
     return {"answers": answers}
 
 

@@ -1,0 +1,33 @@
+[package]
+name = "vitrin-egress-proxy"
+version = "0.1.0"
+edition.workspace = true
+# Stated explicitly, never inherited (root `Cargo.toml`, D-005 / issue #133).
+# Original implementation expression: the frames below are private to vitrind
+# and this process and are not derived from `protocol/vitrin-v0.xml`. The
+# root NOTICE carries the same statement and is the normative map.
+license = "MPL-2.0"
+rust-version.workspace = true
+description = "vitrin-egress-proxy: the out-of-core process every designated outbound connection is made through (P2.7.3), and the frames it and vitrind share."
+publish = false
+
+# The library half is the frames and nothing else, because the trusted core
+# links it. Everything that parses bytes an app or a far end wrote is in the
+# binary half, which the core does not link.
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "vitrin-egress-proxy"
+path = "src/main.rs"
+
+[dependencies]
+# Framing and descriptor passing on the link to the core: the blocking client
+# slice, no event loop.
+vitrin-ipc = { path = "../../crates/vitrin-ipc", default-features = false, features = ["client"] }
+# `Refusal` and `Failure`, so a code cannot mean one thing here and another in
+# the core, and the wire helpers the frames are written with.
+vitrin-protocol = { path = "../../crates/vitrin-protocol" }
+# `poll` for the relay, `recv`/`send`/`shutdown` on both socket families, and
+# the descriptor limit. Already in the graph through vitrin-ipc.
+rustix = { version = "1", features = ["event", "net", "process"] }

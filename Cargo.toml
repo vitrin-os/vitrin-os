@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/*"]
+members = ["crates/*", "services/egress-proxy"]
 
 [workspace.package]
 edition = "2021"

@@ -2305,7 +2305,10 @@ A delivered descriptor is not recalled (R2.10), so the panel prints
 [13-vitrin_powerbox.md](../protocol/13-vitrin_powerbox.md). A delivered file
 stays listed for the rest of the session, after its grant is gone and after its
 realm has died: the agent holds a copy of its own outside every realm, and an app
-must not be able to take a file off the list by exiting.
+must not be able to take a file off the list by exiting. A connection is the
+exception: the egress proxy closes those made under a grant when it ends, so an
+`egress` row says that a revoke closes them, and a `once` grant that was used
+stays listed while its connection may be open.
 
 **The tension with E3.8, stated rather than resolved.**
 [03-phase-3-network-x11-fleet.md](03-phase-3-network-x11-fleet.md) E3.8 plans a

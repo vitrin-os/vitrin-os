@@ -2231,7 +2231,7 @@ pub(crate) mod tests {
                 verbs: Verb::OBSERVE | Verb::DESIGNATE_FILE,
                 persistence: PersistenceRung::WhileRunning,
                 expiry: Some(std::time::Duration::from_secs(3600)),
-                spent: false,
+                spent: None,
                 handed: 1,
             }),
             focus: crate::picker::session::Focus::Listing,

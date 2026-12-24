@@ -2816,6 +2816,7 @@ pub(crate) fn service_grants_round<H: PreemptionHook>(
     now: Instant,
     visibility: PromptVisibility,
 ) -> bool {
+    use crate::consent::render::StillOpen;
     use crate::grants_panel::{Applied, GrantsPanel, PANEL_IDLE};
 
     let mut changed = false;
@@ -2876,13 +2877,15 @@ pub(crate) fn service_grants_round<H: PreemptionHook>(
     // 4. Draw what the tables say now.
     let kernel = &mut runtime.kernel;
     if let Some(panel) = kernel.grants_panel.as_mut() {
-        let designations = &kernel.designations;
-        let content = panel.refresh(
-            &kernel.grants,
-            |grant| designations.owes_under(grant),
-            &kernel.handed,
-            now,
-        );
+        let (designations, egress) = (&kernel.designations, &kernel.egress);
+        let still_open = |grant| {
+            if designations.owes_under(grant) {
+                Some(StillOpen::FileAsk)
+            } else {
+                egress.may_be_open(grant).then_some(StillOpen::Connection)
+            }
+        };
+        let content = panel.refresh(&kernel.grants, still_open, &kernel.handed, now);
         changed |= grab.show_grants(content, consent);
     }
     changed
@@ -2892,9 +2895,11 @@ pub(crate) fn service_grants_round<H: PreemptionHook>(
 ///
 /// The dead-man switch's sweep, narrowed to a row: flip the state, journal the
 /// flip, and end the file asks the row had admitted and no human had answered
-/// yet, whose cards would otherwise offer something already taken back.
+/// yet, whose cards would otherwise offer something already taken back. The
+/// row's connections are closed by the egress proxy, which [`service_egress`]
+/// tells later in the same turn.
 ///
-/// It recalls nothing. A descriptor already handed over keeps working, and one
+/// It recalls no file. A descriptor already handed over keeps working, and one
 /// that is parked for its next write
 /// ([`crate::picker::delivery`]) still goes out, exactly as it does under the
 /// dead-man switch: a human confirmed that one.
@@ -2907,8 +2912,8 @@ fn revoke_one_grant<H: PreemptionHook>(
     let kernel = &mut runtime.kernel;
     let transition = match kernel.grants.get(grant, now).map(|(_, state)| state) {
         Some(GrantState::Active) => "active_to_revoked",
-        // A `once` grant whose file request is still open: listed, because a
-        // confirm on it would still hand a file over.
+        // A `once` grant whose one use is not over: listed, because its file
+        // request can still be confirmed, or its connection is still open.
         Some(GrantState::Spent) => "spent_to_revoked",
         // Its connection went, it ran out, or something else revoked it, since
         // the list was drawn. Nothing happens, so nothing is journaled.
@@ -10019,6 +10024,14 @@ mod tests {
     /// An agent holding `egress` over `net:example.com:443` on grant 4, with
     /// its facet at 9. Returns the row.
     fn egress_agent(rig: &mut Rig, expiry_ms: u32) -> (Connection, GrantId) {
+        egress_agent_for(rig, expiry_ms, Persistence::WhileRunning)
+    }
+
+    fn egress_agent_for(
+        rig: &mut Rig,
+        expiry_ms: u32,
+        persistence: Persistence,
+    ) -> (Connection, GrantId) {
         let mut client = agent(&rig.socket);
         send_preamble(&mut client);
         let petition = vitrin_realm::requests::RequestGrant {
@@ -10031,7 +10044,7 @@ mod tests {
             verbs: Verb::EGRESS,
             expiry_ms,
             max_event_rate: 0,
-            persistence: Persistence::WhileRunning,
+            persistence,
             flags: 0,
         };
         client.send_message(&petition.encode(3), None).unwrap();
@@ -10151,6 +10164,42 @@ mod tests {
             .map(|entry| entry.str("outcome").to_owned())
             .collect();
         assert_eq!(ends, ["connected", "revoked"]);
+    }
+
+    /// A used `once` grant is on the grants panel while its connection may be
+    /// open, and a revoke there has the proxy close it.
+    #[test]
+    fn the_panel_ends_the_connection_of_a_used_grant() {
+        use crate::grants_panel::RowId;
+        use crate::picker::keys::{Motion, PickerStep};
+
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = egress_rig("egress-panel");
+        let grab = rig.attach_grab();
+        let mut proxy = ProxyEnd::attach(&mut rig);
+        let (mut client, row) = egress_agent_for(&mut rig, 0, Persistence::Once);
+        request_connect(&mut rig, &mut client);
+        assert!(matches!(proxy.hear(&mut rig), ToProxy::Open { .. }));
+
+        let kernel = &rig.host.runtime.kernel;
+        kernel.grants_chord.borrow_mut().ask_for_test();
+        rig.pump(Duration::from_millis(50));
+        let panel = rig.host.runtime.kernel.grants_panel.as_mut();
+        let panel = panel.expect("the chord raised it");
+        assert_eq!(panel.rows().collect::<Vec<_>>(), [RowId::Grant(row)]);
+        for step in [PickerStep::Move(Motion::First), PickerStep::Confirm] {
+            grab.borrow_mut().queue_grants_step(step);
+        }
+        let grant = row.as_u64();
+        assert_eq!(proxy.hear(&mut rig), ToProxy::Ended { grant });
+        expect_egress_refusal(&mut client, Refusal::Revoked);
+        let panel = rig.host.runtime.kernel.grants_panel.as_ref();
+        assert_eq!(panel.expect("still up").rows().count(), 0);
+
+        let entries = rig.entries();
+        let revoked = crate::recorder::tests::of_kind(&entries, "grant_revoked");
+        assert_eq!(revoked.len(), 1);
+        assert_eq!(revoked[0].str("transition"), "spent_to_revoked");
     }
 
     /// Every socket the core holds for an agent is a descriptor the core does

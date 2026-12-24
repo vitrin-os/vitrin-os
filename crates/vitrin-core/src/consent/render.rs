@@ -1432,6 +1432,16 @@ pub(crate) struct GrantsContent {
     pub focus: Focus,
 }
 
+/// What the one use of a spent `once` grant left open, which a revoke ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StillOpen {
+    /// A file request no human has answered yet.
+    FileAsk,
+    /// A connection the egress proxy was told to make. The core is not told
+    /// when one closes, so it may be over.
+    Connection,
+}
+
 /// The selected row in full.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GrantsDetail {
@@ -1444,8 +1454,8 @@ pub(crate) enum GrantsDetail {
         verbs: Verb,
         persistence: PersistenceRung,
         expiry: Option<Duration>,
-        /// A `once` grant whose file request is still open.
-        spent: bool,
+        /// For a `once` grant that was used, what that use left open.
+        spent: Option<StillOpen>,
         /// How many files and folders were handed over under it.
         handed: usize,
     },
@@ -1594,14 +1604,23 @@ fn detail_rows(content: &GrantsContent, text: &mut Text) -> Vec<Row> {
             say(&mut rows, &lifetime_text(*persistence, *expiry), 1);
             say(
                 &mut rows,
-                // A single use is one request, so nothing was handed over yet.
-                &if *spent {
-                    "Used. The file it asked for is still waiting for your answer.".to_string()
-                } else {
-                    format!(
+                &match (spent, resource) {
+                    // A single use is one request, so nothing was handed over
+                    // yet.
+                    (Some(StillOpen::FileAsk), _) => {
+                        "Used. The file it asked for is still waiting for your answer.".to_string()
+                    }
+                    (Some(StillOpen::Connection), _) => {
+                        "Used. Its connection may still be open; revoking closes it.".to_string()
+                    }
+                    // Unlike a file, a connection does end with its grant.
+                    (None, ResourceRef::Net(_)) => {
+                        "Revoking closes its connections. What was sent stays sent.".to_string()
+                    }
+                    (None, _) => format!(
                         "{} handed over under it",
                         count(*handed, "file or folder was", "files or folders were")
-                    )
+                    ),
                 },
                 1,
             );
@@ -3232,9 +3251,39 @@ mod tests {
         }
         assert!(grants_text(&never).contains("with no time limit"));
         if let Some(GrantsDetail::Grant { spent, .. }) = &mut never.detail {
-            *spent = true;
+            *spent = Some(StillOpen::FileAsk);
         }
         assert!(grants_text(&never).contains("still waiting for your answer"));
+    }
+
+    /// A connection ends with its grant, which a file does not, so an `egress`
+    /// row says so in place of the count of files.
+    #[test]
+    fn a_selected_egress_grant_says_a_revoke_closes_its_connections() {
+        let mut content = grants_fixture();
+        if let Some(GrantsDetail::Grant {
+            resource, verbs, ..
+        }) = &mut content.detail
+        {
+            let net = crate::grants::NetSelector::parse("net:example.com:443").unwrap();
+            *resource = ResourceRef::Net(net);
+            *verbs = Verb::EGRESS;
+        }
+        let live = grants_text(&content);
+        for expected in [
+            "to connect to net:example.com:443",
+            "Allows egress",
+            "Revoking closes its connections. What was sent stays sent.",
+        ] {
+            assert!(live.contains(expected), "{expected:?} is not in {live:?}");
+        }
+        assert!(!live.contains("handed over under it"), "{live:?}");
+        if let Some(GrantsDetail::Grant { spent, .. }) = &mut content.detail {
+            *spent = Some(StillOpen::Connection);
+        }
+        let used = grants_text(&content);
+        let expected = "Used. Its connection may still be open; revoking closes it.";
+        assert!(used.contains(expected), "{expected:?} is not in {used:?}");
     }
 
     fn handed_detail(live: bool, realm_copy: RealmCopy, ask: AskedFor) -> GrantsContent {
@@ -3307,7 +3356,7 @@ mod tests {
                 .fold(Verb::OBSERVE, |all, (verb, _, _)| all | *verb),
             persistence: PersistenceRung::WhileRunning,
             expiry: Some(Duration::from_millis(u64::from(u32::MAX))),
-            spent: false,
+            spent: None,
             handed: 1_000_000,
         });
         let mut long_file = handed_detail(false, RealmCopy::Ended, AskedFor::File { write: true });

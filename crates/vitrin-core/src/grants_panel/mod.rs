@@ -40,7 +40,7 @@ pub(crate) mod register;
 
 use std::time::{Duration, Instant};
 
-use crate::consent::render::{GrantsContent, GrantsDetail, PANEL_ROWS};
+use crate::consent::render::{GrantsContent, GrantsDetail, StillOpen, PANEL_ROWS};
 use crate::consent::{PanelContent, PanelRow};
 use crate::designation::{AskedFor, DesignationId};
 use crate::grants::{GrantId, GrantRow, GrantState, GrantTable};
@@ -203,9 +203,10 @@ impl GrantsPanel {
     /// Called every round the panel is up, so a grant that expired and an agent
     /// that left leave the list without anyone asking.
     ///
-    /// `owes` says whether a grant has a file ask no human has answered yet. A
-    /// `once` grant is spent by asking, and is listed until that ask is
-    /// answered: a confirm on it still hands a file over.
+    /// `still_open` says what a grant has open that a revoke would end. A
+    /// `once` grant is spent by its one use, and is listed for as long as that
+    /// use is not over: a confirm on its file ask still hands a file over, and
+    /// its connection still carries data.
     ///
     /// Grants are ordered by realm, then principal, then id, each followed by
     /// what was handed over under it. What was handed over under a grant that
@@ -213,16 +214,16 @@ impl GrantsPanel {
     pub(crate) fn refresh(
         &mut self,
         grants: &GrantTable,
-        owes: impl Fn(GrantId) -> bool,
+        still_open: impl Fn(GrantId) -> Option<StillOpen>,
         handed: &HandedOver,
         now: Instant,
     ) -> GrantsContent {
-        let mut live: Vec<(&GrantRow, bool)> = grants
+        let mut live: Vec<(&GrantRow, Option<StillOpen>)> = grants
             .rows(now)
             .filter_map(|(row, state)| match state {
-                GrantState::Active => Some((row, false)),
-                GrantState::Spent if owes(row.grant_id) => Some((row, true)),
-                _ => None,
+                GrantState::Active => Some((row, None)),
+                GrantState::Spent => still_open(row.grant_id).map(|what| (row, Some(what))),
+                GrantState::Expired | GrantState::Revoked => None,
             })
             .collect();
         live.sort_by(|(a, _), (b, _)| {
@@ -288,10 +289,10 @@ impl GrantsPanel {
 
 /// One row while the list is being built, borrowing the tables.
 enum Entry<'a> {
-    /// `spent`: a `once` grant whose file ask is still open.
+    /// `spent`: for a `once` grant that was used, what that use left open.
     Grant {
         row: &'a GrantRow,
-        spent: bool,
+        spent: Option<StillOpen>,
     },
     Handed {
         item: &'a Handed,
@@ -446,7 +447,7 @@ pub(crate) mod tests {
     impl World {
         fn refresh(&mut self) -> GrantsContent {
             self.panel
-                .refresh(&self.grants, |_| false, &self.handed, self.now)
+                .refresh(&self.grants, |_| None, &self.handed, self.now)
         }
 
         fn select(&mut self, id: RowId) {
@@ -619,7 +620,7 @@ pub(crate) mod tests {
         let mut panel = GrantsPanel::new();
         let content = panel.refresh(
             &GrantTable::new(),
-            |_| false,
+            |_| None,
             &HandedOver::default(),
             Instant::now(),
         );
@@ -644,11 +645,11 @@ pub(crate) mod tests {
         }
         let register = HandedOver::default();
         let mut panel = GrantsPanel::new();
-        panel.refresh(&grants, |_| false, &register, now);
+        panel.refresh(&grants, |_| None, &register, now);
         for motion in [Motion::Down, Motion::Up, Motion::PageDown, Motion::PageUp] {
             for _ in 0..(3 * PANEL_ROWS + 2) {
                 panel.apply(PickerStep::Move(motion));
-                let content = panel.refresh(&grants, |_| false, &register, now);
+                let content = panel.refresh(&grants, |_| None, &register, now);
                 let at = content.panel.highlight.expect("a row is selected");
                 let shown = &content.panel.rows[usize::from(at)];
                 let Some(RowId::Grant(id)) = panel.cursor() else {
@@ -685,16 +686,20 @@ pub(crate) mod tests {
         assert!(grants.commit_use(once), "fixture check: the ask spends it");
         let register = HandedOver::default();
         let mut panel = GrantsPanel::new();
-        panel.refresh(&grants, |id| id == once, &register, now);
+        let asked = |id| (id == once).then_some(StillOpen::FileAsk);
+        panel.refresh(&grants, asked, &register, now);
         panel.apply(PickerStep::Move(Motion::First));
-        let content = panel.refresh(&grants, |id| id == once, &register, now);
+        let content = panel.refresh(&grants, asked, &register, now);
         assert_eq!(content.grants, 1);
         assert!(matches!(
             content.detail,
-            Some(GrantsDetail::Grant { spent: true, .. })
+            Some(GrantsDetail::Grant {
+                spent: Some(StillOpen::FileAsk),
+                ..
+            })
         ));
         assert_eq!(panel.apply(PickerStep::Confirm), Applied::Revoke(once));
-        let answered = panel.refresh(&grants, |_| false, &register, now);
+        let answered = panel.refresh(&grants, |_| None, &register, now);
         assert_eq!(answered.grants, 0);
     }
 
@@ -721,11 +726,8 @@ pub(crate) mod tests {
             .expect("a valid row");
         let mut panel = GrantsPanel::new();
         let register = HandedOver::default();
-        assert_eq!(panel.refresh(&grants, |_| false, &register, now).grants, 1);
+        assert_eq!(panel.refresh(&grants, |_| None, &register, now).grants, 1);
         let later = now + Duration::from_secs(11);
-        assert_eq!(
-            panel.refresh(&grants, |_| false, &register, later).grants,
-            0
-        );
+        assert_eq!(panel.refresh(&grants, |_| None, &register, later).grants, 0);
     }
 }

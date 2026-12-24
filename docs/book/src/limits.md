@@ -1855,7 +1855,9 @@ driven only by your own keyboard. Its limits:
 - **A delivered file is not recalled.** Revoking the grant stops future
   designations and kills the grant row; every descriptor already delivered keeps
   working until its realm dies. The panel says so in those words, and keeps
-  listing the file after its grant is gone.
+  listing the file after its grant is gone. A connection is different: revoking
+  an `egress` grant closes the ones made under it, and recalls nothing they had
+  already sent.
 - **The list says what was handed over, not what is still open.** The core cannot
   see an agent close a descriptor, or pass a copy on, so a file stays listed for
   the rest of the session. An agent runs outside every realm, so its own copy can

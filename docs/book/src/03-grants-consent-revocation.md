@@ -177,7 +177,8 @@ one. Choose a row with the arrows and press Enter: that grant is revoked and the
 others stay in force. The agent's next use of it raises `Revoked`.
 
 The panel says what a revoke does not undo. A file already handed over is an
-open descriptor, and it keeps working until its realm dies. That and the panel's
+open descriptor, and it keeps working until its realm dies. A connection made
+under an `egress` grant is closed. That and the panel's
 other limits are in [limits](limits.md).
 
 ## The dead-man switch

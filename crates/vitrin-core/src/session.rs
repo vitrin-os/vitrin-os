@@ -10166,6 +10166,94 @@ mod tests {
         assert_eq!(ends, ["connected", "revoked"]);
     }
 
+    /// **A template is a shortcut to the question, never the answer** (P2.7.5,
+    /// issue #199). Configured, it opens nothing; petitioned, it raises one
+    /// card; denied, every host it lists is refused; allowed, exactly those are
+    /// reached, under one grant.
+    #[test]
+    fn a_template_asks_once_and_a_deny_leaves_nothing_open() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = Rig::new(
+            "egress-template",
+            ConsentPolicyArg {
+                policy: crate::petitions::ConsentPolicy::Interactive,
+                config: PetitionConfig::default(),
+            },
+        );
+        let grab = rig.attach_grab();
+        let mut proxy = ProxyEnd::attach(&mut rig);
+        let hosts = ["a.test:443", "b.test:443", "c.test:8080"];
+        crate::realm::tests::give_egress_template(
+            &mut rig.host.runtime.kernel.realms,
+            "browsing",
+            &hosts,
+        );
+        let mut asks = 0;
+        let mut connect = |rig: &mut Rig, host: &str| {
+            asks += 1;
+            let (name, port) = host.rsplit_once(':').unwrap();
+            match proxy.ask(rig, asks, name, port.parse().unwrap()) {
+                ToProxy::Allow { grant, .. } => Ok(grant),
+                ToProxy::Refuse { code, .. } => Err(code),
+                other => panic!("expected an answer, got {other:?}"),
+            }
+        };
+        // The file alone is no authority.
+        assert_eq!(connect(&mut rig, hosts[0]), Err(Refusal::NotGranted));
+
+        let mut client = agent(&rig.socket);
+        send_preamble(&mut client);
+        let mut answer = |rig: &mut Rig, grant: u32, choice| {
+            let petition = vitrin_realm::requests::RequestGrant {
+                grant,
+                consent: grant + 1,
+                view: grant + 2,
+                pointer: grant + 3,
+                text: grant + 4,
+                resource: "egress_template:browsing".into(),
+                verbs: Verb::EGRESS,
+                expiry_ms: 0,
+                max_event_rate: 0,
+                persistence: Persistence::WhileRunning,
+                flags: 0,
+            };
+            client.send_message(&petition.encode(3), None).unwrap();
+            let petition = pump_until_armed(rig, &grab);
+            let decision = Decision { petition, choice };
+            grab.borrow_mut().queue_decision(decision);
+            rig.pump(Duration::from_millis(200));
+            await_resolution_at(&mut client, grant)
+        };
+
+        assert_eq!(answer(&mut rig, 4, Choice::Deny), Outcome::Denied);
+        for host in hosts {
+            assert_eq!(connect(&mut rig, host), Err(Refusal::NotGranted));
+        }
+
+        let allow = Choice::Allow(PersistenceRung::WhileRunning);
+        assert_eq!(answer(&mut rig, 9, allow), Outcome::Granted);
+        let grants: Vec<_> = hosts.map(|host| connect(&mut rig, host)).into();
+        assert!(grants[0].is_ok() && grants.iter().all(|g| g == &grants[0]));
+        for beside in ["a.test:80", "www.a.test:443", "d.test:443"] {
+            assert_eq!(connect(&mut rig, beside), Err(Refusal::NotGranted));
+        }
+
+        // Two petitions, two cards: one each, and none for a refused app.
+        let entries = rig.entries();
+        let of = |kind| crate::recorder::tests::of_kind(&entries, kind);
+        let asked = of("petition_requested");
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[0].str("resource"), "egress_template:browsing");
+        let shown = of("consent_transition")
+            .iter()
+            .filter(|entry| entry.str("state") == "shown")
+            .count();
+        assert_eq!(shown, 2);
+        let resolved = of("petition_resolved");
+        assert!(resolved[0].is_null("endpoints"));
+        assert_eq!(resolved[1].strings("endpoints"), hosts);
+    }
+
     /// A used `once` grant is on the grants panel while its connection may be
     /// open, and a revoke there has the proxy close it.
     #[test]

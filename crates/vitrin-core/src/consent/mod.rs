@@ -275,12 +275,14 @@ pub(crate) struct PromptContent {
     /// prompt that did not show the program would be asking for consent to
     /// the one fact it hid.
     pub command: Option<crate::realm::AuditedCommand>,
-    /// **The one endpoint an `egress` approval lets this principal connect
-    /// to** (P2.7.3, issue #197): the petition's `net:` selector, as admission
-    /// parsed it. `Some` exactly when `verbs` is `egress`
+    /// **Every endpoint an `egress` approval lets this principal connect
+    /// to**, as admission resolved them: the one of a `net:` selector (P2.7.3,
+    /// issue #197), or the whole list of a template (P2.7.5, issue #199). A
+    /// template's *name* is not here, so no card can show it in the list's
+    /// place. Non-empty exactly when `verbs` is `egress`
     /// ([`crate::petitions`] admits the verb over nothing else), and here for
     /// [`Self::command`]'s reason: the verb's line says "named above".
-    pub endpoint: Option<crate::grants::NetSelector>,
+    pub endpoints: Vec<crate::grants::NetSelector>,
     /// **The interactive panel this card draws**, or `None` for the ordinary
     /// one-shot prompt.
     ///
@@ -1017,7 +1019,7 @@ pub(crate) mod tests {
             // named -- the golden card stays what it was, and the launch
             // card is a separate fixture beside it.
             command: None,
-            endpoint: None,
+            endpoints: Vec::new(),
             // No panel: this fixture backs `consent_prompt_golden`, and the
             // golden is the load-bearing proof that adding the interactive
             // path changed nothing about the card this core actually draws.
@@ -1245,7 +1247,7 @@ pub(crate) mod tests {
             expiry_ms: 60_000,
             max_event_rate: std::num::NonZeroU32::new(20).unwrap(),
             command: None,
-            endpoint: None,
+            endpoints: Vec::new(),
             panel: None,
         }
     }
@@ -1255,12 +1257,46 @@ pub(crate) mod tests {
         PromptContent {
             verbs: Verb::EGRESS,
             persistence: PersistenceRung::WhileRunning,
-            endpoint: Some(
-                crate::grants::NetSelector::parse("net:api.example.com:443")
-                    .expect("the fixture endpoint parses"),
-            ),
+            endpoints: vec![crate::grants::NetSelector::parse("net:api.example.com:443")
+                .expect("the fixture endpoint parses")],
             ..designate_fixture()
         }
+    }
+
+    /// The fixture behind [`consent_prompt_template_golden`]: what a petition
+    /// naming a five-host template puts on the card.
+    pub(crate) fn template_fixture() -> PromptContent {
+        let hosts = [
+            "www.example.com:443",
+            "static.example.com:443",
+            "fonts.example.net:443",
+            "192.0.2.10:8080",
+            "[2001:db8::1]:443",
+        ];
+        PromptContent {
+            endpoints: hosts
+                .iter()
+                .map(|host| {
+                    crate::grants::NetSelector::parse(&format!("net:{host}"))
+                        .expect("the fixture endpoint parses")
+                })
+                .collect(),
+            ..egress_fixture()
+        }
+    }
+
+    /// **The P2.7.5 visual golden: a template's card** (issue #199), with every
+    /// endpoint on it. `render::a_template_card_names_every_endpoint` holds the
+    /// text of the same card. Regenerate with `cargo xtask bless --filter
+    /// template_golden`.
+    #[test]
+    fn consent_prompt_template_golden() {
+        check_prompt_golden(
+            &template_fixture(),
+            "egress template",
+            "P2.7.5",
+            "consent_prompt_template",
+        );
     }
 
     /// **The P2.7.3 visual golden: an `egress` card** (issue #197), on

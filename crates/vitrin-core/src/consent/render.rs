@@ -47,7 +47,7 @@ use std::time::Duration;
 
 use super::{Choice, PanelContent, PromptContent};
 use crate::designation::{AskedFor, DesignationId};
-use crate::grants::{GrantId, PersistenceRung, RealmId, ResourceRef};
+use crate::grants::{GrantId, NetSelector, PersistenceRung, RealmId, ResourceRef};
 use crate::grants_panel::register::RealmCopy;
 use crate::identity::PrincipalIdentity;
 use crate::paint::canvas::{Canvas, Rect};
@@ -310,15 +310,19 @@ const LABEL_REQUESTS: &str = "Requests";
 /// reading like a field of the realm's description would invite them to skim
 /// it as configuration trivia rather than as the thing being approved.
 const LABEL_LAUNCHES: &str = "Launches";
-/// The `egress` field's label: the endpoint the verb's line calls "named
+/// The `egress` field's label: the endpoints the verb's line calls "named
 /// above".
 const LABEL_CONNECTS_TO: &str = "Connects to";
-/// Lines the endpoint may take. Never cut short, unlike every other value on
-/// the card: the end of a host name is the part that says whose it is, so
-/// `bank.example.` followed by an ellipsis would be a lie. A name is at most
-/// 253 characters; `the_longest_endpoint_is_on_the_card_whole` holds that this
-/// many lines carry any of them.
-const MAX_ENDPOINT_LINES: usize = 12;
+/// Lines the endpoints may take together. Never cut short, unlike every other
+/// value on the card: the end of a host name is the part that says whose it
+/// is, so `bank.example.` followed by an ellipsis would be a lie.
+///
+/// Any single endpoint fits (a name is at most 253 characters), and
+/// [`crate::realm`] refuses a template that does not. The number is what the
+/// smallest output this core opens by itself has room for, 1280x800, with
+/// every other field of the card at its tallest:
+/// `the_tallest_template_card_fits_the_default_output` measures it.
+pub(crate) const MAX_ENDPOINT_LINES: usize = 16;
 const LABEL_EXPIRES: &str = "Expires";
 /// What an unbounded (`expiry_ms == 0`) petition says. Honest about where the
 /// bound then comes from: the rung the human picks below.
@@ -497,11 +501,12 @@ const VERB_CATALOGUE: [(Verb, &str, &str); 8] = [
     // connections", which D-048 left to whether live connections end with the
     // grant: they do. And the realm's app is named, because its connections
     // are judged under this same grant. The last clause is D-048's and stays:
-    // revocation does not reach bytes already exchanged.
+    // revocation does not reach bytes already exchanged. "Each" is P2.7.5's:
+    // the field above names one endpoint or every one of a template.
     (
         Verb::EGRESS,
         "egress",
-        "connect, and let this realm's app connect, to the host and port named above as often as \
+        "connect, and let this realm's app connect, to each host and port named above as often as \
          its rate limit allows, without asking you again - revoking this grant cuts it off but \
          cannot undo what it already sent or received",
     ),
@@ -1012,17 +1017,13 @@ fn rows(prompt: &PromptContent, text: &mut Text) -> Vec<Row> {
             &[command.as_path().display().to_string()],
         );
     }
-    // **The endpoint**, on an `egress` petition and nowhere else (P2.7.3,
-    // issue #197). Host and port as the grant row holds them, brackets and
-    // all, less the selector's own `net:`.
-    if let Some(endpoint) = &prompt.endpoint {
-        let selector = endpoint.to_wire();
-        let shown = selector
-            .strip_prefix(crate::grants::NetSelector::PREFIX)
-            .unwrap_or(&selector);
+    // **The endpoints**, on an `egress` petition and nowhere else (P2.7.3,
+    // issue #197): the one it names, or every one its template lists (P2.7.5,
+    // issue #199).
+    if !prompt.endpoints.is_empty() {
         line(&mut rows, LABEL_CONNECTS_TO.to_string(), LABEL_PX, MUTED_FG);
         rows.push(Row::Space(LABEL_GAP));
-        for wrapped in text.wrap(shown, VALUE_PX, CONTENT_W, MAX_ENDPOINT_LINES) {
+        for wrapped in endpoint_lines(&prompt.endpoints, text) {
             line(&mut rows, wrapped, VALUE_PX, VALUE_FG);
         }
         rows.push(Row::Space(GROUP_GAP));
@@ -1061,6 +1062,40 @@ fn rows(prompt: &PromptContent, text: &mut Text) -> Vec<Row> {
         focused: None,
     });
     rows
+}
+
+/// The lines that name every one of `endpoints`: host and port as the grant
+/// row holds them, brackets and all.
+///
+/// **Nothing is ever cut here.** [`MAX_ENDPOINT_LINES`] is held before a card
+/// exists, by [`crate::realm`] for a template and by the grammar for a single
+/// `net:`, and a list that got past both would make a card too tall to answer
+/// rather than one that leaves a host out.
+///
+/// In a list, an entry starts with a dash and the rest of a long one is set in
+/// under it. Without that its second line would read as one more host.
+fn endpoint_lines(endpoints: &[NetSelector], text: &mut Text) -> Vec<String> {
+    let (dash, under) = if endpoints.len() > 1 {
+        ("- ", "  ")
+    } else {
+        ("", "")
+    };
+    let width = CONTENT_W - text.width(dash, VALUE_PX);
+    let mut lines = Vec::new();
+    for endpoint in endpoints {
+        let wrapped = text.wrap(&endpoint.host_port(), VALUE_PX, width, usize::MAX);
+        for (i, part) in wrapped.into_iter().enumerate() {
+            let lead = if i == 0 { dash } else { under };
+            lines.push(format!("{lead}{part}"));
+        }
+    }
+    lines
+}
+
+/// How many lines a card needs to name every one of `endpoints`: what
+/// [`crate::realm`] holds a template to when the file is loaded.
+pub(crate) fn endpoint_line_count(endpoints: &[NetSelector]) -> usize {
+    endpoint_lines(endpoints, &mut Text::new()).len()
 }
 
 /// Vertical extent of one row.
@@ -1614,7 +1649,7 @@ fn detail_rows(content: &GrantsContent, text: &mut Text) -> Vec<Row> {
                         "Used. Its connection may still be open; revoking closes it.".to_string()
                     }
                     // Unlike a file, a connection does end with its grant.
-                    (None, ResourceRef::Net(_)) => {
+                    (None, ResourceRef::Net(_) | ResourceRef::Template(_)) => {
                         "Revoking closes its connections. What was sent stays sent.".to_string()
                     }
                     (None, _) => format!(
@@ -1691,6 +1726,14 @@ fn resource_text(realm: &RealmId, resource: &ResourceRef) -> String {
             node.id()
         ),
         ResourceRef::Net(net) => format!("{realm}, to connect to {}", net.to_wire()),
+        // The name and the count, where the card that asked had the whole list:
+        // this block has two lines, and here a human is matching a row to
+        // something they already approved.
+        ResourceRef::Template(template) => format!(
+            "{realm}, to connect to the {} listed in egress template {}",
+            count(template.hosts().len(), "endpoint", "endpoints"),
+            template.name()
+        ),
     }
 }
 
@@ -2070,7 +2113,7 @@ mod tests {
             ("net:[2001:db8::1]:443".into(), "[2001:db8::1]:443".into()),
         ] {
             let mut prompt = crate::consent::tests::egress_fixture();
-            prompt.endpoint = Some(crate::grants::NetSelector::parse(&selector).unwrap());
+            prompt.endpoints = vec![NetSelector::parse(&selector).unwrap()];
             let lines = line_texts(&prompt, &mut text);
             let at = lines.iter().position(|l| l == LABEL_CONNECTS_TO).unwrap();
             let end = lines.iter().position(|l| l == LABEL_REQUESTS).unwrap();
@@ -2078,6 +2121,80 @@ mod tests {
         }
         let plain = line_texts(&prompt_fixture(), &mut text);
         assert!(!plain.iter().any(|l| l == LABEL_CONNECTS_TO), "{plain:?}");
+    }
+
+    /// **A template's card is its list** (P2.7.5, issue #199): every endpoint,
+    /// whole, in order, each on a line that starts with its own dash. The card
+    /// has no field for the template's name, so it cannot stand in for them.
+    #[test]
+    fn a_template_card_names_every_endpoint() {
+        let mut text = Text::new();
+        let mut prompt = crate::consent::tests::template_fixture();
+        let shown = |prompt: &PromptContent, text: &mut Text| {
+            let lines = line_texts(prompt, text);
+            let at = lines.iter().position(|l| l == LABEL_CONNECTS_TO).unwrap();
+            let end = lines.iter().position(|l| l == LABEL_REQUESTS).unwrap();
+            lines[at + 1..end].to_vec()
+        };
+        assert_eq!(
+            shown(&prompt, &mut text),
+            [
+                "- www.example.com:443",
+                "- static.example.com:443",
+                "- fonts.example.net:443",
+                "- 192.0.2.10:8080",
+                "- [2001:db8::1]:443",
+            ]
+        );
+
+        // One that wraps is whole too, and its second line is not an entry.
+        let label = "w".repeat(60);
+        let long = format!("{label}.{label}.test:443");
+        prompt.endpoints[1] = NetSelector::parse(&format!("net:{long}")).unwrap();
+        let lines = shown(&prompt, &mut text);
+        assert!(lines.len() > prompt.endpoints.len());
+        assert_eq!(lines.len(), endpoint_line_count(&prompt.endpoints));
+        let entries = lines.iter().fold(String::new(), |all, line| {
+            let (lead, part) = line.split_at(2);
+            all + if lead == "- " { "|" } else { "" } + part
+        });
+        assert_eq!(entries.split('|').nth(2), Some(long.as_str()));
+        assert_eq!(entries.matches('|').count(), prompt.endpoints.len());
+        assert!(lines
+            .iter()
+            .all(|line| text.width(line, VALUE_PX) <= CONTENT_W));
+    }
+
+    /// **The number behind [`MAX_ENDPOINT_LINES`]**: a card with that many, and
+    /// everything else on it at its tallest, is inside a 1280x800 output with
+    /// its trusted frame and clear of the band. Any more and a human would be
+    /// asked about hosts that are off the screen.
+    #[test]
+    fn the_tallest_template_card_fits_the_default_output() {
+        let host = |n: usize| NetSelector::parse(&format!("net:h{n}.test:443")).unwrap();
+        let mut prompt = crate::consent::tests::template_fixture();
+        prompt.endpoints = (0..MAX_ENDPOINT_LINES).map(host).collect();
+        assert_eq!(endpoint_line_count(&prompt.endpoints), MAX_ENDPOINT_LINES);
+
+        // On an output too short for the card, whatever shows a button shows
+        // the list: the two ends are cropped alike, and there is more above
+        // the list than below the buttons.
+        let card = rasterize(&prompt);
+        let mut text = Text::new();
+        let above: u32 = rows(&prompt, &mut text)
+            .iter()
+            .take_while(|row| !matches!(row, Row::Line { text, .. } if text == LABEL_CONNECTS_TO))
+            .map(|row| row_height(row, &text))
+            .sum();
+        assert!(above > card.height - card.buttons[0].rect.y as u32);
+
+        prompt.principal =
+            PrincipalIdentity::parse(&format!("vitrin://local/agent/{}", "w".repeat(200)))
+                .expect("a legal identity");
+        prompt.realm = RealmId::new("W".repeat(64));
+        let card = rasterize(&prompt);
+        let margin = 2 * (super::super::TRUST_FRAME_THICKNESS + super::super::TRUST_BAND_HEIGHT);
+        assert!(card.height + margin <= 800, "{} rows", card.height);
     }
 
     /// Every text line one card renders, in order — the lines a human reads.
@@ -3284,6 +3401,27 @@ mod tests {
         let used = grants_text(&content);
         let expected = "Used. Its connection may still be open; revoking closes it.";
         assert!(used.contains(expected), "{expected:?} is not in {used:?}");
+
+        // A template's row: which one, and how much of it.
+        if let Some(GrantsDetail::Grant {
+            resource, spent, ..
+        }) = &mut content.detail
+        {
+            let hosts = crate::consent::tests::template_fixture().endpoints;
+            let template = crate::grants::EgressTemplate::new("browsing".into(), hosts);
+            *resource = ResourceRef::Template(template);
+            *spent = None;
+        }
+        let template = grants_text(&content);
+        for expected in [
+            "to connect to the 5 endpoints listed in egress template browsing",
+            "Revoking closes its connections. What was sent stays sent.",
+        ] {
+            assert!(
+                template.contains(expected),
+                "{expected:?} is not in {template:?}"
+            );
+        }
     }
 
     fn handed_detail(live: bool, realm_copy: RealmCopy, ask: AskedFor) -> GrantsContent {

@@ -408,7 +408,7 @@ use vitrin_protocol::generated::vitrin_grant::{
 
 use crate::egress::ConnectId;
 use crate::enforcement::{EgressAsk, EgressAsker, UseKind, UseOutcome};
-use crate::grants::{GrantId, Issuer, PersistenceRung, RealmId};
+use crate::grants::{GrantId, Issuer, NetSelector, PersistenceRung, RealmId};
 use crate::identity::{PrincipalIdentity, RejectionCause};
 use crate::input::SeatInputKind;
 use crate::petitions::{ConnectionId, EffectiveAuthority, PetitionId};
@@ -907,6 +907,10 @@ pub(crate) enum Event<'a> {
         grant_id: Option<GrantId>,
         /// Which consent path decided; `Some` exactly for `granted`.
         issuer: Option<Issuer>,
+        /// Every endpoint the row covers, for a granted `egress` and nothing
+        /// else (P2.7.5). A petition may name a template, and what the name
+        /// stood for is in a file that can change after the run.
+        endpoints: &'a [NetSelector],
     },
     /// One enforcement-chokepoint decision -- allowed or refused, capture
     /// or actuation. The B1 fields (`frame`, `epoch`) live here.
@@ -1874,6 +1878,7 @@ impl Event<'_> {
                 effective,
                 grant_id,
                 issuer,
+                endpoints,
             } => {
                 field_display(out, "connection", connection);
                 field_u64(out, "grant_wire_id", u64::from(grant_wire_id));
@@ -1887,6 +1892,7 @@ impl Event<'_> {
                     None => field_null(out, "issuer"),
                 }
                 write_effective(out, effective);
+                write_endpoints(out, endpoints);
             }
             Event::PetitionUndelivered {
                 connection,
@@ -2530,6 +2536,23 @@ fn write_effective(out: &mut String, effective: Option<EffectiveAuthority>) {
         }
         None => field_null(out, "effective"),
     }
+}
+
+/// The endpoints a granted `egress` covers, each as `host:port`, or an
+/// explicit null.
+fn write_endpoints(out: &mut String, endpoints: &[NetSelector]) {
+    if endpoints.is_empty() {
+        return field_null(out, "endpoints");
+    }
+    key(out, "endpoints");
+    out.push('[');
+    for (i, endpoint) in endpoints.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_string(out, &endpoint.host_port());
+    }
+    out.push(']');
 }
 
 /// **Who made the core fork**, as three always-present fields (WS-E.1.1).
@@ -5346,6 +5369,8 @@ pub(crate) mod tests {
             }),
             grant_id: Some(GrantId::from_u64_for_test(1)),
             issuer: Some(Issuer::ScriptedConsent),
+            endpoints: &["net:a.test:443", "net:[::1]:80"]
+                .map(|selector| NetSelector::parse(selector).unwrap()),
         });
         rec.record(Event::PetitionResolved {
             connection: ConnectionId::from_u64_for_test(1),
@@ -5354,6 +5379,7 @@ pub(crate) mod tests {
             effective: None,
             grant_id: None,
             issuer: None,
+            endpoints: &[],
         });
 
         let entries = read_log(&path);
@@ -5380,10 +5406,12 @@ pub(crate) mod tests {
         assert_eq!(granted.u64("effective.max_event_rate"), 20);
         assert_eq!(granted.str("grant_id"), "grant-1");
         assert_eq!(granted.str("issuer"), "scripted_consent");
+        assert_eq!(granted.strings("endpoints"), ["a.test:443", "[::1]:80"]);
 
         let busy = &entries[2];
         assert_eq!(busy.str("outcome"), "busy");
         assert!(busy.is_null("effective"));
+        assert!(busy.is_null("endpoints"));
         assert!(busy.is_null("grant_id"));
         assert!(busy.is_null("issuer"));
         cleanup(&path);

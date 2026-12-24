@@ -270,6 +270,9 @@ impl fmt::Display for RealmId {
 /// carries the selector to the chokepoint, which redacts, clips and scopes
 /// every use of the grant to that node's subtree
 /// ([`crate::enforcement`], "Node-scoped grants").
+///
+/// [`ResourceRef::Template`] is the third (P2.7.5, issue #199): several
+/// endpoints in one row, because one human read all of them on one card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ResourceRef {
     /// Everything in the realm (wire selector: null or empty string).
@@ -279,6 +282,12 @@ pub(crate) enum ResourceRef {
     /// port: the grammar admits no wildcard, so this variant cannot hold
     /// a set.
     Net(NetSelector),
+    /// Every endpoint one of the realm's egress templates lists (wire
+    /// selector: `egress_template:NAME`), the other resource an `egress`
+    /// grant can name. The row holds the **list**, resolved when the petition
+    /// was admitted: the name on the wire is a way to ask, and nothing after
+    /// admission looks it up again.
+    Template(EgressTemplate),
     /// One node of the realm view's semantic tree **and its subtree**
     /// (wire selector: `node:ID`), named by the core id the view serves
     /// (P2.2.1). What a node "is" at a use is read from the view's tree at
@@ -310,7 +319,8 @@ impl ResourceRef {
     /// (`protocol/vitrin-v0.xml`, `vitrin_grant.verb`), so there is no
     /// subsumption to express and a `covers` that invented one -- port
     /// ranges, parent domains, anything -- would be authority the human
-    /// never approved.
+    /// never approved. A template is the same match over a list: it covers
+    /// what it names, and another list only when it names all of it.
     ///
     /// `WholeRealm` does **not** cover a `Net`, deliberately. A grant over
     /// "the whole realm" is authority over what the realm shows and what
@@ -328,27 +338,47 @@ impl ResourceRef {
     pub fn covers(&self, target: &ResourceRef) -> bool {
         match (self, target) {
             (ResourceRef::WholeRealm, ResourceRef::WholeRealm | ResourceRef::Node(_)) => true,
-            (ResourceRef::Net(held), ResourceRef::Net(want)) => held == want,
             (ResourceRef::Node(held), ResourceRef::Node(want)) => held == want,
-            (ResourceRef::WholeRealm, ResourceRef::Net(_))
-            | (ResourceRef::Net(_), ResourceRef::WholeRealm | ResourceRef::Node(_))
-            | (ResourceRef::Node(_), ResourceRef::WholeRealm | ResourceRef::Net(_)) => false,
+            (
+                ResourceRef::Net(_) | ResourceRef::Template(_),
+                ResourceRef::Net(_) | ResourceRef::Template(_),
+            ) => target
+                .endpoints()
+                .iter()
+                .all(|want| self.endpoints().contains(want)),
+            (ResourceRef::WholeRealm, ResourceRef::Net(_) | ResourceRef::Template(_))
+            | (
+                ResourceRef::Net(_) | ResourceRef::Template(_),
+                ResourceRef::WholeRealm | ResourceRef::Node(_),
+            )
+            | (
+                ResourceRef::Node(_),
+                ResourceRef::WholeRealm | ResourceRef::Net(_) | ResourceRef::Template(_),
+            ) => false,
         }
     }
 
-    /// The `net:` selector, when this is one.
-    pub fn net_selector(&self) -> Option<&NetSelector> {
+    /// Every outbound endpoint this names, in the order it was written: one
+    /// for a `net:`, the whole list for a template, and none for a resource
+    /// that is not an endpoint.
+    pub fn endpoints(&self) -> &[NetSelector] {
         match self {
-            ResourceRef::Net(net) => Some(net),
-            ResourceRef::WholeRealm | ResourceRef::Node(_) => None,
+            ResourceRef::Net(net) => std::slice::from_ref(net),
+            ResourceRef::Template(template) => template.hosts(),
+            ResourceRef::WholeRealm | ResourceRef::Node(_) => &[],
         }
+    }
+
+    /// Whether `endpoint` is one of [`Self::endpoints`], byte for byte.
+    pub fn names_endpoint(&self, endpoint: &NetEndpoint) -> bool {
+        self.endpoints().iter().any(|net| net.names(endpoint))
     }
 
     /// The `node:` selector, when this is one.
     pub fn node_selector(&self) -> Option<NodeSelector> {
         match self {
             ResourceRef::Node(node) => Some(*node),
-            ResourceRef::WholeRealm | ResourceRef::Net(_) => None,
+            ResourceRef::WholeRealm | ResourceRef::Net(_) | ResourceRef::Template(_) => None,
         }
     }
 
@@ -361,7 +391,7 @@ impl ResourceRef {
         match self {
             ResourceRef::WholeRealm => tree.nodes.contains_key(&node),
             ResourceRef::Node(held) => held.contains(node, tree),
-            ResourceRef::Net(_) => false,
+            ResourceRef::Net(_) | ResourceRef::Template(_) => false,
         }
     }
 }
@@ -692,6 +722,44 @@ impl NetSelector {
     /// The single port.
     pub fn port(&self) -> NonZeroU16 {
         self.port
+    }
+
+    /// `host:port`, brackets and all: the selector less its own `net:`, which
+    /// is how `realm.toml` spells one and how a human is shown one.
+    pub fn host_port(&self) -> String {
+        self.to_wire().split_off(Self::PREFIX.len())
+    }
+}
+
+/// One `[[egress_template]]` of `realm.toml`: a name, and every endpoint it
+/// stands for (P2.7.5, issue #199; Q12's interim answer).
+///
+/// **A shorter way to ask, and never an answer.** Loading one grants nothing.
+/// A petition that names it raises one card, the card lists every endpoint,
+/// and the human's Allow is what mints the row. [`crate::realm`] is the only
+/// thing that makes one outside tests, and it refuses a list a card could not
+/// show in full.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EgressTemplate {
+    name: String,
+    hosts: Vec<NetSelector>,
+}
+
+impl EgressTemplate {
+    /// The prefix a petition's `resource` names a template with.
+    pub const PREFIX: &'static str = "egress_template:";
+
+    /// The caller has checked both (type docs).
+    pub fn new(name: String, hosts: Vec<NetSelector>) -> Self {
+        Self { name, hosts }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn hosts(&self) -> &[NetSelector] {
+        &self.hosts
     }
 }
 
@@ -1699,19 +1767,19 @@ impl GrantTable {
         self.entries.get(&grant).map(|entry| &entry.row.realm_id)
     }
 
-    /// Whether `grant`'s resource is `endpoint` itself. A row over anything
-    /// else, the whole realm included, names no endpoint.
+    /// Whether `grant`'s resource is `endpoint` itself, or a template that
+    /// lists it. A row over anything else, the whole realm included, names no
+    /// endpoint.
     pub fn names_endpoint(&self, grant: GrantId, endpoint: &NetEndpoint) -> bool {
         self.entries
             .get(&grant)
-            .and_then(|entry| entry.row.resource_ref.net_selector())
-            .is_some_and(|net| net.names(endpoint))
+            .is_some_and(|entry| entry.row.resource_ref.names_endpoint(endpoint))
     }
 
     /// **Which row an app's connection is presented under** (P2.7.3).
     ///
     /// A program in a realm names an endpoint and no grant, so the core looks
-    /// for one: a row over that realm and exactly that endpoint. This picks
+    /// for one: a row over that realm that names exactly that endpoint. This picks
     /// which row is *judged* and never whether it allows anything: the row
     /// goes to the chokepoint like any a client names, and no row at all goes
     /// there too, as the `not_granted` it is.
@@ -1728,13 +1796,7 @@ impl GrantTable {
         now: Instant,
     ) -> Option<GrantId> {
         self.rows(now)
-            .filter(|(row, _)| {
-                row.realm_id == *realm
-                    && row
-                        .resource_ref
-                        .net_selector()
-                        .is_some_and(|net| net.names(endpoint))
-            })
+            .filter(|(row, _)| row.realm_id == *realm && row.resource_ref.names_endpoint(endpoint))
             .max_by_key(|(row, state)| {
                 (
                     *state == GrantState::Active,
@@ -2110,6 +2172,12 @@ mod tests {
             NetSelector::parse("net:a.test:1").unwrap()
         )));
         assert!(!ResourceRef::Net(NetSelector::parse("net:a.test:1").unwrap()).covers(&toolbar));
+        let list = ResourceRef::Template(EgressTemplate::new(
+            "list".into(),
+            vec![NetSelector::parse("net:a.test:1").unwrap()],
+        ));
+        assert!(!list.covers(&toolbar) && !toolbar.covers(&list));
+        assert!(!list.covers_node(1, &tree));
         assert!(
             !ResourceRef::Net(NetSelector::parse("net:a.test:1").unwrap()).covers_node(1, &tree)
         );
@@ -2396,6 +2464,22 @@ mod tests {
         // would make every observe grant an egress grant.
         assert!(!ResourceRef::WholeRealm.covers(&held));
         assert!(!held.covers(&ResourceRef::WholeRealm));
+
+        // A template is the same match over a list (P2.7.5): what it names and
+        // nothing near it, whatever it is called.
+        let list = |name: &str, hosts: &[&str]| {
+            let hosts = hosts.iter().map(|host| net(host)).collect();
+            ResourceRef::Template(EgressTemplate::new(name.into(), hosts))
+        };
+        let both = list("both", &["net:example.com:443", "net:example.com:80"]);
+        let one = list("one", &["net:example.com:443"]);
+        assert!(both.covers(&held) && both.covers(&other) && both.covers(&one));
+        assert!(!one.covers(&both) && !held.covers(&both));
+        assert!(one.covers(&held) && held.covers(&one));
+        assert!(!both.covers(&ResourceRef::Net(net("net:sub.example.com:443"))));
+        assert!(!both.covers(&ResourceRef::WholeRealm));
+        assert!(!ResourceRef::WholeRealm.covers(&both));
+        assert!(!both.covers(&list("both", &["net:example.com:443", "net:a.test:1"])));
     }
 
     #[test]

@@ -245,7 +245,7 @@ use vitrin_protocol::generated::vitrin_grant::{Outcome, Persistence as WirePersi
 
 use crate::consent::{Choice, PromptContent};
 use crate::grants::{
-    GrantId, GrantSpec, GrantTable, InsertError, Issuer, NetSelector, NodeSelector,
+    EgressTemplate, GrantId, GrantSpec, GrantTable, InsertError, Issuer, NetSelector, NodeSelector,
     PersistenceRung, RealmId, ResourceRef, NODE_SCOPABLE_VERBS,
 };
 use crate::identity::PrincipalIdentity;
@@ -510,6 +510,11 @@ pub(crate) struct ApprovedGrant {
 ///   resource says where `egress` may go: `egress` over the whole realm would
 ///   be a connection to anywhere, so it is refused as well.
 ///
+/// - `egress_template:NAME` (P2.7.5): every endpoint the template `NAME` of
+///   `realm` lists, on `net:`'s terms. It is read here once, and the petition
+///   carries the list from here on. A name this realm has no template for is
+///   refused like any selector this core does not serve.
+///
 /// Everything else is `None`: `surface:` (no deployment serves it), a `file:`
 /// or `dir:` named here (the powerbox's selectors name a kind, chosen at the
 /// picker, never a petition's resource), and any selector that does not
@@ -518,12 +523,23 @@ pub(crate) struct ApprovedGrant {
 /// petitioner that holds nothing yet, and the answer would be stale by the
 /// first use anyway. A grant over an id the tree no longer has covers
 /// nothing, which the chokepoint enforces at every use.
-fn served_resource(selector: &str, verbs: Verb) -> Option<ResourceRef> {
+fn served_resource(
+    selector: &str,
+    verbs: Verb,
+    realm: &RealmId,
+    realms: &RealmRegistry,
+) -> Option<ResourceRef> {
     if verbs.contains(Verb::EGRESS) {
-        return (verbs == Verb::EGRESS)
-            .then(|| NetSelector::parse(selector).ok())
-            .flatten()
-            .map(ResourceRef::Net);
+        if verbs != Verb::EGRESS {
+            return None;
+        }
+        return match selector.strip_prefix(EgressTemplate::PREFIX) {
+            Some(name) => realms
+                .egress_template(realm, name)
+                .cloned()
+                .map(ResourceRef::Template),
+            None => NetSelector::parse(selector).ok().map(ResourceRef::Net),
+        };
     }
     if selector.is_empty() {
         return Some(ResourceRef::WholeRealm);
@@ -821,10 +837,10 @@ impl PetitionRegistry {
             return declined(Outcome::Unsupported);
         };
         // The resource selector: the whole realm, a `node:` the requested
-        // verbs can all be scoped to (P2.2.6), or the `net:` endpoint of an
-        // `egress` (P2.7.3). Every other selector is refused whole, like an
-        // unserved verb bit.
-        let Some(resource) = served_resource(&req.resource, req.verbs) else {
+        // verbs can all be scoped to (P2.2.6), or what an `egress` connects to:
+        // one `net:` endpoint (P2.7.3) or a template of this realm's (P2.7.5).
+        // Every other selector is refused whole, like an unserved verb bit.
+        let Some(resource) = served_resource(&req.resource, req.verbs, &realm, realms) else {
             return declined(Outcome::Unsupported);
         };
 
@@ -1176,7 +1192,7 @@ impl PetitionRegistry {
             // Resolved at admission, from the registry, for `realm_launch`
             // petitions only -- see [`PendingPetition::launch_command`].
             command: pending.launch_command.clone(),
-            endpoint: pending.resource.net_selector().cloned(),
+            endpoints: pending.resource.endpoints().to_vec(),
             // **Always `None`, and this is the site that makes that true.**
             // A petition is an ask the core can answer with yes or no; it
             // carries nothing to browse. The interactive panel exists for a
@@ -1636,8 +1652,13 @@ mod tests {
             let Verdict::Granted { grant } = res.verdict else {
                 panic!("`{resource}` is served, got {:?}", res.verdict);
             };
-            let named = grant.resource.net_selector().map(NetSelector::to_wire);
-            assert_eq!(named.as_deref(), Some(resource));
+            let named: Vec<_> = grant
+                .resource
+                .endpoints()
+                .iter()
+                .map(NetSelector::to_wire)
+                .collect();
+            assert_eq!(named, [resource]);
         }
         for resource in [
             "",
@@ -1654,6 +1675,68 @@ mod tests {
         expect_declined(ask(Verb::EGRESS | Verb::OBSERVE, net), Outcome::Unsupported);
         expect_declined(ask(Verb::EGRESS | Verb::OBSERVE, ""), Outcome::Unsupported);
         expect_declined(ask(Verb::OBSERVE, net), Outcome::Unsupported);
+    }
+
+    /// **P2.7.5: a template is a way to ask for `egress`, on `net:`'s own
+    /// terms** (issue #199). One petition, one card with every endpoint on it,
+    /// and the same two rungs: a durable one is refused before the template is
+    /// looked at, so no configuration is a way round it.
+    #[test]
+    fn a_template_petition_is_one_card_with_the_whole_list() {
+        let t0 = t0();
+        let mut reg = registry(ConsentPolicy::Interactive);
+        let conn = reg.register_connection();
+        let mut realms = realms();
+        let hosts = ["a.test:443", "b.test:80"];
+        crate::realm::tests::give_egress_template(&mut realms, "browsing", &hosts);
+        let mut wire_id = 0;
+        let mut ask = |verbs: Verb, resource: &str, persistence| {
+            wire_id += 10;
+            let mut req = request(DEMO, conn, wire_id);
+            req.verbs = verbs;
+            req.resource = resource.into();
+            req.persistence = persistence;
+            reg.admit(req, t0, &realms, false)
+        };
+
+        let named = "egress_template:browsing";
+        for rung in [WirePersistence::UntilRevoked, WirePersistence::Always] {
+            expect_declined(ask(Verb::EGRESS, named, rung), Outcome::Unsupported);
+        }
+        let running = WirePersistence::WhileRunning;
+        for resource in [
+            "egress_template:",
+            "egress_template:absent",
+            "egress_template:Browsing",
+            "browsing",
+            "net:browsing",
+        ] {
+            expect_declined(ask(Verb::EGRESS, resource, running), Outcome::Unsupported);
+        }
+        for verbs in [Verb::OBSERVE, Verb::EGRESS | Verb::OBSERVE] {
+            expect_declined(ask(verbs, named, running), Outcome::Unsupported);
+        }
+
+        let Admission::Pending { petition } = ask(Verb::EGRESS, named, running) else {
+            panic!("a template is never an approval");
+        };
+        assert_eq!(reg.pending_total(), 1, "one card for the whole list");
+        let card = reg.prompt_content(petition).unwrap();
+        let shown: Vec<_> = card.endpoints.iter().map(NetSelector::host_port).collect();
+        assert_eq!(shown, hosts);
+        let rungs = [PersistenceRung::Once, PersistenceRung::WhileRunning].map(Choice::Allow);
+        assert_eq!(card.choices(), [rungs[0], rungs[1], Choice::Deny]);
+        let resolution = reg.resolve_human(petition, rungs[0], t0).unwrap();
+        let Verdict::Granted { grant } = resolution.verdict else {
+            panic!("the human allowed it");
+        };
+        let granted: Vec<_> = grant
+            .resource
+            .endpoints()
+            .iter()
+            .map(NetSelector::host_port)
+            .collect();
+        assert_eq!(granted, hosts);
     }
 
     /// **P2.2.6: `node:` is served, and only as narrow as it reads.** A

@@ -370,7 +370,7 @@ typedef enum {
     VITRIN_HANDSHAKE_ERROR_AUTH_FAILED = 7,
     /* server-side failure that poisoned the connection */
     VITRIN_HANDSHAKE_ERROR_INTERNAL = 8,
-    /* a documented per-connection resource bound was breached: the petition-rate ceiling, the refused-use ceiling, the live-object cap, or object-id exhaustion; denial-of-service confinement, not a semantic judgement */
+    /* a documented per-connection resource bound was breached: the petition-rate ceiling, the refused-use ceiling, the live-object cap, the bound on unanswered request_connects, or object-id exhaustion; denial-of-service confinement, not a semantic judgement */
     VITRIN_HANDSHAKE_ERROR_RESOURCE_EXHAUSTED = 9,
 } vitrin_handshake_error_t;
 
@@ -438,7 +438,7 @@ typedef uint32_t vitrin_grant_verb_t;
 #define VITRIN_GRANT_VERB_LAYOUT_FOCUS ((vitrin_grant_verb_t)32)
 /* designate one file to the granted realm and the asking agent, or one directory subtree to the asking agent alone, through the vitrin_powerbox facet; the human picks in a core-drawn picker and what crosses the wire is a file descriptor, never a path, so this is authority to ASK for a designation rather than authority over any named file; a delivered fd is kernel authority the core cannot recall, so revocation stops future designations and kills the grant row while the payload keeps every fd already handed over until its realm dies - PRD P2's revocation is immediate and transitive is FALSE for designations already made; refused unsupported in version 1, which cannot mint the facet at all; at version 2 whether it is served is a property of the deployment, and the reference core has served it since P2.6.6 (#190) landed the core-drawn picker - a deployment with no picker root it can open answers internal rather than serving a verb with nothing behind it, and the human-readable consent copy that names what approving it costs landed at P2.6.8 (#192, D-048), replacing the minimum line that had named the verb without describing it */
 #define VITRIN_GRANT_VERB_DESIGNATE_FILE ((vitrin_grant_verb_t)64)
-/* open one outbound connection to the single host:port named by this grant's net: resource selector, through an out-of-core mediating proxy that asks the enforcement chokepoint per connection and holds no grant of its own; exercised through the vitrin_egress facet, which is a separate interface of its own rather than a request on the filesystem powerbox, since interface/@verb is one value per interface; the selector's grammar is wildcard-free, so a blanket egress grant is inexpressible rather than refused, and one selector covers exactly itself - though not every spelling of one endpoint is one selector, since the host is compared byte-exactly and kept as presented; SPECIFIED BUT NOT IMPLEMENTED ANYWHERE YET: a DNS name is to resolve only in the proxy and the addresses it resolved to at grant time are to be pinned into the grant row, so that a connection to an unpinned address is refused not_granted even under a name-scoped grant - no proxy, no resolver and no pinned column with a value exist today; the dotted SDK name is egress unchanged, the wire name carrying no underscore to replace; refused unsupported in version 1 and by every deployment at version 2 - the facet exists now, so what is missing is the proxy behind it rather than a request to ask through */
+/* open one outbound connection to the single host:port named by this grant's net: resource selector, through an out-of-core mediating proxy that asks the enforcement chokepoint per connection and holds no grant of its own; exercised through the vitrin_egress facet, which is a separate interface of its own rather than a request on the filesystem powerbox, since interface/@verb is one value per interface; the selector's grammar is wildcard-free, so a blanket egress grant is inexpressible rather than refused, and one selector covers exactly itself - though not every spelling of one endpoint is one selector, since the host is compared byte-exactly and kept as presented; a connection ends when the grant does; SPECIFIED BUT NOT IMPLEMENTED ANYWHERE YET: the addresses a DNS name resolved to at grant time are to be pinned into the grant row, so that a connection to an unpinned address is refused not_granted even under a name-scoped grant - until then the proxy, the only place a name resolves, resolves it again for every connection; the dotted SDK name is egress unchanged, the wire name carrying no underscore to replace; petitioned alone and with exactly one net: selector, or refused unsupported; refused unsupported in version 1, which cannot mint the facet at all; at version 2 whether it is served is a property of the deployment, and the reference core has served it since P2.7.3 (#197) - a deployment with no proxy answers internal rather than serving a verb with nothing behind it */
 #define VITRIN_GRANT_VERB_EGRESS ((vitrin_grant_verb_t)128)
 /* launch the realm template this grant addresses into a new realm instance, through the vitrin_launcher facet; the template names the program and no command ever crosses the wire, so this is authority over an operator-written template rather than over an arbitrary command; bit 256 is allocated to a verb not yet defined here and was skipped rather than reused, as 64 was until designate_file landed on it and 128 was until egress did; refused unsupported in version 1, which cannot mint the facet at all, and by any deployment that does not serve it */
 #define VITRIN_GRANT_VERB_REALM_LAUNCH ((vitrin_grant_verb_t)512)
@@ -527,7 +527,7 @@ static inline bool vitrin_grant_outcome_is_valid(uint32_t v) {
  *
  * Plain enum: a wire value MUST exactly equal one defined entry. */
 typedef enum {
-    /* the grant is not (or not yet) active, or the verb is outside its effective set, or the use is outside its resource: use while pending, through an ungranted facet, after any non-granted resolution (denied, timed_out, unavailable, unsupported, busy), or an actuation outside a node: grant's subtree */
+    /* the grant is not (or not yet) active, or the verb is outside its effective set, or the use is outside its resource: use while pending, through an ungranted facet, after any non-granted resolution (denied, timed_out, unavailable, unsupported, busy), an actuation outside a node: grant's subtree, or a connection to an endpoint other than the one its net: selector names */
     VITRIN_GRANT_REFUSAL_NOT_GRANTED = 0,
     /* the grant's expiry passed; checked on use and by a proactive timer */
     VITRIN_GRANT_REFUSAL_EXPIRED = 1,
@@ -541,7 +541,7 @@ typedef enum {
     VITRIN_GRANT_REFUSAL_CONSENT_HELD = 5,
     /* the realm has no surface (its shim crashed or exited); never a stale frame */
     VITRIN_GRANT_REFUSAL_NO_SURFACE = 6,
-    /* server-side failure during this use (renderer, memfd, delivery) */
+    /* server-side failure during this use (renderer, memfd, delivery, egress proxy) */
     VITRIN_GRANT_REFUSAL_INTERNAL = 7,
     /* the deployment is at its realm capacity, so no new realm can be created; a policy answer rather than a server-side failure, which is why it is not internal - retrying is legal once a realm exits, and retry_after_ms is 0 because the core cannot know when that will be. NOTE, a deliberate exception: every other code answers from the asking principal's OWN grant, but this one answers from deployment-wide state, so a principal holding one launch grant can poll launch and watch the answer flip - observing that SOME other principal created or exited a realm. That is a low-bandwidth cross-principal side channel, inherent to answering the question at all, and it is named here rather than left to be discovered; a deployment that cannot afford it must not serve realm_launch, because no attenuation of a launch grant removes it. REALM capacity, and only that: a designation ask that finds a card already up or the picker ledger full is answered on the powerbox's own facet by refusal busy, never here */
     VITRIN_GRANT_REFUSAL_CAPACITY = 8,
@@ -3218,7 +3218,7 @@ static inline vitrin_decode_status_t vitrin_grant_req_get_powerbox_decode(
  * mint the egress facet for this grant
  */
 typedef struct {
-    /* the egress facet, born inert (confers nothing until this grant is granted with egress, which no deployment does yet) (new_id: vitrin_egress) */
+    /* the egress facet, born inert (confers nothing until this grant is granted with egress) (new_id: vitrin_egress) */
     uint32_t egress;
 } vitrin_grant_req_get_egress_t;
 

@@ -245,10 +245,13 @@ sync(cookie: uint)
 `sync` requests a `done` event carrying the same `cookie`. `done` is sent only after **every request
 received before this `sync` has been processed and every event those requests caused has been queued
 ahead of it** — the guarantee rests on the connection's single-ordered-stream property
-(see [ordering](./00-conventions.md)). One exemption: petition-lifecycle events
+(see [ordering](./00-conventions.md)). Two exemptions. Petition-lifecycle events
 ([`vitrin_grant.resolved`](./04-vitrin_grant.md), [`vitrin_consent.state`](./05-vitrin_consent.md))
 wait on human consent and do not participate in the barrier — `done` confirms a preceding petition
-was registered and its consent initiated, never that it resolved.
+was registered and its consent initiated, never that it resolved. Nor does the terminal of an
+admitted [designation ask](./13-vitrin_powerbox.md#request_file), which waits on the human, or of an
+admitted [`request_connect`](./19-vitrin_egress.md#request_connect), which waits on the far end:
+`done` may arrive before it, and before any later terminal that has to wait behind it.
 
 This is the mechanism that makes a threadless blocking client correct. Because actuation requests
 are fire-and-forget and their enforcement failures arrive as `vitrin_grant.refused` events, a client
@@ -330,7 +333,7 @@ connection.
 | `version_unsupported` | 6 | `hello` carried a protocol version the server does not implement; downgrade is refusal. |
 | `auth_failed` | 7 | Credential rejected: unknown identity, bad token, verifier failure, or `SO_PEERCRED` mismatch. The cause is never distinguished on the wire — uniform code, fixed message text, detail in the server log only. |
 | `internal` | 8 | A server-side failure that poisoned the connection. |
-| `resource_exhausted` | 9 | A documented per-connection resource bound was breached: the petition-rate ceiling, the [refused-use ceiling](04-vitrin_grant.md#the-refused-use-ceiling), the live-object cap, or object-id exhaustion. Denial-of-service confinement, not a semantic judgement. |
+| `resource_exhausted` | 9 | A documented per-connection resource bound was breached: the petition-rate ceiling, the [refused-use ceiling](04-vitrin_grant.md#the-refused-use-ceiling), the live-object cap, the bound on unanswered [`request_connect`](./19-vitrin_egress.md#request_connect)s, or object-id exhaustion. Denial-of-service confinement, not a semantic judgement. |
 
 This enum is not a bitfield: `code` carries exactly one value. Values are immutable across versions;
 later versions append entries and mark deprecations, never renumber (see

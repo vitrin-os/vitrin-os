@@ -1016,8 +1016,11 @@ class Realm(_Proxy):
 
         Or ``"net:HOST:PORT"``, one outbound endpoint, for ``egress`` alone
         (P2.7.3): while the grant lives the realm's app may connect there
-        through its realm's proxy address. This SDK has no call that asks for
-        a connected socket of the agent's own. ``egress`` over any other
+        through its realm's proxy address. ``"egress_template:NAME"`` asks
+        for every endpoint of a list the operator wrote in ``realm.toml``
+        (P2.7.5): one prompt that shows them all, and one grant. A name the
+        realm has no list for resolves ``Unsupported``. This SDK has no call
+        that asks for a connected socket of the agent's own. ``egress`` over any other
         resource or beside another verb, any other verb over ``net:``, and any
         other selector resolve ``Unsupported``.
 

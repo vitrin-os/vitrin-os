@@ -1297,6 +1297,13 @@ of a confined realm, exists only when you start it and pass its socket to
   file and search list included. A grant over an address has no such gap. The
   address pin that closes this for names is
   [#198](https://github.com/vitrin-os/vitrin-os/issues/198).
+- **A template saves you prompts only for the hosts written in it.** An
+  `[[egress_template]]` in `realm.toml` is a list of at most 16 `host:port`
+  entries, with no wildcard, that an agent can ask for with one prompt. A page
+  that needs a host the list does not have gets a refusal for it, and nothing
+  asks you on the app's behalf: an agent has to. You answer for the whole list
+  or not at all, and one grant covers it: `Allow once` is one connection to one
+  of its hosts, and revoking ends them all.
 - **It bounds where, never what.** An app or an agent may send anything it can
   read to the endpoint you approved, and the other end may pass it on. The
   journal names the endpoint and the grant of every connection, and nothing of

@@ -7,8 +7,8 @@
 # TOML subset as principals.toml (see
 # `crates/vitrin-core/src/toml_subset.rs` for the dialect and
 # `crates/vitrin-core/src/realm.rs` for the schema and every decision
-# below): comments, blank lines, [[realm]] headers, `key = "string"` and
-# `key = ["a", "b"]`, `key = true` -- nothing else. Every file this subset
+# below): comments, blank lines, [[realm]], [[egress_template]] and [[picker]]
+# headers, `key = "string"`, `key = ["a", "b"]`, `key = true` -- nothing else. Every file this subset
 # accepts is valid TOML.
 #
 # HOW MANY TABLES: at least one, at most MAX_REALMS (16), one of them must be
@@ -259,6 +259,54 @@ command = "/usr/bin/foot"
 #id = "kiosk"
 #command = "/usr/bin/firefox"
 #autostart = false
+
+# AN EGRESS TEMPLATE writes down the hosts a realm's app needs, so that an agent
+# can ask for all of them with ONE prompt instead of one each. It matters only
+# in a session started with `--egress-proxy`; without one a confined realm
+# reaches nothing.
+#
+# IT GRANTS NOTHING. This table is not an allowlist the core consults when an
+# app connects. An agent names it in a petition, as
+# resource = "egress_template:docs", the human gets one card that lists every
+# host below, and until they press Allow every connection is refused exactly as
+# if this table were not here. Deny refuses the whole list. Allow is "once" or
+# "while running", as for any other petition: no template is ever remembered
+# into the next session.
+#
+# `hosts` is REQUIRED: 1 to 16 entries, each ONE host and ONE port, spelled as
+# the app will ask for it. Every entry goes through the parser a `net:` petition
+# does, so these are refused at startup, naming the line and the entry:
+#
+#   "*.example.com:443"      a wildcard. There is no way to write "and its
+#                            subdomains": a human cannot approve a host that
+#                            is not on the card.
+#   "10.0.0.0/8:443"         an address range, for the same reason
+#   "example.com:443-8443"   a port range
+#   "a.test:443,b.test:443"  two endpoints in one string; write two entries
+#   "example.com"            no port. No port is assumed, not even 443.
+#   "example.com:0"          not a port, and nor is anything above 65535
+#
+# THE CAP IS 16 HOSTS, AND IT IS THE CARD'S. The consent card shows the list
+# whole, or it would be asking for a yes to something it does not say. Sixteen
+# lines is what fits beside the rest of the card on a 1280x800 screen, so a list
+# over the cap is refused here rather than cut there. A host name too long for
+# one line takes several, so a list under 16 entries can be refused too; the
+# message says how many lines it took.
+#
+# `name` is REQUIRED: 1 to 32 bytes over [A-Za-z0-9._-], used once in this file.
+# The card does not show it, because approving a name is not approving a list.
+#
+# `realm` is the id of the realm it is for. It may be left out only when this
+# file declares exactly one realm. A realm launched from a template has that
+# template's lists.
+#
+# What it does not do: guess. A page that pulls something from a host not listed
+# here has that one request refused, and only an agent's petition asks for more.
+#
+#[[egress_template]]
+#name = "docs"
+#realm = "realm-0"
+#hosts = ["www.example.com:443", "static.example.com:443", "example.org:443"]
 
 # ---------------------------------------------------------------------------
 # WHAT THIS FILE CANNOT PROMISE YOU (read before trusting the list above)

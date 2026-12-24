@@ -858,16 +858,17 @@ the bullet below states in full.
   nothing else, until the operator starts
   [`vitrin-egress-proxy`](services/egress-proxy) and passes its socket to
   `vitrind --egress-proxy`. Then an `egress` grant over one `net:HOST:PORT` lets
-  the realm's app, and the agent that asked, connect to that endpoint. The core
+  the realm's app, and the agent that asked, connect to that endpoint. An
+  `[[egress_template]]` in `realm.toml` lets an agent ask for a written-out list
+  of them with one prompt that shows them all, and grants nothing by itself
+  (P2.7.5). The core
   judges every connection, and when the grant ends the proxy closes what it
   opened. **The proxy itself runs as you, with your whole network, your
-  loopback included**: the claim is about realms, not about the system. Three
+  loopback included**: the claim is about realms, not about the system. Two
   pieces of this are still missing. A name is resolved again for every
   connection rather than pinned to the addresses it had at consent (P2.7.4,
   [#198](https://github.com/vitrin-os/vitrin-os/issues/198)), so whoever
-  controls its DNS can move it, to your own loopback too. There are no per-realm
-  templates, so every endpoint is its own prompt (P2.7.5,
-  [#199](https://github.com/vitrin-os/vitrin-os/issues/199)). And the
+  controls its DNS can move it, to your own loopback too. And the
   adversarial `ssh localhost` suite, which captures packets to show that a realm
   with no grant sends none, is not written (P2.7.6,
   [#200](https://github.com/vitrin-os/vitrin-os/issues/200)), so milestone M2.5

@@ -206,7 +206,8 @@ Version 0 is frozen for Phase 1 — **not forever**. The wire integer is now
   and the same held for `get_egress` and `request_connect`;
 - the `egress` verb (128, at P2.7.2) and the `net:HOST:PORT` value its
   authority is named with. A petition for it names it alone, over exactly one
-  such value; anything else resolves `unsupported`. This core serves it
+  such value or one `egress_template:NAME`, a list of them the operator wrote
+  for that realm (P2.7.5); anything else resolves `unsupported`. This core serves it
   through an out-of-core proxy (P2.7.3), and an app in the realm may use the
   same grant without any wire message, through its realm's proxy address;
 - the `capacity` refusal code and the `layout_held` outcome;

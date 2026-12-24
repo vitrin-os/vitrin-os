@@ -2621,6 +2621,22 @@ pub(crate) mod tests {
         assert!(realm.egress_templates.is_empty());
     }
 
+    /// `examples/realm.toml` documents a template an operator can uncomment.
+    #[test]
+    fn the_examples_own_egress_template_loads() {
+        let example = include_str!("../../../examples/realm.toml");
+        let (_, table) = example.split_once("\n#[[egress_template]]\n").unwrap();
+        let mut text =
+            String::from("[[realm]]\ncommand = \"/usr/bin/true\"\n[[egress_template]]\n");
+        for line in table.lines().map_while(|line| line.strip_prefix('#')) {
+            text += line;
+            text += "\n";
+        }
+        let hosts = listed(&registry_from(&text).unwrap(), "realm-0", "docs").unwrap();
+        assert_eq!(hosts.len(), 3);
+        assert!(example.contains(&format!("THE CAP IS {MAX_TEMPLATE_HOSTS} HOSTS")));
+    }
+
     /// **Every entry that is not one host and one port is refused at its line,
     /// naming the entry and the mistake** (P2.7.5, issue #199). Each has text of
     /// its own: an operator who wrote a wildcard and one who forgot a port have

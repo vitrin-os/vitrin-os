@@ -32,8 +32,8 @@ half of the IDL, but no codec below emits it, and the client has no call that
 would. The reference core has served `egress` since P2.7.3 (through a proxy the
 operator starts), so this is a missing piece of the SDK and not of the
 deployment. What works without it: a petition for `egress` over one
-`net:HOST:PORT`, whose grant the realm's app then uses through its realm's
-proxy address, with no message on this wire. What does not: asking for a
+`net:HOST:PORT` or one `egress_template:NAME`, whose grant the realm's app then
+uses through its realm's proxy address, with no message on this wire. What does not: asking for a
 connected socket of the agent's own.
 
 `vitrin_view.observe_tree` (request opcode 1) and its `tree_ready` event

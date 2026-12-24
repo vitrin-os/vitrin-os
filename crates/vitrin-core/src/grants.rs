@@ -817,8 +817,8 @@ impl EgressTemplate {
 /// proxy that asks the chokepoint about every connection ([`crate::egress`]).
 /// It is served on the same terms: a session with no `--egress-proxy` admits
 /// the use and answers `internal`. Admission grants it only over one `net:`
-/// endpoint ([`crate::petitions`]), and the chokepoint compares every
-/// connection with that endpoint byte for byte.
+/// endpoint or one `egress_template:` list of them ([`crate::petitions`]), and
+/// the chokepoint compares every connection with those byte for byte.
 ///
 /// **Moving `realm_launch` in is the single largest widening this
 /// constant has taken**, and it is worth naming here rather than only at

@@ -520,8 +520,8 @@ pub(crate) enum UseKind {
     /// set normatively, where it once stayed out to preserve a silence.
     Designate(AskedFor),
     /// `vitrin_egress.request_connect` (reply-bearing, since version 2):
-    /// open one outbound connection to the single endpoint this grant's
-    /// `net:` resource selector names.
+    /// open one outbound connection to an endpoint this grant's resource
+    /// names: a `net:` selector's one, or one of a template's.
     ///
     /// Carries what was asked for, which step 5a' compares with what the
     /// grant names, byte for byte. The *grammar* of the endpoint stays where

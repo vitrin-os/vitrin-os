@@ -2325,7 +2325,9 @@ fn host_entry_fault(entry: &str, error: NetSelectorError) -> &'static str {
     match error {
         NetSelectorError::MalformedHostPort if entry.starts_with(':') => "names no host",
         NetSelectorError::MalformedHostPort => "names no port: write host:port",
-        NetSelectorError::BadPort if port.is_empty() => "names no port: write host:port",
+        NetSelectorError::BadPort if port.is_empty() || port.ends_with(']') => {
+            "names no port: write host:port"
+        }
         NetSelectorError::BadPort if port == "0" => "names port 0, which nothing can connect to",
         NetSelectorError::BadPort if port.contains('-') => {
             "names a range of ports: write one entry for each port"
@@ -2676,6 +2678,7 @@ pub(crate) mod tests {
         // mistaken for one of the above.
         for (entry, why) in [
             ("example.com:", "names no port"),
+            ("[2001:db8::1]", "names no port"),
             ("example.com:0443", "is not a plain decimal number"),
             ("example.com:+443", "is not a plain decimal number"),
             ("127.1:443", "neither a DNS name nor an IPv4 address"),

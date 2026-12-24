@@ -645,8 +645,9 @@
         petition, one prompt and one grant, and the prompt shows the
         endpoints, never the name in their place; the rules are with the
         egress verb entry. A name this realm has no list for resolves
-        "unsupported", which tells a petitioner that the name is not
-        configured and nothing else.
+        "unsupported". So a petitioner can learn which names a realm has a
+        list under, though not what a list holds, and a name is no place
+        for anything a deployment would keep from its principals.
         The node: prefix is the second whose grammar is normative: "node:"
         followed by one node id as the realm's view serves it
         (vitrin_view.tree_ready), in decimal, nonzero, with no sign, no
@@ -1315,11 +1316,11 @@
           - every entry is one HOST:PORT by the grammar above. A list has
             no wildcard, no CIDR and no range either, so it stands for the
             endpoints written in it and no others.
-          - configuring one is no authority. Until a human approves a
-            petition that names it, every connection to its endpoints is
-            refused "not_granted".
-          - it raises exactly one prompt, on the persistence ladder every
-            petition has. The prompt MUST show every endpoint in full, and
+          - configuring one is no authority. Until a petition that names
+            it is granted, a connection to one of its endpoints is judged
+            exactly as if the list were not there.
+          - it raises one prompt and not one for each endpoint, on the
+            persistence ladder every petition has. The prompt MUST show every endpoint in full, and
             a deployment that cannot show a list whole MUST NOT serve it
             shortened. The reference core refuses to start on a list of
             more than 16 endpoints, or one too long for its card.

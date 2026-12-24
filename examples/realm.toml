@@ -295,6 +295,8 @@ command = "/usr/bin/foot"
 #
 # `name` is REQUIRED: 1 to 32 bytes over [A-Za-z0-9._-], used once in this file.
 # The card does not show it, because approving a name is not approving a list.
+# Any agent that may petition can find out which names exist, so put nothing in
+# one that you would not tell it.
 #
 # `realm` is the id of the realm it is for. It may be left out only when this
 # file declares exactly one realm. A realm launched from a template has that

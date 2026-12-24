@@ -204,8 +204,8 @@ death.
   realm: 1 to 32 bytes of ASCII letters, digits, `.`, `_` and `-`. It is one
   petition, one prompt and one grant, and the prompt shows the endpoints, never
   the name in their place. A name this realm has no list for resolves
-  `unsupported`, which tells a petitioner that the name is not configured and
-  nothing else. See [the `egress_template:`
+  `unsupported`, so a petitioner can learn which names a realm has a list under,
+  though not what a list holds. See [the `egress_template:`
   prefix](./04-vitrin_grant.md#the-egress_template-resource-prefix).
 - **`node:ID` is the second normative grammar** *(served since P2.2.6)*. It
   names one node of the realm view's semantic tree, by the id the view serves,

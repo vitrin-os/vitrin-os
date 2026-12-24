@@ -686,15 +686,18 @@ egress_template:NAME
 ```
 
 `NAME` is 1 to 32 bytes of ASCII letters, digits, `.`, `_` and `-`. A name the
-realm has no list for resolves `unsupported`.
+realm has no list for resolves `unsupported`. So a petitioner can learn which
+names a realm has a list under, though not what a list holds, and a name is no
+place for anything a deployment would keep from its principals.
 
 - **Every entry is one `HOST:PORT`** by [the grammar
   above](#the-net-resource-prefix). A list has no wildcard, no CIDR and no range
   either, so it stands for the endpoints written in it and no others.
-- **Configuring one is no authority.** Until a human approves a petition that
-  names it, every connection to its endpoints is refused `not_granted`.
-- **It raises exactly one prompt**, on the [persistence ladder](#persistence)
-  every petition has. The prompt MUST show every endpoint in full, and a
+- **Configuring one is no authority.** Until a petition that names it is
+  granted, a connection to one of its endpoints is judged exactly as if the list
+  were not there.
+- **It raises one prompt and not one for each endpoint**, on the [persistence
+  ladder](#persistence) every petition has. The prompt MUST show every endpoint in full, and a
   deployment that cannot show a list whole MUST NOT serve it shortened. The
   reference core refuses to *start* on a list of more than 16 endpoints, or one
   too long for its card.

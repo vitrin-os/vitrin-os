@@ -2005,6 +2005,7 @@ dependencies = [
  "subtle",
  "tracing",
  "tracing-subscriber",
+ "vitrin-egress-proxy",
  "vitrin-golden",
  "vitrin-ipc",
  "vitrin-mock-shim",

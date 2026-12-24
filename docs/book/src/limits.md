@@ -1218,24 +1218,60 @@ machine that was granted what it needed, never about a default install — the
 measurement above is read from the diagnostic step *before* it, and the
 ordering in `.github/workflows/ci.yml` is deliberate for exactly that reason.
 
-**And when that sandboxing does arrive, it will not close this next gap, so
-the gap is published before the feature rather than after it.** Host-level
-sidecars sit outside every realm and therefore outside every realm's
-confinement — the VLM parser and the egress proxy are ordinary host processes
-with principal identities, deliberately not realm members, because the
-parser's memory-unsafety must stay irrelevant to the TCB and the proxy must
-hold a listener inside a realm's network namespace without being confined by
-it. The consequence, stated rather than left to be discovered:
+**The host-level helpers sit outside every realm, and so outside every realm's
+confinement.** There are two of them by design, the egress proxy and the VLM
+parser that is not built yet, and both are ordinary host processes. The
+parser's memory-unsafety must stay irrelevant to the TCB, and the proxy must
+reach the network its realms cannot.
 
-> The VLM sidecar has unmediated host network access. E2.7's headline claim is
-> therefore *"a realm with no egress grant emits zero outbound packets"* — a
-> statement about the realm — and is **not** a statement that realm content
-> cannot leave the machine.
+> **`vitrin-egress-proxy` has unmediated host network access.** It runs as you,
+> outside every namespace, Landlock domain and seccomp filter this project
+> builds. So what an `egress` grant bounds is a **realm**: a confined realm
+> with no grant reaches nothing, and one with a grant reaches the `host:port`
+> on the consent card. It is **not** a claim about the system: a hole in the
+> proxy is a hole into your network, and nothing here would contain it.
 
-It can leave, through a sidecar the realm's network namespace says nothing
-about. Constraining the sidecars themselves is a decide-by-M3 item; it is not
-solved by attribution metadata and must not be described as if it were. See
-D-020(5) in `docs/plan/20-decision-log.md`.
+The proxy decides nothing. It asks the core about every connection, and the
+core judges the realm's own grant at the same chokepoint as every capture and
+click. But it is trusted to do what it is told, and it parses bytes that
+hostile apps write. Constraining the helpers themselves is a decide-by-M3 item
+(D-020(5) in `docs/plan/20-decision-log.md`).
+
+**What an `egress` grant does not bound.** The proxy, and with it any way out
+of a confined realm, exists only when you start it and pass its socket to
+`vitrind --egress-proxy`. Then:
+
+- **A name is looked up again for every connection.** The grant holds the name
+  you approved and no address, so whoever controls that name's DNS decides
+  where the next connection goes, and that can be `127.0.0.1` on your own host
+  or a machine on your local network. A grant over an address has no such
+  gap. The address pin that closes this for names is
+  [#198](https://github.com/vitrin-os/vitrin-os/issues/198).
+- **It bounds where, never what.** An app or an agent may send anything it can
+  read to the endpoint you approved, and the other end may pass it on. The
+  journal names the endpoint and the grant of every connection, and nothing of
+  what went through it.
+- **A grant an agent asked for serves the realm's app too.** Both use the same
+  row and draw on the same rate, and the card says so. With several grants
+  over one endpoint, the core picks which one an app's connection is judged
+  under, a live one first.
+- **Revoking or expiring a grant closes its connections, and recalls nothing.**
+  Both sides are closed for the app and for a socket an agent was handed. What
+  they had already sent or received is out.
+- **An app has to use the proxy it is told about.** The three variables
+  `http_proxy`, `https_proxy` and `ALL_PROXY` are all a program gets. One that
+  ignores them reaches nothing, and so does one that needs UDP, or its own DNS
+  lookups. `http_proxy` names a SOCKS proxy, and a client that only knows HTTP
+  proxies cannot fetch a plain `http://` address through it.
+- **While the proxy is not running, an app waits.** Its connection sits in the
+  realm's own queue until a proxy is back to answer. An agent is refused
+  `internal` at once.
+- **Any process of yours outside the realms can talk to the proxy's socket**
+  and be taken for a core. It gains nothing it did not have, since it can open
+  the same connections itself. No confined realm can reach that socket, and
+  every spawn checks that.
+- **At `--isolation=off` none of this holds.** The app shares your network and
+  needs no grant to use it.
 
 **On bare metal at `--isolation=off`, a realm's app can plausibly open the real
 keyboard and read every key you type — including into other realms, and

@@ -37,7 +37,10 @@
 //! core-drawn picker behind the `Designate` arm, so an admitted ask is handed
 //! to `UseEnv::designate`, and a deployment with no picker root it can open
 //! answers `internal` there rather than serving a verb with nothing behind
-//! it. `egress` is still where it was.
+//! it. `egress` followed at P2.7.3 (issue #197): an admitted connection is
+//! made by a proxy outside this process ([`crate::egress`]), and a deployment
+//! without one answers `internal`. The same funnel judges the connections the
+//! apps in a realm ask that proxy for ([`EgressAsker::Realm`]).
 //!
 //! # The one-path property (grep-provable)
 //!
@@ -367,7 +370,8 @@ use vitrin_protocol::generated::vitrin_launcher as launcher;
 
 use crate::capture::{self, RealmViewFrame};
 use crate::designation::{AskedFor, DesignationId};
-use crate::grants::{GrantId, GrantTable, NodeSelector, RealmId};
+use crate::egress::ConnectId;
+use crate::grants::{GrantId, GrantTable, NetEndpoint, NodeSelector, RealmId};
 use crate::identity::PrincipalIdentity;
 use crate::input::{PhysicalPresenceMap, SeatInput, SeatInputKind};
 use crate::petitions::PetitionRegistry;
@@ -519,25 +523,30 @@ pub(crate) enum UseKind {
     /// open one outbound connection to the single endpoint this grant's
     /// `net:` resource selector names.
     ///
-    /// **The endpoint is not carried**, and that is a statement about what
-    /// this build can do rather than about the protocol. The IDL is explicit
-    /// that the chokepoint compares what the request names against what the
-    /// grant covers and that the comparison "can only ever narrow" -- but
-    /// `egress` is outside
-    /// [`SERVED_VERB_BITS`](crate::grants::SERVED_VERB_BITS), so no row can
-    /// carry the bit, step 4 refuses `not_granted` first, and an endpoint
-    /// travelling to a comparison that cannot run would be a field with no
-    /// reader. Whoever lands the out-of-core mediating proxy (P2.7.3) adds
-    /// the endpoint here and the comparison at the gate, in the same change:
-    /// serving the verb without it would grant reach to every endpoint from
-    /// a grant that named one.
-    ///
-    /// The *grammar* of the endpoint is still enforced, and stays where
-    /// grammar lives -- [`crate::principal`]'s dispatch checks the IDL's
-    /// `port` domain (1-65535, fatal `invalid_argument`) that the generated
-    /// decoder cannot, exactly as it checks `request_grant`'s non-zero-verbs
-    /// rule.
-    Egress,
+    /// Carries what was asked for, which step 5a' compares with what the
+    /// grant names, byte for byte. The *grammar* of the endpoint stays where
+    /// grammar lives: [`crate::principal`]'s dispatch checks the IDL's `port`
+    /// domain (1-65535, fatal `invalid_argument`), and the proxy's own framing
+    /// does for an app's.
+    Egress(EgressAsk),
+}
+
+/// One outbound connection, as asked for (P2.7.3, issue #197).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EgressAsk {
+    pub endpoint: NetEndpoint,
+    pub asker: EgressAsker,
+}
+
+/// Who asked for a connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EgressAsker {
+    /// The grant's own holder, by `request_connect` on its connection.
+    Principal,
+    /// A program in this realm, by connecting to the realm's proxy address.
+    /// Only a grant over the same realm covers it, and the use is the grant
+    /// holder's: it draws on the same rate and the same `once`.
+    Realm(crate::grants::RealmId),
 }
 
 /// The arrangement a `set_fullscreen` asks for, re-stated in core terms so
@@ -593,7 +602,7 @@ impl UseKind {
             UseKind::LayoutFocus => Verb::LAYOUT_FOCUS,
             UseKind::LayoutArrange(_) => Verb::LAYOUT_ARRANGE,
             UseKind::Designate(_) => Verb::DESIGNATE_FILE,
-            UseKind::Egress => Verb::EGRESS,
+            UseKind::Egress(_) => Verb::EGRESS,
         }
     }
 
@@ -615,7 +624,7 @@ impl UseKind {
                 | UseKind::ObserveTree { .. }
                 | UseKind::Launch
                 | UseKind::Designate(_)
-                | UseKind::Egress
+                | UseKind::Egress(_)
         )
     }
 
@@ -641,7 +650,7 @@ impl UseKind {
     fn refused_by_a_vacant_realm(&self) -> bool {
         !matches!(
             self,
-            UseKind::Launch | UseKind::Designate(_) | UseKind::Egress
+            UseKind::Launch | UseKind::Designate(_) | UseKind::Egress(_)
         )
     }
 
@@ -708,13 +717,15 @@ impl UseKind {
     /// realm's shim, so the obligation records which realm and the
     /// redemption re-asks whether it is still the same live realm -- the
     /// realm name is resolved at admission, from the grant row, exactly as
-    /// a launch's template is. An **egress** connection is excluded for the
-    /// same reason the clone is skipped for a capture and for no other:
-    /// nothing in this build reads a realm for it. It cannot be admitted
-    /// (the verb is unserved), so the arm that would need the realm does
-    /// not exist yet.
+    /// a launch's template is. An **egress** connection is in it since P2.7.3
+    /// (issue #197): one an app asked for is covered only by a grant over the
+    /// realm that app is in, which step 5a' compares.
     pub(crate) fn names_a_realm(&self) -> bool {
-        self.contends_for_attention() || matches!(self, UseKind::Launch | UseKind::Designate(_))
+        self.contends_for_attention()
+            || matches!(
+                self,
+                UseKind::Launch | UseKind::Designate(_) | UseKind::Egress(_)
+            )
     }
 
     /// The two **layout** uses, and only those — the exact set the human's
@@ -919,6 +930,14 @@ pub(crate) struct UseEnv<'a> {
     /// the verb bit without shipping a picker cannot silently start
     /// admitting.
     pub designate: &'a mut dyn FnMut(DesignateAsk<'_>) -> Result<DesignationId, DesignateRefusal>,
+    /// **Where an admitted `request_connect` goes** (P2.7.3, issue #197): ask
+    /// the proxy to connect to this endpoint for as long as this row lives.
+    /// Asynchronous like [`Self::designate`], and `None` when there is no
+    /// proxy to ask, which the chokepoint answers `internal`.
+    ///
+    /// Not consulted for a connection an app asked for: the proxy is already
+    /// holding that one, and the admission itself is its answer.
+    pub connect: &'a mut dyn FnMut(GrantId, &NetEndpoint) -> Option<ConnectId>,
 }
 
 /// Why an admitted designation raised no picker.
@@ -1100,6 +1119,15 @@ pub(crate) enum UseOutcome {
         spent_once: bool,
         attention_claimed: bool,
     },
+    /// **Admitted, and the terminal waits on the far end** (P2.7.3, issue
+    /// #197): the proxy was asked to connect, and its answer settles this
+    /// obligation as `connected`, `connect_failed` or a refusal.
+    /// [`Self::Owed`]'s shape for a wait on a machine instead of a human.
+    Connecting {
+        grant: GrantId,
+        connect: ConnectId,
+        spent_once: bool,
+    },
     /// Refused with this code; `voiced` says whether a `refused` event
     /// was actually emitted (`false` = coalesced away under the delivery
     /// classification's MAY-bounds -- possible only for actuations).
@@ -1197,6 +1225,15 @@ impl UseOutcome {
                 grant,
                 spent_once,
                 attention_claimed,
+            }),
+            // Egress never contends for the human's attention, so it never
+            // spends a press.
+            UseOutcome::Connecting {
+                grant, spent_once, ..
+            } => Some(Admission {
+                grant,
+                spent_once,
+                attention_claimed: false,
             }),
             UseOutcome::Refused { .. } | UseOutcome::Stale { .. } => None,
         }
@@ -1482,6 +1519,19 @@ impl Chokepoint {
             // without anyone reading the sentence that forbids it.
             if req.kind.refused_by_a_vacant_realm() && live_view(env.realm_view).is_none() {
                 break 'decide Err(Denial::Refuse(Refuse::code(Refusal::NoSurface)));
+            }
+            // 5a', the endpoint (P2.7.3): an `egress` grant reaches the one
+            // host and port it names, compared byte for byte, and for an
+            // app's connection only the realm that app is in. Anything else is
+            // authority the row does not hold.
+            if let UseKind::Egress(ask) = &req.kind {
+                let in_realm = match &ask.asker {
+                    EgressAsker::Principal => true,
+                    EgressAsker::Realm(realm) => env.grant_realm == Some(realm),
+                };
+                if !in_realm || !grants.names_endpoint(allowed.grant_id, &ask.endpoint) {
+                    break 'decide Err(Denial::Refuse(Refuse::code(Refusal::NotGranted)));
+                }
             }
             // 5a', node scope (P2.2.6, module docs "Node-scoped grants"): a
             // `node:` grant reaches its node's subtree in the view's tree
@@ -2118,45 +2168,48 @@ impl Chokepoint {
                     }
                 }
             }
-            // **Unreachable, and refused rather than asserted.** `egress` is
-            // not in [`SERVED_VERB_BITS`](crate::grants::SERVED_VERB_BITS),
-            // so no petition naming it resolves `granted`, so no row carries
-            // the bit and step 4 refused `not_granted` long before here.
-            // Reaching this arm would mean a verb was served without the
-            // mechanism behind it -- the exact condition the IDL forbids
-            // ("a deployment MUST NOT grant a verb it does not enforce") --
-            // so it answers the IDL's `internal`, recoverable and never
-            // coalesced, on precisely the terms the capture path's
-            // unreachable readback failure does: fail closed, never a
-            // panic, and never a fabricated success.
-            //
-            // This is the arm P2.7.3 (the out-of-core mediating proxy)
-            // replaces with a mechanism, as P2.6.6 (the core-drawn picker,
-            // issue #190) replaced the `Designate` arm that stood beside it.
-            // Written out rather than left to a wildcard so that it cannot
-            // land by widening `SERVED_VERB_BITS` alone: the verb becomes
-            // servable and this arm still refuses, loudly, in the log.
-            UseKind::Egress => {
-                tracing::warn!(
-                    ?verb,
-                    "a use of an unserved verb was admitted; refusing internal"
-                );
-                let voiced = self.voice_refusal(
-                    req.grant_wire_id,
-                    verb,
-                    Refuse::code(Refusal::Internal),
-                    false,
-                    now,
-                    send,
-                )?;
-                Ok(UseOutcome::Refused {
-                    code: Refusal::Internal,
-                    voiced,
-                })
+            // P2.7.3 (issue #197). An app's connection is held by the proxy
+            // that asked, so the admission is the whole answer. A principal's
+            // is made by the proxy now, and its terminal follows.
+            UseKind::Egress(ask) => {
+                if let EgressAsker::Realm(_) = ask.asker {
+                    return Ok(UseOutcome::Admitted {
+                        grant: allowed.grant_id,
+                        tree: None,
+                        frame: None,
+                        spent_once,
+                        attention_claimed,
+                    });
+                }
+                match (env.connect)(allowed.grant_id, &ask.endpoint) {
+                    Some(connect) => Ok(UseOutcome::Connecting {
+                        grant: allowed.grant_id,
+                        connect,
+                        spent_once,
+                    }),
+                    // The IDL's answer for a mechanism that is not there.
+                    None => {
+                        tracing::warn!(
+                            "a connection was admitted and no egress proxy could take it on; \
+                             refusing internal"
+                        );
+                        let voiced = self.voice_refusal(
+                            req.grant_wire_id,
+                            verb,
+                            Refuse::code(Refusal::Internal),
+                            false,
+                            now,
+                            send,
+                        )?;
+                        Ok(UseOutcome::Refused {
+                            code: Refusal::Internal,
+                            voiced,
+                        })
+                    }
+                }
             }
-            // **The one arm whose terminal is not produced here** (issue
-            // #343). Everything above completes its operation inside this
-            // call; a designation raises a card and waits on a human.
+            // **The arm that waits on a human** (issue #343): a designation
+            // raises a card, and its terminal is not produced here.
             //
             // Step 6 has already run, so the `once` rung is spent, the rate
             // token is taken and the coalescing marks are cleared -- exactly
@@ -2262,6 +2315,25 @@ impl Chokepoint {
         }
     }
 
+    /// Refuse a connection that was admitted and then could not be handed over
+    /// (P2.7.3): its grant died while the proxy was connecting (`revoked`,
+    /// `expired`), or the proxy did (`internal`). Never coalesced: it is that
+    /// request's one terminal.
+    pub fn refuse_admitted_connection<F>(
+        &mut self,
+        grant_wire_id: u32,
+        code: Refusal,
+        now: Instant,
+        send: &mut F,
+    ) -> Result<(), TransportError>
+    where
+        F: FnMut(&[u8], Option<BorrowedFd<'_>>) -> Result<(), TransportError>,
+    {
+        let refuse = Refuse::code(code);
+        self.voice_refusal(grant_wire_id, Verb::EGRESS, refuse, false, now, send)
+            .map(drop)
+    }
+
     /// The single site where every `vitrin_grant.refused` is built and
     /// sent -- one refusal voice (IDL). For coalescible refusals (the two
     /// actuations and the two layout requests -- see
@@ -2285,16 +2357,9 @@ impl Chokepoint {
     /// that: both mints and all three facet requests dispatch, and their
     /// authority answer arrives through this one voice like every other.
     ///
-    /// What an egress refusal can *say* is still narrow, and narrow for a
-    /// reason that is not this function's: `egress` is outside
-    /// [`SERVED_VERB_BITS`](crate::grants::SERVED_VERB_BITS), so every such
-    /// use is refused `not_granted` at step 4 -- an authority answer,
-    /// recoverable, with the connection intact. The mechanism behind the
-    /// verb (P2.7.3's out-of-core mediating proxy) is what widens that; a
-    /// facet is a request to ask through, never a mechanism to answer with.
-    /// A designation refusal was narrow on the same terms until P2.6.6's
-    /// core-drawn picker put `designate_file` in `SERVED_VERB_BITS`; it now
-    /// says whatever the IDL's closed set for designation allows.
+    /// An egress or a designation refusal can also come after the admission
+    /// that owed its terminal ([`Self::refuse_admitted_connection`]), and it
+    /// comes through here all the same.
     ///
     /// That count read **four** until issue #322 and **five** before that,
     /// and why is worth keeping: the five was written here on the egress
@@ -2601,7 +2666,7 @@ mod tests {
             UseKind::LayoutFocus => USE_KIND_NAMES[5],
             UseKind::LayoutArrange(_) => USE_KIND_NAMES[6],
             UseKind::Designate(_) => USE_KIND_NAMES[7],
-            UseKind::Egress => USE_KIND_NAMES[8],
+            UseKind::Egress(_) => USE_KIND_NAMES[8],
             UseKind::ClickNode(_) => USE_KIND_NAMES[9],
             UseKind::TypeInto(..) => USE_KIND_NAMES[10],
         }
@@ -2634,16 +2699,9 @@ mod tests {
 
     /// **The direct check the exemptions have no other way to get.**
     ///
-    /// Each of these predicates is a `matches!` over the variants, and the
-    /// `Egress` exemptions among them are **unreachable end to end in this
-    /// build**: `egress` is outside
-    /// [`SERVED_VERB_BITS`](crate::grants::SERVED_VERB_BITS), so step 4
-    /// refuses `not_granted` before any use of an egress facet reaches
-    /// step 5's vacant-realm gate or the realm-name resolution. The
-    /// `Designate` rows were in the same position until P2.6.6 (issue #190)
-    /// served the verb, and are on a live path now. Before this test
-    /// existed, deleting both from
-    /// [`UseKind::refused_by_a_vacant_realm`] was measured to leave every
+    /// Each of these predicates is a `matches!` over the variants, and before
+    /// this test existed, deleting the `Designate` and `Egress` exemptions
+    /// from [`UseKind::refused_by_a_vacant_realm`] was measured to leave every
     /// test in `principal` and in this module green -- documented behaviour
     /// with zero detection, which is the defect class issue #322 is about.
     ///
@@ -2747,9 +2805,20 @@ mod tests {
             // ask is never refused `preempted` or `consent_held`; a second
             // card is answered where the card is, by `busy` on the facet.
             (UseKind::Designate(AskedFor::Dir), vec!["names_a_realm"]),
-            // An egress connection: unchanged, and exempt from all four --
-            // a connection is not made to a window.
-            (UseKind::Egress, Vec::new()),
+            // An egress connection: reply-bearing, and exempt from every
+            // use-context question -- it is not made to a window and the
+            // human does not see it. It names a realm because an app's
+            // connection is judged against the realm the app is in.
+            (
+                UseKind::Egress(EgressAsk {
+                    endpoint: NetEndpoint {
+                        host: "example.com".into(),
+                        port: 443,
+                    },
+                    asker: EgressAsker::Principal,
+                }),
+                vec!["names_a_realm"],
+            ),
         ];
 
         for (kind, want) in &rows {
@@ -3562,6 +3631,7 @@ mod tests {
                         layout: &mut |act| panic!("no layout act expected: {act:?}"),
                         launch: &mut |ask| panic!("no launch expected: {ask:?}"),
                         designate: &mut |_| panic!("no designation expected"),
+                        connect: &mut |_, to| panic!("no connection expected: {to:?}"),
                     },
                     Instant::now(),
                     &mut |bytes, fd| {
@@ -4110,6 +4180,7 @@ mod tests {
                         });
                         answer
                     },
+                    connect: &mut |_, to| panic!("no connection expected: {to:?}"),
                 },
                 now,
                 &mut |_frame, _fd| Ok(()),

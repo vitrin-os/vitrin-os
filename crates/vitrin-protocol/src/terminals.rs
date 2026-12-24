@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Frame builders for the powerbox's two terminals and the realm's copy.
+//! Frame builders for the powerbox's two terminals and the realm's copy, and
+//! for the egress facet's `connected`.
 //!
 //! # Why these exist rather than the generated encoders being called directly
 //!
@@ -35,7 +36,7 @@
 //! makes this module fail rather than silently emit a short frame.
 
 use crate::generated::vitrin_powerbox::{Kind, Mode, Refusal};
-use crate::generated::{vitrin_powerbox, vitrin_shim_session};
+use crate::generated::{vitrin_egress, vitrin_grant, vitrin_powerbox, vitrin_shim_session};
 
 /// The longest `name` either designation message carries (`string@max`).
 const NAME_MAX: u32 = 255;
@@ -154,9 +155,78 @@ pub fn shim_designation_frame(
     out
 }
 
+/// The longest `host` an egress message carries (`string@max`).
+const HOST_MAX: u32 = 253;
+
+/// `vitrin_egress.connected`, minus the fd.
+///
+/// `object_id` is the egress facet the request arrived on, and `host` the
+/// request's own, so it fits the bound.
+pub fn egress_connected_frame(object_id: u32, host: &str, port: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    crate::wire::FrameHeader {
+        object_id,
+        size: 0,
+        opcode: vitrin_egress::events::Connected::OPCODE,
+        fd_count: vitrin_egress::events::Connected::HAS_FD as u8,
+    }
+    .encode_with_placeholder_size(&mut out);
+    crate::wire::write_string(&mut out, host, HOST_MAX);
+    crate::wire::write_uint(&mut out, u32::from(port));
+    crate::wire::patch_size(&mut out);
+    out
+}
+
+/// The word a journal uses for what the far end did (`vitrin_egress.failure`).
+/// Here for this module's second reason: one of them is `Refused`.
+pub fn egress_failure_label(reason: vitrin_egress::Failure) -> &'static str {
+    match reason {
+        vitrin_egress::Failure::Refused => "refused",
+        vitrin_egress::Failure::Unreachable => "unreachable",
+        vitrin_egress::Failure::TimedOut => "timed_out",
+        vitrin_egress::Failure::ResolutionFailed => "resolution_failed",
+    }
+}
+
+/// The code and the hint of a `vitrin_grant.refused` frame, for the core to
+/// pass on where there is no wire client to send the frame to. `None` for any
+/// other frame.
+pub fn grant_refusal(frame: &[u8]) -> Option<(vitrin_grant::Refusal, u32)> {
+    let no_fd = None::<std::os::fd::OwnedFd>;
+    let (_, refused) = vitrin_grant::events::Refused::decode(frame, no_fd).ok()?;
+    Some((refused.code, refused.retry_after_ms))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_connected_frame_matches_the_generated_encoder() {
+        for host in ["a", "example.com", "::1", &"n".repeat(HOST_MAX as usize)] {
+            let generated = vitrin_egress::events::Connected {
+                fd: a_descriptor(),
+                host: host.to_owned(),
+                port: 443,
+            }
+            .encode(20);
+            assert_eq!(egress_connected_frame(20, host, 443), generated);
+        }
+    }
+
+    #[test]
+    fn a_grant_refusal_is_read_back_and_nothing_else_is() {
+        for code in vitrin_grant::Refusal::ALL {
+            let frame = vitrin_grant::events::Refused {
+                verb: vitrin_grant::Verb::EGRESS,
+                code: *code,
+                retry_after_ms: 250,
+            }
+            .encode(7);
+            assert_eq!(grant_refusal(&frame), Some((*code, 250)));
+        }
+        assert_eq!(grant_refusal(&egress_connected_frame(7, "a", 1)), None);
+    }
 
     /// Any real descriptor: the generated struct needs one to exist, and
     /// nothing about these bytes depends on what it names.

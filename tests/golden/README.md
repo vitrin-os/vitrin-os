@@ -56,6 +56,7 @@ commit the regenerated files together with the change that motivated them.
 |---|---|---|
 | `tests/golden/headless_test_pattern_96x60.xrgb` | `capture::tests::headless_test_pattern_image_golden` | **Exact**, raw xrgb8888 bytes — the flagship harness consumer |
 | `crates/vitrin-core/tests/golden/consent_prompt.txt` | `consent::tests::consent_prompt_golden` | Deterministic ink map + blake3 (bundled font, SIMD disabled) |
+| `crates/vitrin-core/tests/golden/consent_prompt_egress.txt` | `consent::tests::consent_prompt_egress_golden` | As above, for a card that names an endpoint (P2.7.3) |
 | `sdk/python/tests/golden/test_pattern_64x40.xrgb` | `capture::tests::sdk_capture_golden_file_pins_the_wire_bytes` | Exact, raw xrgb8888 — cross-language pin (Rust writes, Python consumes) |
 | `sdk/python/tests/golden/tree_deltas.txt` | `golden_delta_vectors` (`crates/vitrin-protocol/tests/tree_delta.rs`) | **Exact**, hex `canonical_v1` trees and deltas: six chains written by the reference writer and differ, each step a delta and the tree it must produce, plus deltas a reader must refuse whole. Cross-language pin: the SDK's tree cache replays it and must reach the core's bytes at every step (P2.2.5) |
 | `crates/vitrin-core/tests/golden/lock_screen.txt` | `lock::tests::lock_screen_golden` | Deterministic ink map (one character per 8×8 block) + blake3, same bundled font and disabled SIMD |

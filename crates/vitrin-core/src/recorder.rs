@@ -213,9 +213,10 @@
 //! event, which every one of them still gets; it says nothing about this
 //! file. A stale run is the *same* act judged the same way (node, expected
 //! epoch, current epoch, cause), so two different stale answers are still
-//! two lines.
+//! two lines. A refused connection is likewise told apart by where it was to
+//! and who asked (P2.7.3).
 //!
-//! **Neither can be beaten by never repeating.** Node ids, epochs and
+//! **Neither can be beaten by never repeating.** Node ids, epochs, hosts and
 //! grants are the agent's to choose, so distinct runs are bounded as well:
 //! a connection has [`MAX_RUNS_PER_CONNECTION`] of them. With all of them
 //! in use, a refusal that fits none is only counted, in one
@@ -402,7 +403,8 @@ use vitrin_protocol::generated::vitrin_grant::{
     Outcome, Persistence as WirePersistence, Refusal, Verb,
 };
 
-use crate::enforcement::{UseKind, UseOutcome};
+use crate::egress::ConnectId;
+use crate::enforcement::{EgressAsk, EgressAsker, UseKind, UseOutcome};
 use crate::grants::{GrantId, Issuer, PersistenceRung, RealmId};
 use crate::identity::{PrincipalIdentity, RejectionCause};
 use crate::input::SeatInputKind;
@@ -627,20 +629,12 @@ impl ActuationDetail {
             // there is nothing for the log to summarize beyond the verb
             // the `use_decision` entry already names.
             //
-            // A **designation** ask and an **egress** connection have no
-            // variant either, and for a different reason that is stated
-            // rather than folded into the sentence above: they do carry
-            // arguments a log could summarize (`request_file`'s `mode`,
-            // `request_connect`'s host and port), but neither verb is
-            // served, so every such use is refused `not_granted` at the
-            // chokepoint's step 4 and the `use_decision` entry's verb,
-            // grant and refusal code already say the whole of what
-            // happened. Listed here rather than caught by a wildcard so
-            // that whoever serves the verb (P2.6.6's picker, P2.7.3's
-            // proxy) has to decide at this line what an audit entry may
-            // say about an ask that was actually carried out -- including
-            // that `request_connect`'s host is agent-chosen text, which
-            // this module escapes but never parses or trusts.
+            // A **designation** ask has its own settlement entry
+            // ([`Event::DesignationSettled`]), which says what was picked.
+            // An **egress** connection is described by the entry's
+            // `connect` member instead ([`write_connect`]): its host is a
+            // string of any length up to the wire's bound, and this type is
+            // small and `Copy`.
             //
             // A **tree observation** (P2.1.6) has a `tree` instead, for the
             // reason a capture has a `frame`: what an observation did is
@@ -650,7 +644,7 @@ impl ActuationDetail {
             | UseKind::Launch
             | UseKind::LayoutFocus
             | UseKind::Designate(_)
-            | UseKind::Egress => None,
+            | UseKind::Egress(_) => None,
             UseKind::LayoutArrange(mode) => Some(Self::Arrange {
                 fullscreen: matches!(mode, crate::enforcement::LayoutMode::Fullscreen),
             }),
@@ -705,6 +699,25 @@ impl ActuationDetail {
             },
         }
     }
+}
+
+/// The connection an `egress` use asked for, and nothing for any other verb.
+/// The host is text a client or an app chose: escaped, never parsed.
+fn write_connect(out: &mut String, connect: Option<&EgressAsk>) {
+    let Some(ask) = connect else {
+        return;
+    };
+    open_object(out, "connect");
+    field_str(out, "host", &ask.endpoint.host);
+    field_u64(out, "port", u64::from(ask.endpoint.port));
+    match &ask.asker {
+        EgressAsker::Principal => field_str(out, "asked_by", "principal"),
+        EgressAsker::Realm(realm) => {
+            field_str(out, "asked_by", "realm");
+            field_display(out, "realm", realm);
+        }
+    }
+    close_object(out);
 }
 
 /// The `input` member of a `use_decision`: what the actuation did, or an
@@ -915,6 +928,10 @@ pub(crate) enum Event<'a> {
         /// `frame` instead. Present on refusals too: what was *attempted*
         /// is exactly what a debugging aid is for.
         detail: Option<ActuationDetail>,
+        /// The connection asked for, on an `egress` use and no other (P2.7.3):
+        /// where to, and whether the grant's holder or an app asked. Present
+        /// on refusals too.
+        connect: Option<&'a EgressAsk>,
         outcome: &'a UseOutcome,
     },
     /// Repeats of a refusal run that were counted rather than written
@@ -928,6 +945,8 @@ pub(crate) enum Event<'a> {
         /// grant never resolved `granted` -- the `not_granted` flood.
         grant_row: Option<GrantId>,
         verb: Verb,
+        /// The connection the run was refusing, for an `egress` run.
+        connect: Option<EgressAsk>,
         answer: RunAnswer,
         /// Refusals swallowed since the last line written for this run.
         repeats: u64,
@@ -1050,6 +1069,23 @@ pub(crate) enum Event<'a> {
         /// `vitrin_powerbox.refusal busy` on its facet and the chokepoint's
         /// own `use_decision` line is the record. Naming it here would be a
         /// word a reader could grep for and never find.
+        outcome: &'static str,
+    },
+    /// The egress proxy answered the core's greeting (P2.7.3, issue #197).
+    /// `connection` is the id its own `use_decision` entries carry: the ones
+    /// for connections an app asked for that no grant covers. Its
+    /// `connection_teardown` is the other end.
+    EgressProxyAttached { connection: ConnectionId },
+    /// How a principal's admitted `request_connect` ended (P2.7.3): the entry
+    /// its `owed` [`Self::UseDecision`] is joined to by `connect_id`, for the
+    /// reason [`Self::DesignationSettled`] gives.
+    ConnectSettled {
+        connection: ConnectionId,
+        connect: ConnectId,
+        grant_id: GrantId,
+        /// `connected`; what the far end did (`refused`, `unreachable`,
+        /// `timed_out`, `resolution_failed`); why the core handed nothing over
+        /// (`revoked`, `expired`, `internal`); or `connection_gone`.
         outcome: &'static str,
     },
     /// A `once` grant's single use was consumed by an admitted use: the
@@ -1671,6 +1707,8 @@ impl Event<'_> {
             Event::UseRefusalOverflow { .. } => "use_refusal_overflow",
             Event::SeatDelivered { .. } => "seat_delivered",
             Event::DesignationSettled { .. } => "designation_settled",
+            Event::EgressProxyAttached { .. } => "egress_proxy_attached",
+            Event::ConnectSettled { .. } => "connect_settled",
             Event::GrantSpent { .. } => "grant_spent",
             Event::GrantExpired { .. } => "grant_expired",
             Event::GrantRevoked { .. } => "grant_revoked",
@@ -1870,6 +1908,7 @@ impl Event<'_> {
                 verb,
                 grant_row,
                 detail,
+                connect,
                 outcome,
             } => {
                 field_display(out, "connection", connection);
@@ -1911,6 +1950,17 @@ impl Event<'_> {
                         field_null(out, "refusal_voiced");
                         // No frame: an admission whose terminal is owed has
                         // delivered no observation to identify.
+                        write_frame(out, None);
+                        write_tree(out, None);
+                    }
+                    // `owed` for the reason above (P2.7.3): admitted, and
+                    // no connection handed over yet.
+                    UseOutcome::Connecting { grant, connect, .. } => {
+                        field_str(out, "decision", "owed");
+                        field_display(out, "grant_id", grant);
+                        field_display(out, "connect_id", connect);
+                        field_null(out, "refusal");
+                        field_null(out, "refusal_voiced");
                         write_frame(out, None);
                         write_tree(out, None);
                     }
@@ -1992,12 +2042,14 @@ impl Event<'_> {
                 // `frame` above answers the same question).
                 write_input(out, detail);
                 write_epoch_reference(out, detail);
+                write_connect(out, connect);
             }
             Event::UseRefusalSummary {
                 connection,
                 grant_wire_id,
                 grant_row,
                 verb,
+                ref connect,
                 answer,
                 repeats,
                 total,
@@ -2033,6 +2085,7 @@ impl Event<'_> {
                         close_object(out);
                     }
                 }
+                write_connect(out, connect.as_ref());
                 field_u64(out, "repeats", repeats);
                 field_u64(out, "total_in_run", total);
             }
@@ -2053,6 +2106,20 @@ impl Event<'_> {
                 field_display(out, "realm", realm);
                 field_str(out, "event", event);
                 field_str(out, "origin", origin);
+            }
+            Event::EgressProxyAttached { connection } => {
+                field_display(out, "connection", connection);
+            }
+            Event::ConnectSettled {
+                connection,
+                connect,
+                grant_id,
+                outcome,
+            } => {
+                field_display(out, "connection", connection);
+                field_display(out, "connect_id", connect);
+                field_display(out, "grant_id", grant_id);
+                field_str(out, "outcome", outcome);
             }
             Event::DesignationSettled {
                 connection,
@@ -2570,7 +2637,7 @@ fn write_peer(out: &mut String, peer: PeerCred) {
 /// unknown future bit is still visible in `verbs_bits`.
 ///
 /// Every verb the IDL defines is named here, including the ones this core
-/// refuses `unsupported` at admission (D-017/D-018, plus `egress`) -- a
+/// refuses `unsupported` at admission (D-017/D-018) -- a
 /// journal entry for a refused petition must say *what was asked for*, and "a
 /// defined verb rendered as no name at all" is exactly the audit gap this pair
 /// of fields exists to close. Appending a verb to the IDL means appending it
@@ -3209,6 +3276,7 @@ pub(crate) enum RunAnswer {
 struct RefusalRun {
     grant_wire_id: u32,
     verb: Verb,
+    connect: Option<EgressAsk>,
     answer: RunAnswer,
     grant_row: Option<GrantId>,
     /// Swallowed since the last line written for this run.
@@ -3637,7 +3705,10 @@ impl Recorder {
                 connection,
                 grant_wire_id,
                 verb,
-                outcome: &UseOutcome::Admitted { .. } | &UseOutcome::Owed { .. },
+                outcome:
+                    &UseOutcome::Admitted { .. }
+                    | &UseOutcome::Owed { .. }
+                    | &UseOutcome::Connecting { .. },
                 ..
             } => {
                 // A success ends its own verb's runs, exactly as it clears the
@@ -3664,11 +3735,12 @@ impl Recorder {
                 grant_wire_id,
                 verb,
                 grant_row,
+                connect,
                 outcome: &UseOutcome::Refused { code, .. },
                 ..
             } => {
                 let answer = RunAnswer::Denied(code);
-                self.note_refusal(connection, grant_wire_id, grant_row, verb, answer)
+                self.note_refusal(connection, grant_wire_id, grant_row, verb, connect, answer)
             }
             Event::UseDecision {
                 connection,
@@ -3691,7 +3763,7 @@ impl Recorder {
                     current_epoch,
                     cause,
                 };
-                self.note_refusal(connection, grant_wire_id, Some(grant), verb, answer)
+                self.note_refusal(connection, grant_wire_id, Some(grant), verb, None, answer)
             }
             // A closing connection's runs are summarized before its
             // teardown line, so the story ends with nothing outstanding.
@@ -3714,12 +3786,16 @@ impl Recorder {
         grant_wire_id: u32,
         grant_row: Option<GrantId>,
         verb: Verb,
+        connect: Option<&EgressAsk>,
         answer: RunAnswer,
     ) -> bool {
         let now = self.started.elapsed();
         let open = self.refusal_runs.entry(connection).or_default();
         if let Some(run) = open.runs.iter_mut().find(|run| {
-            run.grant_wire_id == grant_wire_id && run.verb == verb && run.answer == answer
+            run.grant_wire_id == grant_wire_id
+                && run.verb == verb
+                && run.answer == answer
+                && run.connect.as_ref() == connect
         }) {
             run.total += 1;
             run.suppressed += 1;
@@ -3759,6 +3835,7 @@ impl Recorder {
         open.runs.push(RefusalRun {
             grant_wire_id,
             verb,
+            connect: connect.cloned(),
             answer,
             grant_row,
             suppressed: 0,
@@ -3876,6 +3953,7 @@ fn take_summary(
         grant_wire_id: run.grant_wire_id,
         grant_row: run.grant_row,
         verb: run.verb,
+        connect: run.connect.clone(),
         answer: run.answer,
         repeats,
         total: run.total,
@@ -4882,6 +4960,7 @@ pub(crate) mod tests {
                 verb: Verb::DESIGNATE_FILE,
                 grant_row: Some(GrantId::from_u64_for_test(9)),
                 detail: None,
+                connect: None,
                 outcome,
             });
         };
@@ -4965,6 +5044,7 @@ pub(crate) mod tests {
                 verb: Verb::DESIGNATE_FILE,
                 grant_row: Some(GrantId::from_u64_for_test(9)),
                 detail: None,
+                connect: None,
                 outcome,
             });
         }
@@ -5051,6 +5131,7 @@ pub(crate) mod tests {
                 verb,
                 grant_row,
                 detail,
+                connect: None,
                 outcome,
             });
         }
@@ -5766,6 +5847,7 @@ pub(crate) mod tests {
                 verb: Verb::ACTUATE_POINTER,
                 grant_row: Some(GrantId::from_u64_for_test(1)),
                 detail: Some(detail),
+                connect: None,
                 outcome: &admitted,
             });
         }
@@ -5813,6 +5895,7 @@ pub(crate) mod tests {
             verb: Verb::ACTUATE_TEXT,
             grant_row: Some(GrantId::from_u64_for_test(1)),
             detail,
+            connect: None,
             outcome: &admitted,
         });
 
@@ -5880,6 +5963,7 @@ pub(crate) mod tests {
             verb: Verb::OBSERVE,
             grant_row: Some(GrantId::from_u64_for_test(1)),
             detail: None,
+            connect: None,
             outcome: &admitted,
         });
         let entries = read_log(&path);
@@ -5904,6 +5988,7 @@ pub(crate) mod tests {
             verb,
             grant_row: None,
             detail: None,
+            connect: None,
             outcome: &refused,
         });
     }
@@ -6016,6 +6101,7 @@ pub(crate) mod tests {
                 node,
                 expected_epoch: 3,
             }),
+            connect: None,
             outcome: &stale,
         });
     }
@@ -6067,6 +6153,7 @@ pub(crate) mod tests {
             verb: Verb::OBSERVE,
             grant_row: None,
             detail: None,
+            connect: None,
             outcome: &UseOutcome::Refused {
                 code: Refusal::NotGranted,
                 voiced: true,
@@ -6127,6 +6214,7 @@ pub(crate) mod tests {
                 verb: Verb::OBSERVE,
                 grant_row: Some(GrantId::from_u64_for_test(1)),
                 detail: None,
+                connect: None,
                 outcome: &admitted,
             });
         }

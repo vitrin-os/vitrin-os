@@ -239,9 +239,9 @@
 //! [`UseKind`]: crate::enforcement::UseKind
 //! [`Chokepoint::enforce_use`]: crate::enforcement::Chokepoint::enforce_use
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use vitrin_ipc::{Message, PeerCred, TransportError};
@@ -266,10 +266,12 @@ use vitrin_protocol::generated::PROTOCOL_VERSION;
 
 use crate::capture::RealmViewFrame;
 use crate::designation::AskedFor;
+use crate::egress::{ConnectEnd, ConnectId};
 use crate::enforcement::{
-    Chokepoint, LayoutMode, NodeAct, UseEnv, UseKind, UseOutcome, UseRequest, UseViolation,
+    Chokepoint, EgressAsk, EgressAsker, LayoutMode, NodeAct, UseEnv, UseKind, UseOutcome,
+    UseRequest, UseViolation,
 };
-use crate::grants::{GrantId, GrantTable, InsertError, RealmId};
+use crate::grants::{GrantId, GrantTable, InsertError, NetEndpoint, RealmId};
 use crate::identity::{PresentedCredential, PrincipalIdentity, Verifier, VerifyOutcome};
 use crate::input::{PhysicalPresenceMap, SeatInput, SeatInputKind};
 use crate::petitions::{
@@ -369,6 +371,12 @@ pub(crate) const MAX_LIVE_POWERBOXES: usize = MAX_LIVE_PETITIONS;
 /// is separate from the launcher's: `egress` is its own verb reached
 /// through its own interface.
 pub(crate) const MAX_LIVE_EGRESS_FACETS: usize = MAX_LIVE_PETITIONS;
+
+/// Cap on `request_connect`s whose terminal has not gone out, per connection.
+/// One waits on the far end, and everything asked on its grant after it waits
+/// behind it ([`PrincipalServer::serve_connect`]), refusals included, which
+/// spend no rate token. Breach is fatal `resource_exhausted`.
+pub(crate) const MAX_UNANSWERED_CONNECTS: usize = 256;
 
 /// Burst capacity of the per-connection petition-rate token bucket (the
 /// conventions' "server-side petition-rate ceiling"; breach is fatal
@@ -860,6 +868,19 @@ enum Phase {
     Dead,
 }
 
+/// One `request_connect` whose terminal has not gone out (P2.7.3).
+enum OwedConnect {
+    /// Admitted, and the proxy is connecting.
+    Waiting {
+        facet_id: u32,
+        connect: ConnectId,
+        endpoint: NetEndpoint,
+    },
+    /// Its terminal, waiting for the ones before it or for a turn to send a
+    /// descriptor in.
+    Answered(Vec<u8>, Option<OwnedFd>),
+}
+
 /// What a client-minted object id names on this connection: the dispatch
 /// table's row, one entry per allocated id (the principal object and the
 /// bootstrap handshake object are held separately, as before). Version 1
@@ -1100,6 +1121,9 @@ pub(crate) struct ServerCtx<'a> {
         crate::designation::DesignationId,
         crate::enforcement::DesignateRefusal,
     >,
+    /// **Where an admitted `request_connect` goes** (P2.7.3, issue #197):
+    /// [`crate::enforcement::UseEnv::connect`].
+    pub connect: &'a mut dyn FnMut(GrantId, &NetEndpoint) -> Option<ConnectId>,
     /// The core's single flight-recorder handle (P1.4.5,
     /// [`crate::recorder`]): every handshake outcome, petition lifecycle
     /// transition, consent transition, and enforcement decision this
@@ -1171,6 +1195,10 @@ pub(crate) struct PrincipalServer {
     /// Egress facets ever minted on this connection, against
     /// [`MAX_LIVE_EGRESS_FACETS`] (see [`Self::powerbox_count`]).
     egress_count: usize,
+    /// The `request_connect`s not yet answered, oldest first, by the
+    /// `vitrin_grant` handle they were judged on (P2.7.3). A grant with none
+    /// has no entry.
+    connects: BTreeMap<u32, VecDeque<OwedConnect>>,
     /// Petition-rate token bucket: remaining burst tokens.
     petition_tokens: u32,
     /// The bucket's refill anchor (the instant up to which refill has been
@@ -1206,9 +1234,25 @@ impl PrincipalServer {
             layout_facet_count: 0,
             powerbox_count: 0,
             egress_count: 0,
+            connects: BTreeMap::new(),
             petition_tokens: PETITION_RATE_BURST,
             petition_refill_anchor: None,
             chokepoint: Chokepoint::new(),
+        }
+    }
+
+    /// The server that judges the connections no grant covers (P2.7.3, issue
+    /// #197): an app asked the egress proxy for one, no row names it, and so no
+    /// principal's connection is the one to refuse on. Bound from the start as
+    /// the proxy itself, and it holds no object, so all it can ever answer is
+    /// `not_granted`, from the chokepoint like every other refusal.
+    pub fn for_egress_proxy(peer: PeerCred, connection: ConnectionId) -> Self {
+        let identity = PrincipalIdentity::parse("vitrin://local/service/egress-proxy")
+            .expect("a constant identity parses");
+        Self {
+            phase: Phase::Bound,
+            identity: Some(identity),
+            ..Self::new(peer, connection)
         }
     }
 
@@ -1714,18 +1758,11 @@ impl PrincipalServer {
                                     }
                                     .into());
                                 }
-                                // The endpoint is decoded, grammar-checked
-                                // and dropped. The IDL has the chokepoint
-                                // compare it against what the grant covers,
-                                // narrowing only -- but `egress` is outside
-                                // `SERVED_VERB_BITS`, so no row carries the
-                                // bit, step 4 refuses `not_granted` first,
-                                // and there is nothing yet to compare
-                                // against. P2.7.3 lands the comparison with
-                                // the proxy, in one change: serving the verb
-                                // without it would turn a grant over one
-                                // endpoint into reach to every endpoint.
-                                self.serve_facet_use(object_id, grant, UseKind::Egress, ctx, send)
+                                let endpoint = NetEndpoint {
+                                    host: req.host,
+                                    port: req.port as u16,
+                                };
+                                self.serve_connect(object_id, grant, endpoint, ctx, send)
                             }
                             _ => {
                                 Err(PrincipalViolation::UnknownOpcode { object_id, opcode }.into())
@@ -1746,6 +1783,236 @@ impl PrincipalServer {
         }
     }
 
+    /// Serve one `request_connect`: judge it, and keep its place in line.
+    ///
+    /// The IDL gives each request exactly one terminal, **in request order**,
+    /// and an admitted one waits for the far end. So while one waits,
+    /// everything asked on the same grant after it is judged at once and
+    /// answered behind it. Per grant and not per facet, because `refused` is
+    /// sent on the grant.
+    fn serve_connect<F>(
+        &mut self,
+        facet_id: u32,
+        grant_wire_id: u32,
+        endpoint: NetEndpoint,
+        ctx: &mut ServerCtx<'_>,
+        send: &mut F,
+    ) -> Result<(), PrincipalFault>
+    where
+        F: FnMut(&[u8], Option<BorrowedFd<'_>>) -> Result<(), TransportError>,
+    {
+        let unanswered: usize = self.connects.values().map(VecDeque::len).sum();
+        if unanswered >= MAX_UNANSWERED_CONNECTS {
+            return Err(PrincipalViolation::ResourceExhausted(
+                "too many unanswered request_connects on one connection",
+            )
+            .into());
+        }
+        let kind = UseKind::Egress(EgressAsk {
+            endpoint: endpoint.clone(),
+            asker: EgressAsker::Principal,
+        });
+        let waits = self.connects.contains_key(&grant_wire_id);
+        let mut held = None;
+        let outcome = self.use_facet(facet_id, grant_wire_id, kind, ctx, &mut |frame, fd| {
+            if waits {
+                held = Some(frame.to_vec());
+                Ok(())
+            } else {
+                send(frame, fd)
+            }
+        })?;
+        let owed = match outcome {
+            UseOutcome::Connecting { connect, .. } => Some(OwedConnect::Waiting {
+                facet_id,
+                connect,
+                endpoint,
+            }),
+            _ => held.map(|frame| OwedConnect::Answered(frame, None)),
+        };
+        if let Some(owed) = owed {
+            self.connects
+                .entry(grant_wire_id)
+                .or_default()
+                .push_back(owed);
+        }
+        Ok(())
+    }
+
+    /// Settle one admitted `request_connect`, and send nothing: the answer may
+    /// carry a descriptor and may have to wait its turn, so it goes out through
+    /// [`Self::deliver_connects`]. Returns whether this connection was owed it.
+    pub fn settle_connect(&mut self, connect: ConnectId, end: ConnectEnd, now: Instant) -> bool {
+        let found = self.connects.iter_mut().find_map(|(grant, queue)| {
+            queue
+                .iter_mut()
+                .find(|owed| matches!(owed, OwedConnect::Waiting { connect: id, .. } if *id == connect))
+                .map(|owed| (*grant, owed))
+        });
+        let Some((grant_wire_id, owed)) = found else {
+            return false;
+        };
+        let OwedConnect::Waiting {
+            facet_id, endpoint, ..
+        } = &*owed
+        else {
+            return false;
+        };
+        let (frame, fd) = match end {
+            ConnectEnd::Connected(fd) => (
+                vitrin_protocol::terminals::egress_connected_frame(
+                    *facet_id,
+                    &endpoint.host,
+                    endpoint.port,
+                ),
+                Some(fd),
+            ),
+            ConnectEnd::Failed(reason) => (
+                egress::events::ConnectFailed { reason }.encode(*facet_id),
+                None,
+            ),
+            ConnectEnd::Denied(code) => {
+                let mut said = Vec::new();
+                let _ = self.chokepoint.refuse_admitted_connection(
+                    grant_wire_id,
+                    code,
+                    now,
+                    &mut |frame, _| {
+                        said = frame.to_vec();
+                        Ok(())
+                    },
+                );
+                (said, None)
+            }
+        };
+        *owed = OwedConnect::Answered(frame, fd);
+        true
+    }
+
+    /// Send every `request_connect` terminal whose turn has come. For a turn
+    /// in which the embedder can send a descriptor.
+    pub fn deliver_connects<F>(&mut self, send: &mut F) -> Result<(), TransportError>
+    where
+        F: FnMut(&[u8], Option<BorrowedFd<'_>>) -> Result<(), TransportError>,
+    {
+        for queue in self.connects.values_mut() {
+            while matches!(queue.front(), Some(OwedConnect::Answered(..))) {
+                if let Some(OwedConnect::Answered(frame, fd)) = queue.pop_front() {
+                    send(&frame, fd.as_ref().map(AsFd::as_fd))?;
+                }
+            }
+        }
+        self.connects.retain(|_, queue| !queue.is_empty());
+        Ok(())
+    }
+
+    /// Judge one connection an app asked the egress proxy for (P2.7.3), and
+    /// say what the proxy is to be told: the row that admitted it, or the
+    /// chokepoint's refusal with its hint.
+    ///
+    /// `row` is one of this connection's grants, so the use is judged on the
+    /// same rate bucket and the same `once` as the holder's own; or `None`, on
+    /// [`Self::for_egress_proxy`]'s server, where nothing covers it. An app's
+    /// refusals do not count against the holder's refused-use ceiling: it did
+    /// not send them.
+    pub fn judge_app_connection(
+        &mut self,
+        row: Option<GrantId>,
+        ask: EgressAsk,
+        ctx: &mut ServerCtx<'_>,
+    ) -> Result<GrantId, (grant::Refusal, u32)> {
+        // Object id 0 is never allocated, so it names no grant.
+        let grant_wire_id = row.and_then(|row| self.grant_wire_id(row)).unwrap_or(0);
+        let mut said = None;
+        let outcome = self.judge(
+            0,
+            grant_wire_id,
+            UseKind::Egress(ask),
+            ctx,
+            &mut |frame, _| {
+                said = vitrin_protocol::terminals::grant_refusal(frame);
+                Ok(())
+            },
+        );
+        match outcome.ok().and_then(UseOutcome::admission) {
+            Some(admission) => Ok(admission.grant),
+            None => Err(said.unwrap_or((grant::Refusal::Internal, 0))),
+        }
+    }
+
+    /// The handle this connection holds `row` by, if it does.
+    pub fn grant_wire_id(&self, row: GrantId) -> Option<u32> {
+        self.objects.iter().find_map(|(id, kind)| match kind {
+            ObjectKind::Grant(GrantHandleState::Resolved { row: Some(held) }) if *held == row => {
+                Some(*id)
+            }
+            _ => None,
+        })
+    }
+
+    /// One facet request that was not a `request_connect`: judged, and
+    /// answered inside the call or by whoever its outcome is owed to.
+    fn serve_facet_use<F>(
+        &mut self,
+        facet_id: u32,
+        grant_wire_id: u32,
+        kind: UseKind,
+        ctx: &mut ServerCtx<'_>,
+        send: &mut F,
+    ) -> Result<(), PrincipalFault>
+    where
+        F: FnMut(&[u8], Option<BorrowedFd<'_>>) -> Result<(), TransportError>,
+    {
+        self.use_facet(facet_id, grant_wire_id, kind, ctx, send)
+            .map(drop)
+    }
+
+    /// [`Self::judge`] for a request this connection sent, with the two ways
+    /// one can cost the connection itself.
+    fn use_facet<F>(
+        &mut self,
+        facet_id: u32,
+        grant_wire_id: u32,
+        kind: UseKind,
+        ctx: &mut ServerCtx<'_>,
+        send: &mut F,
+    ) -> Result<UseOutcome, PrincipalFault>
+    where
+        F: FnMut(&[u8], Option<BorrowedFd<'_>>) -> Result<(), TransportError>,
+    {
+        let outcome = self.judge(facet_id, grant_wire_id, kind, ctx, send)?;
+        // Uses that are judged and not performed spend no rate token, so they
+        // have a ceiling of their own. After the journal entry: the use that
+        // crosses it is recorded like every other.
+        if !self
+            .chokepoint
+            .within_refused_use_ceiling(&outcome, ctx.now)
+        {
+            return Err(
+                PrincipalViolation::ResourceExhausted("refused-use ceiling exceeded").into(),
+            );
+        }
+        // Admitted and then fatal (P2.2.4): journaled like every other
+        // decision, and only now turned into the violation that closes the
+        // connection, through the one fatal funnel every other takes.
+        if let UseOutcome::Fatal { violation, .. } = outcome {
+            return Err(match violation {
+                UseViolation::TreeVersionAhead { since_version } => {
+                    PrincipalViolation::TreeVersionAhead {
+                        object_id: facet_id,
+                        since_version,
+                    }
+                }
+                UseViolation::EpochAhead { expected_epoch } => PrincipalViolation::EpochAhead {
+                    object_id: facet_id,
+                    expected_epoch,
+                },
+            }
+            .into());
+        }
+        Ok(outcome)
+    }
+
     /// The single funnel from every facet request arm to **THE
     /// enforcement chokepoint** ([`Chokepoint::enforce_use`], P1.4.4):
     /// resolves the connection-scoped facts the chain's first two steps
@@ -1762,14 +2029,18 @@ impl PrincipalServer {
     /// observation digest, and whether a `once` rung was spent -- so the
     /// recorder observes enforcement from outside it and
     /// [`enforcement`](crate::enforcement) needs no recorder call at all.
-    fn serve_facet_use<F>(
+    ///
+    /// A connection an app asked for comes through here too
+    /// ([`Self::judge_app_connection`]), so there is one caller of the
+    /// chokepoint whoever asked.
+    fn judge<F>(
         &mut self,
         facet_id: u32,
         grant_wire_id: u32,
         kind: UseKind,
         ctx: &mut ServerCtx<'_>,
         send: &mut F,
-    ) -> Result<(), PrincipalFault>
+    ) -> Result<UseOutcome, PrincipalFault>
     where
         F: FnMut(&[u8], Option<BorrowedFd<'_>>) -> Result<(), TransportError>,
     {
@@ -1790,6 +2061,10 @@ impl PrincipalServer {
         // shape and digest only -- never verbatim (see [`crate::recorder`]
         // on why the log must not become a keylogger).
         let detail = ActuationDetail::of(&kind);
+        let connect = match &kind {
+            UseKind::Egress(ask) => Some(ask.clone()),
+            _ => None,
+        };
         // Read before `kind` moves into the request below; see
         // `grant_realm`, which is resolved owned only for the uses that
         // need it. **Asked of the kind rather than re-derived here**
@@ -1900,6 +2175,7 @@ impl PrincipalServer {
             layout: &mut *ctx.layout,
             launch: &mut *ctx.launch,
             designate: &mut *ctx.designate,
+            connect: &mut *ctx.connect,
         };
         let outcome = self
             .chokepoint
@@ -1912,19 +2188,9 @@ impl PrincipalServer {
             verb,
             grant_row,
             detail,
+            connect: connect.as_ref(),
             outcome: &outcome,
         });
-        // Uses that are judged and not performed spend no rate token, so they
-        // have a ceiling of their own. After the entry above: the use that
-        // crosses it is journaled like every other.
-        if !self
-            .chokepoint
-            .within_refused_use_ceiling(&outcome, ctx.now)
-        {
-            return Err(
-                PrincipalViolation::ResourceExhausted("refused-use ceiling exceeded").into(),
-            );
-        }
         // The `once` rung's active-to-spent transition, recorded from the
         // same outcome so the grant table never learns a recorder exists.
         // (A transport death inside `enforce_use` returns above, so a use
@@ -1962,25 +2228,7 @@ impl PrincipalServer {
                 });
             }
         }
-        // Admitted and then fatal (P2.2.4): journaled above like every other
-        // decision, and only now turned into the violation that closes the
-        // connection, through the one fatal funnel every other takes.
-        if let UseOutcome::Fatal { violation, .. } = outcome {
-            return Err(match violation {
-                UseViolation::TreeVersionAhead { since_version } => {
-                    PrincipalViolation::TreeVersionAhead {
-                        object_id: facet_id,
-                        since_version,
-                    }
-                }
-                UseViolation::EpochAhead { expected_epoch } => PrincipalViolation::EpochAhead {
-                    object_id: facet_id,
-                    expected_epoch,
-                },
-            }
-            .into());
-        }
-        Ok(())
+        Ok(outcome)
     }
 
     /// `hello`: the IDL's fixed check order -- grammar (decode), version,
@@ -2825,6 +3073,8 @@ impl PrincipalServer {
                 "principal connection teardown"
             );
         }
+        // Descriptors nobody will be sent are closed now.
+        self.connects.clear();
         self.phase = Phase::Dead;
     }
 
@@ -3053,6 +3303,11 @@ pub(crate) mod tests {
         /// (`capacity`, or a spawn failure's `internal`) without needing a
         /// session at its realm cap.
         launch_answer: Option<crate::enforcement::LaunchRefusal>,
+        /// Every connection the chokepoint handed to the egress proxy, in
+        /// order: `ConnectId`s count from 0 in it.
+        connects: Vec<(GrantId, NetEndpoint)>,
+        /// Whether the rig has a proxy to hand one to.
+        has_proxy: bool,
         /// The rig's single flight-recorder handle (P1.4.5): every test in
         /// this module drives the real recorder, so the emission wiring is
         /// exercised by the whole suite and not only by the tests that
@@ -3093,6 +3348,8 @@ pub(crate) mod tests {
                 layout: Vec::new(),
                 launches: Vec::new(),
                 launch_answer: None,
+                connects: Vec::new(),
+                has_proxy: false,
                 recorder,
                 log_path,
             }
@@ -3192,6 +3449,8 @@ pub(crate) mod tests {
             layout,
             launches,
             launch_answer,
+            connects,
+            has_proxy,
             recorder,
             ..
         } = shared;
@@ -3212,6 +3471,12 @@ pub(crate) mod tests {
                     .mint_instance(ask.template)
                     .ok_or(crate::enforcement::LaunchRefusal::Internal),
             }
+        };
+        let mut connect_sink = |grant: GrantId, endpoint: &NetEndpoint| {
+            has_proxy.then(|| {
+                connects.push((grant, endpoint.clone()));
+                ConnectId::new(connects.len() as u32 - 1)
+            })
         };
         let realm_is_live = |realm: &RealmId| live_realms.contains(realm);
         for _ in 0..n {
@@ -3273,6 +3538,7 @@ pub(crate) mod tests {
                 layout: &mut layout_sink,
                 launch: &mut launch_sink,
                 designate: &mut designate_sink,
+                connect: &mut connect_sink,
                 recorder,
             };
             server.handle_message(msg, &mut ctx, &mut |frame, fd| core.send_message(frame, fd))?;
@@ -6791,39 +7057,24 @@ pub(crate) mod tests {
     }
 
     /// The egress half of
-    /// [`designation_asks_refuse_not_granted_and_leave_the_socket_alive`].
-    /// The IDL is explicit about the code and about what is NOT reachable:
-    /// "EGRESS reaches the grant-lifecycle four (not_granted, expired,
-    /// revoked, rate_limited) and internal, and NOTHING ELSE."
+    /// [`designation_asks_refuse_not_granted_and_leave_the_socket_alive`]: a
+    /// grant over other verbs reaches no endpoint at all.
     #[test]
     fn request_connect_refuses_not_granted_and_leaves_the_socket_alive() {
         let _fd = crate::capture::tests::fd_lock();
         let verifier = demo_verifier();
         let (mut server, mut core, mut client, mut shared) = designation_rig(&verifier);
-        assert_eq!(
-            Verb::EGRESS.bits() & crate::grants::SERVED_VERB_BITS,
-            0,
-            "SERVED_VERB_BITS gained `egress` without the out-of-core \
-             mediating proxy (P2.7.3) that would make the refusal below the \
-             wrong assertion"
-        );
-        // The endpoint is legal grammar and irrelevant to the answer: the
-        // chokepoint refuses at step 4, before any endpoint could be
-        // compared against what the grant covers.
-        client
-            .send_message(&request_connect(10, "example.com", 443), None)
-            .unwrap();
-        client
-            .send_message(&request_connect(10, "example.com", 1), None)
-            .unwrap();
-        client
-            .send_message(&request_connect(10, "example.com", 65_535), None)
-            .unwrap();
+        for port in [443, 1, 65_535] {
+            client
+                .send_message(&request_connect(10, "example.com", port), None)
+                .unwrap();
+        }
         process_n(&mut server, &mut core, &verifier, &mut shared, 3)
             .expect("an authority answer never kills the connection");
         for _ in 0..3 {
             expect_refused(&mut client, 4, Verb::EGRESS, Refusal::NotGranted);
         }
+        assert!(shared.connects.is_empty(), "nothing was asked of the proxy");
         sync_fence(
             &mut server,
             &mut core,
@@ -6832,6 +7083,340 @@ pub(crate) mod tests {
             &mut shared,
             34,
         );
+    }
+
+    // -- P2.7.3: egress, served ---------------------------------------------
+
+    /// A petition for `egress` over `net:example.com:443`, on ids 4..=8.
+    fn egress_petition(rate: u32, expiry_ms: u32) -> realm::requests::RequestGrant {
+        realm::requests::RequestGrant {
+            resource: "net:example.com:443".into(),
+            verbs: Verb::EGRESS,
+            max_event_rate: rate,
+            expiry_ms,
+            ..petition_frame()
+        }
+    }
+
+    /// The rig with that grant (handle 4), one egress facet (id 10) and a
+    /// proxy that takes every connection on.
+    fn egress_rig(
+        verifier: &dyn Verifier,
+        rate: u32,
+        expiry_ms: u32,
+    ) -> (PrincipalServer, Connection, Connection, Shared) {
+        let mut shared = Shared::new(ConsentPolicy::AutoApprove);
+        shared.has_proxy = true;
+        let (mut server, mut core, mut client) = connect(&mut shared);
+        bind_with_realm(&mut server, &mut core, &mut client, verifier, &mut shared);
+        client
+            .send_message(&egress_petition(rate, expiry_ms).encode(3), None)
+            .unwrap();
+        client.send_message(&get_egress(10), None).unwrap();
+        process_n(&mut server, &mut core, verifier, &mut shared, 2).unwrap();
+        expect_consent_state(&mut client, 5, ConsentState::Closed);
+        assert_eq!(expect_resolved(&mut client, 4).outcome, Outcome::Granted);
+        (server, core, client, shared)
+    }
+
+    /// Ask for `host:port` on the rig's facet, once.
+    fn ask_to_connect(
+        (server, core, client, shared): &mut (PrincipalServer, Connection, Connection, Shared),
+        verifier: &dyn Verifier,
+        host: &str,
+        port: u32,
+    ) {
+        client
+            .send_message(&request_connect(10, host, port), None)
+            .unwrap();
+        process_n(server, core, verifier, shared, 1).expect("an answer, never a violation");
+    }
+
+    /// Send what the server owes, as `session` does in a woken turn.
+    fn deliver_connects(server: &mut PrincipalServer, core: &mut Connection) {
+        server
+            .deliver_connects(&mut |frame, fd| core.send_message(frame, fd))
+            .expect("transport is healthy");
+    }
+
+    fn expect_connected(client: &mut Connection) -> egress::events::Connected {
+        let msg = recv_event(client, "a `connected`");
+        let (object_id, event) = egress::events::Connected::decode(&msg.bytes, msg.fd).unwrap();
+        assert_eq!(object_id, 10, "connected arrives on the facet asked");
+        event
+    }
+
+    fn example() -> NetEndpoint {
+        NetEndpoint {
+            host: "example.com".into(),
+            port: 443,
+        }
+    }
+
+    #[test]
+    fn an_egress_grant_reaches_its_one_endpoint_and_no_other() {
+        let _fd = crate::capture::tests::fd_lock();
+        let verifier = demo_verifier();
+        let mut rig = egress_rig(&verifier, 0, 0);
+        for (host, port) in [
+            ("example.com", 80),
+            ("Example.com", 443),
+            ("example.com.", 443),
+            ("www.example.com", 443),
+            ("127.0.0.1", 443),
+        ] {
+            ask_to_connect(&mut rig, &verifier, host, port);
+            expect_refused(&mut rig.2, 4, Verb::EGRESS, Refusal::NotGranted);
+        }
+        assert!(rig.3.connects.is_empty());
+        ask_to_connect(&mut rig, &verifier, "example.com", 443);
+        assert_eq!(rig.3.connects.len(), 1);
+        assert_eq!(rig.3.connects[0].1, example());
+
+        let (mut server, mut core, mut client, shared) = rig;
+        let (ours, _far) = std::os::unix::net::UnixStream::pair().unwrap();
+        let end = ConnectEnd::Connected(ours.into());
+        assert!(server.settle_connect(ConnectId::new(0), end, shared.now));
+        deliver_connects(&mut server, &mut core);
+        let event = expect_connected(&mut client);
+        assert_eq!((event.host.as_str(), event.port), ("example.com", 443));
+
+        // Journaled each, with the endpoint asked for and the row judged.
+        let log = shared.log();
+        let uses = crate::recorder::tests::of_kind(&log, "use_decision");
+        assert_eq!(uses.len(), 6);
+        assert_eq!(uses[0].str("verb"), "egress");
+        assert_eq!(uses[0].u64("connect.port"), 80);
+        assert_eq!(uses[5].str("connect.host"), "example.com");
+        assert_eq!(uses[5].str("connect.asked_by"), "principal");
+    }
+
+    /// The IDL: one terminal per request, in request order. A connection that
+    /// is quick, or refused, waits for a slow one asked before it.
+    #[test]
+    fn connections_are_answered_in_the_order_they_were_asked_for() {
+        let _fd = crate::capture::tests::fd_lock();
+        let verifier = demo_verifier();
+        let mut rig = egress_rig(&verifier, 0, 0);
+        ask_to_connect(&mut rig, &verifier, "example.com", 443);
+        ask_to_connect(&mut rig, &verifier, "example.com", 443);
+        ask_to_connect(&mut rig, &verifier, "elsewhere.example", 443);
+        ask_to_connect(&mut rig, &verifier, "example.com", 443);
+        let (mut server, mut core, mut client, mut shared) = rig;
+        let now = shared.now;
+
+        let failed = ConnectEnd::Failed(egress::Failure::Unreachable);
+        assert!(server.settle_connect(ConnectId::new(1), failed, now));
+        deliver_connects(&mut server, &mut core);
+        // Nothing yet: the next event is the fence's.
+        sync_fence(
+            &mut server,
+            &mut core,
+            &mut client,
+            &verifier,
+            &mut shared,
+            40,
+        );
+
+        let (ours, _far) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(server.settle_connect(ConnectId::new(0), ConnectEnd::Connected(ours.into()), now));
+        deliver_connects(&mut server, &mut core);
+        drop(expect_connected(&mut client));
+        let msg = recv_event(&mut client, "a `connect_failed`");
+        let (_, event) = egress::events::ConnectFailed::decode(&msg.bytes, msg.fd).unwrap();
+        assert_eq!(event.reason, egress::Failure::Unreachable);
+        expect_refused(&mut client, 4, Verb::EGRESS, Refusal::NotGranted);
+        // The fourth still waits; its grant dying is its terminal.
+        let denied = ConnectEnd::Denied(Refusal::Revoked);
+        assert!(server.settle_connect(ConnectId::new(2), denied, now));
+        deliver_connects(&mut server, &mut core);
+        expect_refused(&mut client, 4, Verb::EGRESS, Refusal::Revoked);
+
+        // Settled is settled: a late answer has no one to go to.
+        let late = ConnectEnd::Denied(Refusal::Internal);
+        assert!(!server.settle_connect(ConnectId::new(0), late, now));
+    }
+
+    #[test]
+    fn a_connection_with_no_proxy_to_make_it_is_refused_internal() {
+        let _fd = crate::capture::tests::fd_lock();
+        let verifier = demo_verifier();
+        let mut rig = egress_rig(&verifier, 0, 0);
+        rig.3.has_proxy = false;
+        ask_to_connect(&mut rig, &verifier, "example.com", 443);
+        expect_refused(&mut rig.2, 4, Verb::EGRESS, Refusal::Internal);
+    }
+
+    #[test]
+    fn an_egress_grants_rate_ceiling_refuses_with_a_retry_hint() {
+        let _fd = crate::capture::tests::fd_lock();
+        let verifier = demo_verifier();
+        let mut rig = egress_rig(&verifier, 1, 0);
+        ask_to_connect(&mut rig, &verifier, "example.com", 443);
+        assert_eq!(rig.3.connects.len(), 1, "the first is within the ceiling");
+        ask_to_connect(&mut rig, &verifier, "example.com", 443);
+        let (server, core, client, shared) = &mut rig;
+        let failed = ConnectEnd::Failed(egress::Failure::Refused);
+        assert!(server.settle_connect(ConnectId::new(0), failed, shared.now));
+        deliver_connects(server, core);
+        drop(recv_event(client, "a `connect_failed`"));
+        let refused = expect_refused(client, 4, Verb::EGRESS, Refusal::RateLimited);
+        assert!(refused.retry_after_ms > 0);
+        assert_eq!(shared.connects.len(), 1);
+    }
+
+    /// The IDL on `egress`: "never refused preempted or consent_held". A
+    /// connection is made to no window, so neither the human's hand in the
+    /// realm nor a prompt on the screen has anything to do with it.
+    #[test]
+    fn a_connection_is_held_by_neither_a_prompt_nor_the_humans_hand() {
+        let _fd = crate::capture::tests::fd_lock();
+        let verifier = demo_verifier();
+        let mut shared = Shared::new(ConsentPolicy::Interactive);
+        shared.has_proxy = true;
+        let (mut server, mut core, mut client) = connect(&mut shared);
+        bind_with_realm(&mut server, &mut core, &mut client, &verifier, &mut shared);
+        client
+            .send_message(&egress_petition(0, 0).encode(3), None)
+            .unwrap();
+        client.send_message(&get_egress(10), None).unwrap();
+        process_n(&mut server, &mut core, &verifier, &mut shared, 2).unwrap();
+        let first = shared.petitions.pending_ids()[0];
+        let approve = ScriptedDecision::Approve {
+            verbs: Verb::EGRESS,
+            persistence: PersistenceRung::WhileRunning,
+            expiry_ms: 0,
+        };
+        let resolution = shared.petitions.resolve_scripted(first, approve).unwrap();
+        deliver(&mut server, &mut core, &mut shared, resolution);
+
+        // A second petition's prompt is on the screen...
+        client
+            .send_message(&petition_at(11).encode(3), None)
+            .unwrap();
+        process_n(&mut server, &mut core, &verifier, &mut shared, 1).unwrap();
+        let second = shared.petitions.pending_ids()[0];
+        assert!(shared.petitions.mark_prompt_shown(second));
+        // ...and the human is typing in the realm.
+        let realm = RealmId::new("realm-0");
+        shared.presence.note(
+            Some(&realm),
+            Origin::Physical,
+            &SeatInputKind::Motion { x: 1.0, y: 1.0 },
+            shared.now,
+        );
+
+        let mut rig = (server, core, client, shared);
+        ask_to_connect(&mut rig, &verifier, "example.com", 443);
+        assert_eq!(rig.3.connects.len(), 1, "admitted, and with the proxy");
+    }
+
+    #[test]
+    fn unanswered_connections_are_capped() {
+        let _fd = crate::capture::tests::fd_lock();
+        let verifier = demo_verifier();
+        let mut rig = egress_rig(&verifier, 0, 0);
+        for _ in 0..MAX_UNANSWERED_CONNECTS {
+            ask_to_connect(&mut rig, &verifier, "example.com", 443);
+        }
+        let (mut server, mut core, mut client, mut shared) = rig;
+        client
+            .send_message(&request_connect(10, "example.com", 443), None)
+            .unwrap();
+        expect_violation(
+            process_n(&mut server, &mut core, &verifier, &mut shared, 1),
+            "unanswered",
+        );
+        expect_error(&mut client, WireError::ResourceExhausted);
+    }
+
+    /// Judge a connection an app in `realm` asked the proxy for.
+    fn judge_app(
+        server: &mut PrincipalServer,
+        shared: &mut Shared,
+        verifier: &dyn Verifier,
+        row: Option<GrantId>,
+        realm: &str,
+    ) -> Result<GrantId, (Refusal, u32)> {
+        let ask = EgressAsk {
+            endpoint: example(),
+            asker: EgressAsker::Realm(RealmId::new(realm)),
+        };
+        let mut ctx = ServerCtx {
+            verifier,
+            petitions: &mut shared.petitions,
+            realms: &shared.realms,
+            grants: &mut shared.grants,
+            now: shared.now,
+            realm_view: &|_| None,
+            realm_tree: &|_| None,
+            realm_is_live: &|_| false,
+            physical_realm: None,
+            presence: &shared.presence,
+            attention: &shared.attention,
+            actuations: &mut |_, _| panic!("no actuation expected"),
+            layout: &mut |_| panic!("no layout act expected"),
+            launch: &mut |_| panic!("no launch expected"),
+            own_designation_pending: false,
+            designate: &mut |_| panic!("no designation expected"),
+            connect: &mut |_, _| panic!("the proxy already holds the connection"),
+            recorder: &mut shared.recorder,
+        };
+        server.judge_app_connection(row, ask, &mut ctx)
+    }
+
+    /// An app's connection is its grant holder's use: the same row, the same
+    /// rate, and nothing where no grant covers it.
+    #[test]
+    fn an_apps_connection_is_judged_on_the_grant_that_covers_its_realm() {
+        let _fd = crate::capture::tests::fd_lock();
+        let verifier = demo_verifier();
+        let (mut server, mut core, mut client, mut shared) = egress_rig(&verifier, 1, 0);
+        let row = shared
+            .grants
+            .row_for_endpoint(&RealmId::new("realm-0"), &example(), shared.now)
+            .expect("the grant covers it");
+        let judge = |server: &mut PrincipalServer, shared: &mut Shared, row, realm| {
+            judge_app(server, shared, &verifier, row, realm)
+        };
+        assert_eq!(
+            judge(&mut server, &mut shared, Some(row), "realm-1"),
+            Err((Refusal::NotGranted, 0)),
+            "a grant over one realm covers no app in another"
+        );
+        assert_eq!(
+            judge(&mut server, &mut shared, Some(row), "realm-0"),
+            Ok(row)
+        );
+        let (code, retry) = judge(&mut server, &mut shared, Some(row), "realm-0").unwrap_err();
+        assert_eq!(code, Refusal::RateLimited);
+        assert!(retry > 0, "the holder's own bucket, with its hint");
+        shared.grants.revoke(row);
+        assert_eq!(
+            judge(&mut server, &mut shared, Some(row), "realm-0"),
+            Err((Refusal::Revoked, 0))
+        );
+
+        let connection = shared.petitions.register_connection();
+        let mut nobody = PrincipalServer::for_egress_proxy(core.peer_cred(), connection);
+        assert_eq!(
+            judge(&mut nobody, &mut shared, None, "realm-0"),
+            Err((Refusal::NotGranted, 0))
+        );
+        // The holder's connection was told none of it.
+        sync_fence(
+            &mut server,
+            &mut core,
+            &mut client,
+            &verifier,
+            &mut shared,
+            41,
+        );
+
+        let log = shared.log();
+        let apps = crate::recorder::tests::of_kind(&log, "use_decision");
+        assert_eq!(apps.len(), 5, "admitted and refused alike");
+        assert_eq!(apps[1].str("connect.realm"), "realm-0");
     }
 
     /// **A pending grant refuses its facets' uses too**, and it is the same

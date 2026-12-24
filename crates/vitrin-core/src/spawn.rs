@@ -488,7 +488,8 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::num::NonZeroU16;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -496,6 +497,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rustix::fs::{FileType, Mode, OFlags};
+use vitrin_egress_proxy::{REALM_ADDR, REALM_ENV};
 use vitrin_ipc::paths;
 use vitrin_ipc::{Connection, TransportError};
 use vitrin_realm_init::{
@@ -627,6 +629,14 @@ pub(crate) struct Confinement {
     /// `false` exists for one caller, the positive control that proves the
     /// app's denials in `/run/vitrin` are this domain's and not the realm's.
     pub app_landlock: bool,
+    /// Whether this session has an egress proxy (`--egress-proxy`, P2.7.3,
+    /// #197), and so whether each realm gets a listening socket for it and
+    /// the environment that names that socket.
+    ///
+    /// It widens nothing by itself: the realm's network namespace still has
+    /// one interface, and what is asked for over that socket is judged by
+    /// the chokepoint, connection by connection.
+    pub egress: bool,
 }
 
 impl SpawnPaths {
@@ -1064,6 +1074,10 @@ pub(crate) struct SpawnedRealm {
     connection: Connection,
     /// What the journal is allowed to say about this realm's confinement.
     isolation: IsolationFacts,
+    /// The socket the egress proxy will accept this realm's connections on,
+    /// verified ([`verify_listener`]) to be in the realm's network namespace.
+    /// `None` without [`Confinement::egress`].
+    egress_listener: Option<OwnedFd>,
     /// This realm's exclusive `flock`, held for as long as the realm is
     /// live so no second core can decide this realm's runtime directory is
     /// stale and delete it (module docs). Never read -- its existence *is*
@@ -1093,6 +1107,11 @@ impl SpawnedRealm {
     /// What the journal may say about this realm's confinement.
     pub fn isolation(&self) -> &IsolationFacts {
         &self.isolation
+    }
+
+    /// Take the realm's egress listener, to be handed to the proxy.
+    pub fn take_egress_listener(&mut self) -> Option<OwnedFd> {
+        self.egress_listener.take()
     }
 
     /// The realm's private runtime directory (mode `0700`), which the shim
@@ -1300,6 +1319,11 @@ pub(crate) enum ConfinementFault {
     /// **There is no `--seccomp=off`**, so this class is always a refusal and
     /// never a degradation.
     Seccomp,
+    /// The socket the egress proxy accepts this realm's connections on could
+    /// not be made, or is not what the core asked for (P2.7.3, #197): not
+    /// listening, not at the realm's proxy address, or not in the realm's
+    /// network namespace.
+    EgressListener,
 }
 
 impl ConfinementFault {
@@ -1324,6 +1348,7 @@ impl ConfinementFault {
             ConfinementFault::ExecShim => "exec_shim",
             ConfinementFault::Landlock => "landlock",
             ConfinementFault::Seccomp => "seccomp",
+            ConfinementFault::EgressListener => "egress_listener",
         }
     }
 }
@@ -1730,6 +1755,8 @@ where
         &socket_path,
         &runtime_dir,
         host_home.as_deref(),
+        // No network namespace, so nothing for a proxy to mediate.
+        false,
         lookup,
     );
 
@@ -1872,6 +1899,7 @@ where
         runtime_dir,
         connection: core_side,
         isolation,
+        egress_listener: None,
         // The realm is now live, and the lock that proved it was free
         // becomes the lock that says it is taken -- held until this struct
         // drops (or the process dies, which the kernel handles).
@@ -2051,6 +2079,10 @@ where
         argv,
         caps: conf.tmpfs,
         landlock: conf.landlock,
+        egress_port: conf
+            .egress
+            .then(|| NonZeroU16::new(REALM_ADDR.port()))
+            .flatten(),
     };
     let blob = Frame::Config(Box::new(config)).encode().map_err(|e| {
         refuse(
@@ -2072,6 +2104,7 @@ where
             Path::new(IN_REALM_WAYLAND_SOCKET),
             Path::new(IN_REALM_RUNTIME_DIR),
             Some(Path::new(IN_REALM_HOME)),
+            conf.egress,
             lookup,
         )
         .iter()
@@ -2259,6 +2292,7 @@ where
         runtime_dir,
         connection: core_side,
         isolation,
+        egress_listener: handshake.egress_listener,
         _realm_lock: guard.keep(),
     })
 }
@@ -2564,6 +2598,7 @@ struct Handshake {
     /// measures from inside with a positive control per row.
     seccomp_rows: u32,
     seccomp_instructions: u32,
+    egress_listener: Option<OwnedFd>,
     elapsed: Duration,
 }
 
@@ -2700,14 +2735,31 @@ fn handshake(
     // P19. Two writers, concurrently: the supervisor sends `CHILD` and the
     // PID-1 child sends `MOUNTED`. `SOCK_SEQPACKET` makes the order
     // irrelevant, so the loop takes whichever arrives first.
+    //
+    // In a session with an egress proxy PID 1 sends the proxy's listening
+    // socket before `MOUNTED` (P2.7.3, #197), so by the time the loop ends it
+    // has arrived or it is not coming.
     let mut shim_host_pid: Option<i32> = None;
     let mut mounted: Option<(u32, u64)> = None;
+    let mut egress_listener: Option<OwnedFd> = None;
     while shim_host_pid.is_none() || mounted.is_none() {
-        match recv_frame(cfg, deadline)? {
-            Frame::Child { host_pid } => shim_host_pid = Some(host_pid),
-            Frame::Mounted { count, fingerprint } => mounted = Some((count, fingerprint)),
-            other => return Err(unexpected(other)),
+        match recv_datagram(cfg, deadline)?.ok_or_else(helper_gone)? {
+            (Frame::Child { host_pid }, None) => shim_host_pid = Some(host_pid),
+            (Frame::Mounted { count, fingerprint }, None) => mounted = Some((count, fingerprint)),
+            (Frame::Listening, Some(listener)) if conf.egress && egress_listener.is_none() => {
+                verify_listener(&listener, supervisor_pid)?;
+                egress_listener = Some(listener);
+            }
+            (other, _) => return Err(unexpected(other)),
         }
+    }
+    if conf.egress && egress_listener.is_none() {
+        return Err(refuse(
+            ConfinementFault::EgressListener,
+            "the confinement helper did not send the socket the egress proxy is to accept this \
+             realm's connections on. The realm's environment names that socket, so an app would \
+             be told of a proxy nothing answers for",
+        ));
     }
     let shim_host_pid = shim_host_pid.expect("the loop exits only with both");
     let (mount_count, mount_fingerprint) = mounted.expect("the loop exits only with both");
@@ -2840,6 +2892,7 @@ fn handshake(
         landlock_kernel_abi,
         seccomp_rows,
         seccomp_instructions,
+        egress_listener,
         elapsed: started.elapsed(),
     })
 }
@@ -2868,13 +2921,14 @@ fn send_frame(cfg: BorrowedFd<'_>, bytes: &[u8]) -> Result<(), SpawnError> {
 /// The EOF-expecting caller is [`recv_frame_or_eof`]; every other call site
 /// wants a frame, and an EOF there is a helper that died mid-handshake.
 fn recv_frame(cfg: BorrowedFd<'_>, deadline: Instant) -> Result<Frame, SpawnError> {
-    match recv_frame_or_eof(cfg, deadline)? {
-        Some(frame) => Ok(frame),
-        None => Err(refuse(
-            ConfinementFault::HelperDied,
-            "the confinement helper closed its channel without reporting",
-        )),
-    }
+    recv_frame_or_eof(cfg, deadline)?.ok_or_else(helper_gone)
+}
+
+fn helper_gone() -> SpawnError {
+    refuse(
+        ConfinementFault::HelperDied,
+        "the confinement helper closed its channel without reporting",
+    )
 }
 
 /// Receive one frame, `Ok(None)` for a genuine end of stream, or refuse.
@@ -2892,6 +2946,22 @@ fn recv_frame(cfg: BorrowedFd<'_>, deadline: Instant) -> Result<Frame, SpawnErro
 /// vocabulary -- so the mapping from "where the child gave up" to a
 /// `cause_class` lives at one site instead of at each call.
 fn recv_frame_or_eof(cfg: BorrowedFd<'_>, deadline: Instant) -> Result<Option<Frame>, SpawnError> {
+    match recv_datagram(cfg, deadline)? {
+        None => Ok(None),
+        Some((frame, None)) => Ok(Some(frame)),
+        Some((frame, Some(_))) => Err(unexpected(frame)),
+    }
+}
+
+/// [`recv_frame_or_eof`], with the descriptor that came with the frame.
+///
+/// A descriptor belongs to [`Frame::Listening`] and to nothing else, and that
+/// frame is nothing without one. Both are refused here, so no caller can be
+/// handed a descriptor it did not ask for.
+fn recv_datagram(
+    cfg: BorrowedFd<'_>,
+    deadline: Instant,
+) -> Result<Option<(Frame, Option<OwnedFd>)>, SpawnError> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(timed_out());
@@ -2909,7 +2979,7 @@ fn recv_frame_or_eof(cfg: BorrowedFd<'_>, deadline: Instant) -> Result<Option<Fr
     if ready < 0 {
         let err = io::Error::last_os_error();
         if err.kind() == io::ErrorKind::Interrupted {
-            return recv_frame_or_eof(cfg, deadline);
+            return recv_datagram(cfg, deadline);
         }
         return Err(refuse(
             ConfinementFault::HelperProtocol,
@@ -2918,7 +2988,15 @@ fn recv_frame_or_eof(cfg: BorrowedFd<'_>, deadline: Instant) -> Result<Option<Fr
     }
 
     let mut buf = vec![0u8; CONFIG_MAX];
-    let read = rustix::net::recv(cfg, &mut buf, rustix::net::RecvFlags::empty()).map_err(|e| {
+    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut ancillary = rustix::net::RecvAncillaryBuffer::new(&mut space);
+    let read = rustix::net::recvmsg(
+        cfg,
+        &mut [io::IoSliceMut::new(&mut buf)],
+        &mut ancillary,
+        rustix::net::RecvFlags::CMSG_CLOEXEC,
+    )
+    .map_err(|e| {
         // A read that *failed* is not a read that returned nothing. This arm
         // must never reach P22's success path.
         refuse(
@@ -2930,7 +3008,16 @@ fn recv_frame_or_eof(cfg: BorrowedFd<'_>, deadline: Instant) -> Result<Option<Fr
             ),
         )
     })?;
-    let n = read.0;
+    // Collected before anything can return, so whatever arrived is closed.
+    let mut fds: Vec<OwnedFd> = ancillary
+        .drain()
+        .filter_map(|message| match message {
+            rustix::net::RecvAncillaryMessage::ScmRights(fds) => Some(fds),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let n = read.bytes;
     if n == 0 {
         return Ok(None);
     }
@@ -2943,7 +3030,83 @@ fn recv_frame_or_eof(cfg: BorrowedFd<'_>, deadline: Instant) -> Result<Option<Fr
     if let Frame::Fail { stage, errno } = frame {
         return Err(from_helper_stage(stage, errno));
     }
-    Ok(Some(frame))
+    if fds.len() != usize::from(frame == Frame::Listening) {
+        return Err(refuse(
+            ConfinementFault::HelperProtocol,
+            format!(
+                "the confinement helper sent {} descriptor(s) with {frame:?}",
+                fds.len()
+            ),
+        ));
+    }
+    Ok(Some((frame, fds.pop())))
+}
+
+/// Check that a socket the helper sent is the one the core asked for: a TCP
+/// socket, listening at the realm's proxy address, in the realm's network
+/// namespace.
+///
+/// The namespace is the one that matters. The proxy will read whatever
+/// connects here as this realm's app, so a socket in another namespace -- the
+/// operator's own, from a helper that is not the one this core shipped with --
+/// would let some other process ask in the realm's name.
+fn verify_listener(listener: &OwnedFd, supervisor_pid: u32) -> Result<(), SpawnError> {
+    let wrong = |detail: String| refuse(ConfinementFault::EgressListener, detail);
+    let unreadable = |e: rustix::io::Errno| {
+        wrong(format!(
+            "the socket the confinement helper sent for the egress proxy cannot be read ({e})"
+        ))
+    };
+    let kind = rustix::net::sockopt::socket_type(listener).map_err(unreadable)?;
+    let listening = rustix::net::sockopt::socket_acceptconn(listener).map_err(unreadable)?;
+    let address = rustix::net::getsockname(listener).map_err(unreadable)?;
+    if kind != rustix::net::SocketType::STREAM
+        || !listening
+        || std::net::SocketAddrV4::try_from(address) != Ok(REALM_ADDR)
+    {
+        return Err(wrong(format!(
+            "the socket the confinement helper sent for the egress proxy is not listening on \
+             {REALM_ADDR}"
+        )));
+    }
+    in_network_of(listener, supervisor_pid)
+}
+
+/// Check that a socket was made in the network namespace `supervisor_pid` is
+/// in.
+fn in_network_of(listener: &OwnedFd, supervisor_pid: u32) -> Result<(), SpawnError> {
+    /// `<linux/sockios.h>`: a descriptor for the network namespace a socket
+    /// belongs to. Answered to whoever holds `CAP_NET_ADMIN` over that
+    /// namespace, which this core does over a realm's (it is the parent user
+    /// namespace, at the uid that made it) and does not over the operator's.
+    const SIOCGSKNS: libc::c_ulong = 0x894C;
+
+    let wrong = |detail: String| refuse(ConfinementFault::EgressListener, detail);
+    // SAFETY: the request takes no argument, and `listener` is open.
+    let raw = unsafe { libc::ioctl(listener.as_raw_fd(), SIOCGSKNS as _) };
+    if raw < 0 {
+        return Err(wrong(format!(
+            "the core has no say over the network namespace of the socket the confinement helper \
+             sent for the egress proxy ({}), so it is not the realm's",
+            io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: a successful request returns a new descriptor, owned here.
+    let namespace = fs::File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+    let realm = format!("/proc/{supervisor_pid}/ns/net");
+    let same = namespace
+        .metadata()
+        .and_then(|socket| Ok((socket, fs::metadata(&realm)?)))
+        .map(|(socket, realm)| (socket.dev(), socket.ino()) == (realm.dev(), realm.ino()))
+        .map_err(|e| wrong(format!("cannot read the realm's network namespace ({e})")))?;
+    if !same {
+        return Err(wrong(
+            "the socket the confinement helper sent for the egress proxy is in another network \
+             namespace than the realm's"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 fn timed_out() -> SpawnError {
@@ -3059,6 +3222,12 @@ fn from_helper_stage(stage: Stage, errno: i32) -> SpawnError {
                  which K10 sets; EINVAL means the kernel rejected the program itself. There is \
                  no `--seccomp=off`: a session that cannot filter its realms is refused rather \
                  than started unfiltered"
+            ),
+        ),
+        Stage::Listener => refuse(
+            ConfinementFault::EgressListener,
+            format!(
+                "the realm's end of the egress proxy could not be opened on {REALM_ADDR} ({os})"
             ),
         ),
     }
@@ -3635,11 +3804,18 @@ fn audit_bind_source_at_spawn(source: &Path) -> Result<PathBuf, SpawnError> {
 /// every app that reads it -- which is why `HOME` also joined
 /// [`RESERVED_ENV`], and why a configuration that allow-listed it now fails
 /// to load.
+///
+/// `proxied` is whether the realm has an egress listener ([`Confinement::egress`],
+/// P2.7.3). Then the environment names it, in the variables
+/// [`vitrin_egress_proxy::REALM_ENV`] lists. Without one those names are
+/// absent, never the operator's own: a proxy on the host's network is one the
+/// realm cannot reach.
 fn child_env<F>(
     spawn: &SpawnConfig,
     socket_path: &Path,
     runtime_dir: &Path,
     home: Option<&Path>,
+    proxied: bool,
     lookup: F,
 ) -> Vec<(OsString, OsString)>
 where
@@ -3651,7 +3827,7 @@ where
         .filter(|(name, _)| !is_reserved_env(name))
         // The Landlock audit diagnostic is **not** a realm's variable to
         // allow-list. It is filtered here rather than added to `RESERVED_ENV`
-        // because those six names are *decided by the core* -- the core
+        // because those names are *decided by the core* -- the core
         // supplies a value for each -- while this one is decided by the
         // operator's own environment and consumed by the helper, never by the
         // app. Allow-listing it in `realm.toml` could not escalate anything
@@ -3681,6 +3857,9 @@ where
     ));
     if let Some(home) = home {
         env.push((OsString::from("HOME"), home.as_os_str().to_os_string()));
+    }
+    if proxied {
+        env.extend(REALM_ENV.map(|(name, value)| (OsString::from(name), OsString::from(value))));
     }
     env
 }
@@ -4950,6 +5129,7 @@ pub(crate) mod tests {
                 landlock: LandlockRequest::Highest,
                 // The shipped default, for the same reason.
                 app_landlock: true,
+                egress: false,
             }
         }
 
@@ -5833,6 +6013,7 @@ pub(crate) mod tests {
             Path::new("/run/user/1000/vitrin-0/realm-0/wayland-0"),
             Path::new("/run/user/1000/vitrin-0/realm-0"),
             None,
+            false,
             |_| Some("host-value".into()),
         );
         let names: BTreeSet<&str> = env
@@ -7486,6 +7667,9 @@ pub(crate) mod tests {
             ConfinementFault::PivotRoot,
             ConfinementFault::RootView,
             ConfinementFault::ExecShim,
+            ConfinementFault::Landlock,
+            ConfinementFault::Seccomp,
+            ConfinementFault::EgressListener,
         ];
         let labels: BTreeSet<&str> = faults.iter().map(|f| f.cause_class()).collect();
         assert_eq!(labels.len(), faults.len(), "two faults share a label");
@@ -7614,6 +7798,7 @@ pub(crate) mod tests {
             Path::new(IN_REALM_WAYLAND_SOCKET),
             Path::new(IN_REALM_RUNTIME_DIR),
             Some(Path::new(IN_REALM_HOME)),
+            false,
             |name| (name == "LANG").then(|| "en_US.UTF-8".to_string()),
         );
         let map: BTreeMap<String, String> = env
@@ -7642,6 +7827,7 @@ pub(crate) mod tests {
             Path::new("/run/user/1000/vitrin-0/realm-0/wayland-0"),
             Path::new("/run/user/1000/vitrin-0/realm-0"),
             Some(Path::new("/home/operator")),
+            false,
             |_| None,
         );
         let unconfined: BTreeMap<String, String> = unconfined
@@ -7661,9 +7847,61 @@ pub(crate) mod tests {
             Path::new("/run/user/1000/vitrin-0/realm-0/wayland-0"),
             Path::new("/run/user/1000/vitrin-0/realm-0"),
             None,
+            false,
             |_| None,
         );
         assert!(homeless.iter().all(|(k, _)| k != "HOME"));
+    }
+
+    /// A realm with an egress listener is told where it is; a realm without
+    /// one is told nothing, however the operator's own environment is set.
+    #[test]
+    fn the_environment_names_the_egress_proxy_exactly_when_there_is_one() {
+        let spawn_config =
+            crate::realm::tests::spawn_config_with(Path::new("/usr/bin/true"), &[], &[]);
+        let proxy_names = |proxied| -> Vec<(OsString, OsString)> {
+            child_env(
+                &spawn_config,
+                Path::new(IN_REALM_WAYLAND_SOCKET),
+                Path::new(IN_REALM_RUNTIME_DIR),
+                Some(Path::new(IN_REALM_HOME)),
+                proxied,
+                |_| Some("http://proxy.operator.example:3128".to_string()),
+            )
+            .into_iter()
+            .filter(|(name, _)| REALM_ENV.iter().any(|(ours, _)| name == ours))
+            .collect()
+        };
+        let ours = REALM_ENV.map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        assert_eq!(proxy_names(true), ours);
+        assert_eq!(proxy_names(false), []);
+    }
+
+    /// **The core believes no socket it is handed** (P2.7.3, issue #197). One
+    /// that is not at the realm's address, or is in the operator's own
+    /// network, would let something else ask for connections in the realm's
+    /// name.
+    #[test]
+    fn a_listener_that_is_not_the_realms_is_refused() {
+        let _fd = crate::capture::tests::fd_lock();
+        let listener = OwnedFd::from(std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        let fault = |result: Result<(), SpawnError>| match result {
+            Err(SpawnError::Confinement { class, .. }) => class,
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        assert_eq!(
+            fault(verify_listener(&listener, std::process::id())),
+            ConfinementFault::EgressListener,
+            "another address"
+        );
+        // An ordinary user has no say over the host's network namespace, and
+        // that alone refuses a socket from it. Root has, and compares.
+        vitrin_skip::skip_unless!(vitrin_skip::HOST_TOOLING, modes_bind_this_process());
+        assert_eq!(
+            fault(in_network_of(&listener, std::process::id())),
+            ConfinementFault::EgressListener,
+            "the operator's own network namespace"
+        );
     }
 
     /// The Landlock audit diagnostic is forwarded **only** when the core's own
@@ -7712,6 +7950,7 @@ pub(crate) mod tests {
             Path::new(IN_REALM_WAYLAND_SOCKET),
             Path::new(IN_REALM_RUNTIME_DIR),
             Some(Path::new(IN_REALM_HOME)),
+            false,
             |name| (name == LANDLOCK_AUDIT_ENV).then(|| "1".to_string()),
         );
         assert!(
@@ -7841,6 +8080,16 @@ pub(crate) mod tests {
     /// criterion names exactly these five.
     const PACKET_PATH_SPELLINGS: &[&str] = &["veth", "bridge", "nftables", "iptables", "NAT"];
 
+    /// What a proxy inside the core would have to utter (P2.7.3, issue #197):
+    /// the protocols an app speaks to one. Parsing those is parsing bytes an
+    /// app wrote, and `vitrin-egress-proxy` does it, in a process of its own.
+    const PROXY_SPELLINGS: &[&str] = &["socks", "socks5h", "SOCKS", "CONNECT"];
+
+    /// The one syscall that would put a thread of this core in another
+    /// namespace. The egress listener is made by the process already inside
+    /// (`vitrin-realm-init`'s `listen_for_proxy`), so nothing needs it.
+    const NAMESPACE_JOIN: &str = "setns";
+
     /// The matcher's own positive control, in the same run as the property.
     ///
     /// Without it a `spellings_of` that had been broken into always
@@ -7945,7 +8194,7 @@ pub(crate) mod tests {
 
         let mut found: Vec<String> = Vec::new();
         for (name, text) in &sources {
-            for needle in PACKET_PATH_SPELLINGS {
+            for needle in PACKET_PATH_SPELLINGS.iter().chain([&NAMESPACE_JOIN]) {
                 let hits = spellings_of(text, needle);
                 if hits > 0 {
                     found.push(format!("{name}: {needle} x{hits}"));
@@ -7959,5 +8208,24 @@ pub(crate) mod tests {
              (PRD Doc 2 §12). If this is a legitimate use of one of these words, it is still \
              worth a reviewer reading the line before this list is narrowed"
         );
+    }
+
+    /// **The core judges connections and speaks no proxy protocol** (P2.7.3,
+    /// issue #197): the words are absent from its production sources, beside
+    /// the packet-path ones above.
+    #[test]
+    fn the_core_speaks_no_proxy_protocol() {
+        let base = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
+        let mut sources = Vec::new();
+        rust_sources(base, base, &mut sources);
+        assert!(
+            sources.iter().any(|(name, _)| name == "egress.rs"),
+            "the scan must cover the core's half of the proxy link, or it proves nothing"
+        );
+        for (name, text) in &sources {
+            for needle in PROXY_SPELLINGS {
+                assert_eq!(spellings_of(text, needle), 0, "{name}: {needle}");
+            }
+        }
     }
 }

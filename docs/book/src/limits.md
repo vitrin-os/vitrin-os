@@ -215,21 +215,31 @@ which is not how a realm runs any more. Since P2.6.12
 ([#336](https://github.com/vitrin-os/vitrin-os/issues/336)) CI measures them
 again beside the shim's private `dbus-daemon`, the toolkit's AT-SPI bridge and
 GSettings' dconf backend, all running for the pinned Firefox. The two policies
-carry **0 named widenings** for it. What stands behind that number:
+carry **0 named widenings**: they are the ones measured above. Whether that is
+enough for the stack is what each CI run answers, and a red one says it is not.
+**No run is recorded on this page yet**, so read the answer off the job and not
+off this paragraph. What the job holds:
 
 - `tests/integration/test_real_a11y_confinement.py` proves from the host that
   the stack is running and that nothing pins it off, then probes every row of
   the seccomp table for its exact errno, and the Landlock rungs a realm can
   observe, beside the running browser.
 - `landlock-denials.sh --check` traces the same realm with Landlock and
-  without, and fails on any refusal, by either policy, that nobody has ruled
-  on. The stack **is** refused things: `tests/integration/denials.py` lists
-  which, and why each stays refused. The verdict and the raw traces are the
-  `a11y-confinement` artifact of the CI run.
-- A change that loosens either policy fails `vitrin-realm-init`'s own tests
-  unless `crates/vitrin-realm-init/src/widening.rs` names it, with the PRD §15
-  escape class it reopens. In Landlock's case it also has to be a grant of its
-  own; an edited mask is refused either way.
+  without, and fails on a refusal nobody has ruled on.
+  `tests/integration/denials.py` lists the refusals that may stay, and why. It
+  sees the calls it traces: those that name a path, `connect`, `bind`, `ioctl`
+  and `ftruncate`, and the ones the deny-list denies. A refused `sendmsg`, or a
+  process the filter killed, is not among them. The verdict and the raw traces
+  are the `a11y-confinement` artifact of the CI run, which GitHub deletes after
+  90 days.
+- `vitrin-realm-init`'s own tests compare the compiled seccomp filter, and the
+  Landlock rules and ruleset it composes at every rung, with what they were.
+  One that got looser fails them unless
+  `crates/vitrin-realm-init/src/widening.rs` names it, with the PRD §15 escape
+  class it reopens. In Landlock's case it also has to be a grant of its own; an
+  edited mask is refused either way. The few lines that hand the composed
+  policy to the kernel are not covered by those tests; the realm above is what
+  runs them.
 
 It is one app, on GTK 3, on one page, on the CI runner's kernel. GTK 4, Qt,
 Chromium and AccessKit apps have not been traced this way, and a path the

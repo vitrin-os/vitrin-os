@@ -499,8 +499,9 @@ D-047 reads as the enumeration it was, not as a claim of completeness.
 
 > **EXECUTED 2026-12-24 BY P2.6.12
 > ([#336](https://github.com/vitrin-os/vitrin-os/issues/336)) — the policies are
-> measured beside a live accessibility stack on every CI run, and a widening
-> with no row fails the build; the row above stands as the plan it was.**
+> measured beside a live accessibility stack on every CI run, and a looser
+> filter or rule set with no row fails the crate's tests; the row above stands
+> as the plan it was.**
 > Appended rather than rewritten.
 >
 > **What landed:** `tests/integration/test_real_a11y_confinement.py`, a property
@@ -510,9 +511,12 @@ D-047 reads as the enumeration it was, not as a claim of completeness.
 > realm with and without Landlock and fails on a refusal nobody has ruled on;
 > and `crates/vitrin-realm-init/src/widening.rs`, the table a widening has to be
 > in, held to both policies by the crate's own tests. **The table is empty.**
-> The evidence for that is the CI run's `a11y-confinement` artifact, not this
-> sentence, and an unruled refusal there is a decision to make, not a test to
-> relax.
+> Whether it may stay empty is what the CI run answers, in its
+> `a11y-confinement` artifact and not in this sentence: the rulings in
+> `denials.py` were written from the policies, before any run. An unruled
+> refusal is a decision to make, not a test to relax. **Owed:** the first green
+> run's verdict, with its date, kernel and Landlock ABI, on `limits.md`, which
+> says until then that no run is recorded there.
 >
 > **One thing the row says had already changed.** The nine sites that pinned
 > `GTK_A11Y=none`/`NO_AT_BRIDGE=1` lost the pins with P2.1.3

@@ -157,6 +157,7 @@ class RealEgressPin(EgressRealm):
 
         # The rebind.
         self.lead(ONE, B)
+        print(f"[real-egress-pin] {ONE} led to {A} when it was granted, and leads to {B} now")
         self.assertEqual(self.refused(ONE), "not_granted")
         self.assertGreater(len(self.outside.tell(seen=True)["asked"]), len(before),
                            "the name was looked up, and led to B")
@@ -227,6 +228,7 @@ class RealEgressPin(EgressRealm):
                     if e["kind"] == "use_decision" and e.get("refusal") == "not_granted"]
         why = [(e["connect"]["host"], e["connect"].get("resolved_addrs"), e["refusal_reason"])
                for e in refusals]
+        print(f"[real-egress-pin] the journal: pinned to {pins}, refused {why}")
         # A literal address leads to itself, so there is nothing it was found to be.
         self.assertEqual([(host, reason) for host, _, reason in why], [
             (ONE, "address_not_in_pin"),
@@ -234,10 +236,7 @@ class RealEgressPin(EgressRealm):
             (SEVERAL, "name_not_in_grant"),
             (SEVERAL, "address_not_in_pin"),
         ])
-        rebind = why[0][1]
-        print(f"[real-egress-pin] {ONE} led to {pins[0]} when it was granted and to {rebind} "
-              f"after: {refusals[0]['refusal']}, {refusals[0]['refusal_reason']}")
-        self.assertEqual(rebind, [B])
+        self.assertEqual(why[0][1], [B])
         self.assertEqual(why[3][1], [B])
         self.assertTrue(all(e["grant_id"] for e in refusals if
                             e["refusal_reason"] == "address_not_in_pin"))

@@ -61,6 +61,21 @@ impl Core {
         listener
     }
 
+    /// Have the proxy try a port nothing listens on, and hear that it did.
+    fn fails_to_open(&mut self, ask: u32) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        self.tell(ToProxy::Open {
+            ask,
+            grant: 99,
+            host: "127.0.0.1".into(),
+            port,
+        });
+        let reason = Failure::Refused;
+        assert_eq!(self.hear().0, ToCore::Failed { ask, reason });
+    }
+
     fn asked(&mut self) -> (u32, String, u16) {
         match self.hear().0 {
             ToCore::Ask {
@@ -226,6 +241,22 @@ fn a_realm_that_ends_takes_its_connections_with_it() {
 }
 
 #[test]
+fn a_connection_whose_realm_ended_while_it_waited_is_never_made() {
+    let mut core = Core::new();
+    let realm = core.realm();
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    origin.set_nonblocking(true).unwrap();
+    let mut stream = connect(&realm, origin.local_addr().unwrap().port());
+    let (ask, ..) = core.asked();
+    core.tell(ToProxy::Unlisten { realm: REALM });
+    assert!(ends(&mut stream));
+    // The core sends no answer then. One that does arrive finds nobody.
+    core.tell(ToProxy::Allow { ask, grant: 1 });
+    thread::sleep(A_WHILE);
+    assert_eq!(origin.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+#[test]
 fn losing_the_core_ends_every_connection() {
     let (mut core, port) = (Core::new(), echo());
     let realm = core.realm();
@@ -259,26 +290,42 @@ fn a_principal_is_given_a_socket_that_cannot_be_pointed_elsewhere() {
     assert!(ends(&mut stream));
 }
 
+/// A principal that does not read keeps its connection from draining. That
+/// must not let anything through once the grant has ended.
 #[test]
-fn a_far_end_that_refuses_is_a_failure_and_not_a_fault() {
+fn nothing_reaches_a_principal_that_was_not_reading_when_its_row_died() {
     let mut core = Core::new();
-    let port = {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = origin.local_addr().unwrap().port();
+    let flood = thread::spawn(move || {
+        let (mut far, _) = origin.accept().unwrap();
+        while far.write_all(&[7; 4096]).is_ok() {}
+    });
     core.tell(ToProxy::Open {
-        ask: 12,
+        ask: 11,
         grant: 5,
         host: "127.0.0.1".into(),
         port,
     });
-    assert_eq!(
-        core.hear().0,
-        ToCore::Failed {
-            ask: 12,
-            reason: Failure::Refused
-        }
-    );
+    let mut stream = UnixStream::from(core.hear().1.unwrap());
+    stream.set_read_timeout(Some(SOON)).unwrap();
+    // Let it back up: the socket pair full, and more waiting in the proxy.
+    thread::sleep(A_WHILE);
+    core.tell(ToProxy::Ended { grant: 5 });
+    // The proxy does things in order, so this answer comes after the cut.
+    core.fails_to_open(12);
+    let held = rustix::io::ioctl_fionread(&stream).unwrap();
+    assert_ne!(held, 0);
+    let mut rest = Vec::new();
+    stream.read_to_end(&mut rest).unwrap();
+    assert_eq!(rest.len() as u64, held);
+    // The far end was let go as well, though nobody read a byte until then.
+    flood.join().unwrap();
+}
+
+#[test]
+fn a_far_end_that_refuses_is_a_failure_and_not_a_fault() {
+    Core::new().fails_to_open(12);
 }
 
 #[test]

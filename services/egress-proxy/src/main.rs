@@ -110,7 +110,7 @@ fn listen(path: &std::path::Path) -> std::io::Result<std::convert::Infallible> {
     }
 }
 
-/// A connection takes up to four descriptors, and the usual soft limit of
+/// A connection takes up to five descriptors, and the usual soft limit of
 /// 1024 is there for programs that use `select`.
 fn raise_descriptor_limit() {
     let limit = getrlimit(Resource::Nofile);

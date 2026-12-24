@@ -68,13 +68,12 @@ pub const REALM_ENV: [(&str, &str); 3] = [
 pub const HOST_MAX: u32 = 253;
 
 /// How long the proxy tries to reach a far end before it answers
-/// `timed_out`, name resolution included.
+/// `timed_out`. Looking the name up counts toward it but is ended only by the
+/// C library's own limits, so that answer can come later than this.
 pub const DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How many connections per second one realm may ask about, with a burst of
-/// the same size. More wait their turn; none is refused for it. With every
-/// realm the core can hold asking at once this stays under the rate at which
-/// the core gives up on a link that is only ever refused.
+/// the same size. More wait their turn; none is refused for it.
 pub const ASKS_PER_SEC: u32 = 50;
 
 /// `vitrind` to the proxy.

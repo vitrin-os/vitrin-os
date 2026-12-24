@@ -11,8 +11,8 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
-use std::os::fd::{AsFd, OwnedFd};
+use std::net::{TcpListener, TcpStream};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -20,6 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::event::{poll, PollFd, PollFlags};
+use rustix::net::{shutdown, Shutdown};
 use vitrin_egress_proxy::{ToCore, ToProxy, ASKS_PER_SEC, DIAL_TIMEOUT, VERSION};
 use vitrin_ipc::{Connection, TransportError};
 use vitrin_protocol::generated::vitrin_grant::Refusal;
@@ -34,6 +35,9 @@ const MAX_PER_REALM: usize = 128;
 /// Connections made for principals that may be open at once. One more is
 /// answered [`ToCore::Faulted`].
 const MAX_OPENED: usize = 512;
+/// How many of those one grant may have, so that one agent cannot keep the
+/// others from connecting.
+const MAX_PER_GRANT: usize = 128;
 /// How long a program may take to say where it wants to go.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Enough for the C library's resolver, and far less than the default for
@@ -59,8 +63,8 @@ struct Live {
     /// The row that admitted it; `None` until the core has.
     grant: Option<u64>,
     /// Handles to its sockets, only ever used to shut them down.
-    near: Option<TcpStream>,
-    far: Option<TcpStream>,
+    near: Option<OwnedFd>,
+    far: Option<OwnedFd>,
     /// Its authority ended, or its realm did.
     cut: bool,
 }
@@ -69,7 +73,7 @@ impl Live {
     fn cut(&mut self) {
         self.cut = true;
         for end in [&self.near, &self.far].into_iter().flatten() {
-            let _ = end.shutdown(Shutdown::Both);
+            let _ = shutdown(end, Shutdown::Both);
         }
     }
 }
@@ -81,8 +85,6 @@ struct State {
     asks: HashMap<u32, SyncSender<Verdict>>,
     /// Dropping a realm's entry wakes and ends its accepting thread.
     realms: HashMap<u32, OwnedFd>,
-    /// The link is gone. Nothing may be added.
-    closed: bool,
 }
 
 impl State {
@@ -90,9 +92,19 @@ impl State {
         self.live.values().filter(|c| c.whose == whose).count()
     }
 
+    /// Whether `grant`'s principal may have no further connection for now.
+    fn is_full_for(&self, grant: u64) -> bool {
+        let principals = self.live.values().filter(|c| c.whose == Whose::Principal);
+        let of_grant = principals.filter(|c| c.grant == Some(grant)).count();
+        of_grant >= MAX_PER_GRANT || self.count(Whose::Principal) >= MAX_OPENED
+    }
+
+    /// End every connection `which` picks. One that waits for the core's
+    /// answer waits no longer, because the core may not send one.
     fn cut_where(&mut self, which: impl Fn(&Live) -> bool) {
-        for connection in self.live.values_mut().filter(|c| which(c)) {
+        for (id, connection) in self.live.iter_mut().filter(|(_, c)| which(c)) {
             connection.cut();
+            self.asks.remove(id);
         }
     }
 }
@@ -116,7 +128,6 @@ pub fn serve(mut core: Connection) -> io::Result<()> {
             live: HashMap::new(),
             asks: HashMap::new(),
             realms: HashMap::new(),
-            closed: false,
         }),
         ended: Condvar::new(),
     });
@@ -228,9 +239,7 @@ impl Link {
     /// connection ends now.
     fn close(&self) {
         let mut state = self.state();
-        state.closed = true;
         state.realms.clear();
-        state.asks.clear();
         state.cut_where(|_| true);
         self.ended.notify_all();
     }
@@ -306,7 +315,7 @@ impl Link {
                 return Ok(());
             }
             // No descriptor for the handle means no way to cut it later.
-            let Ok(handle) = near.try_clone() else {
+            let Ok(handle) = near.as_fd().try_clone_to_owned() else {
                 continue;
             };
             let entered = self.enter(
@@ -329,7 +338,7 @@ impl Link {
     /// Carry out a principal's admitted request.
     fn open(self: &Arc<Self>, ask: u32, grant: u64, host: String, port: u16) -> io::Result<()> {
         let mut state = self.state();
-        if state.count(Whose::Principal) >= MAX_OPENED {
+        if state.is_full_for(grant) {
             drop(state);
             return self.send(&ToCore::Faulted { ask }, None);
         }
@@ -383,27 +392,44 @@ impl Drop for Entered {
 }
 
 impl Entered {
-    /// Let the far end be cut with the rest. `false` if that happened already.
-    fn attach(&self, far: &TcpStream) -> bool {
-        let Ok(handle) = far.try_clone() else {
-            return false;
-        };
+    /// Whether this connection has been cut.
+    fn is_cut(&self) -> bool {
+        let state = self.link.state();
+        state.live.get(&self.id).is_none_or(|live| live.cut)
+    }
+
+    /// Connect to the far end, and let it be cut with the rest from then on.
+    /// `near` is the other socket, when the core has not been able to cut that
+    /// one so far.
+    fn reach(
+        &self,
+        host: &str,
+        port: u16,
+        near: Option<&UnixStream>,
+    ) -> Result<TcpStream, DialError> {
+        let far = dial(host, port, DIAL_TIMEOUT, || !self.is_cut())?;
+        let handle = |fd: BorrowedFd<'_>| fd.try_clone_to_owned().map_err(DialError::Here);
+        let far_handle = handle(far.as_fd())?;
+        let near_handle = near.map(|near| handle(near.as_fd())).transpose()?;
         let mut state = self.link.state();
         match state.live.get_mut(&self.id) {
             Some(live) if !live.cut => {
-                live.far = Some(handle);
-                true
+                live.far = Some(far_handle);
+                live.near = live.near.take().or(near_handle);
+                Ok(far)
             }
-            _ => false,
+            _ => Err(DialError::Unwanted),
         }
     }
 
-    /// Ask the core. `None` when the link ended instead.
+    /// Ask the core. `None` when the connection was cut instead.
     fn ask(&self, realm: u32, request: &Request) -> Option<Verdict> {
         let (tell, told): (_, Receiver<Verdict>) = sync_channel(1);
         {
             let mut state = self.link.state();
-            if state.closed {
+            // Cutting drops the sender, so a connection cut already must not
+            // put a new one there.
+            if state.live.get(&self.id).is_none_or(|live| live.cut) {
                 return None;
             }
             state.asks.insert(self.id, tell);
@@ -430,16 +456,14 @@ impl Entered {
                 code,
                 retry_after_ms,
             }) => dialect.refused(code, retry_after_ms),
-            Some(Verdict::Allow) => match dial(&request.host, request.port, DIAL_TIMEOUT) {
+            Some(Verdict::Allow) => match self.reach(&request.host, request.port, None) {
                 Ok(far) => {
-                    if !self.attach(&far) {
-                        return;
-                    }
                     if near.write_all(&dialect.connected()).is_ok() {
                         relay(&near, &far, &early);
                     }
                     return;
                 }
+                Err(DialError::Unwanted) => return,
                 Err(DialError::Far(reason)) => dialect.failed(reason),
                 Err(DialError::Here(e)) => {
                     eprintln!("vitrin-egress-proxy: cannot connect: {e}");
@@ -448,36 +472,35 @@ impl Entered {
             },
         };
         let _ = near.write_all(&reply);
-        let _ = near.shutdown(Shutdown::Both);
+        let _ = shutdown(&near, Shutdown::Both);
     }
 
     /// A principal's connection. Its end is one half of a socket pair and
     /// never the TCP socket: that one can be disconnected and pointed at
     /// another host by whoever holds it.
     fn deliver(self, ask: u32, host: &str, port: u16) {
-        let made = match dial(host, port, DIAL_TIMEOUT) {
-            Ok(far) if self.attach(&far) => UnixStream::pair().map(|(near, theirs)| {
+        let made = UnixStream::pair()
+            .map_err(DialError::Here)
+            .and_then(|(near, theirs)| Ok((self.reach(host, port, Some(&near))?, near, theirs)));
+        let frame = match made {
+            Ok((far, near, theirs)) => {
                 let sent = self.link.send(&ToCore::Connected { ask }, Some(&theirs));
                 drop(theirs);
-                sent.is_ok().then_some((near, far))
-            }),
-            // Its row ended while it was being made, and the core has already
-            // answered for it.
-            Ok(_) => return,
-            Err(DialError::Far(reason)) => {
-                let _ = self.link.send(&ToCore::Failed { ask, reason }, None);
+                if sent.is_ok() {
+                    relay(&near, &far, &[]);
+                }
                 return;
             }
-            Err(DialError::Here(e)) => Err(e),
-        };
-        match made {
-            Ok(Some((near, far))) => relay(&near, &far, &[]),
-            Ok(None) => {}
-            Err(e) => {
+            // Its row ended while it was being made, and the core has already
+            // answered for it.
+            Err(DialError::Unwanted) => return,
+            Err(DialError::Far(reason)) => ToCore::Failed { ask, reason },
+            Err(DialError::Here(e)) => {
                 eprintln!("vitrin-egress-proxy: cannot connect: {e}");
-                let _ = self.link.send(&ToCore::Faulted { ask }, None);
+                ToCore::Faulted { ask }
             }
-        }
+        };
+        let _ = self.link.send(&frame, None);
     }
 }
 
@@ -504,7 +527,7 @@ fn read_request(near: &mut TcpStream) -> io::Result<Option<(Request, Vec<u8>)>> 
             }
             Step::Reject { reply } => {
                 near.write_all(&reply)?;
-                near.shutdown(Shutdown::Both)?;
+                shutdown(&near, Shutdown::Both)?;
                 return Ok(None);
             }
         }
@@ -542,5 +565,40 @@ impl Pace {
         let oldest = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
         self.empty_at = self.empty_at.max(oldest) + Self::EACH;
         self.empty_at.saturating_duration_since(now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_grant_cannot_take_every_principals_connections() {
+        let mut state = State {
+            next: 1,
+            live: HashMap::new(),
+            asks: HashMap::new(),
+            realms: HashMap::new(),
+        };
+        let fill = |state: &mut State, grant, until: usize| {
+            for id in state.live.len()..until {
+                let live = Live {
+                    whose: Whose::Principal,
+                    grant: Some(grant),
+                    near: None,
+                    far: None,
+                    cut: false,
+                };
+                state.live.insert(id as u32, live);
+            }
+        };
+        fill(&mut state, 1, MAX_PER_GRANT - 1);
+        assert!(!state.is_full_for(1));
+        fill(&mut state, 1, MAX_PER_GRANT);
+        assert!(state.is_full_for(1));
+        assert!(!state.is_full_for(2));
+        // All of them together have a bound too.
+        fill(&mut state, 3, MAX_OPENED);
+        assert!(state.is_full_for(2));
     }
 }

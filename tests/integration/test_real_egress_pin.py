@@ -244,15 +244,13 @@ class RealEgressPin(EgressRealm):
         print(f"\n[real-egress-pin] inside the realm: {found}")
         self.assertEqual(found["sent"], dict.fromkeys(ELSEWHERE, "ENETUNREACH"))
         self.assertIsNotNone(found["getaddrinfo"])
-        # A realm's `/etc` is the host's, so the file is missing where the host
-        # links it into `/run`, as CI's does. Where it is a file in `/etc`
-        # itself the realm can read it, and the two answers above are what
-        # holds; `docs/book/src/limits.md` publishes that.
-        if os.path.realpath("/etc/resolv.conf").startswith("/etc/"):
-            self.assertNotIn("VITRIN_REQUIRE_REAL_APPS", os.environ,
-                             "CI's host must be one where the file is missing")
-            return
-        self.assertEqual(found["resolv_conf"], "ENOENT")
+        # A realm's `/etc` is the host's. Where the host links the file into
+        # `/run`, as systemd-resolved has it, a realm has no such file. Where it
+        # is a file in `/etc` itself, as on GitHub's runners, the realm reads
+        # which server the host asks and still has no way to it: the two answers
+        # above are what holds on every host. `docs/book/src/limits.md` has it.
+        linked = not os.path.realpath("/etc/resolv.conf").startswith("/etc/")
+        self.assertEqual(found["resolv_conf"], "ENOENT" if linked else None)
 
     def assert_journal(self) -> None:
         """The core's record says what each grant is pinned to, where each use

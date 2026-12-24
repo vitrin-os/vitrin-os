@@ -1290,13 +1290,26 @@ hostile apps write. Constraining the helpers themselves is a decide-by-M3 item
 of a confined realm, exists only when you start it and pass its socket to
 `vitrind --egress-proxy`. Then:
 
-- **A name is looked up again for every connection.** The grant holds the name
-  you approved and no address, so whoever controls that name's DNS decides
-  where the next connection goes, and that can be `127.0.0.1` on your own host
-  or a machine on your local network. The lookup is your host's own, its hosts
-  file and search list included. A grant over an address has no such gap. The
-  address pin that closes this for names is
-  [#198](https://github.com/vitrin-os/vitrin-os/issues/198).
+- **A grant for a name reaches the addresses on its card, and only those.** They
+  are what the name led to when you were asked, by your host's own lookup, its
+  hosts file and search list included. So a name that somebody points elsewhere
+  later is refused, and so is a name whose owner really moved it: the core
+  cannot tell the two apart, and the way on is a new grant. A name with many
+  addresses that hands out a few at a time is refused whenever the few it gives
+  now are not among those on the card. At most 16 addresses are kept.
+- **What the card shows is what your resolver said then.** Whoever controls the
+  name's DNS chooses those addresses, and `127.0.0.1` can be one of them. Read
+  them before you approve.
+- **Asking for a name already looks it up.** The lookup is made before the card
+  is drawn, so a program that may only *petition* can send a host name of its
+  choosing, and whatever it hides in it, to the DNS servers that answer for it,
+  with nobody's approval. What bounds it is the petition caps: four waiting for
+  one identity, and none for a while after you refuse its card. A session
+  without `--egress-proxy` looks nothing up.
+- **An app cannot look a name up itself, but may read which server you use.** A
+  confined realm has no route to any DNS server. Its `/etc` is the host's,
+  though, so where `/etc/resolv.conf` is a plain file rather than a link into
+  `/run`, the app can read it.
 - **It bounds where, never what.** An app or an agent may send anything it can
   read to the endpoint you approved, and the other end may pass it on. The
   journal names the endpoint and the grant of every connection, and nothing of

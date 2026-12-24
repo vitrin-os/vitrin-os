@@ -386,16 +386,21 @@ does not spend a weekend on something the project already says out loud:
   under a key that says nothing about buses; name the `realm.toml` `binds` list
   too, because a `default` realm carrying that bind is not the configuration
   this bullet describes as closed.
-- **An `egress` grant over a name does not pin the name's addresses.** The
-  proxy resolves the name on the host for every connection, so whoever controls
-  its DNS after the human approved decides where the next connection goes, and
-  that can be the host's own loopback. A grant over an address has no such gap.
-  The pin is P2.7.4 ([#198](https://github.com/vitrin-os/vitrin-os/issues/198)).
-  The scripted `ssh localhost` adversarial suite, with the packet capture that
-  would show a realm without a grant sending nothing, is P2.7.6
+- **An `egress` petition for a name looks the name up before anybody approves
+  it.** The addresses go on the consent card and into the grant row, which is
+  what stops a later DNS rebind
+  ([#198](https://github.com/vitrin-os/vitrin-os/issues/198)). The cost is that a
+  principal with no grant at all can have the egress proxy send one DNS query for
+  a name it chose per petition, inside the petition caps. A way past those caps,
+  or any connection to an address that was not on the card, is a vulnerability;
+  the query itself is published in `docs/book/src/limits.md`.
+- **The egress claims are measured for a realm's own connections, not by
+  capture.** The scripted `ssh localhost` adversarial suite, with the packet
+  capture that would show a realm without a grant sending nothing, is P2.7.6
   ([#200](https://github.com/vitrin-os/vitrin-os/issues/200)) and is not
-  written; `tests/integration/test_real_egress.py` states what it covers and
-  what it does not.
+  written; `tests/integration/test_real_egress.py` and
+  `tests/integration/test_real_egress_pin.py` state what they cover and what
+  they do not.
 - **Same-uid separation is not attempted.** The `0700` runtime directory
   bounds other *users* of the machine, not other processes of this user.
 - **Realm identity is possession of a file descriptor.** The core hands

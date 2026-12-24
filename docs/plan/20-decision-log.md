@@ -1954,6 +1954,13 @@ The card renders it as `- designate_file: ` followed by that text. Four facts it
 >
 > **"Named above" is met as this entry required:** the endpoint has a labelled field of its own on the card, `Connects to`, shown whole and never truncated. **The P2.7.4 amendment is still not rendered**, because the pin does not exist and a name is resolved again for every connection. **The owner's sign-off on the strings is still pending**, and this wording is part of what it covers.
 
+> **AMENDED 2026-12-24 BY P2.7.4 ([#198](https://github.com/vitrin-os/vitrin-os/issues/198)): WHAT THE STAGED CLAUSE SAYS IS ON THE CARD, AS A LABEL AND NOT AT THE END OF THE LINE.**
+> The pin exists, so the clause ` - it reaches only the addresses that name pointed to when you approved` is due. Appended, it takes the `egress` line past the three lines a catalogue line may have, and `every_catalogue_line_fits_untruncated` refuses it. The card has a field for the addresses themselves, which this entry did not foresee, and its label carries the clause:
+>
+> > Only at the addresses that name points to now
+>
+> Under it stand all of them, never cut short. The tense moved with the place: the human reads it before approving, and *now* is when the addresses were looked up. A petition for a literal address has no such field, because the endpoint above is the address. The `egress` line is unchanged. **The owner's sign-off is still pending**, and this label is part of what it covers.
+
 **`publish_tree` — DEFERRED to P2.4.1, with the fail-closed path named.** There is no bit to review. When P2.4.1 allocates 256, `UNSERVED_VERB_BITS` (derived as `Verb::VALID_MASK & !SERVED_VERB_BITS`) picks it up as unserved without anyone's help, and `the_verb_catalogue_covers_every_servable_verb` goes red until a human classifies the new bit as served-with-copy or unserved — which is the tripwire [02-phase-2-semantic-epochs.md](02-phase-2-semantic-epochs.md) §5 already names as P2.4.1's acceptance criterion. Its copy is reviewed then, against the row that serves it (P2.4.2), and not now against a design.
 
 ---

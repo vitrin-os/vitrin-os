@@ -50,10 +50,12 @@ A row in the core's grant table:
 
 One verb takes a resource of its own. `egress` is petitioned alone, over one
 `net:HOST:PORT` with no wildcard to write, and the card shows that endpoint
-whole. The agent and the realm's app may both connect there, and when the grant
-ends the core has every connection made under it closed. What was already sent
-or received stays so. What a grant for a *name* does not pin is on
-[the limits page](limits.md).
+whole. For a name it also shows the addresses the name leads to, looked up
+before you are asked, and the grant holds those: a connection to any other
+address is refused, even when the name points there later. The agent and the
+realm's app may both connect there, and when the grant ends the core has every
+connection made under it closed. What was already sent or received stays so.
+What such a grant does not bound is on [the limits page](limits.md).
 
 Three properties make it a capability rather than a permission bit:
 

@@ -861,12 +861,12 @@ the bullet below states in full.
   the realm's app, and the agent that asked, connect to that endpoint. The core
   judges every connection, and when the grant ends the proxy closes what it
   opened. **The proxy itself runs as you, with your whole network, your
-  loopback included**: the claim is about realms, not about the system. Three
-  pieces of this are still missing. A name is resolved again for every
-  connection rather than pinned to the addresses it had at consent (P2.7.4,
-  [#198](https://github.com/vitrin-os/vitrin-os/issues/198)), so whoever
-  controls its DNS can move it, to your own loopback too. There are no per-realm
-  templates, so every endpoint is its own prompt (P2.7.5,
+  loopback included**: the claim is about realms, not about the system. A name
+  is looked up before you are asked, the card shows its addresses, and the grant
+  is pinned to them, so pointing the name elsewhere later reaches nothing
+  ([#198](https://github.com/vitrin-os/vitrin-os/issues/198)). Two pieces of this
+  are still missing. There are no per-realm templates, so every endpoint is its
+  own prompt (P2.7.5,
   [#199](https://github.com/vitrin-os/vitrin-os/issues/199)). And the
   adversarial `ssh localhost` suite, which captures packets to show that a realm
   with no grant sends none, is not written (P2.7.6,
@@ -1007,7 +1007,7 @@ nothing until the grant resolves. Where prose and IDL disagree, **the IDL's
 | [`vitrin_layout_focus`](docs/protocol/17-vitrin_layout_focus.md) | Focus facet (since wire version 2) — bind the output to the granted realm and send the human's own input there, one act |
 | [`vitrin_layout_arrange`](docs/protocol/18-vitrin_layout_arrange.md) | Arrangement facet (since wire version 2) — fill the output, or compose at the app's own size; `place`, `resize`, `raise` and stacking are absent rather than refused |
 | [`vitrin_powerbox`](docs/protocol/13-vitrin_powerbox.md) | Designation facet (since wire version 2) — ask the human to pick one file or one directory subtree and have the **descriptor** delivered: a file to the realm and the agent, a directory to the agent only; no path crosses the wire in either direction. **Served by `vitrind` since P2.6.6 landed the core-drawn picker** (issue #190); a deployment with no picker root it can open answers `internal` rather than serving a verb with nothing behind it, and the consent copy naming what approving it costs landed at P2.6.8 (issue #192, D-048) |
-| [`vitrin_egress`](docs/protocol/19-vitrin_egress.md) | Egress facet (since wire version 2) — one outbound connection to the single `host:port` the grant names, delivered as a socket fd. **Served by `vitrind`** through [`vitrin-egress-proxy`](services/egress-proxy), a process the operator starts outside the core and names with `--egress-proxy`; a deployment without one answers `internal`. The address a name resolves to is not pinned to the grant yet (issue #198) |
+| [`vitrin_egress`](docs/protocol/19-vitrin_egress.md) | Egress facet (since wire version 2) — one outbound connection to the single `host:port` the grant names, delivered as a socket fd. **Served by `vitrind`** through [`vitrin-egress-proxy`](services/egress-proxy), a process the operator starts outside the core and names with `--egress-proxy`; a deployment without one answers `internal`. A grant is pinned to the addresses its host led to when it was approved (issue #198) |
 
 One protocol in `protocol/` is not part of this wire.
 [`vitrin-semantic-v1`](docs/protocol/15-vitrin-semantic-v1.md)

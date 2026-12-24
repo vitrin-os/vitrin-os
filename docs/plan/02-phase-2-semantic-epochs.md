@@ -239,6 +239,12 @@ tree, it exports a name space.
 > ends, and what is not recalled is what was already sent or received. See
 > "P2.7.3, as landed" in §2.
 
+> **CORRECTED 2026-12-24 BY P2.7.4
+> ([#198](https://github.com/vitrin-os/vitrin-os/issues/198)) — DNS pinning
+> exists, so nothing on the "does not exist" list is left, and the bound in the
+> block above is gone.** A grant over a DNS name reaches the addresses that name
+> led to when it was approved, and no others. See "P2.7.4, as landed" in §2.
+
 ---
 
 ## 2. Epics and tasks
@@ -453,8 +459,8 @@ D-047 reads as the enumeration it was, not as a claim of completeness.
 > exception, recorded here and at §5's Q13 row. `egress` is admitted-but-
 > refused exactly as the row says, and its copy is **staged** in D-048 and on
 > [`19-vitrin_egress.md`](../protocol/19-vitrin_egress.md) for P2.7.3 to land
-> with the proxy and P2.7.4 to amend with the pin. `publish_tree` has **no
-> bit** — P2.4.1 is unlanded — and is deferred to it, with the derived
+> with the proxy and P2.7.4 to amend with the pin (both have). `publish_tree` has
+> **no bit** — P2.4.1 is unlanded — and is deferred to it, with the derived
 > unserved set and the catalogue pin as the fail-closed path when the bit
 > appears; the row's dependency on P2.4.1 and P2.7.2 was the soft coupling
 > #192 recorded it as, and it behaved as one.
@@ -1009,13 +1015,55 @@ does what the IDL says.
 how soon a grant's end refuses the next connection and cuts a live one. It is
 **not** a milestone gate.
 
-**Still open in E2.7.** The address pin (P2.7.4,
-[#198](https://github.com/vitrin-os/vitrin-os/issues/198)): a name is resolved
-again for every connection and `pinned_addrs` stays null. The templates (P2.7.5,
-[#199](https://github.com/vitrin-os/vitrin-os/issues/199)). ★P2.7.6
+**Still open in E2.7** when this landed: the address pin (P2.7.4,
+[#198](https://github.com/vitrin-os/vitrin-os/issues/198)), which the subsection
+below records. Open after it too: the templates (P2.7.5,
+[#199](https://github.com/vitrin-os/vitrin-os/issues/199)), and ★P2.7.6
 ([#200](https://github.com/vitrin-os/vitrin-os/issues/200)), which owns the
 packet capture, so *"a realm with no grant emits zero outbound packets"* is not
 measured yet. **M2.5 stays open**: that gate is not written.
+
+#### P2.7.4, as landed
+
+**Landed 2026-12-24 ([#198](https://github.com/vitrin-os/vitrin-os/issues/198)).**
+
+**What landed.** An `egress` petition's host is looked up once, by the proxy,
+before the consent card is drawn. The card shows the addresses, and the row holds
+them: `pinned_addrs` is set on every `egress` row and null on every other, and
+`GrantTable::insert` refuses to build anything else. Each use is then compared
+with the row at `Chokepoint::enforce_use`, by name and by address in one
+comparison, and the proxy is told which addresses to connect to and never a
+name. A refusal is `not_granted` as before; the journal says `name_not_in_grant`
+or `address_not_in_pin`.
+
+**A use by name is judged twice.** Where a name leads is not known until it is
+looked up, and looking it up sends it off the host, so it needs authority of its
+own. Everything but the addresses is judged first, and a use that passes takes
+its rate token and is looked up; the whole chain then runs again with what was
+found. A use that names an address is judged once.
+
+**The proxy still looks names up, and still decides nothing.** The task's first
+line, *"DNS only in the proxy"*, is as written: the core asks for each lookup
+over the link (its version is now 2), and reads no resolver configuration itself.
+
+**Deviation: `/etc/resolv.conf` is not always missing from a realm.** The row says
+the mount namespace has none. The realm's `/etc` is a read-only bind of the
+host's (P2.6.2), so the file is missing where the host links it into `/run`, as
+systemd-resolved does, and readable where it is a plain file. What makes the
+proxy the only resolver is the other half, the network namespace with no route
+to any server. `limits.md` publishes this.
+
+**`unavailable` answers a name with no address.** The issue does not say what a
+petition for one resolves to. The entry's meaning is widened from the realm to
+whatever the petition names; no enum entry was added.
+
+**What it costs, published in `limits.md`.** A name whose addresses really move
+is refused until a new grant is approved. And a petition has its name looked up
+before anybody approves it, which is a DNS query of the petitioner's choosing.
+
+**Evidence.** `tests/integration/test_real_egress_pin.py`, a mock-free property
+gate: a DNS server the harness controls, the shipped proxy and `vitrind`, and an
+app in a confined realm. It is **not** a milestone gate.
 
 ### E2.8 — IME workstream (begins)
 

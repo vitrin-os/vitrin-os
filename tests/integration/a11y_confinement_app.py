@@ -28,6 +28,9 @@ import time
 #: Beneath `$XDG_RUNTIME_DIR`: the harness creates GO, this writes RUNGS.
 GO = "a11y-confinement-go"
 RUNGS = "a11y-confinement-rungs.json"
+#: Or it creates LAST, this makes the harvest's last refusal and writes SEEN.
+LAST = "a11y-confinement-last"
+SEEN = "a11y-confinement-seen"
 
 
 def attempt(call) -> int:
@@ -100,8 +103,8 @@ def main(argv: list[str]) -> int:
     (firefox, url), client = argv[:split], argv[split + 1 :]
     runtime = os.environ["XDG_RUNTIME_DIR"]
 
-    # The harvest's sentinel (`denials.py`): refused at the shipped default,
-    # allowed at `--landlock=off`.
+    # The harvest's first sentinel (`denials.SENTINELS`): refused at the
+    # shipped default, allowed at `--landlock=off`.
     attempt(lambda: os.listdir("/"))
 
     browser = subprocess.Popen(
@@ -115,6 +118,12 @@ def main(argv: list[str]) -> int:
     signal.signal(signal.SIGTERM, stop)
 
     while browser.poll() is None and not os.path.exists(os.path.join(runtime, GO)):
+        if os.path.exists(os.path.join(runtime, LAST)):
+            # The second one, after everything the harness watched the stack
+            # do: a tracer that died on the way recorded the first alone.
+            attempt(lambda: os.listdir("/vitrin"))
+            attempt(close_of(os.path.join(runtime, SEEN), os.O_CREAT | os.O_WRONLY))
+            return browser.wait()
         time.sleep(0.05)
     if browser.returncode is not None:
         return browser.returncode or 1

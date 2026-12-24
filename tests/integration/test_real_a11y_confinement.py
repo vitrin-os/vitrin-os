@@ -236,7 +236,15 @@ class RealA11yConfinement(FirefoxRealm):
 
     def test_the_stack_is_live_with_nothing_pinned_off(self) -> None:
         """Also the workload `landlock-denials.sh` traces, so it probes nothing."""
-        self.follows(self.live(self.boot(PAGE)))
+        core = self.boot(PAGE)
+        self.follows(self.live(core))
+        (core.realm_dir() / app.LAST).touch(exist_ok=False)
+        deadline = time.monotonic() + 60.0
+        while not (core.realm_dir() / app.SEEN).exists():
+            self.assertLess(
+                time.monotonic(), deadline, "the realm's app never made its last refused call"
+            )
+            time.sleep(0.1)
 
     # -- the policies -------------------------------------------------------
 

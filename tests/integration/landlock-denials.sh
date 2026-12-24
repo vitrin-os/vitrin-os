@@ -170,8 +170,9 @@ run_once() {
     env+=("VITRIN_LANDLOCK_AUDIT=1")
   else
     # `-D` keeps vitrind a DIRECT child of the harness -- see the header.
-    # `%file` plus the four calls after it is every syscall a Landlock right
-    # can refuse, and the rest are the ones the seccomp table denies.
+    # `%file` and the four calls after it are where a Landlock right refuses
+    # this workload, and the rest are the ones the seccomp table denies. Not
+    # traced: addressed `sendmsg`, which rung 9 gates beside `connect`.
     # `status=failed` drops the ~99% of lines that succeeded, which is what
     # keeps a GTK startup traceable inside the harness's own 90-second per-test
     # alarm. `-y` prints the path behind a descriptor, without which an

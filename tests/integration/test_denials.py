@@ -32,6 +32,7 @@ TRACE = """\
 301 ioctl(12</dev/null>, TCGETS, 0x7ffe2b122d38) = -1 EACCES (Permission denied)
 301 readlink("/proc/1/cwd", 0x7ffe2b122090, 4096) = -1 EACCES (Permission denied)
 301 openat(AT_FDCWD</vitrin/home>, "/proc/17/environ", O_RDONLY|O_CLOEXEC) = -1 EACCES (Permission denied)
+301 openat(AT_FDCWD</vitrin/home>, "/vitrin", O_RDONLY|O_NONBLOCK|O_CLOEXEC|O_DIRECTORY) = -1 EACCES (Permission denied)
 301 mount("none", "/usr", "tmpfs", 0, NULL) = -1 EPERM (Operation not permitted)
 301 openat(AT_FDCWD</vitrin/home>, "/vitrin/home/missing", O_RDONLY) = -1 ENOENT (No such file or directory)
 301 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=302, si_uid=1001} ---
@@ -49,6 +50,7 @@ EXPECTED = {
     Denial("EACCES", "ioctl", "/dev/null"),
     Denial("EACCES", "readlink", "/proc/PID/cwd"),
     Denial("EACCES", "openat", "/proc/PID/environ"),
+    Denial("EACCES", "openat", "/vitrin"),
     Denial("EPERM", "mount", "none"),
     Denial("EPERM", "mount", "/usr"),
 }
@@ -60,7 +62,10 @@ row name=socket_family nr=41 errno=EAFNOSUPPORT class=Reachable-service lateral 
 row name=ptrace nr=101 errno=EPERM class=Compromised shim predicate=always shadow=yes
 """
 
-ROOT = '301 openat(AT_FDCWD</x>, "/", O_RDONLY) = -1 EACCES (Permission denied)\n'
+FIRST, LAST = (
+    f'301 openat(AT_FDCWD</x>, "{path}", O_RDONLY) = -1 EACCES (Permission denied)\n'
+    for path in denials.SENTINELS
+)
 
 
 def refusal(call: str, errno: str = "EACCES (Permission denied)") -> str:
@@ -154,12 +159,14 @@ class Verdicts(unittest.TestCase):
     def test_exit_statuses(self):
         self.assertEqual(self.check(TRACE, ""), 0)
         unruled = refusal('openat(AT_FDCWD</x>, "/etc/hosts", O_RDONLY)')
-        self.assertEqual(self.check(ROOT + unruled, ""), 1)
+        self.assertEqual(self.check(FIRST + unruled + LAST, ""), 1)
 
     def test_a_harvest_that_saw_nothing_is_not_a_pass(self):
         self.assertEqual(self.check("", ""), 2, "an empty trace")
-        self.assertEqual(self.check(ROOT, ROOT), 2, "a control that lifted nothing")
-        self.assertEqual(self.check(ROOT, "", "vitrin-seccomp 1\n"), 2, "no deny-list")
+        both = FIRST + LAST
+        self.assertEqual(self.check(both, both), 2, "a control that lifted nothing")
+        self.assertEqual(self.check(FIRST, ""), 2, "a tracer that died on the way")
+        self.assertEqual(self.check(both, "", "vitrin-seccomp 1\n"), 2, "no deny-list")
 
 
 class Names(unittest.TestCase):

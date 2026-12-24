@@ -58,6 +58,12 @@ ROW_SYSCALL = {"socket_family": "socket"}
 #: a mount with, and `EXDEV` a rename across directories.
 REFUSED = {"EACCES", "EPERM", "EXDEV"}
 
+#: What the workload lists on purpose, before it starts its app and after the
+#: last thing the harness watched it do. Refused at the shipped default and
+#: allowed at `--landlock=off`, so a harvest without both saw nothing, lost its
+#: tracer on the way, or compared a run with itself.
+SENTINELS = ("/", "/vitrin")
+
 
 @dataclasses.dataclass(frozen=True, order=True)
 class Denial:
@@ -301,17 +307,17 @@ def main(argv: list[str]) -> int:
         print(",".join(sorted(deny_list(table))))
         return 0
     verdict = judge(read(args.default), read(args.control), table, args.bound)
-    # The workload lists the realm's root on purpose. A harvest without that
-    # refusal saw nothing, or compared a run with itself.
-    sentinel = [d for d in verdict.ruled if d.path == "/" and d.syscall in OPEN]
+    refused = {d.path for d in verdict.ruled if d.syscall in OPEN}
+    missing = [path for path in SENTINELS if path not in refused]
     print("\n".join(verdict.lines()))
     print(f"\nalso refused at --landlock=off, so not the ruleset's: "
           f"{len(verdict.also_without_landlock)}")
-    if not sentinel:
+    if missing:
         print(
-            "denials: the default run was not refused `/`, or the --landlock=off run was too. "
-            "The workload opens it to prove the tracer sees refusals and the control lifts "
-            "them, so this harvest measured nothing.",
+            f"denials: the default run was not refused {' and '.join(missing)}, or the "
+            "--landlock=off run was too. The workload lists them first and last, to prove the "
+            "tracer saw all of it and the control lifts what the ruleset refuses. This harvest "
+            "cannot say what it missed.",
             file=sys.stderr,
         )
         return 2

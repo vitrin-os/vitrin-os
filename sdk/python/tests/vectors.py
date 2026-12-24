@@ -123,8 +123,7 @@ GOLDEN_GET_LAUNCHER = bytes([4, 0, 0, 0, 12, 0, 0, 0, 11, 0, 0, 0])
 # happen first: these vectors are asserted against an SDK encoder, and a vector
 # with no encoder to compare against would pin the transcription rather than
 # the implementation. `get_egress` (request 4) is the one still outside the
-# reordering guard, for exactly that reason -- no `encode_get_egress` exists,
-# because nothing serves `egress`.
+# reordering guard, for exactly that reason: no `encode_get_egress` exists.
 GOLDEN_GET_LAYOUT_FOCUS = bytes([4, 0, 0, 0, 12, 0, 1, 0, 12, 0, 0, 0])
 
 # vitrin_grant.get_layout_arrange{layout_arrange: 13} on grant object 4 --

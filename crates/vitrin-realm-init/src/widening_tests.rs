@@ -86,6 +86,7 @@ fn every_branch_config() -> Config {
         argv: vec!["/nonexistent/shim".into()],
         caps: TmpfsCaps::DEFAULT,
         landlock: LandlockRequest::Highest,
+        egress_port: std::num::NonZeroU16::new(1080),
     }
 }
 

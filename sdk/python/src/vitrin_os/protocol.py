@@ -104,7 +104,7 @@ class Verb(enum.IntFlag):
     LAYOUT_ARRANGE = 16  # served by the reference core since WS-E.1.4
     LAYOUT_FOCUS = 32  # served by the reference core since WS-E.1.4
     DESIGNATE_FILE = 64  # served by the reference core since P2.6.6's picker landed
-    EGRESS = 128  # refused "unsupported" by every deployment at version 2
+    EGRESS = 128  # served by the reference core since P2.7.3's egress proxy landed
     REALM_LAUNCH = 512  # resolves "unsupported" until a deployment serves it
 
 
@@ -156,19 +156,12 @@ VERB_MASK = int(
 # whether any OTHER deployment serves it remains a deployment property no
 # constant in this file can state.
 #
-# `egress` (128, P2.7.2 / issue #196) is out on the same two counts, and its
-# IDL summary carries the same marker phrase for a reason that goes further
-# than the version: the
-# out-of-core mediating proxy a connection would be made through does not
-# exist, and that is P2.7.3's. Its FACET does exist — `vitrin_egress`, minted
-# by `vitrin_grant.get_egress`, a separate interface of its own rather than a
-# request on the filesystem powerbox, because `interface/@verb` is one value
-# per interface. This comment said "no facet at all" until that landed, and
-# the correction is worth keeping in this shape: a facet is a request to ask
-# through, not a mechanism to answer with, so gaining one moved nothing here.
-# The bit stays refused by **every** deployment at version 2, not merely by a
-# version-1 connection — which is why this constant does not move when it is
-# eventually served on some deployments and not others.
+# `egress` (128, P2.7.2 / issue #196) is out for the version reason alone too:
+# `get_egress`, which mints its facet `vitrin_egress`, is `since="2"`. At
+# version 2 the reference core has served it since P2.7.3 (issue #197), for a
+# petition that names it alone over one `net:HOST:PORT`, and any other
+# deployment may decline it. This SDK can petition for it and has no codec for
+# the facet (see `messages.py`).
 # Those are refused "unsupported", and a petition mixing served and unserved
 # verbs is refused whole — the core never silently narrows a verb set.
 VERBS_SERVED_IN_VERSION_1 = int(

@@ -84,7 +84,9 @@ MPL-2.0 (LICENSE-MPL-2.0)
     compositor, capability kernel, grant store, realms, consent, dead-man
     switch, flight recorder), crates/vitrin-ipc (the transport),
     crates/vitrin-realm-init (the per-realm namespace helper the core execs,
-    and the frame vocabulary the two sides share), and the
+    and the frame vocabulary the two sides share), services/egress-proxy
+    (the out-of-core process designated outbound connections are made
+    through, and the frames it and the core share), and the
     per-app Wayland shim under shim/ — its C sources, its hand-written
     headers, and its own test fixtures.
 

@@ -2005,6 +2005,7 @@ dependencies = [
  "subtle",
  "tracing",
  "tracing-subscriber",
+ "vitrin-egress-proxy",
  "vitrin-golden",
  "vitrin-ipc",
  "vitrin-mock-shim",
@@ -2014,6 +2015,15 @@ dependencies = [
  "vitrin-skip",
  "wayland-egl",
  "xkbcommon",
+]
+
+[[package]]
+name = "vitrin-egress-proxy"
+version = "0.1.0"
+dependencies = [
+ "rustix 1.1.6",
+ "vitrin-ipc",
+ "vitrin-protocol",
 ]
 
 [[package]]

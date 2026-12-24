@@ -275,6 +275,12 @@ pub(crate) struct PromptContent {
     /// prompt that did not show the program would be asking for consent to
     /// the one fact it hid.
     pub command: Option<crate::realm::AuditedCommand>,
+    /// **The one endpoint an `egress` approval lets this principal connect
+    /// to** (P2.7.3, issue #197): the petition's `net:` selector, as admission
+    /// parsed it. `Some` exactly when `verbs` is `egress`
+    /// ([`crate::petitions`] admits the verb over nothing else), and here for
+    /// [`Self::command`]'s reason: the verb's line says "named above".
+    pub endpoint: Option<crate::grants::NetSelector>,
     /// **The interactive panel this card draws**, or `None` for the ordinary
     /// one-shot prompt.
     ///
@@ -981,6 +987,7 @@ pub(crate) mod tests {
             // named -- the golden card stays what it was, and the launch
             // card is a separate fixture beside it.
             command: None,
+            endpoint: None,
             // No panel: this fixture backs `consent_prompt_golden`, and the
             // golden is the load-bearing proof that adding the interactive
             // path changed nothing about the card this core actually draws.
@@ -1208,8 +1215,35 @@ pub(crate) mod tests {
             expiry_ms: 60_000,
             max_event_rate: std::num::NonZeroU32::new(20).unwrap(),
             command: None,
+            endpoint: None,
             panel: None,
         }
+    }
+
+    /// The fixture behind [`consent_prompt_egress_golden`].
+    pub(crate) fn egress_fixture() -> PromptContent {
+        PromptContent {
+            verbs: Verb::EGRESS,
+            persistence: PersistenceRung::WhileRunning,
+            endpoint: Some(
+                crate::grants::NetSelector::parse("net:api.example.com:443")
+                    .expect("the fixture endpoint parses"),
+            ),
+            ..designate_fixture()
+        }
+    }
+
+    /// **The P2.7.3 visual golden: an `egress` card** (issue #197), on
+    /// [`consent_prompt_designate_golden`]'s terms. Regenerate with `cargo
+    /// xtask bless --filter egress_golden`.
+    #[test]
+    fn consent_prompt_egress_golden() {
+        check_prompt_golden(
+            &egress_fixture(),
+            "egress",
+            "P2.7.3",
+            "consent_prompt_egress",
+        );
     }
 
     /// **The P2.6.8 visual golden: a `designate_file` card with the
@@ -1239,10 +1273,21 @@ pub(crate) mod tests {
     /// goldens by accident.
     #[test]
     fn consent_prompt_designate_golden() {
-        let card = render::rasterize(&designate_fixture());
+        check_prompt_golden(
+            &designate_fixture(),
+            "designate_file",
+            "P2.6.8",
+            "consent_prompt_designate",
+        );
+    }
+
+    /// Hold one verb's rendered card against `tests/golden/{file}.txt`, or
+    /// write that file under `VITRIN_REGEN_GOLDEN`.
+    fn check_prompt_golden(prompt: &PromptContent, verb: &str, task: &str, file: &str) {
+        let card = render::rasterize(prompt);
         let rendered = format!(
-            "# vitrind consent prompt, designate_file -- P2.6.8 visual golden\n\
-             # Regenerate: VITRIN_REGEN_GOLDEN=1 cargo test -p vitrin-core consent_prompt_designate_golden\n\
+            "# vitrind consent prompt, {verb} -- {task} visual golden\n\
+             # Regenerate: VITRIN_REGEN_GOLDEN=1 cargo test -p vitrin-core {file}_golden\n\
              # One character per 8x8 block of the rasterized card, by mean luminance.\n\
              size {}x{}\n\
              blake3 {}\n\
@@ -1266,23 +1311,20 @@ pub(crate) mod tests {
             ink_map(&card)
         );
 
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/golden/consent_prompt_designate.txt"
-        );
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden");
+        let path = format!("{dir}/{file}.txt");
         if std::env::var_os("VITRIN_REGEN_GOLDEN").is_some() {
-            std::fs::create_dir_all(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden"))
-                .expect("golden directory");
-            std::fs::write(path, &rendered).expect("golden regeneration must be writable");
+            std::fs::create_dir_all(dir).expect("golden directory");
+            std::fs::write(&path, &rendered).expect("golden regeneration must be writable");
         }
-        let committed = std::fs::read_to_string(path)
-            .expect("committed designate golden exists (regenerate: VITRIN_REGEN_GOLDEN=1)");
+        let committed = std::fs::read_to_string(&path)
+            .expect("the committed golden exists (regenerate: VITRIN_REGEN_GOLDEN=1)");
         assert_eq!(
             committed, rendered,
-            "the rendered designate_file consent prompt no longer matches \
-             crates/vitrin-core/tests/golden/consent_prompt_designate.txt; if the copy or the \
-             prompt's design changed deliberately, regenerate with `cargo xtask bless --filter \
-             designate` and check the ink-map diff"
+            "the rendered {verb} consent prompt no longer matches \
+             crates/vitrin-core/tests/golden/{file}.txt; if the copy or the prompt's design \
+             changed deliberately, regenerate it with `cargo xtask bless --filter {file}` and \
+             check the ink-map diff"
         );
     }
 

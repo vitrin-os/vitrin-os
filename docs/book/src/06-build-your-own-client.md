@@ -55,13 +55,10 @@ writing a Go, TypeScript or C++ SDK forks it.
   Omitting one turns a recoverable `unsupported` refusal into a dead socket
   for any user who petitions it. Which of them a deployment *serves* is that
   deployment's business and can change under you — this core refuses
-  `observe.cursor` and `egress`, and serves the other seven
-  <!-- vitrin-verb-set: unserved-verbs = observe_cursor, egress -->
-  (`egress` because no mediating proxy exists, *not* because its facet is
-  missing — `vitrin_egress` is on the wire, exactly as `vitrin_powerbox` is
-  for `designate.file`) — so never
-  bake the served set into a client. Transcribe the *values* from the IDL
-  rather than assuming consecutive bits — `realm.launch` is 512, because 256
+  `observe.cursor`, and serves the other eight
+  <!-- vitrin-verb-set: unserved-verbs = observe_cursor -->
+  — so never bake the served set into a client. Transcribe the *values* from
+  the IDL rather than assuming consecutive bits — `realm.launch` is 512, because 256
   is allocated to a verb the IDL does not define yet and is still out
   of range; 64 was in that gap until `designate.file` landed on it, and 128
   until `egress` did at P2.7.2 — so the set that sentence names is down to

@@ -134,7 +134,7 @@ struct Sanctioned {
 /// anybody to transcribe and none to drift. (Issue #288 says ten
 /// namespace guards; the tree has nine. That is exactly the hazard.)
 const INVENTORY: &[Sanctioned] = &[
-    // ---- confinement: the nine real confined-realm spawns ----------------
+    // ---- confinement: the real confined-realm spawns ---------------------
     //
     // Every one of these forks `vitrin-realm-init` into six real namespaces.
     // A kernel that refuses them cannot run the measurement at all, and no
@@ -189,6 +189,11 @@ const INVENTORY: &[Sanctioned] = &[
     Sanctioned {
         class: "confinement",
         test: "vitrind::spawn::tests::a_stub_the_mount_table_had_to_create_is_not_a_reachable_canary",
+        why: "the kernel refuses the six namespaces a confined realm needs (ns.all=false)",
+    },
+    Sanctioned {
+        class: "confinement",
+        test: "vitrind::spawn::tests::a_realm_starts_before_the_egress_proxy_does",
         why: "the kernel refuses the six namespaces a confined realm needs (ns.all=false)",
     },
     Sanctioned {
@@ -251,6 +256,12 @@ const INVENTORY: &[Sanctioned] = &[
               machine. An honest limit rather than a broken job: GitHub's runners are \
               ordinary users, so the class is REQUIRED in CI and a container that ran the \
               suite as root goes red here instead of green-having-measured-nothing",
+    },
+    Sanctioned {
+        class: "host-tooling",
+        test: "vitrind::spawn::tests::a_listener_that_is_not_the_realms_is_refused",
+        why: "this process is root, so the kernel lets it read the host's own network namespace \
+              from a socket, and the refusal under test, that of an ordinary user, does not occur",
     },
     // ---- landlock-abi: six rung measurements -----------------------------
     //

@@ -819,7 +819,8 @@ pub const CLAIMS: &[Claim] = &[
             // below gets right, and false against the same file: `spawn.rs`
             // says the session bus is unadvertised and NOT unreachable, and
             // `org.a11y.Bus` is activated ON the session bus. `RESERVED_ENV`
-            // holds six names (P2.6.2 added HOME) and neither
+            // holds nine names (P2.6.2 added HOME, P2.7.3 the three proxy
+            // variables) and neither
             // DBUS_SESSION_BUS_ADDRESS nor AT_SPI_BUS_ADDRESS is among them,
             // so both are allow-listable in `realm.toml`. Pinning the same sentence here as `no-portals` does
             // means the accessibility claim cannot silently re-acquire the
@@ -835,14 +836,16 @@ pub const CLAIMS: &[Claim] = &[
             },
             Evidence::Contains {
                 path: "crates/vitrin-core/src/realm.rs",
-                needle: "pub(crate) const RESERVED_ENV: [(&str, &str); 6]",
-                means: "RESERVED_ENV still holds exactly six names, none of them a bus \
+                needle: "pub(crate) const RESERVED_ENV: [(&str, &str); 9]",
+                means: "RESERVED_ENV still holds exactly nine names, none of them a bus \
                         address, so DBUS_SESSION_BUS_ADDRESS and AT_SPI_BUS_ADDRESS remain \
                         allow-listable in realm.toml. This is why the claim is a missing \
                         service and never a confinement. The count moved from five to six at \
                         P2.6.2 (#186), which reserved HOME because a confined realm's \
                         filesystem does not contain the operator's home directory -- a name \
-                        the core decides, not a bus address, so the claim above is unchanged.",
+                        the core decides -- and from six to nine at P2.7.3 (#197), which \
+                        reserved the three variables naming the egress proxy. None of them \
+                        is a bus address, so the claim above is unchanged.",
             },
         ],
     },
@@ -2544,7 +2547,7 @@ pub const CLAIMS: &[Claim] = &[
             },
             Evidence::Contains {
                 path: "crates/vitrin-core/src/grants.rs",
-                needle: "pub(crate) const SERVED_VERB_BITS: u32 = 1 | 2 | 4 | 16 | 32 | 64 | 512;",
+                needle: "pub(crate) const SERVED_VERB_BITS: u32 = 1 | 2 | 4 | 16 | 32 | 64 | 128 | 512;",
                 means: "the three verbs the page fences IN (layout_arrange 16, layout_focus 32, \
                         realm_launch 512) and the three it fences OUT (observe 1, \
                         actuate_pointer 2, actuate_text 4) are all six SERVED by this core, \
@@ -2556,7 +2559,8 @@ pub const CLAIMS: &[Claim] = &[
                         P2.6.6 added designate_file (64) and the page was re-read rather than \
                         reworded: a verb JOINING the set cannot falsify the claim, which is \
                         about those six being served, and the shell fence does not carry \
-                        designate_file either way. The needle moved; the sentence did not.",
+                        designate_file either way. The needle moved; the sentence did not. \
+                        P2.7.3 added egress (128) on the same terms.",
             },
         ],
     },

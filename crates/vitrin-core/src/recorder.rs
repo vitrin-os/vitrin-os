@@ -213,9 +213,10 @@
 //! event, which every one of them still gets; it says nothing about this
 //! file. A stale run is the *same* act judged the same way (node, expected
 //! epoch, current epoch, cause), so two different stale answers are still
-//! two lines.
+//! two lines. A refused connection is likewise told apart by where it was to
+//! and who asked (P2.7.3).
 //!
-//! **Neither can be beaten by never repeating.** Node ids, epochs and
+//! **Neither can be beaten by never repeating.** Node ids, epochs, hosts and
 //! grants are the agent's to choose, so distinct runs are bounded as well:
 //! a connection has [`MAX_RUNS_PER_CONNECTION`] of them. With all of them
 //! in use, a refusal that fits none is only counted, in one
@@ -223,7 +224,10 @@
 //! most two lines per second (its first refusal and a summary), and one
 //! connection's refusals at most `2 * MAX_RUNS_PER_CONNECTION + 1`,
 //! whatever it sends, plus what its own admitted (hence rate-limited) uses
-//! end. The condition is never silent, and every refusal is counted.
+//! end. The condition is never silent, and every refusal is counted. The
+//! egress proxy asks for all realms on one connection, so there each realm
+//! has a bound of its own and its overflow line names it: one app's flood
+//! does not hide what another app was refused.
 //!
 //! **B1 is untouched by any of this.** The bounding is reachable only from
 //! the [`UseOutcome::Refused`] and [`UseOutcome::Stale`] arms; an `Admitted` entry is never
@@ -387,7 +391,7 @@
 //! flight recorder is not wire-visible and this task has zero protocol
 //! impact.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Write as _};
@@ -402,7 +406,8 @@ use vitrin_protocol::generated::vitrin_grant::{
     Outcome, Persistence as WirePersistence, Refusal, Verb,
 };
 
-use crate::enforcement::{UseKind, UseOutcome};
+use crate::egress::ConnectId;
+use crate::enforcement::{EgressAsk, EgressAsker, UseKind, UseOutcome};
 use crate::grants::{GrantId, Issuer, PersistenceRung, RealmId};
 use crate::identity::{PrincipalIdentity, RejectionCause};
 use crate::input::SeatInputKind;
@@ -485,7 +490,8 @@ const REFUSAL_SUMMARY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How many refusal runs one connection may have open. More distinct
 /// refusals than this at once are only counted (module docs); per
-/// connection, so one agent's flood cannot cost another its entries.
+/// connection, so one agent's flood cannot cost another its entries, and per
+/// realm for the connections its apps ask for ([`RunsKey`]).
 const MAX_RUNS_PER_CONNECTION: usize = 16;
 
 // ---------------------------------------------------------------------------
@@ -627,20 +633,12 @@ impl ActuationDetail {
             // there is nothing for the log to summarize beyond the verb
             // the `use_decision` entry already names.
             //
-            // A **designation** ask and an **egress** connection have no
-            // variant either, and for a different reason that is stated
-            // rather than folded into the sentence above: they do carry
-            // arguments a log could summarize (`request_file`'s `mode`,
-            // `request_connect`'s host and port), but neither verb is
-            // served, so every such use is refused `not_granted` at the
-            // chokepoint's step 4 and the `use_decision` entry's verb,
-            // grant and refusal code already say the whole of what
-            // happened. Listed here rather than caught by a wildcard so
-            // that whoever serves the verb (P2.6.6's picker, P2.7.3's
-            // proxy) has to decide at this line what an audit entry may
-            // say about an ask that was actually carried out -- including
-            // that `request_connect`'s host is agent-chosen text, which
-            // this module escapes but never parses or trusts.
+            // A **designation** ask has its own settlement entry
+            // ([`Event::DesignationSettled`]), which says what was picked.
+            // An **egress** connection is described by the entry's
+            // `connect` member instead ([`write_connect`]): its host is a
+            // string of any length up to the wire's bound, and this type is
+            // small and `Copy`.
             //
             // A **tree observation** (P2.1.6) has a `tree` instead, for the
             // reason a capture has a `frame`: what an observation did is
@@ -650,7 +648,7 @@ impl ActuationDetail {
             | UseKind::Launch
             | UseKind::LayoutFocus
             | UseKind::Designate(_)
-            | UseKind::Egress => None,
+            | UseKind::Egress(_) => None,
             UseKind::LayoutArrange(mode) => Some(Self::Arrange {
                 fullscreen: matches!(mode, crate::enforcement::LayoutMode::Fullscreen),
             }),
@@ -705,6 +703,25 @@ impl ActuationDetail {
             },
         }
     }
+}
+
+/// The connection an `egress` use asked for, and nothing for any other verb.
+/// The host is text a client or an app chose: escaped, never parsed.
+fn write_connect(out: &mut String, connect: Option<&EgressAsk>) {
+    let Some(ask) = connect else {
+        return;
+    };
+    open_object(out, "connect");
+    field_str(out, "host", &ask.endpoint.host);
+    field_u64(out, "port", u64::from(ask.endpoint.port));
+    match &ask.asker {
+        EgressAsker::Principal => field_str(out, "asked_by", "principal"),
+        EgressAsker::Realm(realm) => {
+            field_str(out, "asked_by", "realm");
+            field_display(out, "realm", realm);
+        }
+    }
+    close_object(out);
 }
 
 /// The `input` member of a `use_decision`: what the actuation did, or an
@@ -915,6 +932,10 @@ pub(crate) enum Event<'a> {
         /// `frame` instead. Present on refusals too: what was *attempted*
         /// is exactly what a debugging aid is for.
         detail: Option<ActuationDetail>,
+        /// The connection asked for, on an `egress` use and no other (P2.7.3):
+        /// where to, and whether the grant's holder or an app asked. Present
+        /// on refusals too.
+        connect: Option<&'a EgressAsk>,
         outcome: &'a UseOutcome,
     },
     /// Repeats of a refusal run that were counted rather than written
@@ -928,6 +949,8 @@ pub(crate) enum Event<'a> {
         /// grant never resolved `granted` -- the `not_granted` flood.
         grant_row: Option<GrantId>,
         verb: Verb,
+        /// The connection the run was refusing, for an `egress` run.
+        connect: Option<EgressAsk>,
         answer: RunAnswer,
         /// Refusals swallowed since the last line written for this run.
         repeats: u64,
@@ -939,7 +962,10 @@ pub(crate) enum Event<'a> {
     /// without saying which grant, verb or answer they were (module docs).
     UseRefusalOverflow {
         connection: ConnectionId,
-        /// Counted since the last line of this kind for the connection.
+        /// The realm whose apps asked for them; `None` for the connection's
+        /// own.
+        realm: Option<RealmId>,
+        /// Counted since the last line of this kind for the two above.
         repeats: u64,
         /// Counted over the connection's life.
         total: u64,
@@ -1050,6 +1076,23 @@ pub(crate) enum Event<'a> {
         /// `vitrin_powerbox.refusal busy` on its facet and the chokepoint's
         /// own `use_decision` line is the record. Naming it here would be a
         /// word a reader could grep for and never find.
+        outcome: &'static str,
+    },
+    /// The egress proxy answered the core's greeting (P2.7.3, issue #197).
+    /// `connection` is the id its own `use_decision` entries carry: the ones
+    /// for connections an app asked for that no grant covers. Its
+    /// `connection_teardown` is the other end.
+    EgressProxyAttached { connection: ConnectionId },
+    /// How a principal's admitted `request_connect` ended (P2.7.3): the entry
+    /// its `owed` [`Self::UseDecision`] is joined to by `connect_id`, for the
+    /// reason [`Self::DesignationSettled`] gives.
+    ConnectSettled {
+        connection: ConnectionId,
+        connect: ConnectId,
+        grant_id: GrantId,
+        /// `connected`; what the far end did (`refused`, `unreachable`,
+        /// `timed_out`, `resolution_failed`); why the core handed nothing over
+        /// (`revoked`, `expired`, `internal`); or `connection_gone`.
         outcome: &'static str,
     },
     /// A `once` grant's single use was consumed by an admitted use: the
@@ -1671,6 +1714,8 @@ impl Event<'_> {
             Event::UseRefusalOverflow { .. } => "use_refusal_overflow",
             Event::SeatDelivered { .. } => "seat_delivered",
             Event::DesignationSettled { .. } => "designation_settled",
+            Event::EgressProxyAttached { .. } => "egress_proxy_attached",
+            Event::ConnectSettled { .. } => "connect_settled",
             Event::GrantSpent { .. } => "grant_spent",
             Event::GrantExpired { .. } => "grant_expired",
             Event::GrantRevoked { .. } => "grant_revoked",
@@ -1870,6 +1915,7 @@ impl Event<'_> {
                 verb,
                 grant_row,
                 detail,
+                connect,
                 outcome,
             } => {
                 field_display(out, "connection", connection);
@@ -1911,6 +1957,17 @@ impl Event<'_> {
                         field_null(out, "refusal_voiced");
                         // No frame: an admission whose terminal is owed has
                         // delivered no observation to identify.
+                        write_frame(out, None);
+                        write_tree(out, None);
+                    }
+                    // `owed` for the reason above (P2.7.3): admitted, and
+                    // no connection handed over yet.
+                    UseOutcome::Connecting { grant, connect, .. } => {
+                        field_str(out, "decision", "owed");
+                        field_display(out, "grant_id", grant);
+                        field_display(out, "connect_id", connect);
+                        field_null(out, "refusal");
+                        field_null(out, "refusal_voiced");
                         write_frame(out, None);
                         write_tree(out, None);
                     }
@@ -1992,12 +2049,14 @@ impl Event<'_> {
                 // `frame` above answers the same question).
                 write_input(out, detail);
                 write_epoch_reference(out, detail);
+                write_connect(out, connect);
             }
             Event::UseRefusalSummary {
                 connection,
                 grant_wire_id,
                 grant_row,
                 verb,
+                ref connect,
                 answer,
                 repeats,
                 total,
@@ -2033,15 +2092,20 @@ impl Event<'_> {
                         close_object(out);
                     }
                 }
+                write_connect(out, connect.as_ref());
                 field_u64(out, "repeats", repeats);
                 field_u64(out, "total_in_run", total);
             }
             Event::UseRefusalOverflow {
                 connection,
+                ref realm,
                 repeats,
                 total,
             } => {
                 field_display(out, "connection", connection);
+                if let Some(realm) = realm {
+                    field_display(out, "realm", realm);
+                }
                 field_u64(out, "repeats", repeats);
                 field_u64(out, "total", total);
             }
@@ -2053,6 +2117,20 @@ impl Event<'_> {
                 field_display(out, "realm", realm);
                 field_str(out, "event", event);
                 field_str(out, "origin", origin);
+            }
+            Event::EgressProxyAttached { connection } => {
+                field_display(out, "connection", connection);
+            }
+            Event::ConnectSettled {
+                connection,
+                connect,
+                grant_id,
+                outcome,
+            } => {
+                field_display(out, "connection", connection);
+                field_display(out, "connect_id", connect);
+                field_display(out, "grant_id", grant_id);
+                field_str(out, "outcome", outcome);
             }
             Event::DesignationSettled {
                 connection,
@@ -2570,7 +2648,7 @@ fn write_peer(out: &mut String, peer: PeerCred) {
 /// unknown future bit is still visible in `verbs_bits`.
 ///
 /// Every verb the IDL defines is named here, including the ones this core
-/// refuses `unsupported` at admission (D-017/D-018, plus `egress`) -- a
+/// refuses `unsupported` at admission (D-017/D-018) -- a
 /// journal entry for a refused petition must say *what was asked for*, and "a
 /// defined verb rendered as no name at all" is exactly the audit gap this pair
 /// of fields exists to close. Appending a verb to the IDL means appending it
@@ -3209,6 +3287,7 @@ pub(crate) enum RunAnswer {
 struct RefusalRun {
     grant_wire_id: u32,
     verb: Verb,
+    connect: Option<EgressAsk>,
     answer: RunAnswer,
     grant_row: Option<GrantId>,
     /// Swallowed since the last line written for this run.
@@ -3222,7 +3301,12 @@ struct RefusalRun {
     last_seen: Duration,
 }
 
-/// One connection's open refusal runs.
+/// Whose refusal runs share a bound: a connection's, and apart from its own,
+/// those of each realm whose apps' connections were judged on it (P2.7.3).
+/// The egress proxy asks for every realm on one connection.
+type RunsKey = (ConnectionId, Option<RealmId>);
+
+/// The open refusal runs of one [`RunsKey`].
 #[derive(Debug, Default)]
 struct ConnectionRuns {
     /// At most [`MAX_RUNS_PER_CONNECTION`].
@@ -3367,7 +3451,7 @@ pub(crate) struct Recorder {
     /// failed part-way and may have left an unterminated fragment.
     fragment_pending: bool,
     /// Open refusal runs. An entry lives until its connection's teardown.
-    refusal_runs: BTreeMap<ConnectionId, ConnectionRuns>,
+    refusal_runs: BTreeMap<RunsKey, ConnectionRuns>,
 }
 
 /// Open `path` for append with the file's privacy enforced on the
@@ -3637,7 +3721,10 @@ impl Recorder {
                 connection,
                 grant_wire_id,
                 verb,
-                outcome: &UseOutcome::Admitted { .. } | &UseOutcome::Owed { .. },
+                outcome:
+                    &UseOutcome::Admitted { .. }
+                    | &UseOutcome::Owed { .. }
+                    | &UseOutcome::Connecting { .. },
                 ..
             } => {
                 // A success ends its own verb's runs, exactly as it clears the
@@ -3664,11 +3751,12 @@ impl Recorder {
                 grant_wire_id,
                 verb,
                 grant_row,
+                connect,
                 outcome: &UseOutcome::Refused { code, .. },
                 ..
             } => {
                 let answer = RunAnswer::Denied(code);
-                self.note_refusal(connection, grant_wire_id, grant_row, verb, answer)
+                self.note_refusal(connection, grant_wire_id, grant_row, verb, connect, answer)
             }
             Event::UseDecision {
                 connection,
@@ -3691,7 +3779,7 @@ impl Recorder {
                     current_epoch,
                     cause,
                 };
-                self.note_refusal(connection, grant_wire_id, Some(grant), verb, answer)
+                self.note_refusal(connection, grant_wire_id, Some(grant), verb, None, answer)
             }
             // A closing connection's runs are summarized before its
             // teardown line, so the story ends with nothing outstanding.
@@ -3714,12 +3802,21 @@ impl Recorder {
         grant_wire_id: u32,
         grant_row: Option<GrantId>,
         verb: Verb,
+        connect: Option<&EgressAsk>,
         answer: RunAnswer,
     ) -> bool {
         let now = self.started.elapsed();
-        let open = self.refusal_runs.entry(connection).or_default();
+        let realm = connect.and_then(|ask| match &ask.asker {
+            EgressAsker::Principal => None,
+            EgressAsker::Realm(realm) => Some(realm.clone()),
+        });
+        let key = (connection, realm);
+        let open = self.refusal_runs.entry(key.clone()).or_default();
         if let Some(run) = open.runs.iter_mut().find(|run| {
-            run.grant_wire_id == grant_wire_id && run.verb == verb && run.answer == answer
+            run.grant_wire_id == grant_wire_id
+                && run.verb == verb
+                && run.answer == answer
+                && run.connect.as_ref() == connect
         }) {
             run.total += 1;
             run.suppressed += 1;
@@ -3749,7 +3846,7 @@ impl Recorder {
                     .overflow_written
                     .is_none_or(|at| now.saturating_sub(at) >= REFUSAL_SUMMARY_INTERVAL)
                 {
-                    let summary = take_overflow(connection, open, now);
+                    let summary = take_overflow(key, open, now);
                     self.write_summary(summary);
                 }
                 return false;
@@ -3759,6 +3856,7 @@ impl Recorder {
         open.runs.push(RefusalRun {
             grant_wire_id,
             verb,
+            connect: connect.cloned(),
             answer,
             grant_row,
             suppressed: 0,
@@ -3782,14 +3880,34 @@ impl Recorder {
     /// them still had outstanding.
     fn end_runs(&mut self, connection: ConnectionId, ends: impl Fn(&RefusalRun) -> bool) {
         let now = self.started.elapsed();
-        let Some(open) = self.refusal_runs.get_mut(&connection) else {
-            return;
-        };
         let mut summaries = Vec::new();
-        open.runs.retain_mut(|run| {
-            let ending = ends(run);
+        for (_, open) in self
+            .refusal_runs
+            .range_mut((connection, None)..)
+            .take_while(|((of, _), _)| *of == connection)
+        {
+            open.runs.retain_mut(|run| {
+                let ending = ends(run);
+                if ending {
+                    summaries.extend(take_summary(connection, run, now));
+                }
+                !ending
+            });
+        }
+        for summary in summaries {
+            self.write_summary(Some(summary));
+        }
+    }
+
+    /// End everything `connection` has open, its overflow counts included.
+    fn end_connection_runs(&mut self, connection: ConnectionId) {
+        self.end_runs(connection, |_| true);
+        let now = self.started.elapsed();
+        let mut summaries = Vec::new();
+        self.refusal_runs.retain(|key, open| {
+            let ending = key.0 == connection;
             if ending {
-                summaries.extend(take_summary(connection, run, now));
+                summaries.extend(take_overflow(key.clone(), open, now));
             }
             !ending
         });
@@ -3798,18 +3916,10 @@ impl Recorder {
         }
     }
 
-    /// End everything `connection` has open, its overflow count included.
-    fn end_connection_runs(&mut self, connection: ConnectionId) {
-        self.end_runs(connection, |_| true);
-        if let Some(mut open) = self.refusal_runs.remove(&connection) {
-            let summary = take_overflow(connection, &mut open, self.started.elapsed());
-            self.write_summary(summary);
-        }
-    }
-
     /// End every open run (shutdown).
     fn flush_all_refusal_runs(&mut self) {
-        let connections: Vec<ConnectionId> = self.refusal_runs.keys().copied().collect();
+        let connections: BTreeSet<ConnectionId> =
+            self.refusal_runs.keys().map(|(of, _)| *of).collect();
         for connection in connections {
             self.end_connection_runs(connection);
         }
@@ -3876,6 +3986,7 @@ fn take_summary(
         grant_wire_id: run.grant_wire_id,
         grant_row: run.grant_row,
         verb: run.verb,
+        connect: run.connect.clone(),
         answer: run.answer,
         repeats,
         total: run.total,
@@ -3884,7 +3995,7 @@ fn take_summary(
 
 /// [`take_summary`] for the refusals that fit no run.
 fn take_overflow(
-    connection: ConnectionId,
+    (connection, realm): RunsKey,
     open: &mut ConnectionRuns,
     now: Duration,
 ) -> Option<Event<'static>> {
@@ -3892,6 +4003,7 @@ fn take_overflow(
     let repeats = std::mem::take(&mut open.overflow_suppressed);
     (repeats > 0).then_some(Event::UseRefusalOverflow {
         connection,
+        realm,
         repeats,
         total: open.overflow_total,
     })
@@ -4882,6 +4994,7 @@ pub(crate) mod tests {
                 verb: Verb::DESIGNATE_FILE,
                 grant_row: Some(GrantId::from_u64_for_test(9)),
                 detail: None,
+                connect: None,
                 outcome,
             });
         };
@@ -4965,6 +5078,7 @@ pub(crate) mod tests {
                 verb: Verb::DESIGNATE_FILE,
                 grant_row: Some(GrantId::from_u64_for_test(9)),
                 detail: None,
+                connect: None,
                 outcome,
             });
         }
@@ -5051,6 +5165,7 @@ pub(crate) mod tests {
                 verb,
                 grant_row,
                 detail,
+                connect: None,
                 outcome,
             });
         }
@@ -5766,6 +5881,7 @@ pub(crate) mod tests {
                 verb: Verb::ACTUATE_POINTER,
                 grant_row: Some(GrantId::from_u64_for_test(1)),
                 detail: Some(detail),
+                connect: None,
                 outcome: &admitted,
             });
         }
@@ -5813,6 +5929,7 @@ pub(crate) mod tests {
             verb: Verb::ACTUATE_TEXT,
             grant_row: Some(GrantId::from_u64_for_test(1)),
             detail,
+            connect: None,
             outcome: &admitted,
         });
 
@@ -5880,6 +5997,7 @@ pub(crate) mod tests {
             verb: Verb::OBSERVE,
             grant_row: Some(GrantId::from_u64_for_test(1)),
             detail: None,
+            connect: None,
             outcome: &admitted,
         });
         let entries = read_log(&path);
@@ -5904,6 +6022,7 @@ pub(crate) mod tests {
             verb,
             grant_row: None,
             detail: None,
+            connect: None,
             outcome: &refused,
         });
     }
@@ -6016,6 +6135,7 @@ pub(crate) mod tests {
                 node,
                 expected_epoch: 3,
             }),
+            connect: None,
             outcome: &stale,
         });
     }
@@ -6067,6 +6187,7 @@ pub(crate) mod tests {
             verb: Verb::OBSERVE,
             grant_row: None,
             detail: None,
+            connect: None,
             outcome: &UseOutcome::Refused {
                 code: Refusal::NotGranted,
                 voiced: true,
@@ -6087,6 +6208,49 @@ pub(crate) mod tests {
         let uncounted: u64 = overflow.iter().map(|e| e.u64("repeats")).sum();
         assert_eq!(of_the_flood + uncounted, u64::from(FLOOD));
         assert_eq!(overflow.last().unwrap().u64("total"), uncounted);
+        cleanup(&path);
+    }
+
+    /// The egress proxy asks for every realm on one connection.
+    #[test]
+    fn one_realms_refused_connections_do_not_hide_anothers() {
+        let _fd = crate::capture::tests::fd_lock();
+        let (mut rec, path) = scratch_recorder("realm-flood");
+        let mut refuse = |realm: &str, host: String| {
+            let ask = EgressAsk {
+                endpoint: crate::grants::NetEndpoint { host, port: 443 },
+                asker: EgressAsker::Realm(RealmId::new(realm)),
+            };
+            rec.record(Event::UseDecision {
+                connection: ConnectionId::from_u64_for_test(1),
+                facet_wire_id: 0,
+                grant_wire_id: 0,
+                verb: Verb::EGRESS,
+                grant_row: None,
+                detail: None,
+                connect: Some(&ask),
+                outcome: &UseOutcome::Refused {
+                    code: Refusal::NotGranted,
+                    voiced: true,
+                },
+            });
+        };
+        for n in 0..500 {
+            refuse("realm-0", format!("h{n}.example"));
+        }
+        refuse("realm-1", "one.example".into());
+        rec.finish();
+
+        let entries = read_log(&path);
+        let full = of_kind(&entries, "use_decision");
+        assert_eq!(full.len(), MAX_RUNS_PER_CONNECTION + 1);
+        let last = full.last().unwrap();
+        assert_eq!(last.str("connect.realm"), "realm-1");
+        assert_eq!(last.str("connect.host"), "one.example");
+        let overflow = of_kind(&entries, "use_refusal_overflow");
+        assert!(overflow.iter().all(|e| e.str("realm") == "realm-0"));
+        let uncounted: u64 = overflow.iter().map(|e| e.u64("repeats")).sum();
+        assert_eq!(uncounted, 500 - MAX_RUNS_PER_CONNECTION as u64);
         cleanup(&path);
     }
 
@@ -6127,6 +6291,7 @@ pub(crate) mod tests {
                 verb: Verb::OBSERVE,
                 grant_row: Some(GrantId::from_u64_for_test(1)),
                 detail: None,
+                connect: None,
                 outcome: &admitted,
             });
         }

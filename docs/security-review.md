@@ -59,6 +59,11 @@ added here.
   environment), and what `vitrin-realm-init` confines it to. `SECURITY.md`
   describes the outside verification the core performs; a path past it is a
   core finding.
+- **The egress proxy.** In a session started with `--egress-proxy`, an app in a
+  confined realm can write bytes to `vitrin-egress-proxy`, which parses them as
+  SOCKS5 or HTTP `CONNECT` (`services/egress-proxy/src/front.rs`) and runs
+  outside every realm with the user's full network access. A connection the
+  core did not admit, or one that outlives its grant, is in scope.
 - **The consent surface.** The core-rendered prompt, its exclusive input grab,
   and the origin tag that separates physical input from injected input. A
   client that can draw over, occlude or spoof the prompt, escape the grab, or

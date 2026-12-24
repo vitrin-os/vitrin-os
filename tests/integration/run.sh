@@ -232,6 +232,16 @@ PROPERTY_GATES=(
                                 # exactly one slot when the cursor does.
                                 # Deliberately NOT a milestone gate: M2.5's is
                                 # ★P2.6.9 (test_real_ransomware.py), the milestone gate above.
+  test_real_egress.py           # P2.7.3 (#197): real `curl` in a confined realm
+                                # gets a page byte for byte through
+                                # `vitrin-egress-proxy` under an `egress` grant
+                                # over that host and port, and is refused
+                                # without one, in one run. How soon a grant's
+                                # end refuses the next CONNECT and closes a live
+                                # transfer is measured, against a round trip
+                                # measured in the same run. Deliberately NOT a
+                                # milestone gate: M2.5's egress half is ★P2.7.6
+                                # (#200), unwritten.
   test_real_node_text.py        # GHSA-5w2m-3xjh-843c: under a `node:` grant over
                                 # one entry of a real GTK form, a text with a
                                 # Tab in it is refused whole and no other entry

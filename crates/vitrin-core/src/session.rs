@@ -92,16 +92,18 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::ops::ControlFlow;
-use std::os::fd::{BorrowedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{LoopHandle, RegistrationToken};
+use vitrin_egress_proxy::ToCore;
 use vitrin_ipc::{
     Connection, ConnectionEvent, ConnectionSource, Listener, ListenerEvent, ListenerSource, Outbox,
     TransportError,
 };
+use vitrin_protocol::generated::vitrin_grant::Refusal;
 
 use crate::admission::{
     principal_fd_ceiling, LogThrottle, MAX_PRINCIPAL_CONNECTIONS, MAX_UNAUTHENTICATED,
@@ -110,8 +112,9 @@ use crate::capture::RealmViewFrame;
 use crate::consent::grab::ConsentGrab;
 use crate::consent::ConsentSurface;
 use crate::dmabuf::DmabufImporter;
-use crate::enforcement::{LaunchAsk, LaunchRefusal, LayoutAct, LayoutMode};
-use crate::grants::{GrantTable, RealmId};
+use crate::egress::{ConnectEnd, ConnectId, Egress, Link, Opening};
+use crate::enforcement::{EgressAsk, EgressAsker, LaunchAsk, LaunchRefusal, LayoutAct, LayoutMode};
+use crate::grants::{ConnectionStanding, GrantId, GrantTable, NetEndpoint, RealmId};
 use crate::identity::StaticVerifier;
 use crate::input::{InputRouter, PhysicalPresenceMap, PreemptionHook, SeatInput};
 use crate::lifecycle::{
@@ -257,6 +260,10 @@ pub(crate) struct RuntimeSeed {
     /// and refusing every ask at the card -- would be a deployment error
     /// wearing a human decision's clothes.
     pub picker_root: Option<crate::picker::session::PickerRoot>,
+    /// `--egress-proxy`: the socket the out-of-core proxy listens on (P2.7.3,
+    /// issue #197). `None` is a session without one, which answers every
+    /// admitted `egress` use `internal`.
+    pub egress_proxy: Option<PathBuf>,
 }
 
 /// Everything one running session owns that is not presentation, living in
@@ -560,6 +567,8 @@ pub(crate) struct Kernel {
     /// what makes "an outstanding ask never pins a file" a property of the
     /// types rather than a rule.
     pub deliveries: crate::picker::delivery::DeliveryTable,
+    /// The link to the out-of-core egress proxy (P2.7.3), and what it owes.
+    pub egress: Egress,
     /// **The directory the picker browses from**, from the seed. `None`
     /// disables designation entirely; see [`RuntimeSeed::picker_root`].
     pub picker_root: Option<crate::picker::session::PickerRoot>,
@@ -1170,6 +1179,7 @@ impl<H: PreemptionHook> Runtime<H> {
             screenshot_writer,
             backlight: backlight_device,
             picker_root,
+            egress_proxy,
         } = seed;
         Self {
             kernel: Kernel {
@@ -1193,6 +1203,7 @@ impl<H: PreemptionHook> Runtime<H> {
                 deliveries: crate::picker::delivery::DeliveryTable::default(),
                 picker_root,
                 picker: None,
+                egress: Egress::new(egress_proxy),
             },
             listener: Some(listener),
             conns: BTreeMap::new(),
@@ -1283,6 +1294,17 @@ impl<H: PreemptionHook> Runtime<H> {
         for (id, mut conn) in open {
             tracing::debug!(%id, "tearing down principal connection at shutdown");
             conn.server.teardown(
+                &mut self.kernel.petitions,
+                &mut self.kernel.grants,
+                &mut self.kernel.recorder,
+                Instant::now(),
+            );
+        }
+        if let Some((mut link, openings)) = self.kernel.egress.detach() {
+            for (connect, opening) in openings {
+                journal_connect(self, connect, opening, "connection_gone");
+            }
+            link.server.teardown(
                 &mut self.kernel.petitions,
                 &mut self.kernel.grants,
                 &mut self.kernel.recorder,
@@ -1409,6 +1431,14 @@ where
         interval_ms = SWEEP_INTERVAL.as_millis(),
         "expiry sweeps armed (advisory: authority is re-checked at use time)"
     );
+    // The egress proxy, now and then once a second for as long as it is away
+    // (`crate::egress`).
+    if runtime.kernel.egress.is_configured() {
+        handle.insert_source(Timer::immediate(), |_now, _, host: &mut H| {
+            attach_egress_proxy(host);
+            TimeoutAction::ToDuration(SWEEP_INTERVAL)
+        })?;
+    }
     Ok(())
 }
 
@@ -1680,6 +1710,7 @@ fn attach_spawned_realm<H: RuntimeHost>(
     // Step 2: `configure` on the still-blocking fd, before calloop owns it.
     let mut server = spawned.start_shim_session(geom)?;
 
+    let egress_listener = spawned.take_egress_listener();
     let parts = spawned.into_parts();
     let handle = host.loop_handle();
     // `adopt` hands the connection to this closure and takes back the way to
@@ -1771,6 +1802,12 @@ fn attach_spawned_realm<H: RuntimeHost>(
             arrangement: LayoutMode::Fullscreen,
         },
     );
+    if let Some(listener) = egress_listener {
+        runtime
+            .kernel
+            .egress
+            .serve_realm(realm_id.clone(), listener);
+    }
     if !runtime.kernel.realms.mark_running(realm_id, pid) {
         // A realm the registry does not know is a wiring bug rather than a
         // runtime condition, and it is invisible without this: `Configured`
@@ -3905,6 +3942,11 @@ fn close_principal<H: RuntimeHost>(host: &mut H, id: ConnectionId, cause: CloseC
     for (entry, why) in runtime.kernel.deliveries.withdraw_connection_by_id(id) {
         journal_abandoned(runtime, entry, why);
     }
+    // ...and the connections it had asked for (P2.7.3). The proxy learns that
+    // the rows behind them ended at the end of this turn (`service_egress`).
+    for (connect, opening) in runtime.kernel.egress.forget_connection(id) {
+        journal_connect(runtime, connect, opening, "connection_gone");
+    }
     if let Some(deadline) = conn.deadline.take() {
         handle.remove(deadline);
     }
@@ -3942,6 +3984,13 @@ fn dispatch_principal<H: RuntimeHost>(
         // agent never received.
         ConnectionEvent::Woken => {
             deliver_agent_copy(host, id, conn);
+            // ...and so does a connected socket (P2.7.3). A failed send needs
+            // nothing here: the source reports it and the connection closes.
+            if let Some(state) = host.runtime().conns.get_mut(&id) {
+                let _ = state
+                    .server
+                    .deliver_connects(&mut |frame, fd| vitrin_ipc::reply(conn, frame, fd));
+            }
         }
         ConnectionEvent::Message(msg) => {
             // Chokepoint-admitted actuations land here first rather than
@@ -4211,6 +4260,13 @@ fn dispatch_principal<H: RuntimeHost>(
                         }
                     }
                 };
+                // **The connect sink** (P2.7.3, issue #197): the request goes
+                // to the proxy, and its answer settles the obligation.
+                let egress = &mut kernel.egress;
+                let held = state.server.held_sockets();
+                let mut connect = |grant: GrantId, endpoint: &NetEndpoint| {
+                    egress.open(id, grant, endpoint, held, now)
+                };
                 let mut launch = |ask: LaunchAsk<'_>| {
                     // Resolved per launch rather than per dispatch: this
                     // reads `$XDG_RUNTIME_DIR` and can fail, and a launch is
@@ -4260,6 +4316,7 @@ fn dispatch_principal<H: RuntimeHost>(
                     launch: &mut launch,
                     own_designation_pending,
                     designate: &mut designate,
+                    connect: &mut connect,
                     recorder: &mut kernel.recorder,
                 };
                 let mut send =
@@ -4432,6 +4489,309 @@ fn deliver_agent_copy<H: RuntimeHost>(
         return;
     };
     shim.outbox.wake();
+}
+
+/// Reach the egress proxy, unless there is a link to it already.
+fn attach_egress_proxy<H: RuntimeHost>(host: &mut H) {
+    let handle = host.loop_handle();
+    let runtime = host.runtime();
+    let Some(conn) = runtime.kernel.egress.dial() else {
+        return;
+    };
+    let peer = conn.peer_cred();
+    let id = runtime.kernel.petitions.register_connection();
+    let registered = ConnectionSource::with_outbox(conn)
+        .map_err(|err| err.to_string())
+        .and_then(|(source, outbox)| {
+            let token = handle
+                .insert_source(source, move |event, conn, host: &mut H| {
+                    dispatch_egress_proxy(host, id, event, conn);
+                    keep_reading(host.runtime().kernel.egress.is_link(id))
+                })
+                .map_err(|err| err.to_string())?;
+            Ok((token, outbox))
+        });
+    match registered {
+        Ok((token, outbox)) => runtime.kernel.egress.attach(Link {
+            id,
+            server: PrincipalServer::for_egress_proxy(peer, id),
+            outbox,
+            token,
+        }),
+        Err(err) => tracing::warn!(%err, "could not register the link to the egress proxy"),
+    }
+}
+
+/// Dispatch one event from the egress proxy.
+fn dispatch_egress_proxy<H: RuntimeHost>(
+    host: &mut H,
+    id: ConnectionId,
+    event: ConnectionEvent,
+    conn: &mut calloop::generic::NoIoDrop<Connection>,
+) {
+    match event {
+        ConnectionEvent::Woken => {}
+        ConnectionEvent::Message(msg) => {
+            if let Err(why) = hear_egress_proxy(host.runtime(), id, msg, Instant::now()) {
+                tracing::warn!(why, "closing the link to the egress proxy");
+                detach_egress_proxy(host, CloseCause::CoreInitiated);
+                return;
+            }
+        }
+        ConnectionEvent::Disconnected | ConnectionEvent::Fault(_) => {
+            tracing::warn!("the egress proxy is gone, and every connection it made with it");
+            detach_egress_proxy(host, CloseCause::TransportInitiated);
+            return;
+        }
+    }
+    // A failed send needs nothing here: the source reports it as a fault.
+    let _ = host
+        .runtime()
+        .kernel
+        .egress
+        .flush(|frame, fd| vitrin_ipc::reply(conn, frame, fd));
+}
+
+/// Act on one frame from the egress proxy. `Err` says why the link must end.
+fn hear_egress_proxy<H: PreemptionHook>(
+    runtime: &mut Runtime<H>,
+    id: ConnectionId,
+    msg: vitrin_ipc::Message,
+    now: Instant,
+) -> Result<(), &'static str> {
+    let frame = ToCore::decode(&msg.bytes).map_err(|err| {
+        tracing::debug!(?err, "undecodable frame from the egress proxy");
+        "it sent something this core does not understand"
+    })?;
+    if let ToCore::Hello { version } = frame {
+        if version != vitrin_egress_proxy::VERSION {
+            return Err("it speaks another version of the link; both come from one build");
+        }
+        if !runtime.kernel.egress.greeted() {
+            return Err("it greeted this core twice");
+        }
+        tracing::info!(connection = %id, "egress proxy attached");
+        runtime
+            .kernel
+            .recorder
+            .record(crate::recorder::Event::EgressProxyAttached { connection: id });
+        return Ok(());
+    }
+    if !runtime.kernel.egress.is_ready() {
+        return Err("it spoke before greeting this core");
+    }
+    let (connect, end) = match frame {
+        ToCore::Hello { .. } => return Ok(()),
+        ToCore::Ask {
+            ask,
+            realm,
+            host,
+            port,
+        } => return judge_app_connection(runtime, ask, realm, NetEndpoint { host, port }, now),
+        ToCore::Connected { ask } => {
+            let fd: OwnedFd = msg
+                .fd
+                .ok_or("it sent a connection without its socket")?
+                .into();
+            // These come out of the principals' share of the table, like the
+            // connections they go to ([`crate::admission`]).
+            let end = if fd.as_raw_fd() < runtime.principal_fd_ceiling {
+                ConnectEnd::Connected(fd)
+            } else {
+                ConnectEnd::Denied(Refusal::Internal)
+            };
+            (ask, end)
+        }
+        ToCore::Failed { ask, reason } => (ask, ConnectEnd::Failed(reason)),
+        ToCore::Faulted { ask } => (ask, ConnectEnd::Denied(Refusal::Internal)),
+    };
+    let connect = ConnectId::new(connect);
+    // Nothing waits on it when its row or its deadline ended it first; the
+    // proxy has closed that connection or is about to.
+    if let Some(opening) = runtime.kernel.egress.settled(connect) {
+        settle_connect(runtime, connect, opening, end, now);
+    }
+    Ok(())
+}
+
+/// Judge one connection an app in a realm asked the proxy for, and answer the
+/// proxy (P2.7.3, issue #197).
+///
+/// The app named an endpoint and no grant, so the core finds the grant that
+/// covers it and presents it, **as its holder's use**: on the holder's own
+/// connection, where its rate bucket is. With none, the proxy's own server
+/// presents nothing and is refused for it. Either way the chokepoint decides,
+/// and the journal says so.
+fn judge_app_connection<H: PreemptionHook>(
+    runtime: &mut Runtime<H>,
+    ask: u32,
+    realm: u32,
+    endpoint: NetEndpoint,
+    now: Instant,
+) -> Result<(), &'static str> {
+    let Runtime { kernel, conns, .. } = runtime;
+    // The realm ended while the question was on its way. The proxy is told
+    // that, and lets go of the app's connection.
+    let Some(realm) = kernel.egress.realm(realm).cloned() else {
+        return Ok(());
+    };
+    let row = kernel.grants.row_for_endpoint(&realm, &endpoint, now);
+    let holder = row.and_then(|row| {
+        conns
+            .values_mut()
+            .map(|conn| &mut conn.server)
+            .find(|server| server.grant_wire_id(row).is_some())
+    });
+    let (server, row) = match holder {
+        Some(server) => (server, row),
+        None => (kernel.egress.server().ok_or("it has no link")?, None),
+    };
+    let presence = kernel.presence.borrow();
+    let mut ctx = ServerCtx {
+        verifier: &kernel.verifier,
+        petitions: &mut kernel.petitions,
+        realms: &kernel.realms,
+        grants: &mut kernel.grants,
+        now,
+        // Everything below is what other uses are judged by or handed to. A
+        // connection is made to no window, and the proxy already holds it.
+        realm_view: &|_| None,
+        realm_tree: &|_| None,
+        realm_is_live: &|_| false,
+        physical_realm: None,
+        presence: &presence,
+        attention: &kernel.attention,
+        actuations: &mut |_, _| {},
+        layout: &mut |_| {},
+        launch: &mut |_| Err(LaunchRefusal::Internal),
+        own_designation_pending: false,
+        designate: &mut |_| Err(crate::enforcement::DesignateRefusal::Unavailable),
+        connect: &mut |_, _| None,
+        recorder: &mut kernel.recorder,
+    };
+    let use_ = EgressAsk {
+        endpoint,
+        asker: EgressAsker::Realm(realm),
+    };
+    let answer = server.judge_app_connection(row, use_, &mut ctx);
+    kernel.egress.answer(ask, answer);
+    Ok(())
+}
+
+/// Give a principal the end of one `request_connect`, and journal it.
+fn settle_connect<H: PreemptionHook>(
+    runtime: &mut Runtime<H>,
+    connect: ConnectId,
+    opening: Opening,
+    end: ConnectEnd,
+    now: Instant,
+) {
+    // The grant is read again at the instant of delivery, as a designation's
+    // is: it may have died while the far end was answering.
+    let end = match runtime
+        .kernel
+        .grants
+        .connection_standing(opening.grant, now)
+    {
+        ConnectionStanding::Stands { .. } => end,
+        ConnectionStanding::Expired => ConnectEnd::Denied(Refusal::Expired),
+        ConnectionStanding::Revoked => ConnectEnd::Denied(Refusal::Revoked),
+    };
+    let outcome = end.label();
+    if let Some(conn) = runtime.conns.get_mut(&opening.connection) {
+        if conn.server.settle_connect(connect, end, now) {
+            conn.outbox.wake();
+        }
+    }
+    journal_connect(runtime, connect, opening, outcome);
+}
+
+fn journal_connect<H: PreemptionHook>(
+    runtime: &mut Runtime<H>,
+    connect: ConnectId,
+    opening: Opening,
+    outcome: &'static str,
+) {
+    runtime
+        .kernel
+        .recorder
+        .record(crate::recorder::Event::ConnectSettled {
+            connection: opening.connection,
+            connect,
+            grant_id: opening.grant,
+            outcome,
+        });
+}
+
+/// Forget the link to the egress proxy and answer what it leaves unanswered.
+fn detach_egress_proxy<H: RuntimeHost>(host: &mut H, cause: CloseCause) {
+    let handle = host.loop_handle();
+    let now = Instant::now();
+    let runtime = host.runtime();
+    let Some((mut link, openings)) = runtime.kernel.egress.detach() else {
+        return;
+    };
+    for (connect, opening) in openings {
+        let end = ConnectEnd::Denied(Refusal::Internal);
+        settle_connect(runtime, connect, opening, end, now);
+    }
+    let kernel = &mut runtime.kernel;
+    link.server.teardown(
+        &mut kernel.petitions,
+        &mut kernel.grants,
+        &mut kernel.recorder,
+        now,
+    );
+    if cause == CloseCause::CoreInitiated {
+        handle.remove(link.token);
+    }
+}
+
+/// Tell the egress proxy what ended since the last turn, answer the requests
+/// that ended with it, and arrange to be woken when the clock ends the next
+/// one ([`Egress::sweep`]).
+///
+/// Run every turn, so a revocation reaches the proxy from the turn that made
+/// it, whatever made it.
+fn service_egress<H: RuntimeHost>(host: &mut H, now: Instant) {
+    let handle = host.loop_handle();
+    let runtime = host.runtime();
+    if !runtime.kernel.egress.is_configured() {
+        return;
+    }
+    let Runtime { kernel, realms, .. } = &mut *runtime;
+    let served = |realm: &RealmId| {
+        realms
+            .get(realm)
+            .is_some_and(|realm| realm.server.is_some())
+    };
+    let over = kernel.egress.sweep(&kernel.grants, served, now);
+    for (connect, opening, code) in over {
+        settle_connect(runtime, connect, opening, ConnectEnd::Denied(code), now);
+    }
+    let egress = &mut runtime.kernel.egress;
+    let next = egress.next_deadline(&runtime.kernel.grants, now);
+    if egress.alarm.as_ref().map(|(at, _)| *at) == next {
+        return;
+    }
+    if let Some((_, token)) = egress.alarm.take() {
+        handle.remove(token);
+    }
+    let Some(at) = next else {
+        return;
+    };
+    // The turn is the whole point: this function runs at the end of it. The
+    // alarm forgets itself first, because a source that drops itself must not
+    // be removed again.
+    let armed = handle.insert_source(Timer::from_deadline(at), |_, _, host: &mut H| {
+        host.runtime().kernel.egress.alarm = None;
+        TimeoutAction::Drop
+    });
+    match armed {
+        Ok(token) => egress.alarm = Some((at, token)),
+        // The expiry sweep still ends the turn within a second of it.
+        Err(err) => tracing::warn!(%err, "the next egress deadline could not be armed"),
+    }
 }
 
 fn wire_kind(
@@ -6581,6 +6941,10 @@ pub(crate) fn post_dispatch<H: RuntimeHost>(host: &mut H) {
     // reads `dirty`. Backends that cannot host a prompt inherit the trait's
     // no-op and pay nothing here.
     host.service_consent(Instant::now());
+    // The egress proxy, before anything below can return early: what the turn
+    // revoked is revoked for a connection too, and a session with nothing to
+    // draw has as much to say to it as any other.
+    service_egress(host, Instant::now());
     // ...and the picker, immediately after and on identical terms (P2.6.6):
     // raising or lowering one is exactly what makes the frame dirty, and it
     // runs after consent for the same reason the lock does -- the journal
@@ -7590,6 +7954,7 @@ mod tests {
                 // all, so a session-level test cannot accidentally serve
                 // designations it never asked to serve.
                 picker_root: None,
+                egress_proxy: None,
             };
             let event_loop: EventLoop<'static, TestHost> =
                 EventLoop::try_new().expect("event loop");
@@ -9291,6 +9656,375 @@ mod tests {
             }
         }
         assert_eq!(of_kind("session_unlocked").len(), 1);
+    }
+
+    // -- the egress proxy link (P2.7.3, issue #197) --------------------------
+
+    use vitrin_egress_proxy::ToProxy;
+
+    /// This test in the proxy's place: the socket it would listen on, and the
+    /// core's connection to it. The shipped one is `services/egress-proxy`,
+    /// and what the two do together is `tests/integration/test_real_egress.py`.
+    struct ProxyEnd {
+        listener: std::os::unix::net::UnixListener,
+        link: Option<Connection>,
+        /// The number the core gave the rig's realm.
+        realm: u32,
+    }
+
+    impl ProxyEnd {
+        /// Give `rig` a proxy to dial, a realm with a listening socket, and a
+        /// link that has been greeted on both sides.
+        fn attach(rig: &mut Rig) -> Self {
+            let socket = rig.dir.join("egress.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            rig.host.runtime.kernel.egress = Egress::new(Some(socket));
+            rig.start_realm(&["--serve", "--animate", "100000"]);
+            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            rig.host
+                .runtime
+                .kernel
+                .egress
+                .serve_realm(RealmId::new(crate::realm::WELL_KNOWN_REALM_ID), port.into());
+            let mut proxy = ProxyEnd {
+                listener,
+                link: None,
+                realm: u32::MAX,
+            };
+            proxy.accept(rig);
+            proxy
+        }
+
+        /// Take the core's next attempt, and go through the greeting.
+        fn accept(&mut self, rig: &mut Rig) {
+            attach_egress_proxy(&mut rig.host);
+            let (stream, _) = self.listener.accept().expect("the core dials");
+            let link = Connection::from_fd(stream.into()).unwrap();
+            rustix::net::sockopt::set_socket_timeout(
+                &link,
+                rustix::net::sockopt::Timeout::Recv,
+                Some(Duration::from_secs(5)),
+            )
+            .unwrap();
+            self.link = Some(link);
+            assert_eq!(self.hear(rig), ToProxy::Hello { version: 1 });
+            self.say(rig, ToCore::Hello { version: 1 }, None);
+            let msg = self.recv(rig);
+            assert!(msg.fd.is_some(), "the realm's listening socket");
+            match ToProxy::decode(&msg.bytes).unwrap() {
+                ToProxy::Listen { realm } => self.realm = realm,
+                other => panic!("expected the realm, got {other:?}"),
+            }
+        }
+
+        fn link(&mut self) -> &mut Connection {
+            self.link.as_mut().expect("attached")
+        }
+
+        fn recv(&mut self, rig: &mut Rig) -> vitrin_ipc::Message {
+            rig.pump(Duration::from_millis(60));
+            let msg = self.link().recv_message().expect("the core has said it");
+            msg.expect("the core keeps the link")
+        }
+
+        fn hear(&mut self, rig: &mut Rig) -> ToProxy {
+            let msg = self.recv(rig);
+            assert!(msg.fd.is_none());
+            ToProxy::decode(&msg.bytes).expect("a frame of the link")
+        }
+
+        fn say(&mut self, rig: &mut Rig, frame: ToCore, fd: Option<BorrowedFd<'_>>) {
+            self.link().send_message(&frame.encode(), fd).unwrap();
+            rig.pump(Duration::from_millis(60));
+        }
+
+        /// An app in the rig's realm asks for `host:port`.
+        fn ask(&mut self, rig: &mut Rig, ask: u32, host: &str, port: u16) -> ToProxy {
+            let frame = ToCore::Ask {
+                ask,
+                realm: self.realm,
+                host: host.into(),
+                port,
+            };
+            self.say(rig, frame, None);
+            self.hear(rig)
+        }
+    }
+
+    fn egress_rig(label: &str) -> Rig {
+        Rig::new(
+            label,
+            ConsentPolicyArg {
+                policy: crate::petitions::ConsentPolicy::AutoApprove,
+                config: PetitionConfig::default(),
+            },
+        )
+    }
+
+    /// An agent holding `egress` over `net:example.com:443` on grant 4, with
+    /// its facet at 9. Returns the row.
+    fn egress_agent(rig: &mut Rig, expiry_ms: u32) -> (Connection, GrantId) {
+        let mut client = agent(&rig.socket);
+        send_preamble(&mut client);
+        let petition = vitrin_realm::requests::RequestGrant {
+            grant: 4,
+            consent: 5,
+            view: 6,
+            pointer: 7,
+            text: 8,
+            resource: "net:example.com:443".into(),
+            verbs: Verb::EGRESS,
+            expiry_ms,
+            max_event_rate: 0,
+            persistence: Persistence::WhileRunning,
+            flags: 0,
+        };
+        client.send_message(&petition.encode(3), None).unwrap();
+        let facet = vitrin_grant::requests::GetEgress { egress: 9 };
+        client.send_message(&facet.encode(4), None).unwrap();
+        rig.pump(Duration::from_millis(60));
+        assert_eq!(await_resolution(&mut client), Outcome::Granted);
+        let endpoint = NetEndpoint {
+            host: "example.com".into(),
+            port: 443,
+        };
+        let realm = RealmId::new(crate::realm::WELL_KNOWN_REALM_ID);
+        let grants = &rig.host.runtime.kernel.grants;
+        let row = grants.row_for_endpoint(&realm, &endpoint, Instant::now());
+        (client, row.expect("the grant covers it"))
+    }
+
+    fn request_connect(rig: &mut Rig, client: &mut Connection) {
+        let request = vitrin_protocol::generated::vitrin_egress::requests::RequestConnect {
+            host: "example.com".into(),
+            port: 443,
+        };
+        client.send_message(&request.encode(9), None).unwrap();
+        rig.pump(Duration::from_millis(60));
+    }
+
+    fn expect_egress_refusal(client: &mut Connection, code: Refusal) {
+        let msg = client.recv_message().unwrap().expect("a refusal");
+        let (id, refused) = vitrin_grant::events::Refused::decode(&msg.bytes, msg.fd).unwrap();
+        assert_eq!((id, refused.verb, refused.code), (4, Verb::EGRESS, code));
+    }
+
+    /// The whole of P2.7.3's core half, over the shipped event loop: an app
+    /// and an agent both reach the granted endpoint and no other, and the
+    /// grant's end ends both.
+    #[test]
+    fn the_proxy_serves_an_app_and_an_agent_until_their_grant_ends() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsFd;
+
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = egress_rig("egress-grant");
+        let mut proxy = ProxyEnd::attach(&mut rig);
+        let refused = |ask, code| ToProxy::Refuse {
+            ask,
+            code,
+            retry_after_ms: 0,
+        };
+
+        // No grant, no connection.
+        let answer = proxy.ask(&mut rig, 1, "example.com", 443);
+        assert_eq!(answer, refused(1, Refusal::NotGranted));
+
+        let (mut client, row) = egress_agent(&mut rig, 0);
+        let grant = row.as_u64();
+        let answer = proxy.ask(&mut rig, 2, "example.com", 443);
+        assert_eq!(answer, ToProxy::Allow { ask: 2, grant });
+        let answer = proxy.ask(&mut rig, 3, "example.com", 80);
+        assert_eq!(answer, refused(3, Refusal::NotGranted));
+
+        // The agent's own connection: the proxy is asked for it, and the
+        // socket it answers with is the one the agent gets.
+        request_connect(&mut rig, &mut client);
+        let ToProxy::Open {
+            ask: first,
+            grant: under,
+            host,
+            port,
+        } = proxy.hear(&mut rig)
+        else {
+            panic!("the core asks for the connection");
+        };
+        assert_eq!((under, host.as_str(), port), (grant, "example.com", 443));
+        let (theirs, mut far) = std::os::unix::net::UnixStream::pair().unwrap();
+        proxy.say(
+            &mut rig,
+            ToCore::Connected { ask: first },
+            Some(theirs.as_fd()),
+        );
+        let msg = client.recv_message().unwrap().expect("a connected");
+        let (_, event) = vitrin_protocol::generated::vitrin_egress::events::Connected::decode(
+            &msg.bytes, msg.fd,
+        )
+        .unwrap();
+        far.write_all(b"hello").unwrap();
+        let mut said = [0u8; 5];
+        std::fs::File::from(event.fd).read_exact(&mut said).unwrap();
+        assert_eq!(&said, b"hello");
+
+        // A second one is under way when the grant is revoked. Its end does
+        // not wait for the proxy, and the proxy is told to close the rest.
+        request_connect(&mut rig, &mut client);
+        let ToProxy::Open { ask: second, .. } = proxy.hear(&mut rig) else {
+            panic!("the core asks for the connection");
+        };
+        assert!(rig.host.runtime.kernel.grants.revoke(row));
+        assert_eq!(proxy.hear(&mut rig), ToProxy::Ended { grant });
+        expect_egress_refusal(&mut client, Refusal::Revoked);
+
+        // The proxy had it connected by then. Nobody gets it, and the link
+        // is none the worse.
+        let (late, _far) = std::os::unix::net::UnixStream::pair().unwrap();
+        proxy.say(
+            &mut rig,
+            ToCore::Connected { ask: second },
+            Some(late.as_fd()),
+        );
+        let answer = proxy.ask(&mut rig, 4, "example.com", 443);
+        assert_eq!(answer, refused(4, Refusal::Revoked));
+
+        let entries = rig.entries();
+        let of = |kind| crate::recorder::tests::of_kind(&entries, kind);
+        assert_eq!(of("egress_proxy_attached").len(), 1);
+        assert_eq!(of("use_decision").len(), 6, "one for every connection");
+        let ends: Vec<_> = of("connect_settled")
+            .iter()
+            .map(|entry| entry.str("outcome").to_owned())
+            .collect();
+        assert_eq!(ends, ["connected", "revoked"]);
+    }
+
+    /// Every socket the core holds for an agent is a descriptor the core does
+    /// not have for anything else.
+    #[test]
+    fn the_sockets_held_for_one_agent_are_bounded() {
+        use std::os::fd::AsFd;
+
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = egress_rig("egress-held");
+        let mut proxy = ProxyEnd::attach(&mut rig);
+        let (mut client, _) = egress_agent(&mut rig, 0);
+        let mut open = |rig: &mut Rig, client: &mut Connection| {
+            request_connect(rig, client);
+            match proxy.hear(rig) {
+                ToProxy::Open { ask, .. } => ask,
+                other => panic!("expected an Open, got {other:?}"),
+            }
+        };
+        // The first one is slow. The rest connect at once and wait behind it.
+        let slow = open(&mut rig, &mut client);
+        let rest: Vec<u32> = (1..crate::egress::MAX_OPENING)
+            .map(|_| open(&mut rig, &mut client))
+            .collect();
+        let connected = |proxy: &mut ProxyEnd, rig: &mut Rig, ask| {
+            let (theirs, _) = std::os::unix::net::UnixStream::pair().unwrap();
+            proxy.say(rig, ToCore::Connected { ask }, Some(theirs.as_fd()));
+        };
+        for ask in rest {
+            connected(&mut proxy, &mut rig, ask);
+        }
+        request_connect(&mut rig, &mut client);
+        connected(&mut proxy, &mut rig, slow);
+        rig.pump(Duration::from_millis(60));
+        for _ in 0..crate::egress::MAX_OPENING {
+            let msg = client.recv_message().unwrap().expect("a connected");
+            assert!(msg.fd.is_some());
+        }
+        expect_egress_refusal(&mut client, Refusal::Internal);
+
+        // They come out of the principals' share of the table as well.
+        rig.host.runtime.principal_fd_ceiling = 3;
+        request_connect(&mut rig, &mut client);
+        let ToProxy::Open { ask, .. } = proxy.hear(&mut rig) else {
+            panic!("the core asks for the connection");
+        };
+        connected(&mut proxy, &mut rig, ask);
+        rig.pump(Duration::from_millis(60));
+        expect_egress_refusal(&mut client, Refusal::Internal);
+    }
+
+    /// The clock ends a grant as surely as a revocation, and the proxy hears
+    /// it then and not at the next sweep.
+    #[test]
+    fn the_proxy_is_told_of_an_expiry_when_it_happens() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = egress_rig("egress-expiry");
+        let mut proxy = ProxyEnd::attach(&mut rig);
+        let (_client, row) = egress_agent(&mut rig, 700);
+        let grant = row.as_u64();
+        let answer = proxy.ask(&mut rig, 1, "example.com", 443);
+        assert_eq!(answer, ToProxy::Allow { ask: 1, grant });
+        let standing = |rig: &Rig| {
+            let grants = &rig.host.runtime.kernel.grants;
+            grants.connection_standing(row, Instant::now())
+        };
+        let ConnectionStanding::Stands { until: Some(at) } = standing(&rig) else {
+            panic!("the row stands until its expiry");
+        };
+        let armed = rig.host.runtime.kernel.egress.alarm.as_ref();
+        assert_eq!(armed.map(|(when, _)| *when), Some(at));
+        while standing(&rig) != ConnectionStanding::Expired {
+            rig.pump(Duration::from_millis(20));
+        }
+        assert_eq!(proxy.hear(&mut rig), ToProxy::Ended { grant });
+        assert!(rig.host.runtime.kernel.egress.alarm.is_none());
+    }
+
+    /// A proxy that dies takes its connections with it. The core answers what
+    /// it owed, refuses while there is none, and serves the realm again when
+    /// one is back.
+    #[test]
+    fn a_proxy_that_dies_owes_nothing_and_a_new_one_serves_the_same_realm() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = egress_rig("egress-restart");
+        let mut proxy = ProxyEnd::attach(&mut rig);
+        let (mut client, row) = egress_agent(&mut rig, 0);
+        request_connect(&mut rig, &mut client);
+        assert!(matches!(proxy.hear(&mut rig), ToProxy::Open { .. }));
+
+        proxy.link = None;
+        rig.pump(Duration::from_millis(60));
+        expect_egress_refusal(&mut client, Refusal::Internal);
+        request_connect(&mut rig, &mut client);
+        expect_egress_refusal(&mut client, Refusal::Internal);
+
+        let before = proxy.realm;
+        proxy.accept(&mut rig);
+        assert_eq!(proxy.realm, before);
+        let answer = proxy.ask(&mut rig, 1, "example.com", 443);
+        let grant = row.as_u64();
+        assert_eq!(answer, ToProxy::Allow { ask: 1, grant });
+
+        // The agent leaving takes its grant with it.
+        drop(client);
+        assert_eq!(proxy.hear(&mut rig), ToProxy::Ended { grant });
+    }
+
+    /// Nothing the proxy says is taken on trust: a frame out of turn ends the
+    /// link, and only the link.
+    #[test]
+    fn a_proxy_that_breaks_the_link_loses_it() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = egress_rig("egress-breach");
+        let mut proxy = ProxyEnd::attach(&mut rig);
+        let no_such_frame = vec![0, 0, 0, 0, 8, 0, 99, 0];
+        let greeted_twice = ToCore::Hello { version: 1 }.encode();
+        for bytes in [no_such_frame, greeted_twice] {
+            proxy.link().send_message(&bytes, None).unwrap();
+            rig.pump(Duration::from_millis(60));
+            assert!(!rig.host.runtime.kernel.egress.is_ready());
+            proxy.accept(&mut rig);
+        }
+        // A realm that ended is no longer the proxy's to ask about.
+        rig.host.runtime.realms.clear();
+        assert_eq!(
+            proxy.hear(&mut rig),
+            ToProxy::Unlisten { realm: proxy.realm }
+        );
     }
 
     struct ConsentPolicyArg {

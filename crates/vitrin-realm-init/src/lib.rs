@@ -90,6 +90,7 @@ pub mod widening;
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::num::NonZeroU16;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -652,6 +653,7 @@ const TAG_MOUNTED: u8 = 0x22;
 const TAG_FAIL: u8 = 0x23;
 const TAG_LANDLOCKED: u8 = 0x24;
 const TAG_FILTERED: u8 = 0x25;
+const TAG_LISTENING: u8 = 0x26;
 
 /// Where in the sequence the helper gave up.
 ///
@@ -713,6 +715,10 @@ pub enum Stage {
     /// `--seccomp=off`, so the helper does not fall back to "no filter" when
     /// it cannot install the one the table describes.
     Seccomp = 11,
+    /// The egress proxy's listening socket could not be made (P2.7.3, issue
+    /// #197). A refusal like the rest: the realm's environment names an
+    /// address that nothing would answer on.
+    Listener = 12,
 }
 
 impl Stage {
@@ -729,6 +735,7 @@ impl Stage {
             9 => Stage::Internal,
             10 => Stage::Landlock,
             11 => Stage::Seccomp,
+            12 => Stage::Listener,
             _ => return None,
         })
     }
@@ -806,6 +813,14 @@ pub enum Frame {
     /// the realm's *behaviour*, which is what
     /// `tests/integration/test_real_seccomp.py` measures from inside.
     Filtered { rows: u32, instructions: u32 },
+    /// helper -> core, sent by PID 1 before [`Frame::Mounted`] and only when
+    /// [`Config::egress_port`] asked for it (P2.7.3, issue #197). The one
+    /// frame that carries a descriptor: the socket listening on that port of
+    /// the realm's loopback.
+    ///
+    /// **Not taken on trust.** The core reads the socket's own network
+    /// namespace, address and state before it hands it to anyone.
+    Listening,
     /// helper -> core. A refusal, at a named stage, with the kernel's errno.
     Fail { stage: Stage, errno: i32 },
 }
@@ -824,6 +839,8 @@ pub enum CodecError {
     /// The config blob's Landlock selection is not one this build has a
     /// reading for. Refused rather than defaulted: see the decoder.
     Landlock { tag: u32, value: u32 },
+    /// The config blob's egress port is above 65535.
+    Port(u32),
     /// The blob is larger than [`CONFIG_MAX`].
     TooLarge(usize),
 }
@@ -838,6 +855,7 @@ impl std::fmt::Display for CodecError {
             CodecError::Landlock { tag, value } => {
                 write!(f, "no Landlock selection has tag {tag} and value {value}")
             }
+            CodecError::Port(p) => write!(f, "{p} is not a port"),
             CodecError::TooLarge(n) => write!(f, "config blob is {n} bytes, over {CONFIG_MAX}"),
         }
     }
@@ -900,6 +918,11 @@ pub struct Config {
     /// between two halves of one build, not the wire protocol, so carrying it
     /// here owes no IDL edit.
     pub landlock: LandlockRequest,
+    /// The port the realm's egress proxy is to be reached on (P2.7.3, issue
+    /// #197). `Some` makes the helper bind it on the realm's own loopback and
+    /// send the listening socket back ([`Frame::Listening`]); `None`, for a
+    /// session with no proxy, leaves the realm with nothing listening.
+    pub egress_port: Option<NonZeroU16>,
 }
 
 impl Frame {
@@ -936,6 +959,7 @@ impl Frame {
             Frame::Filtered { rows, instructions } => {
                 fixed(TAG_FILTERED, i64::from(*rows), u64::from(*instructions), 0)
             }
+            Frame::Listening => fixed(TAG_LISTENING, 0, 0, 0),
             Frame::Fail { stage, errno } => fixed(TAG_FAIL, i64::from(*errno), 0, *stage as u8),
         })
     }
@@ -971,6 +995,7 @@ impl Frame {
                 rows: a as u32,
                 instructions: b as u32,
             },
+            TAG_LISTENING => Frame::Listening,
             TAG_FAIL => Frame::Fail {
                 stage: Stage::from_u8(bytes[1]).ok_or(CodecError::Stage(bytes[1]))?,
                 errno: a,
@@ -1093,6 +1118,7 @@ impl Config {
         };
         put_u32(out, tag);
         put_u32(out, value);
+        put_u32(out, self.egress_port.map_or(0, |p| u32::from(p.get())));
     }
 
     fn decode(bytes: &[u8]) -> Result<Config, CodecError> {
@@ -1132,6 +1158,11 @@ impl Config {
             (2, _) => LandlockRequest::Off,
             (tag, value) => return Err(CodecError::Landlock { tag, value }),
         };
+        let port = c.u32()?;
+        let egress_port = match u16::try_from(port) {
+            Ok(port) => NonZeroU16::new(port),
+            Err(_) => return Err(CodecError::Port(port)),
+        };
         Ok(Config {
             schema_version,
             realm_id,
@@ -1146,6 +1177,7 @@ impl Config {
             argv,
             caps,
             landlock,
+            egress_port,
         })
     }
 }
@@ -1196,6 +1228,7 @@ mod tests {
             ],
             caps: TmpfsCaps::DEFAULT,
             landlock: LandlockRequest::Highest,
+            egress_port: NonZeroU16::new(1080),
         }
     }
 
@@ -1217,6 +1250,7 @@ mod tests {
         cfg.app_dir = None;
         cfg.binds.clear();
         cfg.render_nodes.clear();
+        cfg.egress_port = None;
         let frame = Frame::Config(Box::new(cfg));
         let bytes = frame.encode().expect("encodes");
         assert_eq!(Frame::decode(&bytes).expect("decodes"), frame);
@@ -1241,6 +1275,7 @@ mod tests {
                 rows: 13,
                 instructions: 38,
             },
+            Frame::Listening,
             Frame::Fail {
                 stage: Stage::Unshare,
                 errno: libc::EPERM,
@@ -1289,6 +1324,7 @@ mod tests {
             Stage::Internal,
             Stage::Landlock,
             Stage::Seccomp,
+            Stage::Listener,
         ] {
             let frame = Frame::Fail { stage, errno: 13 };
             let bytes = frame.encode().expect("encodes");
@@ -1308,7 +1344,7 @@ mod tests {
         );
         let assigned = (0u8..=32).filter(|v| Stage::from_u8(*v).is_some()).count();
         assert_eq!(
-            assigned, 11,
+            assigned, 12,
             "the wire vocabulary changed size. Add the new stage to the loop above as well as \
              to `from_u8`, or a realm's real refusal reaches the core as `helper_protocol`"
         );
@@ -1446,14 +1482,15 @@ mod tests {
     #[test]
     fn an_unknown_landlock_tag_is_refused_rather_than_defaulted() {
         // Non-vacuity for the arm above: the decoder really is reading those
-        // two trailing words, and it refuses rather than picking the safe
+        // two words, just before the blob's last, and it refuses rather than
+        // picking the safe
         // default. A helper that silently reinterprets a confinement request
         // journals a session nobody selected.
         let mut bytes = Frame::Config(Box::new(sample_config()))
             .encode()
             .expect("encodes");
         let len = bytes.len();
-        bytes[len - 8..len - 4].copy_from_slice(&7u32.to_le_bytes());
+        bytes[len - 12..len - 8].copy_from_slice(&7u32.to_le_bytes());
         assert!(matches!(
             Frame::decode(&bytes),
             Err(CodecError::Landlock { tag: 7, .. })
@@ -1465,11 +1502,24 @@ mod tests {
             .encode()
             .expect("encodes");
         let len = bytes.len();
-        bytes[len - 8..len - 4].copy_from_slice(&1u32.to_le_bytes());
-        bytes[len - 4..].copy_from_slice(&(LANDLOCK_BUILD_MAX_RUNG + 1).to_le_bytes());
+        bytes[len - 12..len - 8].copy_from_slice(&1u32.to_le_bytes());
+        bytes[len - 8..len - 4].copy_from_slice(&(LANDLOCK_BUILD_MAX_RUNG + 1).to_le_bytes());
         assert!(matches!(
             Frame::decode(&bytes),
             Err(CodecError::Landlock { tag: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn a_number_that_is_no_port_is_refused() {
+        let mut bytes = Frame::Config(Box::new(sample_config()))
+            .encode()
+            .expect("encodes");
+        let len = bytes.len();
+        bytes[len - 4..].copy_from_slice(&65536u32.to_le_bytes());
+        assert!(matches!(
+            Frame::decode(&bytes),
+            Err(CodecError::Port(65536))
         ));
     }
 

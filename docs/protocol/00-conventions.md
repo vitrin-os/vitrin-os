@@ -20,15 +20,12 @@ version-1 signature is byte-identical at version 2:
   already-allocated `layout_focus` and `layout_arrange` verbs are exercised;
 - the `designate_file` verb bit, the structural mint
   `vitrin_grant.get_powerbox`, and the
-  [`vitrin_powerbox`](13-vitrin_powerbox.md) interface it mints — refused
-  `unsupported` by **every** deployment so far, and the one addition here that
+  [`vitrin_powerbox`](13-vitrin_powerbox.md) interface it mints — the one addition here that
   also puts an fd-bearing event on the shim connection
   (`vitrin_shim_session.designation`);
 - the `egress` verb bit, the structural mint `vitrin_grant.get_egress` and the
   [`vitrin_egress`](19-vitrin_egress.md) interface it mints, through which that
-  verb is exercised — a verb **no deployment
-  serves** either, because the out-of-core proxy behind the facet does not
-  exist;
+  verb is exercised;
 - the `layout_held` entry on `vitrin_grant.outcome`.
 
 Those five are the version-2 additions that mint an **interface page**, which
@@ -62,7 +59,7 @@ Interface pages:
 - [16 — vitrin_launcher](16-vitrin_launcher.md) *(since version 2)*
 - [17 — vitrin_layout_focus](17-vitrin_layout_focus.md) *(since version 2)*
 - [18 — vitrin_layout_arrange](18-vitrin_layout_arrange.md) *(since version 2)*
-- [19 — vitrin_egress](19-vitrin_egress.md) *(since version 2; served by no deployment)*
+- [19 — vitrin_egress](19-vitrin_egress.md) *(since version 2)*
 
 One page here is not a page of this wire at all:
 [15 — vitrin-semantic-v1](15-vitrin-semantic-v1.md) describes a **Wayland**
@@ -326,10 +323,9 @@ defining a verb before serving it is structural rather than cosmetic, and for
 why "unserved" is a statement about a deployment rather than about the wire.
 
 **Two more verbs arrived in that staged posture and are governed by no part of
-this
-section**, named here because the enumeration above is the one a reader
-checks a claim about "which verbs are unserved" against — and one of the two
-has since left it.
+this section**, named here because the enumeration above is the one a reader
+checks a claim about "which verbs are unserved" against. Both have since left
+it.
 
 **`designate_file`** (64, added at P2.6.5) was refused `unsupported` by *every*
 deployment until P2.6.6 landed the core-drawn picker that mints a descriptor,
@@ -341,30 +337,25 @@ replacing the minimum line that had named the verb without describing it. Its
 facet, [`vitrin_powerbox`](13-vitrin_powerbox.md), landed with the bit.
 
 **`egress`** (128,
-added at P2.7.2) is refused `unsupported` by *every* deployment — not because
-of what a deployment declines, but because the out-of-core mediating proxy an
-outbound connection would be made through does not exist. Its facet does:
-[`vitrin_egress`](19-vitrin_egress.md) landed in the same task's second half,
-so the request to ask through is on the wire and the mechanism to answer with
-is not. Its authority is named by
+added at P2.7.2) was refused `unsupported` by *every* deployment until P2.7.3
+landed the out-of-core mediating proxy an outbound connection is made through,
+and the reference core has served it since. A deployment with no proxy answers
+`internal`. Its facet is [`vitrin_egress`](19-vitrin_egress.md). Its authority is named by
 the [`net:` resource selector](04-vitrin_grant.md#the-net-resource-prefix):
 `covers` is exact match, so no accepted selector can ever name more than one
 endpoint and a blanket egress grant is inexpressible rather than refused.
 
-Having a facet is not being served, and `egress` is the proof — as
-`designate_file` was until its mechanism landed: a facet is a request to ask
+Having a facet is not being served, as both showed until their mechanisms
+landed: a facet is a request to ask
 through, a mechanism is what answers.
 
-<!-- vitrin-verb-set: unserved-verbs = observe_cursor, egress | count: two -->
-So the count this enumeration exists to answer is **two**: `observe_cursor`
-and `egress` are the verbs no deployment serves today, and `layout_arrange`,
-`layout_focus`, `realm_launch` and `designate_file` have each left that
-posture. That count is
-not a sentence anyone has to remember: `cargo xtask verb-sets --check`
+<!-- vitrin-verb-set: unserved-verbs = observe_cursor | count: one -->
+So the count this enumeration exists to answer is **one**: `observe_cursor`
+is the verb no deployment serves today, and `layout_arrange`, `layout_focus`,
+`realm_launch`, `designate_file` and `egress` have each left that posture. That
+count is not a sentence anyone has to remember: `cargo xtask verb-sets --check`
 derives the set from the IDL and from the reference core's `SERVED_VERB_BITS`
-and fails on every surface still enumerating the old one — as it did on this
-very paragraph, which said "two" while a parallel branch was landing the
-third, and again when the core-drawn picker took `designate_file` back out.
+and fails on every surface still enumerating the old one.
 
 ---
 
@@ -552,11 +543,13 @@ no additional machinery (no serials, no per-message acks):
   event).
 
 Concretely: an event caused by request *N* is always delivered before the
-`done` of any `sync` issued after *N* — with one carve-out: **petition-lifecycle
-events** (`vitrin_grant.resolved`, `vitrin_consent.state`) wait on an unbounded
-human consent delay and do **not** participate in this rule. A `done` confirms
-that an earlier petition was registered and its consent initiated, never that
-it resolved (§6.4).
+`done` of any `sync` issued after *N* — with two carve-outs.
+**Petition-lifecycle events** (`vitrin_grant.resolved`, `vitrin_consent.state`)
+wait on an unbounded human consent delay and do **not** participate in this
+rule: a `done` confirms that an earlier petition was registered and its consent
+initiated, never that it resolved. **Terminals that wait** do not either: an
+admitted designation ask waits on the human, and an admitted `request_connect`
+on the far end (§6.4).
 
 ---
 
@@ -607,7 +600,7 @@ the only error enum, so all fatal codes are connection-global):
 | `version_unsupported` | 6 | `hello` offered a protocol version the server does not implement — i.e. above its maximum, since additive growth means a server implements every version up to its maximum; downgrade is refusal, not negotiation |
 | `auth_failed` | 7 | credential rejected: unknown identity, bad token, verifier failure, or `SO_PEERCRED` mismatch — never distinguished on the wire (uniform code, fixed message text, detail in the server log only, §7.1) |
 | `internal` | 8 | server-side failure that poisoned the connection |
-| `resource_exhausted` | 9 | a documented per-connection resource bound was breached: the petition-rate ceiling, the [refused-use ceiling](04-vitrin_grant.md#the-refused-use-ceiling), the live-object cap, or object-id exhaustion — denial-of-service confinement, not a semantic judgement |
+| `resource_exhausted` | 9 | a documented per-connection resource bound was breached: the petition-rate ceiling, the [refused-use ceiling](04-vitrin_grant.md#the-refused-use-ceiling), the live-object cap, the bound on unanswered [`request_connect`](19-vitrin_egress.md#request_connect)s, or object-id exhaustion — denial-of-service confinement, not a semantic judgement |
 
 **Shim log-only conditions** (defined here, but delivered as log-and-close, not
 as a wire code):
@@ -696,17 +689,10 @@ carries **no `retry_after_ms`** — a token bucket has a known refill time and a
 down host has none. The ordering is normative (the chokepoint answers first), so
 this class is unreachable for a principal whose grant does not cover the
 endpoint; [§6.1](#61-reply-bearing-requests) states the same argument as a
-question about terminal sets. **Nothing serves it today**: `egress` is refused
-`unsupported` by every deployment, so no grant resolves `granted` carrying the
-verb and the chokepoint answers every `request_connect` `not_granted` before
-any host is dialled. Since issue #322 the reference core does **dispatch** the
-facet's messages — `get_egress` mints, always legal and silent; a `port`
-outside 1–65535 is fatal `invalid_argument`; the use is then refused
-recoverably, connection intact — which makes this event **unreachable** there
-rather than undispatched, since it belongs to a use the chokepoint admitted and
-no `egress` use is. Dispatch is not authority: the verb did not move, and
-P2.7.3 still owns the proxy that would serve it. See
-[`vitrin_egress`](19-vitrin_egress.md#nothing-serves-this-interface-read-this-section-first).
+question about terminal sets. A mediating proxy that is not running is **not**
+in this class: it is part of this deployment, so its absence is
+`vitrin_grant.refused(egress, internal)`. See
+[`vitrin_egress`](19-vitrin_egress.md#who-serves-this-interface).
 
 **Shim fallback** — `vitrin_shim_surface.buffer_done(buffer_id, status)` with a
 non-`released` status is the recoverable dmabuf-import-fallback path
@@ -821,19 +807,9 @@ or vacant surfaces that on first *use* (e.g. petitions resolving
 `unavailable`, or an inert facet refusing `not_granted`), never at mint time.
 
 `get_egress` ([`vitrin_grant`](04-vitrin_grant.md#get_egress)) is the newest
-and is a mint like the other seven in every structural respect, including the
-one that reads oddest: no deployment serves the `egress` verb, so *every*
-facet it mints refuses `not_granted` on first use — and the mint is still
-always legal, because minting is not an authority oracle. That was for a time
-a claim the reference core contradicted: it dispatched neither `get_egress`
-nor `get_powerbox` nor either facet's own requests, so `vitrind` answered all
-of them `invalid_opcode` where this section says a mint is unrefusable. Issue
-#322 closed it — every one of the eight mints above now reaches a dispatch arm
-in that core, and the two staged facets refuse their uses `not_granted`
-recoverably. See
-[`vitrin_egress`](19-vitrin_egress.md#nothing-serves-this-interface-read-this-section-first)
-and [`vitrin_powerbox`](13-vitrin_powerbox.md#served-status), which keep the
-record of what an undispatched mint cost.
+and is a mint like the other seven in every structural respect: a facet minted
+from a grant that does not hold the verb refuses `not_granted` on first use, and
+the mint is still always legal, because minting is not an authority oracle.
 
 ### 6.1 Reply-bearing requests
 
@@ -850,8 +826,8 @@ record of what an undispatched mint cost.
 | `vitrin_egress.request_connect` *(since 2)* | `vitrin_egress.connected` **or** `vitrin_grant.refused(egress, …)` **or** `vitrin_egress.connect_failed` — three, see below |
 
 **Exactly-one-terminal rule.** Every reply-bearing request receives **exactly
-one** terminal event, in request order (petition resolution excepted — §4), and
-such terminals are **never
+one** terminal event, in request order (petition resolution excepted, and the
+terminals that wait on a human or a far end — §4, §6.4), and such terminals are **never
 coalesced**. For `capture_frame` the one-of pairing is forced by the type
 system: `fd` arguments have no null form, so failure must be a distinct event.
 `launch`'s pairing is the same shape for a different reason: a realm id has no
@@ -896,7 +872,7 @@ one request — that is the part of this rule that has not moved.
 exactly as `frame_ready`'s and `connected`'s are: an `fd` argument has no null
 form.
 
-**"In request order" is a named open gap on the powerbox pair, and today only
+**"In request order" is a named open gap on the powerbox pair, and only
 there.** The rule binds every implementation, and the reference core's
 designation machinery does not meet it — a live mispairing now that the core
 serves the verb (P2.6.6), recorded before it did. The miss is structural: an admitted
@@ -906,12 +882,11 @@ across *human* time, while a second ask behind it is refused
 answered at once — so the second terminal precedes the first, and
 [`refused`](13-vitrin_powerbox.md#refused) carries no id with which to re-pair
 them. Closing it needs per-facet ordering state the enforcement chokepoint does
-not have, and which no other verb has ever needed because every other admitted
-use completes inside the call it was asked in — **true of today rather than
-structurally**, since
-[`request_connect`](19-vitrin_egress.md#request_connect)'s admitted terminal is
-the far end's answer and cannot complete in the dispatch turn either, so egress
-takes the same shape the day a proxy exists for it to admit anything. Until then
+not have. [`request_connect`](19-vitrin_egress.md#request_connect)'s admitted
+terminal is the far end's answer and cannot complete in the dispatch turn
+either, but it does not have the gap: the reference core queues its terminals
+**per grant**, refusals included, which is the order that request's rule asks
+for. Until the powerbox's gap closes
 a client **must not
 pipeline designation asks**; the full statement, and why the id cannot simply be
 added to that event, is on
@@ -1079,12 +1054,20 @@ The barrier costs no id churn: the cookie is an echoed value, not a callback
 object. `sync` is valid only after `bound`, and there is no `sync` on shim
 connections.
 
-One exemption: petition-lifecycle events (`resolved`, `vitrin_consent.state`)
+Two exemptions. Petition-lifecycle events (`resolved`, `vitrin_consent.state`)
 wait on human consent and do not participate in the barrier. A `done` confirms
 that a preceding `request_grant` was processed — the petition registered, its
 consent initiated — but does **not** wait for that petition to resolve, so a
 blocking client reads `resolved` on its own schedule without deadlocking
 against an unrelated pending prompt.
+
+The terminal of an admitted designation ask
+([`request_file`](13-vitrin_powerbox.md#request_file), `request_dir`) waits on
+the human, and that of an admitted
+[`request_connect`](19-vitrin_egress.md#request_connect) on the far end. Neither
+participates in the barrier: `done` confirms the request was processed, and may
+arrive before its terminal and before any later terminal that has to wait behind
+that one.
 
 ---
 
@@ -1303,19 +1286,13 @@ connection may petition for `realm_launch` (512) and is answered rather than
 killed — `unsupported` there, because version 1 cannot mint the
 [`vitrin_launcher`](16-vitrin_launcher.md) facet at all. A recoverable answer
 standing where a fatal `invalid_argument` would otherwise fall is the entire
-reason a bit is defined **before it is served** — and `egress` (128) is the
-same staging carried one step further, in two moves rather than one: the bit
-landed with no message at all, its facet landed next, and *every* deployment
-still answers `unsupported` at every version because the proxy behind the
-facet does not exist (§5.1's razor: a well-formed
+reason a bit is defined **before it is served** (§5.1's razor: a well-formed
 request the deployment will not serve is recoverable). `realm_launch` was that
 staging's worked example, and a briefer one than the argument implies: the bit
 went on the wire in **WS-E.1.1**'s protocol half (#225), the reference core
 refused every petition naming it `unsupported`, and WS-E.1.1's core half (#207)
-served it two PRs later. It is served now — `observe_cursor`,
-`designate_file` and `egress` are
-the bits left standing in that posture, for three different missing mechanisms
-and none of them a missing facet any more — and the rule the example stood
+served it two PRs later. It is served now — `observe_cursor` is the bit left
+standing in that posture — and the rule the example stood
 for did not move with it: a deployment that does not serve a defined verb
 answers `unsupported`, never a killed connection.
 
@@ -1334,14 +1311,12 @@ made that fail closed rather than by promise: `SERVED_VERB_BITS` did not list
 the bit, and the unserved set is *derived* from the wire mask, so a verb nobody
 classified is refused.
 
-`egress` (128) is the third worked example, and its end is scheduled too but on
-a different mechanism: the bit landed at P2.7.2's first half with **no message
-at all**, its facet landed in the same task's second half, and what is still
-missing is the out-of-core mediating proxy a connection would be made through
-(P2.7.3). A facet is a request to ask through, not a mechanism to answer with,
-so gaining one narrowed the reason without ending it. The same
-`SERVED_VERB_BITS` omission that once held `designate_file` out makes it fail
-closed here.
+`egress` (128) is the third worked example, in three steps rather than two: the
+bit landed with **no message at all**, its facet landed next, and the
+out-of-core mediating proxy last (P2.7.3), with which the reference core serves
+the verb. A deployment with no proxy answers `internal`. The same
+`SERVED_VERB_BITS` omission that held `designate_file` out made it fail closed
+until then.
 
 > **Implementation status, stated rather than implied.** The rule above binds
 > the *protocol*. The shipped core does not yet implement it: `vitrind`
@@ -1516,11 +1491,9 @@ has forced a decomposition someone had planned as one interface: a
 (page 13, landed at P2.6.5) carries the filesystem half alone. A proposal
 for one facet covering two verbs is wrong on sight.
 
-**A verb having a facet does not make it served.** `egress` has one here and no
-deployment answers a petition naming it, because the mediating proxy behind
-the facet does not exist. This attribute's value set is about which verbs have
-a request to be exercised through; the served set is a property of a
-deployment and lives in the reference core, not on the wire.
+**A verb having a facet does not make it served.** This attribute's value set is
+about which verbs have a request to be exercised through; the served set is a
+property of a deployment and lives in the reference core, not on the wire.
 
 ### 8.3 Scanner lints
 
@@ -1575,7 +1548,7 @@ record of *how* it arrived, which is what a later seam copies.
 | capture streaming | new `since="2"` sibling messages on `vitrin_view` (a subscription request and its frame-push event, appended after the poll pair) | `capture_frame`/`frame_ready` stay valid forever; refusals still voice through `vitrin_grant.refused`, and each pushed frame carries one fd, so the one-fd rule holds |
 | realm enumeration events | new `since="2"` events on `vitrin_realm` | `vitrin_realm` is authority-free and carries no version-0 events; multi-realm phases add enumeration/lifecycle here instead of re-plumbing addressing |
 | drag intents | new `since="2"` sibling requests on `vitrin_actuator_pointer` | intent-level motion (drag with duration/easing, interpolated server-side) is added beside `move`/`button`/`scroll`, which stay valid forever |
-| ~~**egress vocabulary and facet**~~ **(both landed, version 2; the verb is served by nobody)** | one appended `verb` entry (`egress` = 128, from the repo-wide registry) plus a normative grammar for the `net:HOST:PORT` value of `request_grant`'s **existing** `resource` argument, landed with **no new message at all**; then, separately, the facet: a `since="2"` structural mint `vitrin_grant.get_egress` and the [`vitrin_egress`](19-vitrin_egress.md) interface it mints | The bit appends without touching existing bits, and a verb bit is not version-gated, so a version-1 connection naming it is answered `unsupported` rather than killed. The prefix needs no message because `resource` was type-prefixed and growable from day one; an unserved prefix already resolved `unsupported`, so defining one changes no existing client's behaviour. **This row is the worked example of vocabulary landing before its facet** — the first in this document — and of what that does and does not buy: while the facet was absent, `egress` was a verb no request exercised, which is why every deployment refused it; now the facet is present and **every deployment still refuses it**, because the out-of-core proxy behind it does not exist. A facet is a request to ask through, not a mechanism to answer with, and the refusal reason narrowing without going away is the shape to expect from staged verbs generally. The grammar is **wildcard-free by construction** (one host, one port; no `*`, no CIDR, no list, no range), so a blanket egress grant is *inexpressible* rather than refused by a policy someone can relax; that in turn is what makes `covers` **exact match** rather than a subsumption rule the server would have to invent — and exact match is in turn what makes "wildcard-free" hold whatever the host string contains, since no accepted selector can name more than one endpoint. **Two things this row states that nothing implements** — three until issue #322 — named so the row is not read as a description of behaviour: the address pin (the addresses a name resolved to at grant time belong in the **grant row** rather than in the proxy, so a proxy restart cannot re-resolve away from what the human approved — but there is no proxy, no resolver, and the row's `pinned_addrs` column is present-but-null; P2.7.3 and P2.7.4 own it); host validation (the parser enforces a denylist of the wildcard-bearing punctuation, not "a DNS name or an IP literal"; see [the `net:` prefix](04-vitrin_grant.md#the-net-resource-prefix) for the full gap list). **The third was the facet's own messages, and it closed at issue #322**: the reference core dispatched neither `get_egress` nor `request_connect`, so sending either was `invalid_opcode` rather than the recoverable refusal this document specifies. It now dispatches both — the mint is silent and always legal, `request_connect`'s `port` domain is enforced fatally, and the use is refused `not_granted`. The two delivery events stay unreachable there, because both belong to a use the chokepoint admitted and no `egress` use can be. **One tension this row previously left open and no longer does**: `interface/@verb` is one value per interface — the rule that forced the layout facet to be *two* interfaces — so a single `vitrin_powerbox` carrying both `designate_file` and `egress` requests cannot declare both. Same rule, same answer, now executed: `egress` has a **separate facet interface** of its own, and `vitrin_powerbox` will carry the filesystem half |
+| ~~**egress vocabulary and facet**~~ **(both landed, version 2)** | one appended `verb` entry (`egress` = 128, from the repo-wide registry) plus a normative grammar for the `net:HOST:PORT` value of `request_grant`'s **existing** `resource` argument, landed with **no new message at all**; then, separately, the facet: a `since="2"` structural mint `vitrin_grant.get_egress` and the [`vitrin_egress`](19-vitrin_egress.md) interface it mints | The bit appends without touching existing bits, and a verb bit is not version-gated, so a version-1 connection naming it is answered `unsupported` rather than killed. The prefix needs no message because `resource` was type-prefixed and growable from day one; an unserved prefix already resolved `unsupported`, so defining one changes no existing client's behaviour. **This row is the worked example of vocabulary landing before its facet**, and the facet before its mechanism: every deployment refused the verb until the out-of-core proxy landed (P2.7.3). A facet is a request to ask through, not a mechanism to answer with. The grammar is **wildcard-free by construction** (one host, one port; no `*`, no CIDR, no list, no range), so a blanket egress grant is *inexpressible* rather than refused by a policy someone can relax; that in turn is what makes `covers` **exact match** rather than a subsumption rule the server would have to invent — and exact match is in turn what makes "wildcard-free" hold whatever the host string contains, since no accepted selector can name more than one endpoint. **One thing this row states that nothing implements**: the address pin. The addresses a name resolved to at grant time belong in the **grant row** rather than in the proxy, so a proxy restart cannot re-resolve away from what the human approved; today the proxy resolves the name for every connection and the row's `pinned_addrs` column is present-but-null (P2.7.4; see [the `net:` prefix](04-vitrin_grant.md#the-net-resource-prefix)). `interface/@verb` is one value per interface, so `egress` has a **separate facet interface** of its own and `vitrin_powerbox` carries the filesystem half |
 | **a third terminal on a reply-bearing request** *(landed with the egress facet)* | a new event on the **facet**, beside the existing `connected`/`vitrin_grant.refused` pair — never a new code in `vitrin_grant.refusal` | `request_connect` is answered by one of **three** terminals, because a connection can fail without any server deciding anything. It is the **second** request family to need three, not the first: `request_file`/`request_dir` (the **powerbox facet** row further down) got there one task earlier, on the unrelated argument that a designation has *two answerers*. The row as first written said no other reply-bearing request offered more than two, which was false on the day it landed — the two facets were on parallel branches. The [exactly-one-terminal rule](#61-reply-bearing-requests) is untouched: three is the size of the set the one terminal is drawn from. `refusal` is the enforcement chokepoint's voice and every code in it names something a server decided about a grant; a host that is down decided nothing, and `not_granted` would be the worst available rounding, since an agent that hears it correctly stops asking. The seam generalizes: a later reply-bearing request whose failure is not the server's decision adds its own terminal on its own facet, and `refusal` stays what it is |
 | `actuate_key` verb | new appended entry in the `verb` bitfield + a later key-actuation facet | version-0 verb bits are untouched; a new power-of-two bit and its facet are additive — see the landed `realm_launch` row for the shape, including that the bit's *value* comes from the repo-wide allocation registry rather than from the next unused-looking power of two |
 | serving `observe_cursor` | no new message: the verb bit already exists and widens what the *existing* `frame_ready` composites for a grant that holds it | version 0 refuses the verb `unsupported`, so beginning to serve it changes no signature and no version-0 client's behavior (a client that never petitions for it sees nothing new) |
@@ -1611,9 +1584,7 @@ named here so their absence is understood as a decision, not an omission:
   are **not** a counter-example and are named here so they are not read as
   one: they grant a realm's outbound reach to one `host:port`
   through an out-of-core proxy, and say nothing about carrying *this
-  protocol* over a network. Nor is the verb served by any deployment — the
-  proxy does not exist — so what is on the wire today is the vocabulary and
-  the request shape, with nothing behind them.
+  protocol* over a network.
 - **Multi-realm** — version 1 serves exactly one well-known realm (`realm-0`).
   Version 2 raises the *count*: a deployment may serve `realm-0` plus further
   realms up to a limit of its own choosing (see

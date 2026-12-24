@@ -104,27 +104,13 @@ def _parse_verbs(verbs: int | Verb | Iterable[str | Verb]) -> int:
     # recoverable and is the answer the caller is entitled to see. Pre-empting
     # it locally would hide a deployment difference behind a client-side error.
     #
-    # vitrin-verb-set: unserved-verbs = observe_cursor, egress
+    # vitrin-verb-set: unserved-verbs = observe_cursor
     #
-    # Two of them -- observe.cursor and egress -- are refused by EVERY
-    # deployment today (no cursor delivery; no mediating proxy), and
-    # designate.file, realm.launch and the layout.* pair by any deployment
-    # that declines them. designate.file was in the first list until the
-    # reference core's core-drawn picker landed.
-    # The first list is derived from the reference core by `cargo xtask
-    # verb-sets --check`, so it cannot fall behind the way it did when
-    # `egress` landed; the second is a deployment property and cannot be
-    # listed at all.
-    #
-    # `designate.file` and `egress` each gained a facet (`vitrin_powerbox`,
-    # `vitrin_egress`) without becoming servable, and
-    # this comment said "no facet at all" of egress until it did. A facet is a
-    # request
-    # to ask through; the picker or the proxy behind it is what a deployment
-    # would need to
-    # answer with, and only that moves a verb off this list -- which is
-    # exactly what happened to `designate.file` when its picker landed, and
-    # has not happened to `egress`.
+    # One of them, observe.cursor, is refused by EVERY deployment today (no
+    # cursor delivery), and any other by a deployment that declines it. The
+    # first is derived from the reference core by `cargo xtask verb-sets
+    # --check`, so it cannot fall behind; the second is a deployment property
+    # and cannot be listed at all.
     return bits
 
 
@@ -1026,8 +1012,14 @@ class Realm(_Proxy):
         outside the subtree, ``observe_tree`` serves only the subtree, and a
         pointer or text actuation outside it raises ``NotGranted`` at the
         barrier. A ``node:`` petition may name ``observe``,
-        ``actuate.pointer`` and ``actuate.text`` only; any other verb, or any
-        other selector, resolves ``Unsupported``.
+        ``actuate.pointer`` and ``actuate.text`` only.
+
+        Or ``"net:HOST:PORT"``, one outbound endpoint, for ``egress`` alone
+        (P2.7.3): while the grant lives the realm's app may connect there
+        through its realm's proxy address. This SDK has no call that asks for
+        a connected socket of the agent's own. ``egress`` over any other
+        resource or beside another verb, any other verb over ``net:``, and any
+        other selector resolve ``Unsupported``.
 
         The five new ids follow the multi-new_id rule by construction:
         allocated contiguously from the strictly-increasing watermark

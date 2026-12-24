@@ -63,6 +63,12 @@ vitrin-ipc = { path = "../vitrin-ipc" }
 # binary at every confined spawn. Pure data plus libc on this side; no new
 # transitive surface.
 vitrin-realm-init = { path = "../vitrin-realm-init" }
+# The egress proxy's *library* half (P2.7.3, #197), and only that: the frames
+# the core and the proxy exchange, and the address and environment a realm
+# reaches the proxy by. The proxy itself is a separate process this crate
+# never starts; everything that parses what an app or a far end wrote is in
+# its binary, which nothing here links.
+vitrin-egress-proxy = { path = "../../services/egress-proxy" }
 # memfd_create + F_ADD_SEALS for the capture path (P1.3.6): every capture is
 # a fresh memfd sealed SHRINK|GROW|WRITE|SEAL before sending (the wire
 # contract's always-a-copy proof). Same crate and posture as vitrin-ipc

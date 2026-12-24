@@ -336,6 +336,14 @@ impl ResourceRef {
         }
     }
 
+    /// The `net:` selector, when this is one.
+    pub fn net_selector(&self) -> Option<&NetSelector> {
+        match self {
+            ResourceRef::Net(net) => Some(net),
+            ResourceRef::WholeRealm | ResourceRef::Node(_) => None,
+        }
+    }
+
     /// The `node:` selector, when this is one.
     pub fn node_selector(&self) -> Option<NodeSelector> {
         match self {
@@ -535,10 +543,12 @@ pub(crate) enum NetSelectorError {
     /// round-trip that makes the stored selector and the string the human
     /// was shown the same string.
     BadPort,
-    /// The host contains something the wildcard-free grammar forbids: `*`,
-    /// `/` (a CIDR suffix), `,` (a list), an empty label in any position
-    /// (a leading `.` -- the any-subdomain spelling -- a doubled `..`, or a
-    /// trailing `.`), whitespace, or a control character.
+    /// An unbracketed host that is not a DNS name or an IPv4 address in its
+    /// one canonical spelling: a character outside letters, digits, `-` and
+    /// `.`; an empty label in any position (a leading `.` -- the
+    /// any-subdomain spelling -- a doubled `..`, or a trailing `.`); a label
+    /// over 63 bytes or with a `-` at either end; more than DNS's 253 bytes in
+    /// all; or a name a resolver reads as a number (`127.1`, `0x7f000001`).
     ForbiddenHostSyntax,
     /// A bracketed host that is not a well-formed IPv6 literal, or an
     /// unbracketed host containing a `:` (which would make the final colon
@@ -559,20 +569,13 @@ impl NetSelector {
     /// policy someone can relax later. `covers` is exact match precisely
     /// because this function admits no pattern to be inexact about.
     ///
-    /// **What this does NOT do, stated so nobody infers it**: it does not
-    /// validate that the host is a well-formed DNS name or IP literal. It
-    /// enforces a *denylist* -- `*`, `/`, `,`, `[`, `]`, `:`, whitespace,
-    /// control characters, and an empty label in any position (a leading
-    /// `.`, a doubled `..`, a trailing `.`) -- and keeps
-    /// whatever else it was handed, so `net:-:443`,
-    /// `net:user@evil.com:443`, `net:999.999.999.999:443` and a Unicode
-    /// homograph of a real name all parse. None of them widens authority
-    /// ([`ResourceRef::covers`] is exact match, so no accepted selector can
-    /// name more than one endpoint -- that is the whole of what
-    /// "wildcard-free" buys), but a homograph is a confusion attack on the
-    /// *human*, and P2.7.3 -- the first task that renders one of these
-    /// strings on a consent card -- owns deciding the host charset before
-    /// it does.
+    /// **The host is one a human can read** (P2.7.3, the first change that
+    /// shows one on a consent card): ASCII letters, digits, `-` and `.`, so no
+    /// homograph of a familiar name parses. An internationalised name is
+    /// written in its `xn--` form, which is what is looked up and what the
+    /// card then shows. A name a resolver would read as an address in some
+    /// other spelling does not parse either: `127.1` and `0x7f000001` are both
+    /// `127.0.0.1`, and a card must not say otherwise.
     pub fn parse(selector: &str) -> Result<Self, NetSelectorError> {
         let rest = selector
             .strip_prefix(Self::PREFIX)
@@ -615,12 +618,6 @@ impl NetSelector {
             if host_part.contains(':') || host_part.contains(']') {
                 return Err(NetSelectorError::MalformedIpv6);
             }
-            if host_part
-                .chars()
-                .any(|c| matches!(c, '*' | '/' | ',' | '[') || c.is_whitespace() || c.is_control())
-            {
-                return Err(NetSelectorError::ForbiddenHostSyntax);
-            }
             // An EMPTY LABEL IN ANY POSITION, which is three spellings of
             // one rule. A leading dot is the any-subdomain spelling in every
             // syntax that has one; a doubled dot is how a parser is talked
@@ -631,8 +628,7 @@ impl NetSelector {
             // widen authority -- it would only mean a human who approved
             // `net:example.com:443` sees a connection to
             // `net:example.com.:443` refused, which is the surprising
-            // direction of a rule with no upside. Erring narrow is free
-            // here: nothing renders or accepts one of these strings yet.
+            // direction of a rule with no upside.
             //
             // The trailing case was MISSING while all three carriers of this
             // rule said "an empty label" -- the parse doc, the error
@@ -641,7 +637,26 @@ impl NetSelector {
             // parsing and round-tripping. Closed by making the code match
             // the three sentences rather than by narrowing the three
             // sentences, because the rule they state is the one intended.
-            if host_part.starts_with('.') || host_part.ends_with('.') || host_part.contains("..") {
+            //
+            // Nothing else is let through either: `*`, `/`, `,` and every
+            // other character outside a DNS name's own fail the same test.
+            let label = |label: &str| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            };
+            if host_part.len() > 253 || !host_part.split('.').all(label) {
+                return Err(NetSelectorError::ForbiddenHostSyntax);
+            }
+            // The last label decides whether a resolver tries the host as a
+            // number, so a host ending in one is an IPv4 address or nothing.
+            let last = host_part.rsplit('.').next().unwrap_or_default();
+            let numeric = last.bytes().all(|b| b.is_ascii_digit())
+                || last.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("0x"));
+            if numeric && host_part.parse::<std::net::Ipv4Addr>().is_err() {
                 return Err(NetSelectorError::ForbiddenHostSyntax);
             }
             NetHost::Plain(host_part.to_string())
@@ -659,6 +674,12 @@ impl NetSelector {
             NetHost::Plain(h) => format!("{}{}:{}", Self::PREFIX, h, self.port),
             NetHost::V6(h) => format!("{}[{}]:{}", Self::PREFIX, h, self.port),
         }
+    }
+
+    /// Whether this is the selector for `endpoint`: the same bytes and the
+    /// same port, and no normalising of either side (type docs).
+    pub fn names(&self, endpoint: &NetEndpoint) -> bool {
+        self.host() == endpoint.host && self.port.get() == endpoint.port
     }
 
     /// The host exactly as the selector spelled it (no brackets).
@@ -688,26 +709,19 @@ impl NetSelector {
 /// petition for any of them is a *recoverable* `unsupported` rather than an
 /// out-of-range bit that kills the connection.
 ///
-/// **Three of those six are now served.** `layout_arrange` (16) and
-/// `layout_focus` (32) joined at WS-E.1.4 (issue #210), and
-/// `realm_launch` (512) at WS-E.1.1 (issue #207): each has a facet
+/// **Five of those six are now served.** `layout_arrange` (16) and
+/// `layout_focus` (32) joined at WS-E.1.4 (issue #210), `realm_launch` (512)
+/// at WS-E.1.1 (issue #207), `designate_file` (64) at P2.6.6 (issue #190) and
+/// `egress` (128) at P2.7.3 (issue #197): each has a facet
 /// interface, a chokepoint arm and consent-prompt copy naming the
 /// consequence in plain language, which is the whole of what "this core
 /// serves the verb" means.
 ///
-/// <!-- vitrin-verb-set: unserved-verbs = observe_cursor, egress -->
-/// **Two stay out**, for two different missing mechanisms.
-/// `observe_cursor` (8) because per-principal cursor *delivery* is M2's, so
-/// serving the verb would promise a capture widened with a cursor this core
-/// does not have; `egress` (128) because the out-of-core mediating proxy a
-/// connection would be made through does not exist. `designate_file` (64) was
-/// the third until P2.6.6 landed the core-drawn picker. Both of the newer two
-/// have facets -- `vitrin_powerbox` and `vitrin_egress` -- and this doc named
-/// egress's missing facet as half its reason until it landed: a facet is a
-/// request to ask
-/// through, and only a mechanism to answer with moves a bit out of this set.
-/// None of the three names is transcribed: the set
-/// is [`UNSERVED_VERB_BITS`], derived below, and `cargo xtask verb-sets
+/// <!-- vitrin-verb-set: unserved-verbs = observe_cursor -->
+/// **One stays out**: `observe_cursor` (8), because per-principal cursor
+/// *delivery* is M2's, so serving the verb would promise a capture widened
+/// with a cursor this core does not have. The name is not transcribed: the
+/// set is [`UNSERVED_VERB_BITS`], derived below, and `cargo xtask verb-sets
 /// --check` holds every surface that spells it out to this constant.
 ///
 /// **`designate_file` (64) joined this constant at P2.6.6 (issue #190),
@@ -731,20 +745,12 @@ impl NetSelector {
 /// without describing it; that gap is closed, and it is recorded here
 /// because this is where a reader asks "is this bit safe to grant".
 ///
-/// **`egress` (128) is still deliberately absent**, on the terms
-/// `designate_file` used to share: it joined the wire at P2.7.2 (issue #196),
-/// its facet interface (`vitrin_egress`) dispatches since issue #322, and no
-/// proxy asks the chokepoint per connection (P2.7.3). **Dispatch is not
-/// authority**: a connection reaches the chokepoint as
-/// [`crate::enforcement::UseKind::Egress`] and is refused there --
-/// `not_granted` at the grant check, precisely because this constant omits
-/// the bit, and `internal` from its arm, which is the unreachable guard
-/// against an unserved verb being admitted at all. Leaving it out means
-/// [`UNSERVED_VERB_BITS`] picks it up by derivation and
-/// [`crate::petitions::PetitionRegistry::admit`] resolves every petition
-/// naming it `unsupported` **whole** -- so the failure mode if someone
-/// forgets the rest of E2.7 is a refusal, never a grant this core cannot
-/// enforce.
+/// **`egress` (128) joined at P2.7.3 (issue #197)**, with the out-of-core
+/// proxy that asks the chokepoint about every connection ([`crate::egress`]).
+/// It is served on the same terms: a session with no `--egress-proxy` admits
+/// the use and answers `internal`. Admission grants it only over one `net:`
+/// endpoint ([`crate::petitions`]), and the chokepoint compares every
+/// connection with that endpoint byte for byte.
 ///
 /// **Moving `realm_launch` in is the single largest widening this
 /// constant has taken**, and it is worth naming here rather than only at
@@ -784,7 +790,7 @@ impl NetSelector {
 /// then, from a client that is killed where the spec promises `unsupported`,
 /// is the expensive way. Flagged here rather than only in a plan document
 /// because this constant is where the fix has to land.
-pub(crate) const SERVED_VERB_BITS: u32 = 1 | 2 | 4 | 16 | 32 | 64 | 512;
+pub(crate) const SERVED_VERB_BITS: u32 = 1 | 2 | 4 | 16 | 32 | 64 | 128 | 512;
 
 /// The verb bits the IDL defines that this core does **not** serve. A
 /// petition naming any of these resolves `unsupported` -- whole, never
@@ -1218,6 +1224,33 @@ pub(crate) struct Allowed {
     /// resource. The table states it; the chokepoint, which holds the view's
     /// tree, judges it.
     pub node: Option<NodeSelector>,
+}
+
+/// Where a connection is asked to go: one host, spelled as whoever asked
+/// spelled it (an IPv6 literal without its brackets), and one port.
+///
+/// What was *asked for*, next to [`NetSelector`], which is what was granted.
+/// The host is a string from a client or an app and nothing has checked it;
+/// it is compared ([`NetSelector::names`]) and journaled escaped.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct NetEndpoint {
+    pub host: String,
+    pub port: u16,
+}
+
+/// What a row says about a connection that was admitted under it (P2.7.3):
+/// whether the connection may stay open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnectionStanding {
+    /// It may, until the instant given if there is one.
+    ///
+    /// A `once` row whose one use is spent stands here: that use was the
+    /// connection, so spending it cannot be what ends it.
+    Stands { until: Option<Instant> },
+    /// The row's time passed.
+    Expired,
+    /// The row was revoked, or is gone with the connection it was granted on.
+    Revoked,
 }
 
 /// Why the table refused a use: exactly the refusal codes a grant *row*
@@ -1666,6 +1699,66 @@ impl GrantTable {
         self.entries.get(&grant).map(|entry| &entry.row.realm_id)
     }
 
+    /// Whether `grant`'s resource is `endpoint` itself. A row over anything
+    /// else, the whole realm included, names no endpoint.
+    pub fn names_endpoint(&self, grant: GrantId, endpoint: &NetEndpoint) -> bool {
+        self.entries
+            .get(&grant)
+            .and_then(|entry| entry.row.resource_ref.net_selector())
+            .is_some_and(|net| net.names(endpoint))
+    }
+
+    /// **Which row an app's connection is presented under** (P2.7.3).
+    ///
+    /// A program in a realm names an endpoint and no grant, so the core looks
+    /// for one: a row over that realm and exactly that endpoint. This picks
+    /// which row is *judged* and never whether it allows anything: the row
+    /// goes to the chokepoint like any a client names, and no row at all goes
+    /// there too, as the `not_granted` it is.
+    ///
+    /// A live row before a dead one, so that a second grant for the same
+    /// endpoint outlives the first; a `while_running` row before a `once`, so
+    /// that a connection does not use up single-use authority another row
+    /// covers; then the newest. Dead rows are answered because their refusal
+    /// says why: `revoked` and `expired` tell more than `not_granted`.
+    pub fn row_for_endpoint(
+        &self,
+        realm: &RealmId,
+        endpoint: &NetEndpoint,
+        now: Instant,
+    ) -> Option<GrantId> {
+        self.rows(now)
+            .filter(|(row, _)| {
+                row.realm_id == *realm
+                    && row
+                        .resource_ref
+                        .net_selector()
+                        .is_some_and(|net| net.names(endpoint))
+            })
+            .max_by_key(|(row, state)| {
+                (
+                    *state == GrantState::Active,
+                    row.persistence == PersistenceRung::WhileRunning,
+                    row.grant_id,
+                )
+            })
+            .map(|(row, _)| row.grant_id)
+    }
+
+    /// Whether a connection admitted under `grant` may stay open at `now`.
+    pub fn connection_standing(&self, grant: GrantId, now: Instant) -> ConnectionStanding {
+        let Some(entry) = self.entries.get(&grant) else {
+            return ConnectionStanding::Revoked;
+        };
+        match entry.state_at(now) {
+            GrantState::Active | GrantState::Spent => ConnectionStanding::Stands {
+                until: entry.deadline,
+            },
+            GrantState::Expired => ConnectionStanding::Expired,
+            GrantState::Revoked => ConnectionStanding::Revoked,
+        }
+    }
+
     /// **Does any live row confer `verb` right now?** D-018(4)'s
     /// single-holder rule, asked at petition admission by
     /// [`crate::petitions::PetitionRegistry::admit`] for `layout_arrange`.
@@ -2073,11 +2166,12 @@ mod tests {
     // -- served vs. defined verbs ------------------------------------------
 
     #[test]
-    fn served_verb_bits_are_exactly_the_seven_facet_verbs() {
+    fn served_verb_bits_are_exactly_the_eight_facet_verbs() {
         // Pinned to the generated constants, not to a literal, so a verb
         // that ever changed value would fail here rather than silently
         // widening what this core claims to enforce.
         //
+        // Eight since P2.7.3 (issue #197), when `egress` got its proxy.
         // Seven since P2.6.6 (issue #190): `designate_file` joined the six
         // WS-E.1.1 left, which were `realm_launch`, the two layout verbs
         // WS-E.1.4 added and the three original facet verbs. Each has an
@@ -2107,6 +2201,7 @@ mod tests {
                 | Verb::LAYOUT_ARRANGE
                 | Verb::LAYOUT_FOCUS
                 | Verb::DESIGNATE_FILE
+                | Verb::EGRESS
                 | Verb::REALM_LAUNCH)
                 .bits()
         );
@@ -2145,15 +2240,8 @@ mod tests {
         // to make visible.
         //
         // **`egress` joined at P2.7.2 (issue #196)**, the second growth and
-        // for the mirror
-        // reason `realm_launch` left: the mechanism its refusal stands for
-        // does not exist. The out-of-core mediating proxy that would ask
-        // the chokepoint per connection is P2.7.3's. Its facet DOES exist --
-        // `vitrin_egress`, an interface of its own rather than a request on
-        // P2.6.5's filesystem powerbox, because `interface/@verb` is one
-        // value per interface -- and having a facet is not being served: a
-        // bit on the wire with no enforcement behind it is exactly what
-        // `unsupported` is for.
+        // for the mirror reason `realm_launch` left: it had a facet and no
+        // mechanism.
         //
         // **`designate_file` left this list at P2.6.6 (issue #190)**, the
         // second shrink for the reason `realm_launch` left at WS-E.1.1: the
@@ -2168,10 +2256,15 @@ mod tests {
         // A list, deliberately: this is a SET that has shrunk three times
         // (D-018's two verbs, then `realm_launch` at WS-E.1.1, then
         // `designate_file` at P2.6.6) and grown twice, and will move again
-        // when cursor delivery and the egress proxy land. Collapsing it to a
+        // when cursor delivery lands. Collapsing it to a
         // straight-line assertion would hide that shape and make the next
         // movement a rewrite rather than an edit.
-        for verb in [Verb::OBSERVE_CURSOR, Verb::EGRESS] {
+        //
+        // **`egress` left at P2.7.3 (issue #197)**, the third shrink on the
+        // same terms: the out-of-core proxy asks the chokepoint about every
+        // connection.
+        const STAGED: [Verb; 1] = [Verb::OBSERVE_CURSOR];
+        for verb in STAGED {
             assert!(
                 Verb::from_bits(verb.bits()).is_ok(),
                 "{verb:?} must decode: an out-of-range bit would be fatal, not `unsupported`"
@@ -2187,7 +2280,7 @@ mod tests {
         // from the list above. Asserted here rather than only in the
         // sibling test so the two halves of "moved from unserved to served"
         // are one failure when someone reverts half of it.
-        for left in [Verb::REALM_LAUNCH, Verb::DESIGNATE_FILE] {
+        for left in [Verb::REALM_LAUNCH, Verb::DESIGNATE_FILE, Verb::EGRESS] {
             assert_eq!(
                 left.bits() & SERVED_VERB_BITS,
                 left.bits(),
@@ -2238,29 +2331,39 @@ mod tests {
         // shapes rather than listing them, so a parser that started
         // accepting one is caught even for a spelling nobody wrote here.)
         for bad in [
-            "net:*.example.com:443",    // wildcard host
-            "net:*:443",                // bare wildcard
-            "net:.example.com:443",     // leading dot: the any-subdomain spelling
-            "net:example..com:443",     // doubled dot: an empty label mid-name
-            "net:example.com.:443",     // trailing dot: the DNS root label
-            "net:.:443",                // nothing but the separator
-            "net:10.0.0.0/8:443",       // CIDR
-            "net:a.com:443,b.com:443",  // list (the comma is in the host)
-            "net:example.com:443-8443", // port range
-            "net:example.com:443,80",   // port list
-            "net::443",                 // empty host
-            "net:example.com:0",        // port 0 is not an endpoint
-            "net:example.com:65536",    // out of range
-            "net:example.com:-1",       // signed
-            "net:example.com:+443",     // signed
-            "net:example.com: 443",     // whitespace
-            "net:example.com",          // no port at all
-            "net:2001:db8::1:443",      // unbracketed IPv6: ambiguous colon
-            "net:[2001:db8::1:443",     // unclosed bracket
-            "net:[not-an-address]:443", // brackets are not a smuggling route
-            "net:",                     // nothing at all
-            "surface:main",             // a different prefix entirely
-            "example.com:443",          // no prefix
+            "net:*.example.com:443",     // wildcard host
+            "net:*:443",                 // bare wildcard
+            "net:.example.com:443",      // leading dot: the any-subdomain spelling
+            "net:example..com:443",      // doubled dot: an empty label mid-name
+            "net:example.com.:443",      // trailing dot: the DNS root label
+            "net:.:443",                 // nothing but the separator
+            "net:10.0.0.0/8:443",        // CIDR
+            "net:a.com:443,b.com:443",   // list (the comma is in the host)
+            "net:example.com:443-8443",  // port range
+            "net:example.com:443,80",    // port list
+            "net::443",                  // empty host
+            "net:example.com:0",         // port 0 is not an endpoint
+            "net:example.com:65536",     // out of range
+            "net:example.com:-1",        // signed
+            "net:example.com:+443",      // signed
+            "net:example.com: 443",      // whitespace
+            "net:example.com",           // no port at all
+            "net:2001:db8::1:443",       // unbracketed IPv6: ambiguous colon
+            "net:[2001:db8::1:443",      // unclosed bracket
+            "net:[not-an-address]:443",  // brackets are not a smuggling route
+            "net:exa_mple.com:443",      // not a host name
+            "net:user@evil.com:443",     // userinfo
+            "net:-a.com:443",            // a label's edge
+            "net:ex\u{430}mple.com:443", // a homograph
+            "net:127.1:443",             // 127.0.0.1, spelled as a name
+            "net:0x7f000001:443",        // and again
+            "net:127.0.0.0x1:443",       // and again
+            "net:2130706433:443",        // and again
+            "net:127.0.0.01:443",        // and again
+            "net:999.999.999.999:443",   // no address at all
+            "net:",                      // nothing at all
+            "surface:main",              // a different prefix entirely
+            "example.com:443",           // no prefix
         ] {
             assert!(
                 NetSelector::parse(bad).is_err(),
@@ -2293,6 +2396,63 @@ mod tests {
         // would make every observe grant an egress grant.
         assert!(!ResourceRef::WholeRealm.covers(&held));
         assert!(!held.covers(&ResourceRef::WholeRealm));
+    }
+
+    #[test]
+    fn a_connection_is_presented_under_the_row_that_serves_it_best() {
+        let t0 = t0();
+        let mut table = GrantTable::new();
+        let endpoint = NetEndpoint {
+            host: "example.com".into(),
+            port: 443,
+        };
+        let mut row = |persistence, resource: &str, realm: &str| {
+            let mut spec = spec("vitrin://local/agent/a", Verb::EGRESS, None);
+            spec.resource_ref = ResourceRef::Net(net(resource));
+            spec.realm_id = RealmId::new(realm);
+            spec.persistence = persistence;
+            spec.expiry = Some(Duration::from_secs(60));
+            table.insert(spec, t0).unwrap()
+        };
+        let same = "net:example.com:443";
+        let running = row(PersistenceRung::WhileRunning, same, "realm-0");
+        let once = row(PersistenceRung::Once, same, "realm-0");
+        row(
+            PersistenceRung::WhileRunning,
+            "net:example.com:80",
+            "realm-0",
+        );
+        row(PersistenceRung::WhileRunning, same, "realm-1");
+        let realm = RealmId::new("realm-0");
+        let pick = |table: &GrantTable| table.row_for_endpoint(&realm, &endpoint, t0);
+
+        assert_eq!(pick(&table), Some(running), "single use is kept for last");
+        table.revoke(running);
+        assert_eq!(pick(&table), Some(once), "a live row before a dead one");
+        assert!(table.commit_use(once));
+        assert_eq!(
+            table.connection_standing(once, t0),
+            ConnectionStanding::Stands {
+                until: Some(t0 + Duration::from_secs(60))
+            },
+            "the connection is the use, so having used it does not end it"
+        );
+        assert_eq!(
+            table.connection_standing(once, t0 + Duration::from_secs(60)),
+            ConnectionStanding::Expired
+        );
+        assert_eq!(pick(&table), Some(running), "a dead row still says why");
+        assert_eq!(
+            table.connection_standing(running, t0),
+            ConnectionStanding::Revoked
+        );
+        table.remove(running);
+        table.remove(once);
+        assert_eq!(pick(&table), None);
+        assert_eq!(
+            table.connection_standing(running, t0),
+            ConnectionStanding::Revoked
+        );
     }
 
     #[test]

@@ -59,6 +59,8 @@ use vitrin_realm_init::{
 };
 
 mod landlock;
+#[cfg(test)]
+mod widening_tests;
 
 extern "C" {
     /// The environment this process was `execve`'d with -- exactly what
@@ -185,6 +187,42 @@ impl Chan {
                 bytes.len(),
                 libc::MSG_NOSIGNAL,
             )
+        };
+        if rc < 0 {
+            return Err(Fail::at(Stage::Internal));
+        }
+        Ok(())
+    }
+
+    /// [`Chan::send`], with one descriptor riding the datagram.
+    fn send_with_fd(&self, frame: &Frame, fd: RawFd) -> Result<(), Fail> {
+        let mut bytes = frame
+            .encode()
+            .map_err(|_| Fail::with(Stage::Internal, libc::EMSGSIZE))?;
+        let mut iov = libc::iovec {
+            iov_base: bytes.as_mut_ptr().cast(),
+            iov_len: bytes.len(),
+        };
+        const FD_LEN: libc::c_uint = std::mem::size_of::<RawFd>() as libc::c_uint;
+        // `u64`s for the alignment `cmsghdr` needs.
+        let mut control = [0u64; 8];
+        // SAFETY: `CMSG_SPACE` is arithmetic. `msghdr` is plain data and
+        // all-zero is valid. `control` is larger than one header and one
+        // descriptor, so `CMSG_FIRSTHDR` returns a pointer into it, aligned
+        // for the header, and `CMSG_DATA` one with room for the descriptor.
+        // Everything `message` points at outlives the call.
+        let rc = unsafe {
+            let mut message: libc::msghdr = std::mem::zeroed();
+            message.msg_iov = &mut iov;
+            message.msg_iovlen = 1;
+            message.msg_control = control.as_mut_ptr().cast();
+            message.msg_controllen = libc::CMSG_SPACE(FD_LEN) as _;
+            let header = libc::CMSG_FIRSTHDR(&message);
+            (*header).cmsg_level = libc::SOL_SOCKET;
+            (*header).cmsg_type = libc::SCM_RIGHTS;
+            (*header).cmsg_len = libc::CMSG_LEN(FD_LEN) as _;
+            libc::CMSG_DATA(header).cast::<RawFd>().write_unaligned(fd);
+            libc::sendmsg(self.0, &message, libc::MSG_NOSIGNAL)
         };
         if rc < 0 {
             return Err(Fail::at(Stage::Internal));
@@ -666,6 +704,13 @@ fn pid_one(
     check(unsafe { libc::setsid() }, Stage::Internal)?;
 
     build_mount_table(config, stage_dev)?;
+
+    // K8b. The egress proxy's listening socket (P2.7.3), made before the core
+    // may answer PROCEED and so before any program of the realm runs: nothing
+    // in the realm can have taken the port first.
+    if let Some(port) = config.egress_port {
+        listen_for_proxy(chan, port.get())?;
+    }
 
     // K9. Child-asserted, and journaled as such: a substituted helper could
     // send any numbers it liked, which is precisely why the core's root-view
@@ -1327,6 +1372,56 @@ fn lstat_path(path: &str) -> Result<libc::stat, Fail> {
     }
 }
 
+/// K8b. Listen on the realm's own loopback and hand the socket to the core,
+/// which passes it to the egress proxy (P2.7.3, issue #197).
+///
+/// **This is the whole of how a proxy outside the realm is reached from inside
+/// it.** A socket belongs to the network namespace it was made in, whoever
+/// holds it, so the proxy accepts the realm's connections without entering the
+/// realm, and nobody calls `setns(2)`: the one process already in the
+/// namespace makes the socket. The core could not. It has many threads,
+/// `setns` moves only the calling one, and that thread would then be the
+/// compositor's, inside a realm.
+///
+/// This process keeps no copy. The socket is close-on-exec besides, so neither
+/// the shim nor the app can inherit it.
+fn listen_for_proxy(chan: &Chan, port: u16) -> Result<(), Fail> {
+    // Only PID 1 of the realm's own namespace may do this. Anywhere else the
+    // socket would be in some other network namespace, the operator's
+    // included.
+    if unsafe { libc::getpid() } != 1 {
+        return Err(Fail::with(Stage::Listener, libc::EPERM));
+    }
+    // Nonblocking, because the flag is the socket's and not the descriptor's:
+    // the core keeps a copy to give a restarted proxy, and two readers of one
+    // queue must neither block in `accept`.
+    let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+    // SAFETY: no pointer arguments.
+    let sock = unsafe { libc::socket(libc::AF_INET, kind, 0) };
+    step("socket for the egress proxy", sock, Stage::Listener)?;
+    // SAFETY: `sockaddr_in` is plain data and all-zero is valid.
+    let mut address: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    address.sin_family = libc::AF_INET as libc::sa_family_t;
+    address.sin_port = port.to_be();
+    address.sin_addr.s_addr = u32::from(std::net::Ipv4Addr::LOCALHOST).to_be();
+    // SAFETY: `address` is a live `sockaddr_in` of the length passed.
+    let bound = unsafe {
+        libc::bind(
+            sock,
+            (&address as *const libc::sockaddr_in).cast(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    step("bind for the egress proxy", bound, Stage::Listener)?;
+    // SAFETY: no pointer arguments.
+    let listening = unsafe { libc::listen(sock, libc::SOMAXCONN) };
+    step("listen for the egress proxy", listening, Stage::Listener)?;
+    let sent = chan.send_with_fd(&Frame::Listening, sock);
+    // SAFETY: `sock` is this function's own.
+    unsafe { libc::close(sock) };
+    sent
+}
+
 /// K7. `SIOCSIFFLAGS` on `lo`, in the realm's own network namespace.
 fn bring_loopback_up() -> Result<(), Fail> {
     // The `ifreq` layout, spelled here rather than taken from `libc`: the
@@ -1826,6 +1921,34 @@ mod tests {
             "the measurement child did not exit normally"
         );
         libc::WEXITSTATUS(status)
+    }
+
+    /// **The egress listener is made after the fork and nowhere else** (P2.7.3,
+    /// issue #197): `listen_for_proxy` has one caller, `pid_one`, the body of
+    /// the forked child, and it refuses in any process that is not a
+    /// namespace's PID 1. Called too early it would bind on the operator's own
+    /// loopback.
+    #[test]
+    fn the_egress_listener_is_made_only_by_the_realms_pid_1() {
+        let source = include_str!("main.rs");
+        let production = source.split("\nmod tests {").next().unwrap();
+        let calls = production.matches("listen_for_proxy(").count();
+        assert_eq!(calls, 2, "the definition and one call");
+        let body = production.split("\nfn pid_one(").nth(1).unwrap();
+        let body = body.split("\n}\n").next().unwrap();
+        assert!(
+            body.contains("listen_for_proxy("),
+            "the call is in `pid_one`"
+        );
+        let forked = production.split("libc::fork()").nth(1).unwrap();
+        assert!(forked.contains("pid_one("), "which runs in the child");
+        let before = production.split("libc::fork()").next().unwrap();
+        assert!(!before.contains(" pid_one("), "and never before it");
+
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let chan = Chan(std::os::fd::AsRawFd::as_raw_fd(&ours));
+        let refused = listen_for_proxy(&chan, 1080).unwrap_err();
+        assert_eq!(refused.stage, Stage::Listener);
     }
 
     /// A directory of this test's own, plus one 100-byte file in it.
@@ -2359,6 +2482,7 @@ mod tests {
             argv: vec![OsString::from("/nonexistent/shim")],
             caps: TmpfsCaps::DEFAULT,
             landlock: LandlockRequest::Off,
+            egress_port: None,
         }
     }
 

@@ -272,28 +272,12 @@ same number on a parallel branch. Powerbox shipped first and keeps 3; opcodes
 follow declaration order and are immutable once shipped, so the unshipped one
 moved rather than the shipped one.
 
-**The use this mints cannot succeed at any deployment**, which it shares with
-`get_powerbox` alone among its four siblings and is a stronger statement than
-`get_launcher`'s ever was. `egress` is in no deployment's served set, so no
-grant resolves `granted` carrying it, so every `request_connect` through every
-facet minted here refuses `not_granted`. Minting is defined anyway, on exactly
-the terms `get_launcher` was defined on before any deployment served
-`realm_launch`: a mint that refused would be an authority oracle, and a facet
-that refuses on first use leaks nothing.
-
-> **Implementation status, stated rather than implied.** The reference core
-> implements this request (issue #322): `vitrind`'s grant-object dispatch
-> mints the facet, answers nothing on the wire, and refuses every
-> [`request_connect`](19-vitrin_egress.md#request_connect) asked through it
-> `not_granted` — "always legal" at the mint, "refuses at use" at the
-> chokepoint, exactly as this page describes. Nothing about the **verb** moved
-> with it: `egress` is served by nobody, and P2.7.3 still owns the proxy that
-> would change that. Until #322 this and `get_powerbox` were the two mints on
-> this interface a reader could not assume the shipped binary answered — both
-> were on the wire with no arm behind them, so both were answered fatal
-> `invalid_opcode` and the connection died. One change closed both, together
-> with the two facets' own requests, because a mint whose object serves no
-> request moves the identical defect one interface down.
+**Minting is not an authority oracle.** A facet minted from a grant that does
+not hold `egress` mints like any other and refuses `not_granted` on first use,
+recoverably. A facet minted from one that does is judged per
+[`request_connect`](19-vitrin_egress.md#request_connect), and the reference
+core has served it since P2.7.3 (issue #197); see [who serves this
+interface](19-vitrin_egress.md#who-serves-this-interface).
 
 ## Events
 
@@ -496,7 +480,7 @@ name unchanged. `egress` is the first such entry.
 | `layout_arrange` | 0x10 | yes | arrange the granted realm's view, through the [`vitrin_layout_arrange`](18-vitrin_layout_arrange.md) facet; **one holder per output** — a live grant carrying it, or a petition still pending for it — so a second petition while either exists resolves `layout_held` |
 | `layout_focus` | 0x20 | yes | bind the output to the granted realm and direct the human's input there, through the [`vitrin_layout_focus`](17-vitrin_layout_focus.md) facet |
 | `designate_file` | 0x40 | yes, since P2.6.6 — a deployment with no picker root it can open answers `internal`; the consent copy naming what approving it costs landed at P2.6.8 (D-048) | designate one file to the granted realm and the asking agent, or one directory subtree to the asking agent alone, through the [`vitrin_powerbox`](13-vitrin_powerbox.md) facet; the human picks in the core-drawn picker and what crosses is a **descriptor, never a path**. **A delivered fd cannot be recalled** — see [that page](13-vitrin_powerbox.md#revocation-cannot-recall-a-delivered-descriptor) |
-| `egress` | 0x80 | **no** — resolves `unsupported` everywhere | open one outbound connection to the single `host:port` this grant's [`net:` selector](#the-net-resource-prefix) names, through an out-of-core mediating proxy, using the [`vitrin_egress`](19-vitrin_egress.md) facet. The facet exists; **the proxy does not**, so no deployment serves the verb |
+| `egress` | 0x80 | yes, since P2.7.3 — petitioned **alone** and with exactly one `net:` selector; a deployment with no egress proxy answers `internal` | open one outbound connection to the single `host:port` this grant's [`net:` selector](#the-net-resource-prefix) names, through an out-of-core mediating proxy, using the [`vitrin_egress`](19-vitrin_egress.md) facet. Its connections [end with the grant](19-vitrin_egress.md#what-an-egress-grant-does-not-bound) |
 | `realm_launch` | 0x200 | yes | launch the realm template this grant addresses into a new realm instance, through the [`vitrin_launcher`](16-vitrin_launcher.md) facet |
 
 The **served** column describes the reference core. Whether a defined verb is
@@ -555,9 +539,9 @@ than assumed.
 
 A reserved-but-undefined bit is still **out of range on the wire**, so
 petitioning for 256 today is fatal `invalid_argument`, not
-`unsupported`. Petitioning for 64 or 128 is now `unsupported` instead — that
-flip, from a killed connection to an answer, is the whole of what "defining a
-bit before serving it" buys.
+`unsupported`. Petitioning for 64 or 128 at a deployment that does not serve
+them is `unsupported` instead — that flip, from a killed connection to an
+answer, is the whole of what "defining a bit before serving it" buys.
 
 #### The `net:` resource prefix
 
@@ -571,13 +555,28 @@ its type-prefixed vocabulary, spelled:
 net:HOST:PORT
 ```
 
+A `net:` petition names `egress` and **no other verb**, and an `egress`
+petition carries **exactly one** `net:` selector. Every other pairing resolves
+`unsupported` whole: an endpoint narrows no other verb, and `egress` over a
+whole realm would be a connection to anywhere.
+
 The grammar is **wildcard-free by construction**, and that is the point rather
 than a restriction someone will later relax:
 
 | element | admitted | refused |
 |---|---|---|
-| host | exactly one — a DNS name, an IPv4 literal, or a **bracketed** IPv6 literal (`[2001:db8::1]`) | `*`, `*.example.com`, a leading `.`, an empty label, a CIDR suffix (`10.0.0.0/8`), a comma-separated list, whitespace, an unbracketed IPv6 literal |
+| host | exactly one — a DNS name, an IPv4 literal, or a **bracketed** IPv6 literal (`[2001:db8::1]`) | `*`, `*.example.com`, a leading `.`, an empty label, a CIDR suffix (`10.0.0.0/8`), a comma-separated list, whitespace, an unbracketed IPv6 literal, and everything else outside the host rule below |
 | port | exactly one decimal integer in `1`–`65535`, in its canonical spelling | `0`, `65536`, a range (`443-8443`), a list (`443,80`), a signed form (`+443`), a leading zero (`0443`) |
+
+**The host rule.** An unbracketed host is ASCII letters, digits, `-` and `.`,
+at most 253 bytes, in labels of 1 to 63 bytes with no `-` at either end. If its
+last label is all digits or starts `0x`, a resolver would read the host as a
+number, so it MUST be a dotted-quad IPv4 address in its canonical spelling. So
+`net:-:443`, `net:user@evil.com:443`, `net:999.999.999.999:443` and
+`net:127.1:443` do not parse, and neither does a Unicode homograph of a familiar
+name: the host is a string a **human** reads on the consent card. An
+internationalised name is written in its `xn--` form, which is what is looked up
+and what the card shows.
 
 The canonical-spelling rule on the port is not fussiness, and the reason is
 narrower than it looks: **the port is the one half of the selector a parser
@@ -622,36 +621,34 @@ Consequences worth stating rather than deriving:
   means the whole realm, and it does **not** cover a `net:` endpoint. Reading it
   as covering one would make every `observe` grant an egress grant.
 - **A name is not the authority; the addresses behind it at grant time are —
-  and this rule is specified, not implemented.** DNS is to resolve only in the
-  out-of-core proxy — there is no resolver inside a realm to route around — and
-  the addresses the name resolved to when the human approved are to be pinned
-  into the grant row, so that a connection to an address the pin does not
-  contain is outside what was approved and is refused `not_granted`,
-  **including a literal-IP connection under a name-scoped grant**. Keeping the
-  pin in the row rather than in the proxy is what stops a DNS rebind winning by
-  outlasting a process. **Nothing enforces any of this today**: the resolver
-  and the proxy are P2.7.3's, the pin is P2.7.4's, and the reference core's
-  `pinned_addrs` column is present-but-null by construction (an empty enum, so
-  no row can carry a value). The rule is written in the future tense it is in
-  because the column and the proxy are *built to* it — not because a deployment
-  can be found that obeys it.
+  and this rule is specified, not implemented.** The addresses the name resolved
+  to when the human approved are to be pinned into the grant row, so that a
+  connection to an address the pin does not contain is outside what was approved
+  and is refused `not_granted`. Keeping the pin in the row rather than in the
+  proxy is what stops a DNS rebind winning by outlasting a process. **Nothing
+  enforces this today.** Names are resolved only in the out-of-core proxy — there
+  is no resolver inside a realm to route around — but the reference proxy
+  resolves the name again for *every* connection and follows whatever it then
+  points to, the host's own loopback included. The pin is P2.7.4's, and until
+  then the reference core's `pinned_addrs` column is present-but-null by
+  construction (an empty enum, so no row can carry a value).
 
 **The fatal-vs-recoverable razor, for this vocabulary specifically**
 ([conventions §5](00-conventions.md#5-error-taxonomy)):
 
-- an **out-of-range verb bit** (64 or 256 today) stays fatal
+- an **out-of-range verb bit** (256 today) stays fatal
   `invalid_argument` — the client violated the grammar;
-- a **defined-but-unserved** `egress` resolves `unsupported` — a well-formed
-  petition the deployment declines, whole, never narrowed to the served
-  remainder;
+- an `egress` petition with any other verb, or without a `net:` selector,
+  resolves `unsupported` — a well-formed petition the deployment declines,
+  whole, never narrowed to a servable remainder;
 - a `net:` selector that **does not parse** likewise resolves `unsupported`,
   not `invalid_argument`: the wire bound on `resource` is a byte length, and
   its *content* is a policy question. A selector is never widened to something
   that does parse;
 - a **use-time** refusal voices through [`vitrin_grant.refused`](#refused) at
   the one emission site, like every other use-time refusal in this protocol —
-  including a connection to an address the pin does not contain, which is
-  `not_granted` because it is authority the human did not approve;
+  including a connection to any other endpoint than the one the selector names,
+  which is `not_granted` because it is authority the human did not approve;
 - a **transport** failure — the endpoint was covered, the chokepoint admitted
   the use, and the far end did not answer — is **not** a `refused` code at
   all. It voices through
@@ -661,62 +658,19 @@ Consequences worth stating rather than deriving:
   about a grant, so rounding "the host is down" into `not_granted` would tell
   an agent to stop asking about work it is permitted to do.
 
-**What has landed and what has not, stated so it is findable.** The verb bit
-and this grammar are P2.7.2's first half; the facet through which a connection
-is *asked for* — [`vitrin_egress`](19-vitrin_egress.md), carrying
-`request_connect`, `connected` and `connect_failed`, minted by
-[`get_egress`](#get_egress) — is its second half and is in the IDL now. It is
-**an interface of its own**, not a request on the filesystem powerbox
-[`vitrin_powerbox`](13-vitrin_powerbox.md) (page 13, which P2.6.5 landed
-first), and the dialect settles that
-rather than taste: `interface/@verb` is one value per interface, so the
-interface that declares `verb="designate_file"` cannot also declare
-`verb="egress"` (see [Growth](#growth) for the full argument, and
+A connection is *asked for* through [`vitrin_egress`](19-vitrin_egress.md),
+minted by [`get_egress`](#get_egress). It is **an interface of its own**, not a
+request on the filesystem powerbox [`vitrin_powerbox`](13-vitrin_powerbox.md),
+and the dialect settles that rather than taste: `interface/@verb` is one value
+per interface, so the interface that declares `verb="designate_file"` cannot
+also declare `verb="egress"` (see [Growth](#growth) for the full argument, and
 [`get_layout_arrange`](#get_layout_arrange) for the same rule splitting the
 layout facet).
 
-**The facet does not make the verb served, and the two are worth keeping
-apart.** Every deployment still refuses a petition naming `egress`
-`unsupported`, and the reason has narrowed rather than gone: what is missing
-is the out-of-core mediating proxy, which is P2.7.3's. A facet is a request to
-ask through; it is not a mechanism to answer with.
-
-Three implementation gaps, named here so this section is a *complete* list
-rather than a list that reads complete:
-
-- **The reference core implements the facet's messages and none of the
-  comparison behind them.** Since issue #322 `vitrind` mints `vitrin_egress`
-  and decodes `request_connect` — enforcing the `port` domain fatally and the
-  `host` bound in the decoder — and then refuses `not_granted` at the
-  chokepoint, because `egress` is in no served set. The endpoint the request
-  names is decoded and **dropped**: the narrowing comparison this section
-  specifies, request endpoint against the grant's `net:` selector, has nothing
-  to run against while no grant row can carry the bit. P2.7.3 owes the
-  comparison and the proxy *in one change* — serving the verb without the
-  comparison would turn a grant over one endpoint into reach to every
-  endpoint.
-- **The parser for this grammar is never called.** It exists
-  (`crates/vitrin-core/src/grants.rs`, `NetSelector`) and nothing in the
-  admission path reaches it — a `net:` petition is refused like any other
-  non-empty selector.
-
-- **The address pin is specified and unimplemented.** `pinned_addrs` is a
-  present-but-null column (an empty enum); there is no resolver, no proxy and
-  no chokepoint arm that consults a pin. P2.7.3 builds the proxy and P2.7.4
-  fills the column. Until then the bullet above describes a design, not a
-  behaviour.
-
-One more, which is about the grammar rather than about an implementation:
-- **The host is not validated as a DNS name or an IP literal.** The parser
-  enforces a *denylist* — `*`, `/`, `,`, `[`, `]`, `:`, whitespace, control
-  characters, and an empty label in any position (a leading `.`, a doubled
-  `..`, or a trailing `.`) — and keeps whatever else it was given. So `net:-:443`, `net:user@evil.com:443`, `net:999.999.999.999:443` and
-  a Unicode homograph of a real name all parse today. None of them *widens*
-  authority — `covers` is exact match, so no accepted selector can ever name
-  more than one endpoint, which is the sense in which the grammar is
-  wildcard-free by construction — but a homograph is a confusion attack on the
-  human, and P2.7.3, which is the first task to render one of these strings on
-  a consent card, owns deciding the host charset before it does.
+**One implementation gap remains: the address pin** (P2.7.4), as the bullet
+above states. Everything else in this section is what the reference core does:
+the grammar is parsed at admission, and the chokepoint compares each
+connection's host and port with the grant's selector, byte for byte.
 
 #### The `node:` resource prefix
 
@@ -846,19 +800,18 @@ A verb may be defined on the wire ahead of being served and **refused
 
 Six verbs have been defined this way. `observe_cursor`, `layout_arrange` and
 `layout_focus` were defined from day one; `realm_launch` and `designate_file`
-arrived with version 2, and `egress` at P2.7.2; of those, **four are now
+arrived with version 2, and `egress` at P2.7.2; of those, **five are now
 served** by the reference core — each has
 a facet interface, an enforcement arm and consent copy naming its consequence
 in plain language. `layout_arrange` and `layout_focus` joined at WS-E.1.4,
 `realm_launch` at WS-E.1.1, when the core gained the spawn path, the realm cap
 and the prompt line its refusal had stood for, and `designate_file` at P2.6.6,
 when the core-drawn picker landed — its considered prompt line following at
-P2.6.8.
+P2.6.8 — and `egress` at P2.7.3, when the out-of-core mediating proxy landed
+with its prompt line.
 
-<!-- vitrin-verb-set: unserved-verbs = observe_cursor, egress | count: two -->
-**Two remain**, and for two different missing mechanisms.
-
-`observe_cursor`'s reason has not moved: the
+<!-- vitrin-verb-set: unserved-verbs = observe_cursor | count: one -->
+**One remains**, `observe_cursor`, and its reason has not moved: the
 per-principal cursor *delivery* it would widen a capture with does not exist
 (D-017, D-019), so serving the verb would promise something no capture
 carries.
@@ -876,19 +829,11 @@ now the line the card renders. And the bit alone still admits nothing — a
 deployment with no picker root it can open answers `internal`, loudly, rather
 than serving a verb with no mechanism behind it.
 
-**`egress` is the second**, refused by **every** deployment, and its reason has
-*narrowed once* without going away — worth stating in that shape, because "the
-facet does not exist" was the reason given when the bit landed and it is no
-longer true. [`vitrin_egress`](19-vitrin_egress.md) is in the IDL, an interface
-of its own rather than a request on the filesystem powerbox (see
-[Growth](#growth)). What is still absent is the out-of-core mediating proxy
-that would ask the chokepoint per connection, which is P2.7.3's — and a verb
-whose mechanism does not exist cannot be served, because a deployment MUST NOT
-grant a verb it does not enforce. Landing the bit before the facet, and the
-facet before the mechanism, is the same staging `realm_launch` used and for the
-same reason: a petition naming it is answered rather than killed. The
-reference core makes that structural rather than a promise:
-`SERVED_VERB_BITS` does not list the bit.
+**`egress` has left it too**, in three steps: the bit landed first, its facet
+next, and the mechanism last. The reference core makes the staging structural
+rather than a promise: a verb is refused until `SERVED_VERB_BITS` lists its bit.
+A deployment with no egress proxy, or whose proxy is away, admits the petition
+and answers each use `internal`.
 
 Serving a verb is a **deployment** property, not a version property. A
 deployment that will not host process creation must refuse `realm_launch`
@@ -974,7 +919,8 @@ inert-but-held. Every other verb (`observe`, `actuate_pointer`, `actuate_text`,
 petitionable — including the two layout verbs, which is the whole point of
 `layout_focus` being its own bit, and including `egress`: reaching one
 `host:port` is not authority over the realm's pixels, and holding every other
-verb buys no packet. A deployment that
+verb buys no packet. `egress` is petitioned *alone*, because its `net:` selector
+narrows no other verb. A deployment that
 refuses `observe_cursor` in any combination cannot distinguish this rule from
 the blanket unserved refusal; it is stated now because the enum entry is
 frozen now.
@@ -1120,7 +1066,7 @@ NoSurface, OperationFailed, AtCapacity).
 
 | entry | value | meaning |
 |---|---|---|
-| `not_granted` | 0 | the grant is not (or not yet) active, or the verb is outside its effective set, or the use is outside its resource: use while pending, through an ungranted facet, after any non-`granted` resolution (`denied`, `timed_out`, `unavailable`, `unsupported`, `busy`), or an actuation outside a [`node:` grant's subtree](#the-node-resource-prefix) |
+| `not_granted` | 0 | the grant is not (or not yet) active, or the verb is outside its effective set, or the use is outside its resource: use while pending, through an ungranted facet, after any non-`granted` resolution (`denied`, `timed_out`, `unavailable`, `unsupported`, `busy`), an actuation outside a [`node:` grant's subtree](#the-node-resource-prefix), or a connection to an endpoint other than the one its [`net:` selector](#the-net-resource-prefix) names |
 | `expired` | 1 | the grant's expiry passed; checked on use and by a proactive timer |
 | `revoked` | 2 | revoked by hold-Esc, panel, or policy; effective on the very next request |
 | `rate_limited` | 3 | the token bucket is empty; `retry_after_ms` hints the refill |
@@ -1431,8 +1377,8 @@ rules](00-conventions.md) guarantee.
 - **New verbs.** Appended [`verb`](#verb) bits (for example key actuation,
   credential presentation, subtree reads) extend the bitfield without touching
   existing bits. Bit *values* come from the repo-wide allocation registry, not
-  from the next unused-looking power of two — see [the gap between 0x40 and
-  0x200](#the-gap-between-0x40-and-0x200-is-allocation-not-free-space).
+  from the next unused-looking power of two — see [the gap between 0x20 and
+  0x200](#the-gap-between-0x20-and-0x200-is-allocation-not-free-space).
 - **Layout facet mints — landed at version 2.**
   [`get_layout_focus`](#get_layout_focus) and
   [`get_layout_arrange`](#get_layout_arrange), minting
@@ -1493,14 +1439,8 @@ rules](00-conventions.md) guarantee.
   So `vitrin_powerbox` (P2.6.5) carries the file half and `egress` gets a
   separate facet interface of its own. The correction is recorded here rather
   than made silently, because this row was the record.
-  **What this row must not be read as saying:** the verb is *still* unserved
-  everywhere. Its refusal reason moved from "no request exercises it" to "no
-  proxy answers it", and a facet is not a mechanism. This was also the first
-  row in this table where the reference core implemented *nothing* of what
-  landed — see [`get_egress`](#get_egress)'s implementation-status note for
-  what issue #322 changed. The powerbox row above was the second, with
-  `get_powerbox` unimplemented too; the two gaps were separately owned
-  (P2.6.6 and P2.7.3), and P2.6.6 has closed its half.
+  The mechanism landed last, at P2.7.3: the out-of-core proxy, with which the
+  reference core serves the verb.
 - **A third terminal on a reply-bearing request — new at version 2, and the
   SECOND request family to need three rather than the first.**
   [`vitrin_egress.request_connect`](19-vitrin_egress.md) is
@@ -1526,6 +1466,6 @@ rules](00-conventions.md) guarantee.
 | Version | Change |
 |---|---|
 | 1 | `resolved`, `refused`; no requests |
-| 2 | `get_launcher` (structural mint, request opcode 0), `get_layout_focus` (opcode 1), `get_layout_arrange` (opcode 2), `get_powerbox` (opcode 3) and `get_egress` (opcode 4); `verb` gains `realm_launch` = 512, `designate_file` = 64 and, at P2.7.2, `egress` = 128 (**defined, faceted, and served by no deployment** — see [the `net:` prefix](#the-net-resource-prefix)); `outcome` gains `layout_held` = 6; `refusal` gains `capacity` = 8; the `stale` event (event opcode 2, P2.3.2), answering `vitrin_actuator_pointer.click_node` and `vitrin_actuator_text.type_into`; the [delegation-depth cap](#delegation-depth) of 1 is stated normatively (P2.3.5, [D-052](../plan/20-decision-log.md)), changing no message |
+| 2 | `get_launcher` (structural mint, request opcode 0), `get_layout_focus` (opcode 1), `get_layout_arrange` (opcode 2), `get_powerbox` (opcode 3) and `get_egress` (opcode 4); `verb` gains `realm_launch` = 512, `designate_file` = 64 and, at P2.7.2, `egress` = 128 (see [the `net:` prefix](#the-net-resource-prefix)); `outcome` gains `layout_held` = 6; `refusal` gains `capacity` = 8; the `stale` event (event opcode 2, P2.3.2), answering `vitrin_actuator_pointer.click_node` and `vitrin_actuator_text.type_into`; the [delegation-depth cap](#delegation-depth) of 1 is stated normatively (P2.3.5, [D-052](../plan/20-decision-log.md)), changing no message |
 
 Neither version-1 event's signature changed, and no existing enum value moved.

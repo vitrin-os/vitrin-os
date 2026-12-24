@@ -240,6 +240,16 @@ PROPERTY_GATES=(
                                 # while the other two are still admitted. The
                                 # panel is raised by the real chord on the
                                 # physical-input channel. Not a milestone gate.
+  test_real_egress.py           # P2.7.3 (#197): real `curl` in a confined realm
+                                # gets a page byte for byte through
+                                # `vitrin-egress-proxy` under an `egress` grant
+                                # over that host and port, and is refused
+                                # without one, in one run. How soon a grant's
+                                # end refuses the next CONNECT and closes a live
+                                # transfer is measured, against a round trip
+                                # measured in the same run. Deliberately NOT a
+                                # milestone gate: M2.5's egress half is ★P2.7.6
+                                # (#200), unwritten.
   test_real_node_text.py        # GHSA-5w2m-3xjh-843c: under a `node:` grant over
                                 # one entry of a real GTK form, a text with a
                                 # Tab in it is refused whole and no other entry
@@ -278,6 +288,15 @@ PROPERTY_GATES=(
                                 # human's keys, and the dead-man chord ends
                                 # pickers and cards for good.
                                 # Needs Xvfb and libXtst; about two minutes.
+  test_real_a11y_confinement.py # P2.6.12 (#336): the seccomp table's probe suite
+                                # and the Landlock rungs again, in a realm where
+                                # the private bus, the toolkit's AT-SPI bridge
+                                # and dconf run beside real Firefox, which the
+                                # run proves before it probes. Needs the pinned
+                                # Firefox, so it runs in CI's own step (skips
+                                # here with VITRIN_SKIP_FIREFOX_GATE=1); the step
+                                # after that one traces it through
+                                # `landlock-denials.sh --check`.
 )
 # The rest of the suite: modules that are neither a milestone gate nor a named
 # property gate, but that `unittest discover` collects and this run is cited
@@ -308,6 +327,9 @@ SUPPORTING_MODULES=(
                                 # lint runs here; the five-app regeneration
                                 # runs in CI's semantic-coverage job, which
                                 # has the pinned fixtures, and skips here
+  test_denials.py               # the parser and the rulings behind
+                                # `landlock-denials.sh --check` (#336); starts
+                                # no core
 )
 missing=()
 for gate in "${MILESTONE_GATES[@]}" "${PROPERTY_GATES[@]}" "${SUPPORTING_MODULES[@]}"; do

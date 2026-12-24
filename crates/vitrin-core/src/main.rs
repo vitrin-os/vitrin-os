@@ -188,6 +188,11 @@ mod designation;
 /// chord, drawn on the consent surface, never in a capture. It reads and flips
 /// rows of the grant table and judges no use.
 mod grants_panel;
+/// The core's half of the egress proxy link (P2.7.3, issue #197): which
+/// realms the out-of-core proxy serves, which connections it was asked to
+/// make, and which grant rows it must be told have died. No byte of any
+/// connection passes through here.
+mod egress;
 /// Input intake & routing (P1.3.7): origin tagging at intake (backward
 /// requirement B2), view→surface coordinate mapping, and the preemption
 /// hook point. The nested backend feeds it host input at runtime, and the
@@ -883,6 +888,21 @@ USAGE:
                                 version must match this core's exactly -- a
                                 helper from one install beside a vitrind from
                                 another is refused, never run.
+    vitrind [--egress-proxy SOCKET]
+                                Serve the `egress` verb through the
+                                `vitrin-egress-proxy` listening on SOCKET (an
+                                absolute path). You start that program yourself,
+                                before or after this one: `vitrin-egress-proxy
+                                --listen SOCKET`. It is not a child of this core
+                                and runs OUTSIDE every realm, with this user's
+                                full network access; what it may connect to for
+                                a realm is this core's answer, connection by
+                                connection. Each confined realm then has a proxy
+                                address on its own loopback, named in the app's
+                                http_proxy, https_proxy and ALL_PROXY. Without
+                                this flag no realm has a way out, and an
+                                `egress` grant's connections are refused
+                                `internal`. See docs/book/src/limits.md.
     vitrind --help              Show this help.
     vitrind --version           Show the version.
     vitrind --print-floor       Print the confinement mechanisms THIS BUILD
@@ -1310,6 +1330,11 @@ struct IsolationOptions {
     /// `None` means "a sibling `vitrin-realm-init` beside this `vitrind`",
     /// resolved at startup exactly like `--shim`'s default.
     realm_init: Option<PathBuf>,
+    /// `--egress-proxy`: the socket of the out-of-core proxy that makes the
+    /// connections `egress` grants allow (P2.7.3, #197). `None` means no realm
+    /// has a way out and an admitted `egress` use is answered `internal`. Here
+    /// because it is the one opening in the network half of a confinement.
+    egress_proxy: Option<PathBuf>,
 }
 
 impl Default for IsolationOptions {
@@ -1334,6 +1359,7 @@ impl Default for IsolationOptions {
             landlock: vitrin_realm_init::LandlockRequest::Highest,
             app_landlock: true,
             realm_init: None,
+            egress_proxy: None,
         }
     }
 }
@@ -1387,6 +1413,7 @@ fn parse_args<'a, I: IntoIterator<Item = &'a str>>(args: I) -> Result<Action, St
     let mut landlock_mode: Option<vitrin_realm_init::LandlockRequest> = None;
     let mut app_landlock_mode: Option<bool> = None;
     let mut realm_init: Option<PathBuf> = None;
+    let mut egress_proxy: Option<PathBuf> = None;
     let mut capture_dump: Option<PathBuf> = None;
     let mut chord: Option<deadman::Chord> = None;
     let mut hold_ms: Option<u64> = None;
@@ -1652,6 +1679,13 @@ fn parse_args<'a, I: IntoIterator<Item = &'a str>>(args: I) -> Result<Action, St
                 )?;
                 set_path(&mut realm_init, "--realm-init", "realm-init path", value)?;
             }
+            "--egress-proxy" => {
+                let value = args.next().ok_or(
+                    "`--egress-proxy` requires the socket `vitrin-egress-proxy --listen` was \
+                     given (e.g. `--egress-proxy /run/user/1000/vitrin-egress.sock`)",
+                )?;
+                set_egress_proxy(&mut egress_proxy, value)?;
+            }
             "--help" | "-h" => return Ok(Action::Help),
             "--version" | "-V" => return Ok(Action::Version),
             // Returns immediately, on the `--help`/`--version` precedent, so
@@ -1705,6 +1739,8 @@ fn parse_args<'a, I: IntoIterator<Item = &'a str>>(args: I) -> Result<Action, St
                     set_app_landlock(&mut app_landlock_mode, value)?;
                 } else if let Some(value) = other.strip_prefix("--realm-init=") {
                     set_path(&mut realm_init, "--realm-init", "realm-init path", value)?;
+                } else if let Some(value) = other.strip_prefix("--egress-proxy=") {
+                    set_egress_proxy(&mut egress_proxy, value)?;
                 } else if let Some(value) = other.strip_prefix("--shim=") {
                     set_path(&mut shim, "--shim", "shim path", value)?;
                 } else if let Some(value) = other.strip_prefix("--capture-dump=") {
@@ -2339,6 +2375,7 @@ fn parse_args<'a, I: IntoIterator<Item = &'a str>>(args: I) -> Result<Action, St
         // And again: the second domain is on unless `off` is typed.
         app_landlock: app_landlock_mode.unwrap_or(true),
         realm_init,
+        egress_proxy,
     };
 
     // `--help`/`--version` already returned above, so only the run modes
@@ -2566,6 +2603,16 @@ fn set_path(slot: &mut Option<PathBuf>, flag: &str, what: &str, value: &str) -> 
     }
     *slot = Some(PathBuf::from(value));
     Ok(())
+}
+
+/// Record the `--egress-proxy` socket. Absolute, because every realm is
+/// checked at its start not to reach it, and that check needs the one name.
+fn set_egress_proxy(slot: &mut Option<PathBuf>, value: &str) -> Result<(), String> {
+    set_path(slot, "--egress-proxy", "socket path", value)?;
+    if Path::new(value).is_absolute() {
+        return Ok(());
+    }
+    Err(format!("`--egress-proxy {value}` is not an absolute path"))
 }
 
 /// Record the `--dead-man-chord` key, rejecting a repeat flag and any key
@@ -3745,6 +3792,7 @@ where
                 tmpfs: vitrin_realm_init::TmpfsCaps::DEFAULT,
                 landlock: isolation_applied.landlock(),
                 app_landlock: isolation.app_landlock,
+                egress: isolation.egress_proxy.clone(),
             })
         }
     };
@@ -3887,6 +3935,7 @@ where
         screenshot_writer,
         backlight,
         picker_root,
+        egress_proxy: isolation.egress_proxy.clone(),
     };
 
     let (mut recorder, result) = backend(seed);
@@ -6088,6 +6137,48 @@ mod tests {
     }
 
     #[test]
+    fn the_egress_proxy_is_one_absolute_socket_path() {
+        let socket = "/run/user/1000/egress.sock";
+        for args in [
+            vec![
+                "--headless",
+                "--consent=auto-approve",
+                "--egress-proxy",
+                socket,
+            ],
+            vec![
+                "--headless",
+                "--consent=auto-approve",
+                "--egress-proxy=/run/user/1000/egress.sock",
+            ],
+        ] {
+            let options = isolation_of(&parse_args(args).unwrap());
+            assert_eq!(options.egress_proxy.as_deref(), Some(Path::new(socket)));
+        }
+        let none = isolation_of(&parse_args(["--headless", "--consent=auto-approve"]).unwrap());
+        assert_eq!(none.egress_proxy, None);
+        for bad in [
+            vec!["--headless", "--consent=auto-approve", "--egress-proxy"],
+            vec!["--headless", "--consent=auto-approve", "--egress-proxy="],
+            vec![
+                "--headless",
+                "--consent=auto-approve",
+                "--egress-proxy",
+                "egress.sock",
+            ],
+            vec![
+                "--headless",
+                "--consent=auto-approve",
+                "--egress-proxy=/a",
+                "--egress-proxy=/b",
+            ],
+        ] {
+            let err = parse_args(bad).unwrap_err();
+            assert!(err.contains("--egress-proxy"), "{err}");
+        }
+    }
+
+    #[test]
     fn malformed_or_repeated_capture_dump_is_an_error() {
         // The `--shim` precedent: no value, an empty path, and a repeat that
         // names the flag.
@@ -6364,6 +6455,7 @@ mod tests {
                 landlock: vitrin_realm_init::LandlockRequest::Highest,
                 app_landlock: true,
                 realm_init: None,
+                egress_proxy: None,
             },
             // Not an instrumented run: `--consent-injector-fd` is a headless
             // flag and this fixture drives `run_session` directly.
@@ -6416,6 +6508,7 @@ mod tests {
                 landlock: vitrin_realm_init::LandlockRequest::Highest,
                 app_landlock: true,
                 realm_init: None,
+                egress_proxy: None,
             },
             false,
             |seed| {

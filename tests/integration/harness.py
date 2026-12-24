@@ -966,6 +966,7 @@ class Core:
         binds: tuple[str, ...] = (),
         realm_init: str | os.PathLike[str] | None = None,
         picker_root: str | os.PathLike[str] | None = None,
+        egress_proxy: str | os.PathLike[str] | None = None,
         nested: bool = False,
         preexec: "Callable[[], None] | None" = None,
     ) -> None:
@@ -1188,6 +1189,11 @@ class Core:
         # the core cannot verify is REFUSED (`crates/vitrin-realm-init-fixtures`).
         if realm_init is not None:
             argv += ["--realm-init", str(realm_init)]
+        # The socket of a `vitrin-egress-proxy` the caller started (P2.7.3,
+        # #197). The harness starts none: that it is nobody's child but the
+        # test's is one of the things `test_real_egress.py` asserts.
+        if egress_proxy is not None:
+            argv += ["--egress-proxy", os.fspath(egress_proxy)]
         # The P1.8.5 core-internal capture (issue #107): when set, the core
         # mirrors every live realm's composited realm-view readback to
         # `PATH.<realm-id>` as raw RGBA, the frame the fidelity gate compares

@@ -11,8 +11,9 @@ the reference implementation; every crate is `0.1.0`, the Python SDK is
 confinement track has landed through the seccomp deny-list of P2.6.4 — P2.6.3
 was accepted on 2026-08-19 on *corrected* criteria rather than the ones its
 plan row first wrote, and the Landlock paragraph further down says what that
-acceptance does and does not mean — and nothing of the powerbox, the egress
-path or the semantic work exists. The other work since has been the maintainer
+acceptance does and does not mean — and the file picker, the semantic tree and
+the egress proxy (P2.7.3) are in the tree, while milestone M2.5, the realm with
+no ambient authority, is not met. The other work since has been the maintainer
 session-mode workstream WS-E, which **D-021** scopes as dogfooding rather than
 as a phase. There has been no
 release, no external audit, and no third-party security review.
@@ -131,6 +132,18 @@ the same line.
   not applied where no outside read can catch it, is a core finding and is
   wanted; the Landlock rung is the named case of the latter, and the known
   gap below says why.
+- [`services/egress-proxy/`](services/egress-proxy) — `vitrin-egress-proxy`,
+  the process that makes the outbound connections `egress` grants allow, with
+  the core's half in `crates/vitrin-core/src/egress.rs`. The operator starts
+  it. It is not a child of `vitrind`, and **nothing here confines it**: it runs
+  as the user, outside every realm, and can reach whatever the user can reach,
+  the host's own loopback, the local network and the internet included. It
+  parses bytes that hostile apps write (SOCKS5 and HTTP `CONNECT`), so a parser
+  flaw in it is a way out of a realm. Wanted: a connection made that the core
+  did not admit; one that goes to another endpoint than the grant names, or
+  serves another realm; one that outlives its grant; a confined realm that
+  reaches the proxy's own socket or the host's network by any other route. That
+  a *name* is resolved again for every connection is the known gap below.
 - [`crates/vitrin-protocol/`](crates/vitrin-protocol) — decoders reachable
   from untrusted input.
 - [`protocol/vitrin-v0.xml`](protocol/vitrin-v0.xml) — design-level
@@ -372,12 +385,17 @@ does not spend a weekend on something the project already says out loud:
   host's runtime directory into a realm puts the bus socket back inside it
   under a key that says nothing about buses; name the `realm.toml` `binds` list
   too, because a `default` realm carrying that bind is not the configuration
-  this bullet describes as closed. What P13 still owes is not the namespaces but **designated
-  egress**: the per-realm proxy, host:port-scoped grants, DNS resolution
-  pinned at grant time, and the scripted `ssh localhost` adversarial gate
-  (E2.7, `docs/plan/02-phase-2-semantic-epochs.md`) — none of which has
-  landed, and there is no `tests/integration/test_real_ssh_localhost.py` in
-  the tree.
+  this bullet describes as closed.
+- **An `egress` grant over a name does not pin the name's addresses.** The
+  proxy resolves the name on the host for every connection, so whoever controls
+  its DNS after the human approved decides where the next connection goes, and
+  that can be the host's own loopback. A grant over an address has no such gap.
+  The pin is P2.7.4 ([#198](https://github.com/vitrin-os/vitrin-os/issues/198)).
+  The scripted `ssh localhost` adversarial suite, with the packet capture that
+  would show a realm without a grant sending nothing, is P2.7.6
+  ([#200](https://github.com/vitrin-os/vitrin-os/issues/200)) and is not
+  written; `tests/integration/test_real_egress.py` states what it covers and
+  what it does not.
 - **Same-uid separation is not attempted.** The `0700` runtime directory
   bounds other *users* of the machine, not other processes of this user.
 - **Realm identity is possession of a file descriptor.** The core hands
@@ -427,18 +445,14 @@ does not spend a weekend on something the project already says out loud:
   own mock-free gate,
   [#117](https://github.com/vitrin-os/vitrin-os/issues/117), has not
   landed.
-- **Everything from Phase 2's *semantic* half onward does not exist.**
-  Semantic trees, epoch/CAS staleness rejection, the powerbox, the credential
-  wallet, network sessions, the X11 shim, the mission-control shell — no code,
-  and therefore no vulnerabilities. **Phase 2's confinement track is the
-  exception, and is very much code**: P2.6.1 landed as
-  `crates/vitrin-core/src/spawn/isolation.rs`, and P2.6.2–P2.6.4 plus P2.7.1
-  as the core-owned `crates/vitrin-realm-init` helper, so this sentence must
-  not be read as covering them — what they do and do not confine is the first
-  bullet of this list rather than a concept awaiting an implementation. See
-  [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §6, which records the same
-  two exceptions to the same omission rule, for the same reason — that
-  paragraph had already gone stale once.
+- **The later-phase concepts do not exist.** The credential wallet,
+  network sessions, the X11 shim, the mission-control shell — no code, and
+  therefore no vulnerabilities. **Much of Phase 2 is very much code**: the
+  confinement track (`crates/vitrin-core/src/spawn/isolation.rs` and the
+  `crates/vitrin-realm-init` helper), the file picker, the semantic tree with
+  its compare-and-swap, and the egress proxy, so this sentence must not be read
+  as covering them. [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) maps what
+  exists, and its §6 states the same omission rule.
 
 Two things that list does **not** mean. If a documented gap turns out to
 be materially worse than documented — a wider blast radius, an easier

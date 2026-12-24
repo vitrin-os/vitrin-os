@@ -35,15 +35,11 @@ A row in the core's grant table:
   refused. What the app has just drawn is black too, and after an element moved
   the whole capture is, until its shim has checked where the element is now. Text for that element may not contain a
   Tab, which would carry the rest of it into the next one.
-<!-- vitrin-verb-set: unserved-verbs = observe_cursor, egress | count: two -->
+<!-- vitrin-verb-set: unserved-verbs = observe_cursor | count: one -->
 - **verbs** — which actions. `observe`, `actuate.pointer`, `actuate.text`, the
-  two `layout.*` verbs, `realm.launch` (added at wire version 2) and
-  `designate.file` (added at wire version 2, served since the core-drawn file
-  picker landed — though no consent card yet says what approving it costs)
-  today; two
-  more are defined and refuse `unsupported` — `observe.cursor` and `egress`
-  (added at P2.7.2, whose facet has landed and whose mediating proxy has
-  not). Defining a
+  two `layout.*` verbs, `realm.launch`, `designate.file` and `egress` (these
+  three added at wire version 2) today; one more is defined and refuses
+  `unsupported` — `observe.cursor`. Defining a
   verb before serving it is deliberate: it makes asking for one a recoverable
   refusal instead of a fatal out-of-range bit. Which of the defined verbs a
   deployment actually serves is that deployment's property, not the wire's — a
@@ -51,6 +47,13 @@ A row in the core's grant table:
   though this one serves it.
 - **constraints** — under what limits: expiry, event-rate ceiling, focus
   conditions, persistence.
+
+One verb takes a resource of its own. `egress` is petitioned alone, over one
+`net:HOST:PORT` with no wildcard to write, and the card shows that endpoint
+whole. The agent and the realm's app may both connect there, and when the grant
+ends the core has every connection made under it closed. What was already sent
+or received stays so. What a grant for a *name* does not pin is on
+[the limits page](limits.md).
 
 Three properties make it a capability rather than a permission bit:
 

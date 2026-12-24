@@ -56,10 +56,12 @@ and that was false. Read from `crates/vitrin-realm-init/src/landlock.rs`'s
   can still connect to every socket there and still create and write
   directories, regular files, FIFOs and symlinks. A toolkit that keeps a
   private socket or renames a file into place there — AT-SPI's peer-to-peer
-  socket under `$XDG_RUNTIME_DIR/at-spi2-*` is the known one — now fails at
-  that step. Measured once by hand with P2.1.3's bus live (2026-12-18, Arch
-  kernel 7.3.9, Landlock ABI 11, a GTK 3 app on `at-spi2-atk`, not held by a
-  test): asked for its peer-to-peer address the way a screen reader asks
+  socket under `$XDG_RUNTIME_DIR/at-spi2-*` and Firefox's own Wayland proxy,
+  `wayland-proxy-*`, are the known ones — now fails at that step. The proxy was
+  found by P2.6.12's trace (below), and in that run the page still loaded,
+  scrolled and reached the SDK. The AT-SPI socket was measured once by hand
+  with P2.1.3's bus live (2026-12-18, Arch kernel 7.3.9, Landlock ABI 11, a
+  GTK 3 app on `at-spi2-atk`, not held by a test): asked for its peer-to-peer address the way a screen reader asks
   (`GetApplicationBusAddress`), the app answers an empty string, logs that it
   could not bind `/run/vitrin/at-spi2-*/socket` (`EACCES`) and leaves the
   empty directory behind; under `--app-landlock=off` the same app answers the
@@ -168,8 +170,10 @@ measurement says **three**: `/home` is not denied, it is absent. The prediction
 was wrong, in the direction that overstated the boundary, and it is deleted
 rather than left standing beside the run that replaced it.
 
-**Nothing in CI re-collects this and nothing will notice when it has aged
-again.** It is a measurement session someone sits through — twenty core starts
+**Nothing in CI re-collects those forty paths and nothing will notice when
+they have aged again.** (The three refused ones are the exception. Since
+P2.6.12 CI asserts them on every run, in a realm running Firefox, and traces
+what else that realm is refused; see below.) It is a measurement session someone sits through — twenty core starts
 across the two app locations, two isolation settings each — not an edit, and
 what a reader is checking this page against is a run rather than a gate. It
 belongs to [#187](https://github.com/vitrin-os/vitrin-os/issues/187), the issue
@@ -207,6 +211,51 @@ enumerated and denies a handful of empty directories; seccomp's deny set is
 enumerated and denies thirteen syscalls.** Neither is a boundary around
 "everything an app might do". Both are lists, and a list is exactly as large
 as it is.
+
+**Both lists were first measured in realms with accessibility switched off,**
+which is not how a realm runs any more. Since P2.6.12
+([#336](https://github.com/vitrin-os/vitrin-os/issues/336)) CI measures them
+again beside the shim's private `dbus-daemon`, the toolkit's AT-SPI bridge and
+GSettings' dconf backend, all running for the pinned Firefox. The two policies
+carry **0 named widenings**, and the first run needed none:
+
+| | Measured 2026-12-24 |
+|---|---|
+| Run | [Actions 51622746514](https://github.com/vitrin-os/vitrin-os/actions/runs/51622746514), commit `80ee190` |
+| Machine | the `ubuntu-26.04` runner, kernel 7.0.0-1024-azure, Landlock ABI 8, rung 8 obtained |
+| App | Firefox 140.12.0esr, beside the shim's `dbus-daemon`, with dconf loaded |
+| seccomp | all 13 rows answered their errno in the realm. `bpf`, `perf_event_open` and `userfaultfd` fail on that kernel outside a realm too, so for those three the run does not show what the filter adds |
+| Refused by the filter in ordinary use | nothing: no traced call met a row |
+| Refused by Landlock in ordinary use | `bind` on `/run/vitrin/wayland-proxy-4`, by the app's own domain |
+| Refused on purpose | listing `/` and `/vitrin`, the harvest's first and last call |
+| Traced | about 5,100 failed calls from about 180 processes and threads in each arm; the `--landlock=off` arm met no `EACCES`, `EPERM` or `EXDEV` |
+
+That is one run. What every CI run holds:
+
+- `tests/integration/test_real_a11y_confinement.py` proves from the host that
+  the stack is running and that nothing pins it off, then probes every row of
+  the seccomp table for its exact errno, and the Landlock rungs a realm can
+  observe, beside the running browser.
+- `landlock-denials.sh --check` traces the same realm with Landlock and
+  without, and fails on a refusal nobody has ruled on.
+  `tests/integration/denials.py` lists the refusals that may stay, and why. It
+  sees the calls it traces: those that name a path, `connect`, `bind`, `ioctl`
+  and `ftruncate`, and the ones the deny-list denies. A refused `sendmsg`, or a
+  process the filter killed, is not among them. The verdict and the raw traces
+  are the `a11y-confinement` artifact of the CI run, which GitHub deletes after
+  90 days.
+- `vitrin-realm-init`'s own tests compare the compiled seccomp filter, and the
+  Landlock rules and ruleset it composes at every rung, with what they were.
+  One that got looser fails them unless
+  `crates/vitrin-realm-init/src/widening.rs` names it, with the PRD §15 escape
+  class it reopens. In Landlock's case it also has to be a grant of its own; an
+  edited mask is refused either way. The few lines that hand the composed
+  policy to the kernel are not covered by those tests; the realm above is what
+  runs them.
+
+It is one app, on GTK 3, on one page, on the CI runner's kernel. GTK 4, Qt,
+Chromium and AccessKit apps have not been traced this way, and a path the
+traced run never reached for is a path this says nothing about.
 
 Four things about that filter that a reader must not have to infer:
 
@@ -1218,24 +1267,65 @@ machine that was granted what it needed, never about a default install — the
 measurement above is read from the diagnostic step *before* it, and the
 ordering in `.github/workflows/ci.yml` is deliberate for exactly that reason.
 
-**And when that sandboxing does arrive, it will not close this next gap, so
-the gap is published before the feature rather than after it.** Host-level
-sidecars sit outside every realm and therefore outside every realm's
-confinement — the VLM parser and the egress proxy are ordinary host processes
-with principal identities, deliberately not realm members, because the
-parser's memory-unsafety must stay irrelevant to the TCB and the proxy must
-hold a listener inside a realm's network namespace without being confined by
-it. The consequence, stated rather than left to be discovered:
+**The host-level helpers sit outside every realm, and so outside every realm's
+confinement.** There are two of them by design, the egress proxy and the VLM
+parser that is not built yet, and both are ordinary host processes. The
+parser's memory-unsafety must stay irrelevant to the TCB, and the proxy must
+reach the network its realms cannot.
 
-> The VLM sidecar has unmediated host network access. E2.7's headline claim is
-> therefore *"a realm with no egress grant emits zero outbound packets"* — a
-> statement about the realm — and is **not** a statement that realm content
-> cannot leave the machine.
+> **`vitrin-egress-proxy` has unmediated host network access.** It runs as you,
+> outside every namespace, Landlock domain and seccomp filter this project
+> builds. So what an `egress` grant bounds is a **realm**: a confined realm
+> with no grant reaches nothing, and one with a grant reaches the `host:port`
+> on the consent card. It is **not** a claim about the system: a hole in the
+> proxy is a hole into your network, and nothing here would contain it.
 
-It can leave, through a sidecar the realm's network namespace says nothing
-about. Constraining the sidecars themselves is a decide-by-M3 item; it is not
-solved by attribution metadata and must not be described as if it were. See
-D-020(5) in `docs/plan/20-decision-log.md`.
+The proxy decides nothing. It asks the core about every connection, and the
+core judges the realm's own grant at the same chokepoint as every capture and
+click. But it is trusted to do what it is told, and it parses bytes that
+hostile apps write. Constraining the helpers themselves is a decide-by-M3 item
+(D-020(5) in `docs/plan/20-decision-log.md`).
+
+**What an `egress` grant does not bound.** The proxy, and with it any way out
+of a confined realm, exists only when you start it and pass its socket to
+`vitrind --egress-proxy`. Then:
+
+- **A name is looked up again for every connection.** The grant holds the name
+  you approved and no address, so whoever controls that name's DNS decides
+  where the next connection goes, and that can be `127.0.0.1` on your own host
+  or a machine on your local network. The lookup is your host's own, its hosts
+  file and search list included. A grant over an address has no such gap. The
+  address pin that closes this for names is
+  [#198](https://github.com/vitrin-os/vitrin-os/issues/198).
+- **It bounds where, never what.** An app or an agent may send anything it can
+  read to the endpoint you approved, and the other end may pass it on. The
+  journal names the endpoint and the grant of every connection, and nothing of
+  what went through it.
+- **A grant an agent asked for serves the realm's app too.** Both use the same
+  row and draw on the same rate, and the card says so. With several grants
+  over one endpoint, the core picks which one an app's connection is judged
+  under, a live one first.
+- **Revoking or expiring a grant closes its connections, and recalls nothing.**
+  Both sides are closed for the app and for a socket an agent was handed. What
+  they had already sent or received is out.
+- **An app has to use the proxy it is told about.** The three variables
+  `http_proxy`, `https_proxy` and `ALL_PROXY` are all a program gets. One that
+  ignores them reaches nothing, and so does one that needs UDP, or its own DNS
+  lookups. `http_proxy` names a SOCKS proxy, and a client that only knows HTTP
+  proxies cannot fetch a plain `http://` address through it.
+- **There is a ceiling on open connections.** One realm's apps may have 128 at
+  once, and more wait. One grant's agent may have 128, and all agents together
+  512; one more is refused `internal`, so an agent you gave several grants can
+  still use up what others need.
+- **While the proxy is not running, an app waits.** Its connection sits in the
+  realm's own queue until a proxy is back to answer. An agent is refused
+  `internal` at once.
+- **Any process of yours outside the realms can talk to the proxy's socket**
+  and be taken for a core. It gains nothing it did not have, since it can open
+  the same connections itself. No confined realm can reach that socket, and
+  every spawn checks that.
+- **At `--isolation=off` none of this holds.** The app shares your network and
+  needs no grant to use it.
 
 **On bare metal at `--isolation=off`, a realm's app can plausibly open the real
 keyboard and read every key you type — including into other realms, and

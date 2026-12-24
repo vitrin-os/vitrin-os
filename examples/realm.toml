@@ -188,6 +188,10 @@ command = "/usr/bin/foot"
 #                    passed through would name a missing path and every app
 #                    that read it would fail in a way that looks like a
 #                    vitrin bug.
+#   http_proxy, https_proxy, ALL_PROXY
+#                    name the realm's own egress proxy, 127.0.0.1:1080 inside
+#                    the realm, in a session started with --egress-proxy. A
+#                    host value would name a proxy the realm cannot reach.
 #env_allow = ["LANG", "XDG_SESSION_TYPE"]
 
 # Optional (default []). Absolute host paths mounted READ-ONLY into the realm
@@ -271,6 +275,10 @@ command = "/usr/bin/foot"
 # child, and REFUSES the spawn when it cannot. An app that ignores
 # WAYLAND_DISPLAY and connects to a socket path it already knows now fails,
 # because the path is not in its mount table.
+#
+# The realm's network is its own loopback and nothing else. A session started
+# with `--egress-proxy` adds one way out: the proxy above, which connects only
+# to the host:port a live `egress` grant names. No key in this file opens it.
 #
 # Since P2.6.3 the helper also enforces a Landlock ruleset before the shim's
 # execve. Its grants are ENUMERATED rather than rooted at the realm root, and

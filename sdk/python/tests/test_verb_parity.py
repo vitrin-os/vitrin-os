@@ -139,7 +139,7 @@ def test_an_appended_verb_bit_turns_every_parity_check_red(check) -> None:
         check(_idl_with_one_more_verb())
 
 
-# vitrin-verb-set: unserved-verbs = observe_cursor, egress
+# vitrin-verb-set: unserved-verbs = observe_cursor
 def test_the_unserved_marker_is_actually_a_phrase_the_idl_uses() -> None:
     """The served/unserved split below is derived from a STRING MATCH.
 
@@ -151,12 +151,11 @@ def test_the_unserved_marker_is_actually_a_phrase_the_idl_uses() -> None:
     entry carries it, and at least one does not.
 
     At wire version 2 the marked side is `observe_cursor`, `designate_file`,
-    `egress` (added by P2.7.2, and unserved by every deployment until the
-    out-of-core mediating proxy exists) and
-    `realm_launch` — two of which stay out
+    `egress` and `realm_launch` — three of which stay out
     of the SERVED set for a reason about the version rather than the
-    deployment: a version-1 connection cannot mint `vitrin_launcher` or
-    `vitrin_powerbox` at all, so `realm_launch` and `designate_file` are
+    deployment: a version-1 connection cannot mint `vitrin_launcher`,
+    `vitrin_powerbox` or `vitrin_egress` at all, so `realm_launch`,
+    `designate_file` and `egress` are
     unserved *in version 1* however well the reference core serves them at
     version 2. The IDL's own summary says so, which is why deriving from the
     IDL rather than from a second list is the point — and it is also why the
@@ -166,12 +165,6 @@ def test_the_unserved_marker_is_actually_a_phrase_the_idl_uses() -> None:
     assertions below are over the derived sets, and the one sentence that did
     state a count ("`observe_cursor` alone") went false the moment a second
     verb landed, and would have gone false again on the third.
-
-    `egress`'s FACET exists as of P2.7.2's second half (`vitrin_egress`), as
-    `designate_file`'s does (`vitrin_powerbox`), and the distinction matters
-    here because "no facet" was the reason an earlier draft of this docstring
-    gave — a facet is a request to ask through, not a mechanism to answer
-    with, and only the second one moves a verb into the served set.
     """
     summaries = [(e.get("summary") or "") for e in _verb_entries()]
     marked = [s for s in summaries if UNSERVED_MARKER in s]

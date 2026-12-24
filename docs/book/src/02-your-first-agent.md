@@ -97,24 +97,26 @@ verbs = Verb.OBSERVE | Verb.ACTUATE_POINTER
 <!-- vitrin-verb-set: all-verbs = observe, actuate_pointer, actuate_text, observe_cursor, layout_arrange, layout_focus, designate_file, egress, realm_launch | count: nine -->
 
 The enum has **nine** members, and the petition above asked for three of
-them: `OBSERVE`, `ACTUATE_POINTER` and `ACTUATE_TEXT`. Three more are
-**served** by this core on the same terms — `LAYOUT_ARRANGE`, `LAYOUT_FOCUS`,
-`REALM_LAUNCH` and `DESIGNATE_FILE`, exercised by `grant.set_fullscreen()`,
-`grant.focus()`, `grant.launch()` and the `vitrin_powerbox` facet.
+them: `OBSERVE`, `ACTUATE_POINTER` and `ACTUATE_TEXT`. Five more are
+**served** by this core on the same terms. Four of them — `LAYOUT_ARRANGE`,
+`LAYOUT_FOCUS`, `REALM_LAUNCH` and `DESIGNATE_FILE` — are exercised by
+`grant.set_fullscreen()`, `grant.focus()`, `grant.launch()` and the
+`vitrin_powerbox` facet; the fifth is `EGRESS`, below.
 
-<!-- vitrin-verb-set: unserved-verbs = observe_cursor, egress -->
+<!-- vitrin-verb-set: unserved-verbs = observe_cursor -->
 
-The remaining two — `OBSERVE_CURSOR` and `EGRESS` — are
-defined and resolve
-`unsupported`: the first because per-principal cursor delivery does not exist
-yet, the second because the out-of-core proxy an outbound connection
-would be
-made through does not exist. `DESIGNATE_FILE` and `EGRESS` both have a facet
-on the wire
-(`vitrin_powerbox` and `vitrin_egress`), which is worth knowing only so it is
-not mistaken for
-evidence either verb works: a facet is the request you would ask through, and
-there is nothing behind it to answer.
+The last one, `OBSERVE_CURSOR`, is defined and resolves `unsupported`, because
+per-principal cursor delivery does not exist yet.
+
+`EGRESS` is petitioned alone, with the one endpoint it is for:
+`resource="net:example.com:443"`. While the grant lives, the realm's app may
+connect there through the realm's proxy address, which its environment names.
+Under the default `once` that is one connection; ask for
+`Persistence.WHILE_RUNNING` for more. The operator has to have started
+`vitrin-egress-proxy` and given its socket to `vitrind --egress-proxy`; without
+that the realm has no proxy address, and the grant reaches nothing. The wire
+also lets an agent ask for a connected socket of its own
+(`vitrin_egress.request_connect`); this SDK has no call for it yet.
 
 Whether a verb is served is a property of the *deployment*, not of the
 protocol — a deployment that will not host process creation refuses

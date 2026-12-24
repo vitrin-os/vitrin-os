@@ -245,8 +245,8 @@ use vitrin_protocol::generated::vitrin_grant::{Outcome, Persistence as WirePersi
 
 use crate::consent::{Choice, PromptContent};
 use crate::grants::{
-    GrantId, GrantSpec, GrantTable, InsertError, Issuer, NodeSelector, PersistenceRung, RealmId,
-    ResourceRef, NODE_SCOPABLE_VERBS,
+    GrantId, GrantSpec, GrantTable, InsertError, Issuer, NetSelector, NodeSelector,
+    PersistenceRung, RealmId, ResourceRef, NODE_SCOPABLE_VERBS,
 };
 use crate::identity::PrincipalIdentity;
 use crate::realm::RealmRegistry;
@@ -505,15 +505,26 @@ pub(crate) struct ApprovedGrant {
 ///   hold authority the selector cannot narrow, so it is refused rather than
 ///   granted wider than it reads.
 ///
-/// Everything else is `None`: `surface:` and `net:` (no deployment serves
-/// either), a `file:` or `dir:` named here (the powerbox's selectors name a
-/// kind, chosen at the picker, never a petition's resource), and any
-/// selector that does not parse. Whether a `node:` id is in the view's tree
+/// - `net:HOST:PORT` (P2.7.3): one outbound endpoint, **only for `egress`
+///   and nothing beside it**. An endpoint narrows no other verb, and no other
+///   resource says where `egress` may go: `egress` over the whole realm would
+///   be a connection to anywhere, so it is refused as well.
+///
+/// Everything else is `None`: `surface:` (no deployment serves it), a `file:`
+/// or `dir:` named here (the powerbox's selectors name a kind, chosen at the
+/// picker, never a petition's resource), and any selector that does not
+/// parse. Whether a `node:` id is in the view's tree
 /// is **not** asked here: admission must not answer which ids exist to a
 /// petitioner that holds nothing yet, and the answer would be stale by the
 /// first use anyway. A grant over an id the tree no longer has covers
 /// nothing, which the chokepoint enforces at every use.
 fn served_resource(selector: &str, verbs: Verb) -> Option<ResourceRef> {
+    if verbs.contains(Verb::EGRESS) {
+        return (verbs == Verb::EGRESS)
+            .then(|| NetSelector::parse(selector).ok())
+            .flatten()
+            .map(ResourceRef::Net);
+    }
     if selector.is_empty() {
         return Some(ResourceRef::WholeRealm);
     }
@@ -780,13 +791,12 @@ impl PetitionRegistry {
             return declined(Outcome::Unsupported);
         }
         // A verb bit the IDL defines but this core does not enforce.
-        // vitrin-verb-set: unserved-verbs = observe_cursor, egress
-        // Two today: `observe_cursor` (D-017) and `egress` (P2.7.2).
+        // vitrin-verb-set: unserved-verbs = observe_cursor
+        // One today: `observe_cursor` (D-017).
         // `layout_arrange` and `layout_focus` left that set at WS-E.1.4,
-        // `realm_launch` at WS-E.1.1 and `designate_file` at P2.6.6, each
-        // when the core gained the mechanism its refusal stood for; the two
-        // that remain joined it when the IDL gained their bits and this core
-        // gained nothing to enforce by them. The
+        // `realm_launch` at WS-E.1.1, `designate_file` at P2.6.6 and `egress`
+        // at P2.7.3, each when the core gained the mechanism its refusal
+        // stood for. The
         // set itself is derived (`UNSERVED_VERB_BITS`), so this comment is
         // the only thing here that could go stale -- and `cargo xtask
         // verb-sets --check` reads the marker line above so that it cannot.
@@ -810,9 +820,10 @@ impl PetitionRegistry {
         let Ok(rung) = PersistenceRung::try_from(req.persistence) else {
             return declined(Outcome::Unsupported);
         };
-        // The resource selector (P2.2.6): the whole realm, or a `node:` the
-        // requested verbs can all be scoped to. Every other selector is
-        // refused whole, like an unserved verb bit.
+        // The resource selector: the whole realm, a `node:` the requested
+        // verbs can all be scoped to (P2.2.6), or the `net:` endpoint of an
+        // `egress` (P2.7.3). Every other selector is refused whole, like an
+        // unserved verb bit.
         let Some(resource) = served_resource(&req.resource, req.verbs) else {
             return declined(Outcome::Unsupported);
         };
@@ -1165,6 +1176,7 @@ impl PetitionRegistry {
             // Resolved at admission, from the registry, for `realm_launch`
             // petitions only -- see [`PendingPetition::launch_command`].
             command: pending.launch_command.clone(),
+            endpoint: pending.resource.net_selector().cloned(),
             // **Always `None`, and this is the site that makes that true.**
             // A petition is an ask the core can answer with yes or no; it
             // carries nothing to browse. The interactive panel exists for a
@@ -1529,30 +1541,13 @@ mod tests {
         // the ones it does not implement. The failure this guards is the
         // silent one: accepting the bit and enforcing nothing.
         //
-        // **Two bits now -- `observe_cursor` and `egress`** -- and every
-        // movement in either direction was a decision rather than a
-        // subtraction: WS-E.1.4 (issue #210) served the layout pair, and
-        // WS-E.1.1 (issue #207) served `realm_launch` once the core gained
-        // the spawn path, the realm cap and the consent copy its absence used
-        // to stand for. `observe_cursor` stays, because per-principal cursor
-        // delivery is still M2's. `designate_file` JOINED at P2.6.5 (issue
-        // #189) -- the bit was on the wire so a petition for it was an answer
-        // rather than a connection death -- and LEFT at P2.6.6 (issue #190)
-        // when the core-drawn picker gave the chokepoint a sink; its
-        // considered consent copy landed at P2.6.8 (issue #192, D-048), so
-        // the verb is served on both of Q13's grounds. `egress` **joined** at
-        // P2.7.2 (issue #196) on the same terms as the P2.6.5 join: the bit
-        // is on the wire so a petition for it is answered rather than
-        // killed, and this core enforces nothing by it — the mediating proxy
-        // is P2.7.3's — so admission refuses it, whole.
-        //
-        // Both joins were the fail-closed default working rather than a
-        // separate rule: `UNSERVED_VERB_BITS` is derived from
-        // `Verb::VALID_MASK`, so each new bit was unserved the moment the IDL
-        // defined it, and `SERVED_VERB_BITS` was not touched by either task.
-        // (The P2.6.6 leave is the opposite move and had to be made by hand,
-        // which is the point: a bit joins the served set only when a human
-        // adds it to that constant.)
+        // **One bit now, `observe_cursor`**: per-principal cursor delivery is
+        // still M2's. The layout pair left at WS-E.1.4, `realm_launch` at
+        // WS-E.1.1, `designate_file` at P2.6.6 and `egress` at P2.7.3, each
+        // when the core gained the mechanism its refusal stood for. A bit
+        // joins this set by itself, because `UNSERVED_VERB_BITS` is derived
+        // from `Verb::VALID_MASK`, and leaves it only when somebody adds it to
+        // `SERVED_VERB_BITS`.
         //
         // This is also the whole of the unserved verbs' core-side behaviour,
         // so it is asserted rather than assumed: a petition naming either bit
@@ -1563,11 +1558,8 @@ mod tests {
 
         let mut wire_id = 10;
         // **Derived from `UNSERVED_VERB_BITS`, not hand-listed.** This set has
-        // shrunk four times (D-018's two verbs, then `realm_launch` at
-        // WS-E.1.1, then `designate_file` at P2.6.6 when the core-drawn
-        // picker landed), grown twice (`designate_file` at P2.6.5, `egress`
-        // at P2.7.2) and will move again when
-        // cursor delivery and the egress proxy land. A
+        // shrunk five times and grown twice, and will move again when
+        // cursor delivery lands. A
         // hand-written list would
         // keep passing while a newly appended, unclassified bit went
         // unexercised — the shape of failure this repo keeps finding, and the
@@ -1618,125 +1610,50 @@ mod tests {
         assert_eq!(reg.pending_total(), 0);
     }
 
+    /// **P2.7.3: `egress` is served over one endpoint and nothing else.** Not
+    /// over a realm, which would be a connection to anywhere; not over a
+    /// selector that does not parse, which the IDL makes a recoverable
+    /// `unsupported` and never a fatal `invalid_argument`; and not beside
+    /// another verb, which a `net:` cannot narrow.
     #[test]
-    fn a_petition_naming_egress_resolves_unsupported_whole() {
-        // P2.7.2 (issue #196), named separately from the derived sweep above
-        // so the requirement is findable by the verb's name rather than only
-        // by the constant it happens to be in today.
-        //
-        // The bit is on the wire and so is the facet a connection would be
-        // asked for through: P2.7.2 landed both halves -- `vitrin_egress`,
-        // minted by `vitrin_grant.get_egress`, an interface of its own rather
-        // than a request on P2.6.5's filesystem powerbox, since
-        // `interface/@verb` is one value per interface. This core still
-        // serves nothing by the verb, and what is missing is now exactly one
-        // thing: the out-of-core mediating proxy that would ask the
-        // chokepoint per connection, which is P2.7.3's. A facet is a request
-        // to ask through, not a mechanism to answer with.
-        //
-        // Two facts about this core that are not the same fact. This test
-        // holds the first: `egress` is outside `SERVED_VERB_BITS`, so no
-        // petition naming it resolves `granted`. The second used to be a
-        // divergence and is now conformance: this binary dispatches
-        // `get_egress` and `vitrin_egress.request_connect`, minting the
-        // facet structurally and refusing every use of it recoverably
-        // (`not_granted`), which is what the IDL says a server does. Issue
-        // #322 closed it; it is held by `principal::tests::
-        // get_egress_mints_an_inert_facet_and_never_kills_the_connection`
-        // and its `request_connect` siblings, not here. What P2.7.3 still
-        // owes is the mechanism -- the out-of-core proxy -- which is what
-        // would move the bit into `SERVED_VERB_BITS` and make this
-        // assertion the one that goes red.
-        //
-        // In range, so naming the verb is never a killed connection;
-        // unserved, so it is never granted. A deployment MUST NOT grant a
-        // verb it does not enforce.
-        assert_eq!(
-            Verb::EGRESS.bits() & crate::grants::SERVED_VERB_BITS,
-            0,
-            "SERVED_VERB_BITS gained `egress` without a proxy to enforce it \
-             or consent copy to name it (P2.7.3, P2.6.8's Q13 review)"
-        );
-
+    fn an_egress_petition_is_served_only_over_one_endpoint_and_alone() {
         let t0 = t0();
         let mut reg = registry(ConsentPolicy::AutoApprove);
         let conn = reg.register_connection();
-
-        // Alone.
-        let mut req = request(DEMO, conn, 10);
-        req.verbs = Verb::EGRESS;
-        expect_declined(reg.admit(req, t0, &realms(), false), Outcome::Unsupported);
-
-        // Mixed with the whole served set: refused WHOLE, never narrowed to
-        // the served remainder. The IDL states this ("the server never quietly
-        // drops an unserved bit and grants the remainder"), and a narrowing
-        // core would hand the agent five verbs while it believed it also held
-        // network egress.
-        let mut req = request(DEMO, conn, 20);
-        req.verbs = Verb::OBSERVE
-            | Verb::ACTUATE_POINTER
-            | Verb::ACTUATE_TEXT
-            | Verb::LAYOUT_ARRANGE
-            | Verb::LAYOUT_FOCUS
-            | Verb::EGRESS;
-        expect_declined(reg.admit(req, t0, &realms(), false), Outcome::Unsupported);
-
-        // Positive control: the same petition without the bit is granted, so
-        // the two refusals above are about `egress` and not about the shape of
-        // the request.
-        let mut req = request(DEMO, conn, 30);
-        req.verbs = Verb::OBSERVE
-            | Verb::ACTUATE_POINTER
-            | Verb::ACTUATE_TEXT
-            | Verb::LAYOUT_ARRANGE
-            | Verb::LAYOUT_FOCUS;
-        let Admission::Resolved(res) = reg.admit(req, t0, &realms(), false) else {
-            panic!("auto-approve must resolve a served petition");
+        let mut wire_id = 0;
+        let mut ask = |verbs: Verb, resource: &str| {
+            wire_id += 10;
+            let mut req = request(DEMO, conn, wire_id);
+            req.verbs = verbs;
+            req.resource = resource.into();
+            reg.admit(req, t0, &realms(), false)
         };
-        assert!(matches!(res.verdict, Verdict::Granted { .. }));
 
-        // A `net:` selector does not rescue it either, and for a second,
-        // independent reason: the only selector this core serves is `node:`
-        // (P2.2.6), so a `net:` is `unsupported` here. `ResourceRef::Net`
-        // exists and parses (`grants.rs`), and **nothing in this admission
-        // path calls its parser yet** -- wiring it in is P2.7.3/P2.7.4's.
-        // Asserted so that stays true by test rather than by memory.
-        let mut req = request(DEMO, conn, 40);
-        req.verbs = Verb::EGRESS;
-        req.resource = "net:example.com:443".into();
-        expect_declined(reg.admit(req, t0, &realms(), false), Outcome::Unsupported);
-
-        // And a `net:` selector that does NOT parse resolves `unsupported`
-        // too -- normatively required by `03-vitrin_realm.md` and
-        // `04-vitrin_grant.md` ("a `net:` selector that does not parse
-        // likewise resolves `unsupported`, not `invalid_argument`"), because
-        // the wire bound on `resource` is a byte length and its *content* is
-        // a policy question.
-        //
-        // **Today this holds by accident of a coarser rule**, and that is
-        // worth stating rather than letting the green tick imply otherwise:
-        // admission serves no `net:` selector, so it never reaches the `net:`
-        // parser. The case is pinned here anyway, because P2.7.3/P2.7.4 wire
-        // the parser in, and when they do this assertion stops being
-        // incidental and starts being the thing that catches a parse failure
-        // escalated to a fatal `invalid_argument` -- which would kill the
-        // connection where the IDL promises a recoverable answer.
-        for malformed in [
+        for resource in ["net:example.com:443", "net:[::1]:80", "net:127.0.0.1:8080"] {
+            let Admission::Resolved(res) = ask(Verb::EGRESS, resource) else {
+                panic!("auto-approve resolves a served petition at once");
+            };
+            let Verdict::Granted { grant } = res.verdict else {
+                panic!("`{resource}` is served, got {:?}", res.verdict);
+            };
+            let named = grant.resource.net_selector().map(NetSelector::to_wire);
+            assert_eq!(named.as_deref(), Some(resource));
+        }
+        for resource in [
+            "",
+            "node:42",
+            "surface:main",
             "net:*.example.com:443",
             "net:example.com:0",
             "net:[bad]:443",
+            "net:127.1:443",
         ] {
-            assert!(
-                crate::grants::NetSelector::parse(malformed).is_err(),
-                "`{malformed}` must not parse, or this case tests nothing"
-            );
-            let mut req = request(DEMO, conn, 50);
-            req.verbs = Verb::EGRESS;
-            req.resource = malformed.into();
-            expect_declined(reg.admit(req, t0, &realms(), false), Outcome::Unsupported);
+            expect_declined(ask(Verb::EGRESS, resource), Outcome::Unsupported);
         }
-
-        assert_eq!(reg.pending_total(), 0);
+        let net = "net:example.com:443";
+        expect_declined(ask(Verb::EGRESS | Verb::OBSERVE, net), Outcome::Unsupported);
+        expect_declined(ask(Verb::EGRESS | Verb::OBSERVE, ""), Outcome::Unsupported);
+        expect_declined(ask(Verb::OBSERVE, net), Outcome::Unsupported);
     }
 
     /// **P2.2.6: `node:` is served, and only as narrow as it reads.** A

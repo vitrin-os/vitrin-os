@@ -434,14 +434,11 @@ deadline — while a second ask arriving behind it is refused
 second terminal precedes the first and a client pairing positionally mispairs
 them. Closing it needs **per-facet ordering state** — a queue that holds a
 synchronous refusal until every earlier ask on the same facet has been answered
-— which the enforcement chokepoint does not have and which no other verb has
-ever needed, because every other admitted use completes inside the call it was
-asked in. **That last clause is true of today rather than of the protocol.**
-[`request_connect`](./19-vitrin_egress.md#request_connect)'s admitted terminal
-is the *far end's* answer and cannot complete in the dispatch turn either, so
-egress takes this exact shape the day a proxy exists for it to admit anything.
-It admits nothing today, which is the only reason designation is the sole
-instance.
+— which the enforcement chokepoint does not have.
+[`request_connect`](./19-vitrin_egress.md#request_connect) has the same shape —
+its admitted terminal is the *far end's* answer — and does not have the gap: the
+reference core queues its terminals per grant, refusals included. Designation is
+the sole instance.
 
 Until it closes, **do not pipeline designation asks**: send one, wait for its
 terminal, send the next. [`refused`](#refused) carries **no `designation_id`**

@@ -192,9 +192,11 @@ death.
   widened to something that does parse. It is also the prefix that *does* name
   its resource on the wire, which is the opposite of what `file:` and `dir:`
   do and is not in tension with them: a `host:port` is a public name the human
-  is shown and approves, a path is a secret the picker chooses. Unlike the
-  powerbox's two since P2.6.6, it resolves `unsupported` in every deployment
-  today, since none serves `egress` yet.
+  is shown and approves, a path is a secret the picker chooses. A `net:`
+  petition names `egress` and no other verb, and an `egress` petition carries
+  one `net:` selector; every other pairing resolves `unsupported` whole. The
+  reference core serves the prefix since P2.7.3, and a deployment with no egress
+  proxy answers each use `internal`.
 - **`node:ID` is the second normative grammar** *(served since P2.2.6)*. It
   names one node of the realm view's semantic tree, by the id the view serves,
   **and its subtree**, for `observe`, `actuate_pointer` and `actuate_text` only;
@@ -287,14 +289,10 @@ there:
   (`observe` = 1, `actuate_pointer` = 2, `actuate_text` = 4,
   `observe_cursor` = 8, `layout_arrange` = 16, `layout_focus` = 32,
   `designate_file` = 64, `egress` = 128, `realm_launch` = 512).
-  <!-- vitrin-verb-set: unserved-verbs = observe_cursor, egress | count: two -->
-  Two of them —
-  `observe_cursor` and `egress` — are
+  <!-- vitrin-verb-set: unserved-verbs = observe_cursor | count: one -->
+  One of them, `observe_cursor`, is
   [defined but unserved](./04-vitrin_grant.md#defined-but-unserved): in range,
-  so naming one is never fatal, and refused `unsupported` whole. The IDL's own
-  sentence on this named only two of the three until the P2.6.5 and P2.7.2
-  branches were merged, and it is two again now that the core-drawn picker
-  serves `designate_file`; both sides carry the marker. The values are **not** consecutive
+  so naming it is never fatal, and refused `unsupported` whole. The values are **not** consecutive
   bits and must be transcribed rather than counted: 256 is allocated
   to a verb this document does not define yet, and 64 and 128 were too until
   `designate_file` and `egress` landed on them.
@@ -381,11 +379,11 @@ additive-safety appendix on the [conventions page](./00-conventions.md)):
   signature.
 - **Additional resource granularities.** The type-prefixed `resource`
   vocabulary (`surface:…`, `node:…`, `net:…`) grows by version without a new
-  request; unserved prefixes resolve `unsupported` today, `surface:` and
-  `net:` included — `net:`'s grammar is defined
-  ([`egress`](./04-vitrin_grant.md#the-net-resource-prefix)) but no deployment
-  serves the verb it belongs to yet. `node:` is the first to be served
-  ([P2.2.6](./04-vitrin_grant.md#the-node-resource-prefix)).
+  request; unserved prefixes resolve `unsupported`, `surface:` among them today.
+  `node:` was the first to be served
+  ([P2.2.6](./04-vitrin_grant.md#the-node-resource-prefix)), and `net:` followed
+  with the [`egress`](./04-vitrin_grant.md#the-net-resource-prefix) verb it
+  belongs to (P2.7.3).
 - **New facets, minted elsewhere.** A verb added after version 1 cannot get a
   co-minted facet, because `request_grant`'s five `new_id` arguments are
   frozen. It arrives as a `since`-gated structural mint on

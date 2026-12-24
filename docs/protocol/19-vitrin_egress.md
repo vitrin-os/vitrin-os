@@ -15,103 +15,66 @@ the connected socket to the principal as a file descriptor. It is minted by
 server-side enforcement chokepoint, and a refused connection arrives
 recoverably, never as a connection death.
 
-## Nothing serves this interface. Read this section first
+## Who serves this interface
 
-Two separate statements, and they are not the same statement:
+The connection is made by a **mediating proxy outside the trusted core**. The
+proxy holds no grant and decides nothing: the server asks the enforcement
+chokepoint first, and only an admitted use reaches the proxy.
 
-1. **No deployment serves the `egress` verb.** It is refused `unsupported`
-   everywhere (see [Defined but
-   unserved](04-vitrin_grant.md#defined-but-unserved)), so no grant resolves
-   `granted` carrying it, so every `request_connect` through every facet
-   minted from every grant refuses `not_granted`. What is missing is the
-   out-of-core mediating proxy a connection would be made through. This
-   interface is a *request to ask through*; it is not a *mechanism to answer
-   with*, and landing one does not land the other.
-2. **The reference core implements these messages**, which is the weaker of
-   the two statements and buys exactly one thing: an answer instead of a dead
-   socket. Since issue #322 `vitrind` dispatches
-   [`get_egress`](04-vitrin_grant.md#get_egress) and
-   [`request_connect`](#request_connect) — the mint is always legal and
-   silent, the request's grammar is checked (a `port` outside 1–65535 is fatal
-   `invalid_argument`; the `host` bound is the decoder's), and the use is then
-   refused [`refused(egress, not_granted)`](04-vitrin_grant.md#refused),
-   recoverably. The endpoint the request names is decoded and **dropped**: the
-   narrowing comparison [below](#why-this-request-names-an-endpoint-at-all)
-   has nothing to run against while no grant row can carry the bit, and
-   **P2.7.3 owes that comparison in the same change as the proxy** — serving
-   the verb without it would turn a grant over one endpoint into reach to
-   every endpoint. Neither [`connected`](#connected) nor
-   [`connect_failed`](#connect_failed) is reachable in that build, because
-   both belong to a use the chokepoint admitted.
+The reference core serves the verb since P2.7.3 (issue #197). Its proxy is
+`vitrin-egress-proxy`, a process of its own that the **operator** starts:
 
-   > Until issue #322 there was no arm for either message, so both were
-   > answered `invalid_opcode` and the connection died — where this page says
-   > the mint is always legal and the use refuses recoverably. Prose in three
-   > places described that gap and none of it closed it; what closed it, and
-   > keeps it closed, is a core test that derives `vitrin_grant`'s mint
-   > opcodes from generated code and fails on any that no arm dispatches.
+```
+vitrin-egress-proxy --listen /run/user/1000/vitrin-egress.sock
+vitrind --egress-proxy /run/user/1000/vitrin-egress.sock …
+```
 
-Everything below describes the wire contract. Where it uses the present
-tense, it is stating what a conforming server does — which for the mint, the
-grammar and the refusal is now also what `vitrind` does, and for everything
-past the chokepoint's `not_granted` is not.
+`vitrind` never starts it. It dials the socket and tries again every second, so
+either process can be restarted alone.
 
-The staging is the same one `realm_launch` used, carried one step further: the
-verb bit landed with no message at all, the facet landed next, and the
-mechanism is still owed. A client asking for authority nobody serves must get
-an *answer* rather than a dead socket, which is the whole of what defining a
-bit ahead of serving it buys.
+**Without a proxy**, or while it is away, a petition for `egress` is still
+admitted and each admitted use is answered
+[`refused(egress, internal)`](04-vitrin_grant.md#refused), recoverably, with
+the connection intact. That is the rule
+[`designate_file`](13-vitrin_powerbox.md#served-status) follows with no picker
+root.
 
-## The consent copy, staged and not rendered
+Two limits of what is built:
 
-This section is the **reference core's** staged rendering of the verb on a
-consent card, not part of the wire contract: what a human is told when a
-petition names `egress` is a property of the server drawing the card, and the
-protocol governs none of it. It is recorded here because the review that
-wrote it (P2.6.8, Q13's first prompt-design review) covered this verb, and
-the record of that review — the method, the facts each clause traces to, and
-the clauses it refused — is
-[D-048](../plan/20-decision-log.md#d-048--the-durable-rungs-stay-unreachable-by-construction-through-the-change-that-will-one-day-inhabit-provenanceref-designate_file-gets-the-consent-copy-it-was-served-without-egresss-copy-is-staged-rather-than-rendered-and-publish_trees-waits-for-a-bit-that-does-not-exist),
-which this section restates and does not override.
+- **The address pin is specified, not implemented** (P2.7.4). A DNS name is
+  resolved by the proxy, on the host, for *every* connection. A name that later
+  resolves elsewhere is followed, the host's own loopback included. See [the
+  `net:` prefix](04-vitrin_grant.md#the-net-resource-prefix).
+- **The proxy is outside every realm's confinement** and has the user's full
+  network access. What the verb bounds is realms, not the system around them.
 
-**Nothing renders these lines today, and the reason is structural rather than
-a matter of waiting.** The reference core names a verb on a card only from
-its catalogue of served verbs, and a test pins that catalogue to exactly the
-served set: an entry for an unserved verb turns the build red. The verb is
-unserved (the section above), so the copy is staged in prose and lands in
-code in the same change that serves the verb — the first line at P2.7.3, the
-amendment at P2.7.4.
+## The consent copy
 
-The P2.7.3 line, rendered after the verb's name:
+This section describes the **reference core's** consent card and is not part of
+the wire contract. The copy was written by the review recorded in
+[D-048](../plan/20-decision-log.md#d-048--the-durable-rungs-stay-unreachable-by-construction-through-the-change-that-will-one-day-inhabit-provenanceref-designate_file-gets-the-consent-copy-it-was-served-without-egresss-copy-is-staged-rather-than-rendered-and-publish_trees-waits-for-a-bit-that-does-not-exist)
+and is rendered since P2.7.3.
 
-> connect to the host and port named above as often as its rate limit allows, without asking you again - revoking this grant stops new connections but cannot undo what it already sent or received
+The card names the endpoint in a labelled field of its own, **Connects to**:
+host and port as the grant row holds them, whole, on as many lines as they
+need. It is never cut short, because the end of a host name is the part that
+says whose it is. This line follows the verb's name:
 
-The P2.7.4 amendment, appended once addresses are pinned into the grant row
-(the `pinned_addrs` column the verb's IDL entry marks *specified but not
-implemented*):
+> connect, and let this realm's app connect, to the host and port named above as often as its rate limit allows, without asking you again - revoking this grant cuts it off but cannot undo what it already sent or received
+
+It differs from the line D-048 staged in two places, both to stay true of what
+was built. *"Cuts it off"* replaces *"stops new connections"*, because the
+proxy closes live connections when the grant ends. *"And let this realm's app
+connect"* was added because [an app may use the grant
+too](#the-other-way-to-use-a-grant-an-app-in-the-realm).
+
+**Still staged**, until P2.7.4 pins addresses into the grant row: the amendment
 
 > ` - it reaches only the addresses that name pointed to when you approved`
 
-Three things P2.7.3 owes with the line, named here so the line is not landed
-without them:
-
-- **The revocation clause is to be verified against what the proxy actually
-  does.** [What an egress grant does not bound](#what-an-egress-grant-does-not-bound)
-  says live connections are torn down on revocation *by design*, and that
-  nothing implements either half. If the proxy closes live connections,
-  "stops new connections" may become "cuts it off"; if it does not, the
-  staged wording stays. What may never change is the last clause: revocation
-  does not reach bytes already exchanged.
-- **"named above" is a field, not a wording.** The card must show the
-  grant's single `net:` endpoint, and the core's card content has no slot for
-  it. The precedent is `realm_launch`, whose per-grant program is a separate
-  labelled field on the card — never a format string and never a free-text
-  path — and the endpoint gets a labelled field the same way, in the same
-  change.
-- **Not said, deliberately: "nothing else on the network".** That is a claim
-  about the realm's network namespace, which is a property of the sandbox
-  rather than of the grant, and it is false at the `--isolation=off` tier. The
-  line states what the grant confers and stays true on every tier.
+**Not said, deliberately: "nothing else on the network".** That is a claim
+about the realm's network namespace, which is a property of the sandbox rather
+than of the grant, and it is false at the `--isolation=off` tier.
 
 ## A separate interface from the filesystem powerbox
 
@@ -144,18 +107,55 @@ be *adding* the authority rather than exposing it.
 
 ## What an egress grant does not bound
 
-The delivered fd is kernel authority. Revoking the grant does not reach into
-the realm and close it.
+The delivered fd is kernel authority, and revoking the grant does not take it
+out of the holder's hands. What it ends is the **connection**: the socket's
+other side is the proxy's.
 
-What revocation *does* reach is the far end. The socket is a connection made
-**by the proxy**, so the proxy holds the other side and can close it — which
-is why live connections can be torn down on revocation, where a delivered
-**file** descriptor's contents cannot be recalled at all. That asymmetry is
-real and is stated here rather than generalized from the powerbox's residue,
-which is the opposite case.
+**When the grant ends, its connections end.** On revocation, on expiry, or when
+the holder's connection closes, the server MUST have the proxy close every
+connection made under that grant, at once. The reference core arms a timer for
+the exact instant of expiry rather than waiting for its one-second sweep, and
+the proxy closes both sides, for sockets delivered to a principal and for
+[an app's connections](#the-other-way-to-use-a-grant-an-app-in-the-realm)
+alike. If the proxy loses the core it closes everything it holds, since nobody
+is left to say that a grant ended. A delivered **file** descriptor is the
+opposite case: its contents cannot be recalled at all.
 
-Nothing implements either half today, so this describes what the design is
-built to and not what any deployment does.
+What the teardown does not reach:
+
+- **Bytes already exchanged.** What was sent or received before the grant ended
+  is not recalled.
+- **A spent `once`.** Its one connection *was* the use, so spending the grant
+  does not end it. It lives until the grant's expiry, a revocation, or the
+  holder's connection closing.
+
+And while the grant lives, it does not bound **which address a DNS name leads
+to**, until the [address pin](04-vitrin_grant.md#the-net-resource-prefix)
+exists.
+
+## The other way to use a grant: an app in the realm
+
+This is the **reference core's** and not a wire message: no request in this
+document asks for it and no event reports it.
+
+A realm has no route out. In a session started with `--egress-proxy` it has a
+proxy address on its own loopback, `127.0.0.1:1080` in the realm's network
+namespace, named in the app's `http_proxy`, `https_proxy` and `ALL_PROXY`. An
+app connects there, names the endpoint over SOCKS5 (by name or by address) or
+HTTP `CONNECT`, and the core looks for a grant over **that realm** and
+**exactly that endpoint**.
+
+The use is then the grant holder's: judged at the same chokepoint, on the same
+row, from the same rate bucket, and spending the same `once`. So an app can use
+up a single-use grant the agent meant for itself, and the reverse. With no
+such grant the answer is `not_granted`.
+
+The answer reaches the app in the proxy protocol. Over HTTP it carries the
+[`refusal`](04-vitrin_grant.md#refusal) or [`failure`](#failure) by name; SOCKS5
+has only its own reply codes. Nothing is said to the grant's holder.
+
+At `--isolation=off` there is no realm proxy address and none of the three
+variables is set. `request_connect` works there all the same.
 
 ## Lifecycle
 
@@ -164,8 +164,7 @@ The facet comes into existence when a principal calls
 client-supplied `new_id` and binds it to this interface. Minting is always
 structurally successful and is not an authority oracle: a facet minted from a
 grant that lacks `egress`, or from a grant that has not resolved, mints fine
-and refuses `not_granted` on first use. Since no deployment serves the verb,
-today that is *every* facet minted from *every* grant.
+and refuses `not_granted` on first use.
 
 It is grant-derived, so it follows the inert-object rule: when its grant dies
 (expiry or revocation) the facet goes **inert**, and requests on it are
@@ -186,11 +185,28 @@ its id is never reused.
 | `port` | `uint` | the port half; outside `1`–`65535` is fatal `invalid_argument` |
 
 **Delivery class:** **reply-bearing**. Exactly one terminal event per request,
-in request order, never coalesced. Unlike a fire-and-forget actuation — whose
-refusals *may* be coalesced — this request's answer is a resource the client
-is waiting for, so its terminals pair one-to-one exactly as
-[`capture_frame`](06-vitrin_view.md)'s and
-[`launch`](16-vitrin_launcher.md#launch)'s do.
+never coalesced. Unlike a fire-and-forget actuation — whose refusals *may* be
+coalesced — this request's answer is a resource the client is waiting for, so
+its terminals pair one-to-one.
+
+**Order is per grant.** The terminals of the `request_connect`s asked on one
+grant come in request order, refusals included: one that is refused at once
+while an earlier one still waits on the far end MUST be held until that one is
+answered, because [`refused`](04-vitrin_grant.md#refused) carries nothing to
+pair it by. Requests on other grants are not held. An unanswered
+`request_connect` does not participate in the [sync
+barrier](00-conventions.md#64-the-sync-barrier-idiom): `done` may overtake it,
+and every later terminal on its grant that waits behind it.
+
+**Pipelining is legal and bounded.** A server bounds how many
+`request_connect`s one connection may have unanswered, and a client past that
+bound is closed, fatal `resource_exhausted`. The reference core's bound is 256.
+Of those it lets one connection have 16 at once that the proxy is working on or
+that are connected and wait behind another, and answers one more `internal`.
+
+**If the grant ends first**, a `request_connect` still waiting is answered
+`refused(egress, revoked)` or `refused(egress, expired)`, and no socket is
+delivered.
 
 ### Three terminals, not two
 
@@ -323,13 +339,16 @@ direction.
 Per [conventions §5](00-conventions.md#5-error-taxonomy), stated for every
 message this interface defines rather than left to be inferred.
 
-**`request_connect` — fatal, and all of it grammar:**
+**`request_connect` — fatal, on grammar:**
 
 - a malformed frame (bad padding, embedded NUL, invalid UTF-8, a size field
   that disagrees with the delivered bytes);
 - this opcode on a version-1 connection — `invalid_opcode`;
 - a `host` longer than its 253-byte bound — `invalid_argument`;
 - a `port` outside `1`–`65535` — `invalid_argument`.
+
+Fatal too, as confinement rather than grammar: a connection past its bound on
+unanswered `request_connect`s — `resource_exhausted`.
 
 The port rule is *argument validation the decoder cannot do*, exactly like
 `request_grant`'s non-zero-`verbs` rule. It is **fatal here** where the same
@@ -340,14 +359,16 @@ a byte length and whose content is a policy question, while `port` is a
 
 **`request_connect` — recoverable, everything else**, including every
 authority answer, every server-side failure, every transport outcome, and the
-case where the deployment serves no egress at all (which is every deployment).
+case where the deployment has no proxy to ask.
 
 **`connected` — never an error.** An event refuses nothing. Its only fatal
 side is the *client's*, and it is the one-fd rule below.
 
 **`connect_failed` — recoverable, always, at every `reason`.** The connection
 did not happen; the facet, the grant and the connection all stay exactly as
-they were, and the client may ask again.
+they were, and the client may ask again. The exception is a `once` grant: the
+*admission* spends it, whatever the far end did, and so does an admitted use
+answered `internal`.
 
 ### Which `refusal` codes reach this verb
 
@@ -363,13 +384,9 @@ nothing else.
   nothing may still legitimately have something to say to the network. This is
   a **normative exemption a server must implement**, not an observation about
   one. The obvious implementation refuses every non-launch use when the realm
-  has no live view; `egress` joining that arm would be a bug, and it is named
-  here because the reference core's existing chokepoint has exactly that
-  shape. Since issue #322 that core carries the exemption as a **named
-  predicate** listing all three exempt use classes (launch, designation,
-  egress) with the clause behind each, rather than as an inline test for
-  `launch` alone — which is the shape that would have swept this verb into the
-  refusing arm without anyone reading the sentence that forbids it.
+  has no live view; `egress` joining that arm would be a bug. The reference
+  core carries the exemption as a **named predicate** listing all three exempt
+  use classes (launch, designation, egress) with the clause behind each.
 - **Never `preempted` or `consent_held`.** Both are attention-shaped. An
   outbound socket neither reaches the human's realm nor is visible to the
   human, so a hand on the input has nothing to say about it.
@@ -378,6 +395,10 @@ nothing else.
   including a mediating proxy that is not running, not reachable, or that
   failed while setting the connection up. A proxy is part of *this*
   deployment, so its failure is the server's, not the far end's.
+
+An endpoint other than the one the grant names is `not_granted`. A grant that
+ends while a `request_connect` waits on the far end answers it `revoked` or
+`expired`.
 
 **The enum — fatal on an out-of-range value.** A `reason` outside
 [`failure`](#failure)'s defined entries is `invalid_argument`, like every
@@ -395,8 +416,13 @@ other enum argument on this wire.
 | `host` | `string` (max 253 bytes) | echo of the host this socket is connected to |
 | `port` | `uint` | echo of the port this socket is connected to |
 
-Exactly one per successful `request_connect`, in request order, never
-coalesced. The socket is already open; the principal owns it and closes it.
+Exactly one per successful `request_connect`, in request order on its grant,
+never coalesced. The socket is already open; the principal owns it and closes
+it. It carries the bytes of one connection to the endpoint and need not be the
+TCP socket itself. In the reference core it is one end of a socket pair: the
+proxy keeps the TCP socket, because whoever holds that one can disconnect it
+and point it at another host. So `getpeername` on `fd` names no internet
+address; the echo is what names the endpoint.
 
 **One fd per message**, which is the wire's rule and not this interface's
 choice ([conventions §2.4](00-conventions.md#2-wire-format)): a message
@@ -416,10 +442,10 @@ desync, and must not write to the fd.
 
 **What the fd is not.** It is not a channel this protocol continues to
 mediate. Once delivered, bytes travel between the principal and the far end
-through the proxy, and nothing in this document inspects them. Revocation
-kills the grant row and stops further `request_connect` immediately; whether
-it also closes *this* socket is the proxy's to do, and it can, for the reason
-[above](#what-an-egress-grant-does-not-bound).
+through the proxy, and nothing in this document inspects them. When the grant
+ends, further `request_connect`s are refused and the proxy closes this
+connection from its side, so the holder reads an end of stream; see [what an
+egress grant does not bound](#what-an-egress-grant-does-not-bound).
 
 ### connect_failed
 
@@ -429,8 +455,8 @@ it also closes *this* socket is the proxy's to do, and it can, for the reason
 |---|---|---|
 | `reason` | `uint` → [`failure`](#failure) | what the far end did instead of answering |
 
-Exactly one per failed `request_connect`, in request order, never coalesced,
-and it is a **terminal**: the request is over, and no `connected` follows.
+Exactly one per failed `request_connect`, in request order on its grant, never
+coalesced, and it is a **terminal**: the request is over, and no `connected` follows.
 
 **This event is never an authority answer.** Reaching it means the enforcement
 chokepoint **admitted** the use — the grant is live, the verb is in the
@@ -479,9 +505,9 @@ outcomes are what an agent's retry decision actually turns on.
 
 ## Flows
 
-Every flow below is what a **conforming** server does. None of them runs
-against `vitrind` today — see [Nothing serves this
-interface](#nothing-serves-this-interface-read-this-section-first).
+Every flow below is what a conforming server does, and what the reference core
+does with a proxy attached. Without one, a use the chokepoint admits is
+answered `refused(egress, internal)` instead.
 
 ### 1. Mint, connect, use
 
@@ -505,13 +531,10 @@ sees those bytes.
 3. C→A  vitrin_grant.refused(egress, not_granted, 0)
 ```
 
-The mint succeeds whatever the grant holds; the refusal comes at use. This is
-**every** exchange on **every** deployment today, because no deployment serves
-the verb — and since issue #322 it is exactly what the reference core does,
-rather than the shape a conforming server would have. The same three lines
-against a still-**pending** grant give the same answer: minting before
-resolution is legal, and "use while pending, through an ungranted facet" is
-what `not_granted` names.
+The mint succeeds whatever the grant holds; the refusal comes at use. The same
+three lines against a still-**pending** grant give the same answer: minting
+before resolution is legal, and "use while pending, through an ungranted facet"
+is what `not_granted` names.
 
 ### 3. The far end is down
 
@@ -521,7 +544,8 @@ what `not_granted` names.
 ```
 
 Note what is *not* here: no `vitrin_grant.refused`. The chokepoint admitted
-this use, so the grant is intact and the agent may ask again immediately.
+this use, so the grant is intact and the agent may ask again immediately,
+unless it was a `once` grant, which the admission spent.
 
 ### 4. An endpoint the grant does not cover
 
@@ -534,6 +558,18 @@ this use, so the grant is intact and the agent may ask again immediately.
 `request_connect("API.example.com", 443)` under a grant naming
 `net:api.example.com:443`, and for `request_connect("api.example.com", 80)`.
 Erring narrow is the only direction that comparison may be wrong in.
+
+### 5. The grant is revoked
+
+```
+1. A→C  vitrin_egress.request_connect("api.example.com", 443)
+2. C→A  vitrin_egress.connected(fd, "api.example.com", 443)
+        — the agent reads and writes on fd
+3. A→C  vitrin_egress.request_connect("api.example.com", 443)   — still connecting
+        — the human revokes the grant
+4. C→A  vitrin_grant.refused(egress, revoked, 0)                — answers step 3
+        — fd reads as closed: the proxy has closed the connection of step 2
+```
 
 ## Growth
 

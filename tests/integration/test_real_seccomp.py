@@ -392,6 +392,170 @@ class _RealChain(IntegrationTest):
         )
 
 
+def assert_every_row(
+    case: IntegrationTest, table: _Table, confined: _Report, unconfined: _Report
+) -> None:
+    """Every row of the shipped table, against one in-realm report and its control.
+
+    A function and not a method, because `test_real_a11y_confinement.py`
+    (P2.6.12, #336) asks the same questions of a realm that runs the
+    accessibility stack, and the two must not drift apart.
+    """
+    # (1) EXHAUSTIVENESS. Every row of the shipped table has a probe case.
+    #     This is what makes "a row added to the filter without a case
+    #     fails the test" true -- the row set is read from the binary, so
+    #     there is nothing here to forget to update.
+    missing = sorted(set(table.rows) - set(confined.rows))
+    case.assertEqual(
+        missing,
+        [],
+        f"the filter table has rows this probe never attempted: {missing}. Add a case to "
+        f"`SYSCALL_PROBES` in shim/tests/solid_client.c. A denied syscall nobody probed is "
+        f"a row whose errno contract and whose positive control are both unmeasured.\n"
+        f"Probe report:\n{confined.raw}",
+    )
+    # And nothing the probe reports is a stranger to the table, except the
+    # two socket demonstrations and the standing negative controls -- so a
+    # probe key that is neither a row nor a control cannot sit there
+    # unexamined.
+    known = set(table.rows) | set(table.never_denied) | EXTRA_SOCKET_PROBES
+    strangers = sorted(set(confined.rows) - known)
+    case.assertEqual(
+        strangers,
+        [],
+        f"the probe reports {strangers}, which is neither a filter row nor a declared "
+        "negative control. Either it is a row the table lost, or this gate is reading a "
+        "measurement nobody assigned a meaning to",
+    )
+
+    # (2) THE POSITIVE CONTROL, before any negative is read. The syscalls
+    #     that fail outside the realm too are named here, once, and are
+    #     reported NOT DEMONSTRATED below rather than counted.
+    demonstrated: list[str] = []
+    not_demonstrated: list[str] = []
+    for name in sorted(table.rows):
+        (demonstrated if unconfined.succeeded(name) else not_demonstrated).append(name)
+    case.assertTrue(
+        demonstrated,
+        "NOT ONE row of this table denies something the same probe can do outside a "
+        f"realm. Every negative below would then be a fact about this kernel rather than "
+        f"about the filter. Control report:\n{unconfined.raw}",
+    )
+
+    # (3) THE ERRNO CONTRACT, per row, exact.
+    for name, row in sorted(table.rows.items()):
+        want = ERRNO.get(row["errno"])
+        case.assertIsNotNone(
+            want,
+            f"row {name} returns {row['errno']}, which this gate cannot translate to a "
+            "number. Add it to ERRNO rather than letting the row go unchecked",
+        )
+        case.assertEqual(
+            confined.rc(name),
+            -1,
+            f"{name} SUCCEEDED inside the realm (rc={confined.rc(name)}). It is a row of "
+            f"the shipped deny-list, so either the filter was not installed or the "
+            f"assembler dropped it.\nReport:\n{confined.raw}",
+        )
+        case.assertEqual(
+            confined.err(name),
+            want,
+            f"{name} returned errno {confined.err(name)} inside the realm; its row "
+            f"promises {row['errno']} ({want}). Errno is part of this table's contract: a "
+            f"library that probes and falls back on ENOSYS aborts on EPERM, so a filter "
+            f"change that 'still denies' can break an app silently",
+        )
+
+    # (4) THE NEGATIVE CONTROLS, inside the realm. These are the half that
+    #     breaks an application: a seccomp filter is inherited and
+    #     unremovable, so anything denied here is denied to Firefox's own
+    #     sandbox too.
+    for name in table.never_denied:
+        case.assertIn(
+            name,
+            confined.rows,
+            f"{name} is a declared standing negative control and the probe never "
+            "attempted it",
+        )
+        case.assertTrue(
+            confined.succeeded(name),
+            f"{name} FAILED inside the realm with errno {confined.err(name)}. It is on "
+            f"`NEVER_DENIED`: the filter has regressed into denying something the "
+            f"acceptance apps need. `seccomp` in particular is how Firefox and Chromium "
+            f"install their own content-process filters.\nReport:\n{confined.raw}",
+        )
+
+    # (5) AF_PACKET is measured and explicitly NOT counted, so this gate
+    #     cannot be read as demonstrating the socket row with it.
+    case.assertFalse(
+        unconfined.succeeded("socket_packet"),
+        "socket(AF_PACKET) succeeded OUTSIDE the realm on this machine, which means this "
+        "run had CAP_NET_RAW. That does not make it a demonstration of the socket-family "
+        "row -- inside a realm it is denied by the capability drop at K10 before the "
+        "filter is reached -- but the note below would be wrong, so re-read it",
+    )
+    case.assertFalse(
+        unconfined.succeeded("socket_packet") or confined.succeeded("socket_packet"),
+        "AF_PACKET must fail in both runs",
+    )
+    # The socket row's second demonstration, which IS one.
+    case.assertTrue(
+        unconfined.succeeded("socket_alg"),
+        "socket(AF_ALG) failed outside the realm, so the socket-family row has only one "
+        "demonstration left on this kernel",
+    )
+    case.assertEqual(
+        confined.err("socket_alg"),
+        ERRNO["EAFNOSUPPORT"],
+        "AF_ALG must meet the same predicate AF_VSOCK does",
+    )
+
+    # (6) The verdict, printed rather than only asserted, because "not
+    #     demonstrated" is a result this gate is required to REPORT and not
+    #     merely to tolerate.
+    print(
+        f"\nseccomp rows demonstrated on this kernel ({len(demonstrated)}/"
+        f"{len(table.rows)}): {', '.join(demonstrated)}"
+    )
+    # The published figure beside this run's, so a reader of the log can
+    # see whether the sentence three surfaces carry still describes the
+    # machine it was taken on. NOT an assertion: which rows have a working
+    # positive control is a property of the kernel, and a box with
+    # different sysctls is a different answer rather than a regression --
+    # asserting here would make this gate red on a hardened machine for
+    # being honest. What IS asserted is the arithmetic, in
+    # `PublishedFigures` above, which is the half that can go stale.
+    if len(demonstrated) != PUBLISHED_DEMONSTRATED:
+        print(
+            f"NOTE: the published figure is {PUBLISHED_DEMONSTRATED} of "
+            f"{len(table.rows)}, measured on Arch 7.1.8-arch1-3 (2026-08-16). This box "
+            f"answered {len(demonstrated)}. That is a difference between two KERNELS, not a "
+            f"filter regression -- but if this box is the one the published sentence "
+            f"describes, re-take the figure in tests/integration/test_real_seccomp.py"
+        )
+    if not_demonstrated:
+        shadows = ", ".join(
+            f"{name} (shadowed: {table.rows[name]['shadow']})"
+            for name in not_demonstrated
+        )
+        print(
+            f"seccomp rows NOT DEMONSTRATED on this kernel -- the same syscall already "
+            f"fails outside a realm here, so the denial is real but is not confinement "
+            f"THIS FILTER adds on THIS machine: {shadows}"
+        )
+    # A row that is not demonstrated must at least have declared that it
+    # could be shadowed. A row with `shadow=no` failing its positive
+    # control is a row whose justification was wrong, not a kernel quirk.
+    for name in not_demonstrated:
+        case.assertEqual(
+            table.rows[name]["shadow"],
+            "yes",
+            f"{name} failed its positive control and its table row declares no shadowing "
+            f"mechanism. Either the row's argument is wrong, or this machine denies it for "
+            f"a reason nobody wrote down -- both are a re-read of the table, not a pass",
+        )
+
+
 class RealSeccompTable(_RealChain):
     """The table-driven gate: every row, its errno, and its positive control."""
 
@@ -416,159 +580,7 @@ class RealSeccompTable(_RealChain):
             "the confined and unconfined runs must differ ONLY in --isolation",
         )
 
-        # (1) EXHAUSTIVENESS. Every row of the shipped table has a probe case.
-        #     This is what makes "a row added to the filter without a case
-        #     fails the test" true -- the row set is read from the binary, so
-        #     there is nothing here to forget to update.
-        missing = sorted(set(self.table.rows) - set(confined.rows))
-        self.assertEqual(
-            missing,
-            [],
-            f"the filter table has rows this probe never attempted: {missing}. Add a case to "
-            f"`SYSCALL_PROBES` in shim/tests/solid_client.c. A denied syscall nobody probed is "
-            f"a row whose errno contract and whose positive control are both unmeasured.\n"
-            f"Probe report:\n{confined.raw}",
-        )
-        # And nothing the probe reports is a stranger to the table, except the
-        # two socket demonstrations and the standing negative controls -- so a
-        # probe key that is neither a row nor a control cannot sit there
-        # unexamined.
-        known = set(self.table.rows) | set(self.table.never_denied) | EXTRA_SOCKET_PROBES
-        strangers = sorted(set(confined.rows) - known)
-        self.assertEqual(
-            strangers,
-            [],
-            f"the probe reports {strangers}, which is neither a filter row nor a declared "
-            "negative control. Either it is a row the table lost, or this gate is reading a "
-            "measurement nobody assigned a meaning to",
-        )
-
-        # (2) THE POSITIVE CONTROL, before any negative is read. The syscalls
-        #     that fail outside the realm too are named here, once, and are
-        #     reported NOT DEMONSTRATED below rather than counted.
-        demonstrated: list[str] = []
-        not_demonstrated: list[str] = []
-        for name in sorted(self.table.rows):
-            (demonstrated if unconfined.succeeded(name) else not_demonstrated).append(name)
-        self.assertTrue(
-            demonstrated,
-            "NOT ONE row of this table denies something the same probe can do outside a "
-            f"realm. Every negative below would then be a fact about this kernel rather than "
-            f"about the filter. Control report:\n{unconfined.raw}",
-        )
-
-        # (3) THE ERRNO CONTRACT, per row, exact.
-        for name, row in sorted(self.table.rows.items()):
-            want = ERRNO.get(row["errno"])
-            self.assertIsNotNone(
-                want,
-                f"row {name} returns {row['errno']}, which this gate cannot translate to a "
-                "number. Add it to ERRNO rather than letting the row go unchecked",
-            )
-            self.assertEqual(
-                confined.rc(name),
-                -1,
-                f"{name} SUCCEEDED inside the realm (rc={confined.rc(name)}). It is a row of "
-                f"the shipped deny-list, so either the filter was not installed or the "
-                f"assembler dropped it.\nReport:\n{confined.raw}",
-            )
-            self.assertEqual(
-                confined.err(name),
-                want,
-                f"{name} returned errno {confined.err(name)} inside the realm; its row "
-                f"promises {row['errno']} ({want}). Errno is part of this table's contract: a "
-                f"library that probes and falls back on ENOSYS aborts on EPERM, so a filter "
-                f"change that 'still denies' can break an app silently",
-            )
-
-        # (4) THE NEGATIVE CONTROLS, inside the realm. These are the half that
-        #     breaks an application: a seccomp filter is inherited and
-        #     unremovable, so anything denied here is denied to Firefox's own
-        #     sandbox too.
-        for name in self.table.never_denied:
-            self.assertIn(
-                name,
-                confined.rows,
-                f"{name} is a declared standing negative control and the probe never "
-                "attempted it",
-            )
-            self.assertTrue(
-                confined.succeeded(name),
-                f"{name} FAILED inside the realm with errno {confined.err(name)}. It is on "
-                f"`NEVER_DENIED`: the filter has regressed into denying something the "
-                f"acceptance apps need. `seccomp` in particular is how Firefox and Chromium "
-                f"install their own content-process filters.\nReport:\n{confined.raw}",
-            )
-
-        # (5) AF_PACKET is measured and explicitly NOT counted, so this gate
-        #     cannot be read as demonstrating the socket row with it.
-        self.assertFalse(
-            unconfined.succeeded("socket_packet"),
-            "socket(AF_PACKET) succeeded OUTSIDE the realm on this machine, which means this "
-            "run had CAP_NET_RAW. That does not make it a demonstration of the socket-family "
-            "row -- inside a realm it is denied by the capability drop at K10 before the "
-            "filter is reached -- but the note below would be wrong, so re-read it",
-        )
-        self.assertFalse(
-            unconfined.succeeded("socket_packet") or confined.succeeded("socket_packet"),
-            "AF_PACKET must fail in both runs",
-        )
-        # The socket row's second demonstration, which IS one.
-        self.assertTrue(
-            unconfined.succeeded("socket_alg"),
-            "socket(AF_ALG) failed outside the realm, so the socket-family row has only one "
-            "demonstration left on this kernel",
-        )
-        self.assertEqual(
-            confined.err("socket_alg"),
-            ERRNO["EAFNOSUPPORT"],
-            "AF_ALG must meet the same predicate AF_VSOCK does",
-        )
-
-        # (6) The verdict, printed rather than only asserted, because "not
-        #     demonstrated" is a result this gate is required to REPORT and not
-        #     merely to tolerate.
-        print(
-            f"\nseccomp rows demonstrated on this kernel ({len(demonstrated)}/"
-            f"{len(self.table.rows)}): {', '.join(demonstrated)}"
-        )
-        # The published figure beside this run's, so a reader of the log can
-        # see whether the sentence three surfaces carry still describes the
-        # machine it was taken on. NOT an assertion: which rows have a working
-        # positive control is a property of the kernel, and a box with
-        # different sysctls is a different answer rather than a regression --
-        # asserting here would make this gate red on a hardened machine for
-        # being honest. What IS asserted is the arithmetic, in
-        # `PublishedFigures` above, which is the half that can go stale.
-        if len(demonstrated) != PUBLISHED_DEMONSTRATED:
-            print(
-                f"NOTE: the published figure is {PUBLISHED_DEMONSTRATED} of "
-                f"{len(self.table.rows)}, measured on Arch 7.1.8-arch1-3 (2026-08-16). This box "
-                f"answered {len(demonstrated)}. That is a difference between two KERNELS, not a "
-                f"filter regression -- but if this box is the one the published sentence "
-                f"describes, re-take the figure in tests/integration/test_real_seccomp.py"
-            )
-        if not_demonstrated:
-            shadows = ", ".join(
-                f"{name} (shadowed: {self.table.rows[name]['shadow']})"
-                for name in not_demonstrated
-            )
-            print(
-                f"seccomp rows NOT DEMONSTRATED on this kernel -- the same syscall already "
-                f"fails outside a realm here, so the denial is real but is not confinement "
-                f"THIS FILTER adds on THIS machine: {shadows}"
-            )
-        # A row that is not demonstrated must at least have declared that it
-        # could be shadowed. A row with `shadow=no` failing its positive
-        # control is a row whose justification was wrong, not a kernel quirk.
-        for name in not_demonstrated:
-            self.assertEqual(
-                self.table.rows[name]["shadow"],
-                "yes",
-                f"{name} failed its positive control and its table row declares no shadowing "
-                f"mechanism. Either the row's argument is wrong, or this machine denies it for "
-                f"a reason nobody wrote down -- both are a re-read of the table, not a pass",
-            )
+        assert_every_row(self, self.table, confined, unconfined)
 
     def test_the_journal_reports_the_filter_it_installed(self):
         """The `realm_spawned` entry's `seccomp` object, and what it is not.

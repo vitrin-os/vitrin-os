@@ -58,6 +58,15 @@ against **C1**–**C8** in
 > those four, the egress proxy is the one still unbuilt, and the trap the
 > paragraph names is now the egress half of C5 alone.
 
+> **CORRECTED 2026-12-24 BY P2.7.3
+> ([#197](https://github.com/vitrin-os/vitrin-os/issues/197)).** The egress proxy is
+> built, so none of the four is unbuilt any more, and E3.5, E3.6 and E3.7 may
+> read C5's mediation as landed. One task of the egress half those rows name is
+> open: P2.7.4 ([#198](https://github.com/vitrin-os/vitrin-os/issues/198)), the
+> address pin. Until it lands, a grant over a DNS name reaches whatever that
+> name resolves to at each connection, which E3.3's and E3.7's designs must not
+> read as pinned.
+
 **Phase 3 is further away than the ladder's single arrow suggests, and the
 count is why.** Four of the eight epics above — **E3.1, E3.2, E3.4 and E3.8** —
 depend entirely on contracts (C1, C2, C3, C6, C7) produced by epics that have

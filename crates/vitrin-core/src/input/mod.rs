@@ -5821,6 +5821,7 @@ pub(crate) mod tests {
                         // silently answering.
                         launch: &mut |ask| panic!("no launch expected: {ask:?}"),
                         designate: &mut |ask| panic!("no designation expected: {ask:?}"),
+                        connect: &mut |_, to| panic!("no connection expected: {to:?}"),
                     },
                     now,
                     &mut |_principal_frame, _fd| Ok(()),

@@ -470,7 +470,7 @@ pub(crate) const CONFIG_FILE_NAME: &str = "realm.toml";
 /// |---|---|---|
 /// | Processes | one `vitrin-shim`, which execs one app | 32 |
 /// | Runtime tree | one directory, one `<id>.lock`, one `wayland-0` inode | 16 of each |
-/// | Core-side descriptors | **3** permanent + a staged buffer and a staged tree on each of at most [`crate::shim::MAX_LIVE_SURFACES`] = 16 surfaces, so **≤ 35** ([`MAX_FDS_PER_REALM`]) | **≤ 560** |
+/// | Core-side descriptors | **4** permanent (the fourth is the egress proxy's listening socket, in a session that has one) + a staged buffer and a staged tree on each of at most [`crate::shim::MAX_LIVE_SURFACES`] = 16 surfaces, so **≤ 36** ([`MAX_FDS_PER_REALM`]) | **≤ 576** |
 /// | **Core-side pixels** | **two** view-sized RGBA copies: the realm's [`crate::scene::Scene`] surface and its `session::Runtime::view_cache` entry | **32 of them** |
 /// | Core-side bytes (transport) | the transport's bounded queues: `MAX_SEND_QUEUE_BYTES` (256 KiB) + one 64 KiB read scratch + at most one partial frame -- well under a MiB | low tens of MiB |
 ///
@@ -533,7 +533,7 @@ pub(crate) const CONFIG_FILE_NAME: &str = "realm.toml";
 ///
 /// **The binding constraint has moved from descriptors to memory**, exactly
 /// as the third draft predicted it would if a per-realm copy became real.
-/// At the cap, descriptors reach ≤ 560 -- ~55% of the 1024 soft
+/// At the cap, descriptors reach ≤ 576 -- ~56% of the 1024 soft
 /// `RLIMIT_NOFILE` this repo already sizes against
 /// ([`vitrin_ipc::MAX_SEND_QUEUE_FDS`]'s rationale), and that only with every
 /// shim staging all it may; the measured 59 is what honest ones use -- while pixels reach 500 MiB on a 2560x1600 panel.
@@ -631,10 +631,10 @@ pub(crate) const MAX_REALMS: usize = 16;
 /// "Core-side descriptors" row of [`MAX_REALMS`]'s inventory. A commit whose
 /// tree is being read is covered: nothing more is read from that shim until
 /// it is done, and its tree came out of its surface's staged one.
-pub(crate) const MAX_FDS_PER_REALM: usize = 3 + 2 * crate::shim::MAX_LIVE_SURFACES;
+pub(crate) const MAX_FDS_PER_REALM: usize = 4 + 2 * crate::shim::MAX_LIVE_SURFACES;
 
 /// Environment variable names `env_allow` may not carry, each paired with
-/// the reason its refusal states. Two kinds, one rule: **configuration does
+/// the reason its refusal states. Three kinds, one rule: **configuration does
 /// not get a vote on whether the realm's app can reach the host display
 /// server.**
 ///
@@ -643,6 +643,9 @@ pub(crate) const MAX_FDS_PER_REALM: usize = 3 + 2 * crate::shim::MAX_LIVE_SURFAC
 ///   config that reads as if it did something -- or, depending on which
 ///   side of the merge wins, overwrites the injection and points the app at
 ///   the host session.
+/// - Variables naming the realm's egress proxy (`http_proxy`, `https_proxy`,
+///   `ALL_PROXY`; P2.7.3): the core injects them in a session that has one.
+///   In a session without, they name nothing the realm can reach.
 /// - Variables that *are* a host connection (`DISPLAY`, `WAYLAND_SOCKET`,
 ///   `XAUTHORITY`): an address, an already-open socket, or the credential
 ///   that authenticates one.
@@ -657,7 +660,7 @@ pub(crate) const MAX_FDS_PER_REALM: usize = 3 + 2 * crate::shim::MAX_LIVE_SURFAC
 /// and the realm's private socket would simply never be consulted. A list
 /// that stopped at display *names* would let one config key undo the
 /// confinement the rest of this file exists to guarantee.
-pub(crate) const RESERVED_ENV: [(&str, &str); 6] = [
+pub(crate) const RESERVED_ENV: [(&str, &str); 9] = [
     (
         // The sixth name, added by P2.6.2 (#186), and the one that breaks an
         // existing configuration -- `examples/realm.toml` allow-listed it.
@@ -696,7 +699,14 @@ pub(crate) const RESERVED_ENV: [(&str, &str); 6] = [
          session bus, agent sockets); the core injects the realm's own runtime directory \
          at spawn",
     ),
+    ("http_proxy", PROXY_ENV_REASON),
+    ("https_proxy", PROXY_ENV_REASON),
+    ("ALL_PROXY", PROXY_ENV_REASON),
 ];
+
+const PROXY_ENV_REASON: &str =
+    "it names a proxy on the host's network, which a confined realm cannot reach; in a session \
+     with an egress proxy the core injects that proxy's in-realm address at spawn";
 
 /// Why `env_allow` may not carry `name`, or `None` if it may. Matching is
 /// exact and case-sensitive, as environment lookup itself is: `getenv`

@@ -190,9 +190,19 @@ every bus reachable from inside a realm has still not been written. Two
 residuals survive that, and both are narrower than what closed:
 `binds` names any absolute path outside `/` and `/home`, so an operator who
 binds the host's runtime directory into a realm puts the bus socket back inside
-it under a key that says nothing about buses; and the *designated-egress* half
-of the network answer — reachability as a granted, host:port-scoped capability
-rather than as nothing at all — is still P13's, unbuilt.
+it under a key that says nothing about buses; and an `egress` grant, described
+next, can name a service that listens on the host's own TCP loopback.
+
+**The way out of a confined realm is a grant.** A realm's own network namespace
+holds a loopback interface and nothing else. In a session started with
+`--egress-proxy` it also holds one listening socket, `127.0.0.1:1080`, which the
+app is told about through `http_proxy`, `https_proxy` and `ALL_PROXY`. Behind
+that address is `vitrin-egress-proxy`, a process the operator starts beside
+`vitrind` and outside every realm. It asks the core about each connection, and
+the core admits only the `host:port` a live `egress` grant over that realm
+names. At `--isolation=off` there is no such address and no such variable: the
+app has your network already. What this does not bound is on
+[the limits page](limits.md).
 
 **Same-uid separation is not attempted.** The `0700` runtime directory bounds
 other *users* on the machine, not other processes of this user, and the app runs

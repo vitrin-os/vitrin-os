@@ -310,6 +310,15 @@ const LABEL_REQUESTS: &str = "Requests";
 /// reading like a field of the realm's description would invite them to skim
 /// it as configuration trivia rather than as the thing being approved.
 const LABEL_LAUNCHES: &str = "Launches";
+/// The `egress` field's label: the endpoint the verb's line calls "named
+/// above".
+const LABEL_CONNECTS_TO: &str = "Connects to";
+/// Lines the endpoint may take. Never cut short, unlike every other value on
+/// the card: the end of a host name is the part that says whose it is, so
+/// `bank.example.` followed by an ellipsis would be a lie. A name is at most
+/// 253 characters; `the_longest_endpoint_is_on_the_card_whole` holds that this
+/// many lines carry any of them.
+const MAX_ENDPOINT_LINES: usize = 12;
 const LABEL_EXPIRES: &str = "Expires";
 /// What an unbounded (`expiry_ms == 0`) petition says. Honest about where the
 /// bound then comes from: the rung the human picks below.
@@ -335,11 +344,9 @@ const EXPIRY_UNBOUNDED: &str = "no time limit - bounded only by the choice below
 /// P2.6.6 moved the bit into the served set and put a minimum honest line in
 /// this table; P2.6.8 (issue #192, D-048) replaced that line with the
 /// considered copy under Q13's first prompt-design review, and the entry's
-/// own comment traces every clause of it to the IDL. `egress` is the next
-/// verb whose copy is written, and it is deliberately NOT in this table:
-/// D-048 stages its line as prose until P2.7.3's proxy makes the verb
-/// enforceable, because a line here for authority no code enforces is the
-/// exact lie this table exists to prevent.
+/// own comment traces every clause of it to the IDL. `egress`'s line was
+/// staged as prose by D-048 and landed here at P2.7.3 with the proxy that
+/// makes the verb enforceable.
 ///
 /// **What a line here may claim, stated as the rule the review applied:** a
 /// line states the GRANT's reach -- what approving it lets this principal
@@ -389,7 +396,7 @@ const EXPIRY_UNBOUNDED: &str = "no time limit - bounded only by the choice below
 /// It deliberately does not say "and observe it": launching confers nothing
 /// over what was launched, and a line that implied otherwise would ask for
 /// consent to authority this grant does not carry.
-const VERB_CATALOGUE: [(Verb, &str, &str); 7] = [
+const VERB_CATALOGUE: [(Verb, &str, &str); 8] = [
     (Verb::OBSERVE, "observe", "capture frames of this realm"),
     (
         Verb::ACTUATE_POINTER,
@@ -484,6 +491,19 @@ const VERB_CATALOGUE: [(Verb, &str, &str); 7] = [
         "ask you to hand over one file, to read or to read and change, or one folder and everything \
          in it - you pick each time, and this app keeps what you hand over until it exits, even if \
          you revoke this grant",
+    ),
+    // **`egress`'s copy** is D-048's staged line with two changes, both to
+    // keep it true of what P2.7.3 built. "Cuts it off" replaces "stops new
+    // connections", which D-048 left to whether live connections end with the
+    // grant: they do. And the realm's app is named, because its connections
+    // are judged under this same grant. The last clause is D-048's and stays:
+    // revocation does not reach bytes already exchanged.
+    (
+        Verb::EGRESS,
+        "egress",
+        "connect, and let this realm's app connect, to the host and port named above as often as \
+         its rate limit allows, without asking you again - revoking this grant cuts it off but \
+         cannot undo what it already sent or received",
     ),
 ];
 
@@ -991,6 +1011,21 @@ fn rows(prompt: &PromptContent, text: &mut Text) -> Vec<Row> {
             LABEL_LAUNCHES,
             &[command.as_path().display().to_string()],
         );
+    }
+    // **The endpoint**, on an `egress` petition and nowhere else (P2.7.3,
+    // issue #197). Host and port as the grant row holds them, brackets and
+    // all, less the selector's own `net:`.
+    if let Some(endpoint) = &prompt.endpoint {
+        let selector = endpoint.to_wire();
+        let shown = selector
+            .strip_prefix(crate::grants::NetSelector::PREFIX)
+            .unwrap_or(&selector);
+        line(&mut rows, LABEL_CONNECTS_TO.to_string(), LABEL_PX, MUTED_FG);
+        rows.push(Row::Space(LABEL_GAP));
+        for wrapped in text.wrap(shown, VALUE_PX, CONTENT_W, MAX_ENDPOINT_LINES) {
+            line(&mut rows, wrapped, VALUE_PX, VALUE_FG);
+        }
+        rows.push(Row::Space(GROUP_GAP));
     }
     let mut requests = verb_lines(prompt.verbs);
     requests.push(rate_line(prompt));
@@ -2001,6 +2036,31 @@ mod tests {
         );
     }
 
+    /// **An `egress` card names the endpoint, whole, and no other card has
+    /// one** (P2.7.3, issue #197). The end of a host name is what says whose it
+    /// is, so the longest name the grammar admits, in the widest letters, has
+    /// to reach the card with nothing cut.
+    #[test]
+    fn the_longest_endpoint_is_on_the_card_whole() {
+        let mut text = Text::new();
+        let label = "W".repeat(63);
+        let host = format!("{label}.{label}.{label}.{}", &label[..61]);
+        assert_eq!(host.len(), 253);
+        for (selector, shown) in [
+            (format!("net:{host}:65535"), format!("{host}:65535")),
+            ("net:[2001:db8::1]:443".into(), "[2001:db8::1]:443".into()),
+        ] {
+            let mut prompt = crate::consent::tests::egress_fixture();
+            prompt.endpoint = Some(crate::grants::NetSelector::parse(&selector).unwrap());
+            let lines = line_texts(&prompt, &mut text);
+            let at = lines.iter().position(|l| l == LABEL_CONNECTS_TO).unwrap();
+            let end = lines.iter().position(|l| l == LABEL_REQUESTS).unwrap();
+            assert_eq!(lines[at + 1..end].concat(), shown);
+        }
+        let plain = line_texts(&prompt_fixture(), &mut text);
+        assert!(!plain.iter().any(|l| l == LABEL_CONNECTS_TO), "{plain:?}");
+    }
+
     /// Every text line one card renders, in order — the lines a human reads.
     fn line_texts(prompt: &PromptContent, text: &mut Text) -> Vec<String> {
         rows(prompt, text)
@@ -2055,14 +2115,9 @@ mod tests {
         // WS-E.1.4 (issue #210) moved `layout_arrange` and `layout_focus`
         // out on the same terms.
         //
-        // vitrin-verb-set: unserved-verbs = observe_cursor, egress
+        // vitrin-verb-set: unserved-verbs = observe_cursor
         //
-        // **Two verbs are pinned here: `observe_cursor` and `egress`.** The
-        // marker is not the enumeration -- this sentence is, and it is what a
-        // reader believes -- so both are named on it rather than left to the
-        // paragraphs below.
-        //
-        // `observe_cursor` stays, and for a
+        // **One verb is pinned here: `observe_cursor`.** It stays, and for a
         // reason that has not moved: per-principal cursor *delivery* is
         // still M2's (D-017/D-019 both say so in as many words), so serving
         // the verb would widen a capture with a cursor the core does not
@@ -2087,30 +2142,12 @@ mod tests {
         // `every_catalogue_line_fits_untruncated` holds that a human can
         // read all of it.
         //
-        // **`egress` (128) JOINED the pin at P2.7.2 (issue #196)**, the
-        // second growth, and again
-        // this tripwire firing exactly as designed: the IDL gained a bit and
-        // this line went red until a human classified it. It is classified
-        // **unserved**, and there is no catalogue line above for it, because
-        // the mechanism the verb names does not exist: the out-of-core
-        // mediating proxy is P2.7.3's. Prompt copy for authority no code
-        // enforces would be the exact lie the catalogue exists to prevent.
-        //
-        // **Its facet landed and this pin did not move**, which is the
-        // distinction worth having in writing here. P2.7.2's second half
-        // added `vitrin_egress` — an interface of its own rather than a
-        // request on P2.6.5's filesystem powerbox, since `interface/@verb` is
-        // one value per interface — so the verb now has a request to be
-        // exercised through and still has nothing to answer with. A facet
-        // changes what the wire can express; only a mechanism changes what
-        // this core can enforce, and only the second moves a bit out of
-        // `UNSERVED_VERB_BITS`. The same is true of `designate_file` and
-        // `vitrin_powerbox`, whose facet landed a release before its
-        // mechanism did. `egress` leaves this pin when P2.7.3 lands the
-        // proxy, not before.
+        // **`egress` (128) joined the pin at P2.7.2 (issue #196) and left it
+        // at P2.7.3 (issue #197)**, when the out-of-core proxy landed with the
+        // verb's catalogue line and the card's `Connects to` field.
         assert_eq!(
             crate::grants::UNSERVED_VERB_BITS,
-            (Verb::OBSERVE_CURSOR | Verb::EGRESS).bits(),
+            Verb::OBSERVE_CURSOR.bits(),
             "the IDL defines a verb this module has not classified as served \
              or unserved (D-017/D-018)"
         );
@@ -2160,7 +2197,8 @@ mod tests {
                 "layout_arrange",
                 "layout_focus",
                 "realm_launch",
-                "designate_file"
+                "designate_file",
+                "egress"
             ]
         );
     }

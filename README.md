@@ -287,8 +287,10 @@ is a different promise from one that is scheduled.
   nothing about buses. That is the reachability half
   [#160](https://github.com/vitrin-os/vitrin-os/issues/160) named, delivered by
   the kernel; the *designated-egress* half — reachability as a granted,
-  host:port-scoped capability rather than as nothing at all — is still P13's and
-  unbuilt. Since P2.1.10 ([#332](https://github.com/vitrin-os/vitrin-os/issues/332))
+  host:port-scoped capability rather than as nothing at all — is served through
+  an out-of-core proxy, with the gaps
+  [Security notes](#security-notes--what-the-mvp-does-and-does-not-confine)
+  names. Since P2.1.10 ([#332](https://github.com/vitrin-os/vitrin-os/issues/332))
   it is measured rather than read off the mount table:
   `tests/integration/test_real_a11y_isolation.py` attempts six routes from
   inside a realm to a host accessibility stack and reaches none, while the same
@@ -346,8 +348,8 @@ is a different promise from one that is scheduled.
   buses. Read that as a consequence of how the mount table is built rather than
   as a measurement. It is the reachability half
   ([#160](https://github.com/vitrin-os/vitrin-os/issues/160)) that the kernel
-  delivered; the *designated-egress* half is still P13's and unbuilt, and
-  **serving portals properly has no issue at all.**
+  delivered; designated egress gives a realm one granted `host:port` and no
+  portal, and **serving portals properly has no issue at all.**
 - **A shell crash loses window management.** The switcher is an unprivileged
   client by design, so there is no core-side fallback. Kill it and the core, the
   realms and their apps all survive and the last-focused realm keeps taking your
@@ -824,7 +826,7 @@ the bullet below states in full.
   [limits page](docs/book/src/limits.md) carries the table that tells them
   apart, plus the bound on what has actually been measured about either.
 - **The session [D-Bus](https://www.freedesktop.org/wiki/Software/dbus/) is reachable at `--isolation=off`, and has no path at the
-  default (P13's remaining half is still Phase 2).** The core advertises no
+  default.** The core advertises no
   `DBUS_SESSION_BUS_ADDRESS` and points `XDG_RUNTIME_DIR` at the realm's
   private directory; since P2.1.3 the shim composes the app's
   `DBUS_SESSION_BUS_ADDRESS` and `AT_SPI_BUS_ADDRESS` to name the realm's own
@@ -850,8 +852,26 @@ the bullet below states in full.
   the session bus by other means" is one of the gate's own non-assertions — so
   read it as measuring neither the closure nor a route around it. This
   is a lateral-escape path of exactly the shape [PRD](docs/PRD.md) §15
-  catalogues (D-Bus activation of a privileged helper); what **P13** still owes
-  is the designated-egress half, not this one.
+  catalogues (D-Bus activation of a privileged helper).
+- **A confined realm's only way out is one a human granted, and the proxy that
+  makes it is outside the sandbox (P13, P2.7.3).** A realm has loopback and
+  nothing else, until the operator starts
+  [`vitrin-egress-proxy`](services/egress-proxy) and passes its socket to
+  `vitrind --egress-proxy`. Then an `egress` grant over one `net:HOST:PORT` lets
+  the realm's app, and the agent that asked, connect to that endpoint. The core
+  judges every connection, and when the grant ends the proxy closes what it
+  opened. **The proxy itself runs as you, with your whole network, your
+  loopback included**: the claim is about realms, not about the system. Three
+  pieces of this are still missing. A name is resolved again for every
+  connection rather than pinned to the addresses it had at consent (P2.7.4,
+  [#198](https://github.com/vitrin-os/vitrin-os/issues/198)), so whoever
+  controls its DNS can move it, to your own loopback too. There are no per-realm
+  templates, so every endpoint is its own prompt (P2.7.5,
+  [#199](https://github.com/vitrin-os/vitrin-os/issues/199)). And the
+  adversarial `ssh localhost` suite, which captures packets to show that a realm
+  with no grant sends none, is not written (P2.7.6,
+  [#200](https://github.com/vitrin-os/vitrin-os/issues/200)), so milestone M2.5
+  is not met. The [limits page](docs/book/src/limits.md) has the rest.
 - **On bare metal at `--isolation=off`, a realm's app can plausibly open
   `/dev/input/event*` and keylog the human — including into other realms.**
   This is the sandbox hole above pointed at the one device the architecture
@@ -916,6 +936,7 @@ The spawn path and every decision above are documented in full in
 | [`crates/vitrin-scanner/`](crates/vitrin-scanner) | Code generator: IDL XML → Rust + C header |
 | [`crates/vitrin-ipc/`](crates/vitrin-ipc) | Unix-socket transport: framing, `SCM_RIGHTS`, `SO_PEERCRED`, backpressure policy |
 | [`crates/vitrin-realm-init/`](crates/vitrin-realm-init) | The confinement helper, and a second trusted binary — at the shipped `--isolation=default` the core `execve`s it per realm, and it unshares six namespaces, builds the mount table, `pivot_root`s, installs the Landlock ruleset and the seccomp deny-list, then `execve`s the shim. At `--isolation=off` no helper runs at all |
+| [`services/egress-proxy/`](services/egress-proxy) | `vitrin-egress-proxy` — the out-of-core process that makes the connections `egress` grants allow. The operator starts it; it runs outside every realm with the user's own network access, and asks the core about every connection |
 | [`crates/vitrin-mock-shim/`](crates/vitrin-mock-shim) | Fixture-only shim stand-in for component tests. Never a demo venue and never milestone evidence (plan §5 D12) |
 | [`crates/vitrin-golden/`](crates/vitrin-golden) | Per-pixel + SSIM frame comparison, used by the golden and real-app fidelity tests |
 | [`crates/xtask/`](crates/xtask) | `cargo xtask codegen [--check]` / `bless` / `demo [--headless]` / `session-matrix [--check]` / `isolation-matrix [--check]` / `kernel-matrix [--check]` / `limits-check [--tracker]` / `skip-scan` / `skip-census --min-tests N` — every one but `bless` and `demo` is a drift or honesty gate CI runs; each subcommand's contract is its own doc comment in [`crates/xtask/src/main.rs`](crates/xtask/src/main.rs) |
@@ -986,7 +1007,7 @@ nothing until the grant resolves. Where prose and IDL disagree, **the IDL's
 | [`vitrin_layout_focus`](docs/protocol/17-vitrin_layout_focus.md) | Focus facet (since wire version 2) — bind the output to the granted realm and send the human's own input there, one act |
 | [`vitrin_layout_arrange`](docs/protocol/18-vitrin_layout_arrange.md) | Arrangement facet (since wire version 2) — fill the output, or compose at the app's own size; `place`, `resize`, `raise` and stacking are absent rather than refused |
 | [`vitrin_powerbox`](docs/protocol/13-vitrin_powerbox.md) | Designation facet (since wire version 2) — ask the human to pick one file or one directory subtree and have the **descriptor** delivered: a file to the realm and the agent, a directory to the agent only; no path crosses the wire in either direction. **Served by `vitrind` since P2.6.6 landed the core-drawn picker** (issue #190); a deployment with no picker root it can open answers `internal` rather than serving a verb with nothing behind it, and the consent copy naming what approving it costs landed at P2.6.8 (issue #192, D-048) |
-| [`vitrin_egress`](docs/protocol/19-vitrin_egress.md) | Egress facet (since wire version 2) — one outbound connection to the single `host:port` the grant names, delivered as a socket fd. **No deployment serves the `egress` verb**: `vitrind` mints the facet and refuses every `request_connect` `not_granted` (issue #322), because the out-of-core mediating proxy does not exist |
+| [`vitrin_egress`](docs/protocol/19-vitrin_egress.md) | Egress facet (since wire version 2) — one outbound connection to the single `host:port` the grant names, delivered as a socket fd. **Served by `vitrind`** through [`vitrin-egress-proxy`](services/egress-proxy), a process the operator starts outside the core and names with `--egress-proxy`; a deployment without one answers `internal`. The address a name resolves to is not pinned to the grant yet (issue #198) |
 
 One protocol in `protocol/` is not part of this wire.
 [`vitrin-semantic-v1`](docs/protocol/15-vitrin-semantic-v1.md)

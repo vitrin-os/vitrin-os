@@ -1012,10 +1012,55 @@ how soon a grant's end refuses the next connection and cuts a live one. It is
 **Still open in E2.7.** The address pin (P2.7.4,
 [#198](https://github.com/vitrin-os/vitrin-os/issues/198)): a name is resolved
 again for every connection and `pinned_addrs` stays null. The templates (P2.7.5,
-[#199](https://github.com/vitrin-os/vitrin-os/issues/199)). ★P2.7.6
+[#199](https://github.com/vitrin-os/vitrin-os/issues/199)), landed since: see
+the next subsection. ★P2.7.6
 ([#200](https://github.com/vitrin-os/vitrin-os/issues/200)), which owns the
 packet capture, so *"a realm with no grant emits zero outbound packets"* is not
 measured yet. **M2.5 stays open**: that gate is not written.
+
+#### P2.7.5, as landed
+
+**Landed 2026-12-24 ([#199](https://github.com/vitrin-os/vitrin-os/issues/199)).**
+The row above stands as the plan it was.
+
+**What landed.** `[[egress_template]]` in `realm.toml`, parsed by the same TOML
+subset and held to the same rules as every other key in
+`crates/vitrin-core/src/realm.rs`: `name`, `hosts` and `realm`. A petition for
+`egress` over `resource = "egress_template:NAME"` raises one card that lists
+every `host:port`, and an Allow mints one `once` or `while_running` grant over
+that list. Loading a template grants nothing. The grant row holds the list the
+card showed, and `petition_resolved` records it in the journal.
+
+**The cap is the card's.** A template holds at most 16 hosts, and fewer when long
+names wrap, because 16 lines is what the card can show whole on a 1280x800
+output. The loader measures with the code that draws the card and refuses the
+file; nothing is ever cut.
+
+**Deviation 1: a template belongs to a realm, by a third key.** The row says
+*per-realm* and the issue's schema has `name` and `hosts` only. `realm` names the
+realm, and may be left out only in a file that declares exactly one.
+
+**Deviation 2: `egress` was served already.** The issue has the verb served once
+its copy exists. P2.7.3 did both. What changed here is one word of the copy,
+recorded under D-048.
+
+**Deviation 3: an app's refused connection raises no prompt.** The acceptance
+says *"the realm's first egress attempt raises exactly one prompt"*. A prompt
+comes from a petition, and a petition from an agent; an app's connection without
+a grant is refused `not_granted` and asks nobody (P2.7.3). So the attempt that is
+counted is the petition that names the template.
+
+**Evidence.** `tests/integration/test_real_egress.py` holds *"a shortcut, not a
+pre-approval"* on the real chain: with a template configured, a denied petition
+is one prompt and leaves every listed host refused.
+`tests/integration/test_real_egress_prompts.py` is the measurement, and
+[`docs/benchmarks/egress-prompts.md`](../benchmarks/egress-prompts.md) is where it
+is published. Neither is a milestone gate. **Owed:** the numbers. They come from
+CI's `integration` job, and the page says that no run is recorded yet.
+
+**Q12 stays open.** This is its interim answer. The full one is a decide-by-M3
+item, and what the measurement can and cannot say about it is on the benchmark
+page.
 
 ### E2.8 — IME workstream (begins)
 
@@ -1585,7 +1630,7 @@ gap below it stays reserved.
 | Q3 VLM confidence | E2.4 design; field frozen at spec 1.0-cand | P2.1.1 (reserved slots) → P2.4.1 (allocate) |
 | Q4 delegation depth | before spec 1.0-candidate | P2.3.5 |
 | Q9 standing-grant ergonomics | v0 at E2.6 — both halves executed | P2.6.8 (negative half, D-048) + P2.6.10 (positive half, D-053) |
-| Q12 egress ergonomics | v0 at E2.7; full by M3 | P2.7.5 |
+| Q12 egress ergonomics | v0 at E2.7 (landed 2026-12-24, P2.7.5); full by M3 | P2.7.5 |
 | Q13 consent-ladder human factors | review at E2.6 | P2.6.8, widened to **every verb Phase 2 serves** — each new verb ships admitted-but-refused `unsupported` until its copy exists, the staging `observe_cursor` still uses and `layout_*` used until WS-E.1.4 served both. **NOTE 2026-09-11 ([D-048](20-decision-log.md#d-048--the-durable-rungs-stay-unreachable-by-construction-through-the-change-that-will-one-day-inhabit-provenanceref-designate_file-gets-the-consent-copy-it-was-served-without-egresss-copy-is-staged-rather-than-rendered-and-publish_trees-waits-for-a-bit-that-does-not-exist)):** first review done, DERIVED, owner sign-off pending. **The staging rule was not applied to `designate_file`**: P2.6.6 served it before its considered copy existed, under a minimum line the catalogue test forced, and the exception is recorded rather than the rule rewritten. `egress` rode the rule and its copy is staged for P2.7.3; `publish_tree` has no bit and waits for P2.4.1. **NOTE 2026-12-24:** `egress`'s copy landed with the proxy, in the words D-048's amendment records |
 | Q6 network codec | evaluated during Phase 2 | P2.9.5 |
 

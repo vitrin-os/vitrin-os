@@ -447,6 +447,9 @@ jobs:
         #     `test_real_a11y_confinement.py`: the first asserts `Ran N` with
         #     N >= 1 the same way, and the second is `landlock-denials.sh
         #     --check`, which fails unless a test passed in both of its runs.
+        #   * `integration`'s egress prompt count (P2.7.5), which filters
+        #     `unittest discover` to `test_real_egress_prompts.py` and asserts
+        #     `Ran N` with N >= 1 the same way, for the same reason.
         #
         # The `vitrin-ipc` and `session-keymap` slices below name no filter
         # and are unbounded for the same reason this step is.
@@ -1792,7 +1795,11 @@ jobs:
     # minutes (Actions run 51348390509). They took 18 and 15 seconds on their
     # first run (51622746514); the room is for their own caps, 8 and 15, which
     # are what a hang in either would use up.
-    timeout-minutes: 55
+    #
+    # P2.7.5's prompt count moved it to 75. The job took 34 minutes without it
+    # (51640562797), and its session is ten minutes long by issue #199's own
+    # words; the two it compares run side by side. Its own cap is 20.
+    timeout-minutes: 75
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -1876,7 +1883,7 @@ jobs:
           # check on a file no one had claimed to write. The extraction below
           # is anchored to array ENTRIES (two-space indent, then the name) so
           # a comment can never nominate a gate.
-          for gate in test_real_trust_band.py test_two_realms.py test_layout.py test_input_switch.py test_attention.py test_real_clipboard.py test_screenshot.py test_real_gestures.py test_real_confinement.py test_launch.py test_shell.py test_real_seccomp.py test_real_powerbox.py test_real_grants_panel.py test_real_egress.py test_real_node_text.py test_real_node_capture.py test_real_in_transition.py test_nested_window.py test_real_a11y_confinement.py; do
+          for gate in test_real_trust_band.py test_two_realms.py test_layout.py test_input_switch.py test_attention.py test_real_clipboard.py test_screenshot.py test_real_gestures.py test_real_confinement.py test_launch.py test_shell.py test_real_seccomp.py test_real_powerbox.py test_real_grants_panel.py test_real_egress.py test_real_egress_prompts.py test_real_node_text.py test_real_node_capture.py test_real_in_transition.py test_nested_window.py test_real_a11y_confinement.py; do
             if [ ! -f "tests/integration/$gate" ]; then
               echo "::error::named property gate tests/integration/$gate is missing -- unittest discover would not collect it and this job would stay green with that property's evidence contributing nothing. Restore it, or retire it from run.sh's PROPERTY_GATES, this list, and tests/integration/README.md's gate table together."
               missing=1
@@ -1897,7 +1904,7 @@ jobs:
             test_real_clipboard.py test_screenshot.py test_real_gestures.py \
             test_real_confinement.py test_launch.py test_shell.py \
             test_real_seccomp.py test_real_powerbox.py test_real_grants_panel.py test_real_egress.py \
-            test_real_node_text.py test_real_node_capture.py test_real_in_transition.py test_nested_window.py \
+            test_real_egress_prompts.py test_real_node_text.py test_real_node_capture.py test_real_in_transition.py test_nested_window.py \
             test_real_a11y_confinement.py \
             | sort -u)
           if [ "$runsh_gates" != "$ci_gates" ]; then
@@ -2462,6 +2469,43 @@ jobs:
         with:
           name: semantic-deltas
           path: ${{ runner.temp }}/semantic-deltas.json
+          if-no-files-found: ignore
+
+      - name: "Egress prompts, P2.7.5 (real vitrind -> real vitrin-shim -> Firefox -> vitrin-egress-proxy)"
+        # tests/integration/test_real_egress_prompts.py: the prompts a human is
+        # shown in one scripted ten-minute browsing session, with and without
+        # an egress template, counted from the flight recorder for
+        # docs/benchmarks/egress-prompts.md. Fails unless the template's
+        # session had exactly one. A property gate. Same browser, same
+        # FAIL-not-skip rule and same `Ran N >= 1` bound as the steps above.
+        # About eleven minutes, and none of them can be saved: the length is
+        # part of what is measured.
+        if: hashFiles('tests/integration/run.sh') != ''
+        timeout-minutes: 20
+        env:
+          VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
+          VITRIN_EGRESS_PROMPTS_OUT: ${{ runner.temp }}/egress-prompts.json
+        run: |
+          log="${RUNNER_TEMP}/egress-prompts.log"
+          PYTHONPATH="$PWD/sdk/python/src" VITRIN_REPO="$PWD" \
+            python3 -m unittest discover -s tests/integration -p 'test_real_egress_prompts.py' -v \
+            2>&1 | tee "$log"
+          status="${PIPESTATUS[0]}"
+          { echo "## Egress prompts, P2.7.5"; echo ""; sed -n '/^| Session /,/^\[egress-prompts\] ratio/p' "$log"; } >> "$GITHUB_STEP_SUMMARY"
+          [ "$status" -eq 0 ] || exit "$status"
+          ran="$(sed -n 's/^Ran \([0-9][0-9]*\) test.*/\1/p' "$log" | tail -1)"
+          if [ -z "$ran" ] || [ "$ran" -lt 1 ]; then
+            echo "::error::the egress prompt count collected ${ran:-no} test(s): the name filter matched nothing, so this step counted nothing. Restore tests/integration/test_real_egress_prompts.py under that name, or retire this step in the same commit."
+            exit 1
+          fi
+          echo "Egress prompt count: ${ran} test(s) actually ran"
+
+      - name: Keep the egress prompt count
+        if: always() && hashFiles('tests/integration/run.sh') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: egress-prompts
+          path: ${{ runner.temp }}/egress-prompts.json
           if-no-files-found: ignore
 
       - name: "Confinement beside the a11y stack, P2.6.12 (real vitrind -> real vitrin-shim -> Firefox + probes)"

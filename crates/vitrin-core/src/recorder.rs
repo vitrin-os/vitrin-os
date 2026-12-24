@@ -882,6 +882,12 @@ pub(crate) enum Event<'a> {
         /// Empty = whole realm; any other value resolves `unsupported` in
         /// version 1. Client-controlled.
         resource: &'a str,
+        /// Every endpoint `resource` stands for, for an `egress` petition this
+        /// core serves and no other (P2.7.5). It may name a template, and what
+        /// the name stood for is in a file that can change after the run. It is
+        /// here and not on the outcome, because a human who said no, or never
+        /// answered, was shown the same list.
+        endpoints: &'a [NetSelector],
         requested: RequestedAuthority,
     },
     /// A consent-prompt lifecycle transition (`queued`/`shown`/`closed`).
@@ -907,10 +913,6 @@ pub(crate) enum Event<'a> {
         grant_id: Option<GrantId>,
         /// Which consent path decided; `Some` exactly for `granted`.
         issuer: Option<Issuer>,
-        /// Every endpoint the row covers, for a granted `egress` and nothing
-        /// else (P2.7.5). A petition may name a template, and what the name
-        /// stood for is in a file that can change after the run.
-        endpoints: &'a [NetSelector],
     },
     /// One enforcement-chokepoint decision -- allowed or refused, capture
     /// or actuation. The B1 fields (`frame`, `epoch`) live here.
@@ -1837,6 +1839,7 @@ impl Event<'_> {
                 grant_wire_id,
                 consent_wire_id,
                 resource,
+                endpoints,
                 requested,
             } => {
                 field_display(out, "connection", connection);
@@ -1845,6 +1848,7 @@ impl Event<'_> {
                 field_u64(out, "grant_wire_id", u64::from(grant_wire_id));
                 field_u64(out, "consent_wire_id", u64::from(consent_wire_id));
                 field_str(out, "resource", resource);
+                write_endpoints(out, endpoints);
                 open_object(out, "requested");
                 write_verbs(out, requested.verbs);
                 field_str(
@@ -1878,7 +1882,6 @@ impl Event<'_> {
                 effective,
                 grant_id,
                 issuer,
-                endpoints,
             } => {
                 field_display(out, "connection", connection);
                 field_u64(out, "grant_wire_id", u64::from(grant_wire_id));
@@ -1892,7 +1895,6 @@ impl Event<'_> {
                     None => field_null(out, "issuer"),
                 }
                 write_effective(out, effective);
-                write_endpoints(out, endpoints);
             }
             Event::PetitionUndelivered {
                 connection,
@@ -2538,7 +2540,7 @@ fn write_effective(out: &mut String, effective: Option<EffectiveAuthority>) {
     }
 }
 
-/// The endpoints a granted `egress` covers, each as `host:port`, or an
+/// The endpoints an `egress` petition names, each as `host:port`, or an
 /// explicit null.
 fn write_endpoints(out: &mut String, endpoints: &[NetSelector]) {
     if endpoints.is_empty() {
@@ -5349,6 +5351,8 @@ pub(crate) mod tests {
             grant_wire_id: 10,
             consent_wire_id: 11,
             resource: "",
+            endpoints: &["net:a.test:443", "net:[::1]:80"]
+                .map(|selector| NetSelector::parse(selector).unwrap()),
             requested: RequestedAuthority {
                 verbs: Verb::OBSERVE | Verb::ACTUATE_TEXT,
                 persistence: WirePersistence::WhileRunning,
@@ -5369,8 +5373,6 @@ pub(crate) mod tests {
             }),
             grant_id: Some(GrantId::from_u64_for_test(1)),
             issuer: Some(Issuer::ScriptedConsent),
-            endpoints: &["net:a.test:443", "net:[::1]:80"]
-                .map(|selector| NetSelector::parse(selector).unwrap()),
         });
         rec.record(Event::PetitionResolved {
             connection: ConnectionId::from_u64_for_test(1),
@@ -5379,7 +5381,6 @@ pub(crate) mod tests {
             effective: None,
             grant_id: None,
             issuer: None,
-            endpoints: &[],
         });
 
         let entries = read_log(&path);
@@ -5396,6 +5397,7 @@ pub(crate) mod tests {
             "the wire's `0 = server default` is recorded as asked, not as resolved"
         );
         assert_eq!(requested.str("resource"), "");
+        assert_eq!(requested.strings("endpoints"), ["a.test:443", "[::1]:80"]);
         assert_eq!(requested.str("identity"), "vitrin://local/agent/demo");
 
         let granted = &entries[1];
@@ -5406,12 +5408,10 @@ pub(crate) mod tests {
         assert_eq!(granted.u64("effective.max_event_rate"), 20);
         assert_eq!(granted.str("grant_id"), "grant-1");
         assert_eq!(granted.str("issuer"), "scripted_consent");
-        assert_eq!(granted.strings("endpoints"), ["a.test:443", "[::1]:80"]);
 
         let busy = &entries[2];
         assert_eq!(busy.str("outcome"), "busy");
         assert!(busy.is_null("effective"));
-        assert!(busy.is_null("endpoints"));
         assert!(busy.is_null("grant_id"));
         assert!(busy.is_null("issuer"));
         cleanup(&path);

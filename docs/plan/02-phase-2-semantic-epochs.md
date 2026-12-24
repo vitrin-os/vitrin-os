@@ -1029,7 +1029,8 @@ subset and held to the same rules as every other key in
 `egress` over `resource = "egress_template:NAME"` raises one card that lists
 every `host:port`, and an Allow mints one `once` or `while_running` grant over
 that list. Loading a template grants nothing. The grant row holds the list the
-card showed, and `petition_resolved` records it in the journal.
+card showed, the grants panel names its hosts, and `petition_requested` records
+the list in the journal whatever the human answers.
 
 **The cap is the card's.** A template holds at most 16 hosts, and fewer when long
 names wrap, because 16 lines is what the card can show whole on a 1280x800

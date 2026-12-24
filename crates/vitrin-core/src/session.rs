@@ -10243,15 +10243,15 @@ mod tests {
         let of = |kind| crate::recorder::tests::of_kind(&entries, kind);
         let asked = of("petition_requested");
         assert_eq!(asked.len(), 2);
-        assert_eq!(asked[0].str("resource"), "egress_template:browsing");
+        for petition in &asked {
+            assert_eq!(petition.str("resource"), "egress_template:browsing");
+            assert_eq!(petition.strings("endpoints"), hosts);
+        }
         let shown = of("consent_transition")
             .iter()
             .filter(|entry| entry.str("state") == "shown")
             .count();
         assert_eq!(shown, 2);
-        let resolved = of("petition_resolved");
-        assert!(resolved[0].is_null("endpoints"));
-        assert_eq!(resolved[1].strings("endpoints"), hosts);
     }
 
     /// A used `once` grant is on the grants panel while its connection may be

@@ -548,6 +548,19 @@ fn served_resource(
     (verbs.bits() & !NODE_SCOPABLE_VERBS == 0).then_some(ResourceRef::Node(node))
 }
 
+impl PetitionRequest {
+    /// Every endpoint this petition's card would show, for the journal: what
+    /// [`PetitionRegistry::admit`] reads its selector as, and nothing for one it
+    /// does not serve.
+    pub(crate) fn endpoints(&self, realms: &RealmRegistry) -> Vec<NetSelector> {
+        realms
+            .resolve_for_petition(&self.realm_name)
+            .and_then(|realm| served_resource(&self.resource, self.verbs, realm, realms))
+            .map(|resource| resource.endpoints().to_vec())
+            .unwrap_or_default()
+    }
+}
+
 impl ApprovedGrant {
     /// Write this approval's row at the delivery instant `now`: the single
     /// decision-to-row conversion, shared by every consent path

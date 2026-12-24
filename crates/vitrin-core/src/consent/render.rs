@@ -1080,16 +1080,22 @@ fn endpoint_lines(endpoints: &[NetSelector], text: &mut Text) -> Vec<String> {
     } else {
         ("", "")
     };
-    let width = CONTENT_W - text.width(dash, VALUE_PX);
     let mut lines = Vec::new();
     for endpoint in endpoints {
-        let wrapped = text.wrap(&endpoint.host_port(), VALUE_PX, width, usize::MAX);
-        for (i, part) in wrapped.into_iter().enumerate() {
-            let lead = if i == 0 { dash } else { under };
-            lines.push(format!("{lead}{part}"));
-        }
+        lines.extend(hanging(&endpoint.host_port(), dash, under, text));
     }
     lines
+}
+
+/// `s` in as many lines as it takes, the first behind `lead` and the rest
+/// behind `under`.
+fn hanging(s: &str, lead: &str, under: &str, text: &mut Text) -> Vec<String> {
+    let edge = text.width(lead, VALUE_PX).max(text.width(under, VALUE_PX));
+    text.wrap(s, VALUE_PX, CONTENT_W - edge, usize::MAX)
+        .into_iter()
+        .enumerate()
+        .map(|(i, part)| format!("{}{part}", if i == 0 { lead } else { under }))
+        .collect()
 }
 
 /// How many lines a card needs to name every one of `endpoints`: what
@@ -1535,8 +1541,9 @@ const GRANTS_HINT: &str =
 /// How many lines the detail block takes, whatever it says.
 ///
 /// A constant for [`PANEL_ROWS`]' reason: a card whose height followed the
-/// selection would move its own buttons while the human walks the list.
-const DETAIL_LINES: usize = 8;
+/// selection would move its own buttons while the human walks the list. Eight
+/// hold any other row; the rest are for the hosts of an egress template.
+const DETAIL_LINES: usize = 12;
 
 /// The panel card's rows, top to bottom.
 fn grants_rows(content: &GrantsContent, text: &mut Text) -> Vec<Row> {
@@ -1606,7 +1613,7 @@ fn detail_rows(content: &GrantsContent, text: &mut Text) -> Vec<Row> {
     // The lines are the core's own words around typed values. The one name a
     // stranger chose goes in through the other door, as a transcript.
     let mut rows = Vec::new();
-    let mut say = |rows: &mut Vec<Row>, s: &str, max: usize| {
+    let say = |rows: &mut Vec<Row>, text: &mut Text, s: &str, max: usize| {
         for wrapped in text.wrap(s, VALUE_PX, CONTENT_W, max) {
             rows.push(Row::Line {
                 text: wrapped,
@@ -1616,8 +1623,8 @@ fn detail_rows(content: &GrantsContent, text: &mut Text) -> Vec<Row> {
         }
     };
     match &content.detail {
-        None if content.panel.total == 0 => say(&mut rows, GRANTS_NONE, 1),
-        None => say(&mut rows, GRANTS_UNSELECTED, 1),
+        None if content.panel.total == 0 => say(&mut rows, text, GRANTS_NONE, 1),
+        None => say(&mut rows, text, GRANTS_UNSELECTED, 1),
         Some(GrantsDetail::Grant {
             grant,
             principal,
@@ -1629,16 +1636,33 @@ fn detail_rows(content: &GrantsContent, text: &mut Text) -> Vec<Row> {
             spent,
             handed,
         }) => {
-            say(&mut rows, &format!("{grant}, held by {principal}"), 2);
+            say(&mut rows, text, &format!("{grant}, held by {principal}"), 2);
+            let over = format!("Over {}", resource_text(realm, resource));
+            let endpoints = resource.endpoints();
             say(
                 &mut rows,
-                &format!("Over {}", resource_text(realm, resource)),
+                text,
+                &over,
+                if endpoints.is_empty() { 2 } else { 4 },
+            );
+            if !endpoints.is_empty() {
+                // The verb, the lifetime and what a revoke does come after the
+                // hosts, a line each.
+                let room = DETAIL_LINES - rows.len() - 3;
+                for line in listed_endpoints(endpoints, text, room) {
+                    say(&mut rows, text, &line, 1);
+                }
+            }
+            say(
+                &mut rows,
+                text,
+                &format!("Allows {}", verb_names(*verbs)),
                 2,
             );
-            say(&mut rows, &format!("Allows {}", verb_names(*verbs)), 2);
-            say(&mut rows, &lifetime_text(*persistence, *expiry), 1);
+            say(&mut rows, text, &lifetime_text(*persistence, *expiry), 1);
             say(
                 &mut rows,
+                text,
                 &match (spent, resource) {
                     // A single use is one request, so nothing was handed over
                     // yet.
@@ -1677,6 +1701,7 @@ fn detail_rows(content: &GrantsContent, text: &mut Text) -> Vec<Row> {
             });
             say(
                 &mut rows,
+                text,
                 match ask {
                     AskedFor::File { write: false } => "A file, opened to read",
                     AskedFor::File { write: true } => "A file, opened to read and change",
@@ -1686,6 +1711,7 @@ fn detail_rows(content: &GrantsContent, text: &mut Text) -> Vec<Row> {
             );
             say(
                 &mut rows,
+                text,
                 // The agent's name last: it is the part a long one may cost.
                 &match realm_copy {
                     RealmCopy::Sent => format!("Given to the app in {realm}, and to {principal}"),
@@ -1698,11 +1724,13 @@ fn detail_rows(content: &GrantsContent, text: &mut Text) -> Vec<Row> {
             );
             say(
                 &mut rows,
+                text,
                 &format!("{designation}: device {dev}, inode {ino}"),
                 1,
             );
             say(
                 &mut rows,
+                text,
                 &if *live {
                     format!("Handed over under {grant}. Revoking here revokes {grant}.")
                 } else {
@@ -1717,22 +1745,61 @@ fn detail_rows(content: &GrantsContent, text: &mut Text) -> Vec<Row> {
     rows
 }
 
-/// The realm, and how much of it.
+/// `endpoints` in at most `max` lines, for the detail block. A human who wants
+/// to cut a host off has to find the grant that reaches it, so the hosts are
+/// here, in the words the consent card used.
+///
+/// The card cuts nothing and this block has one height, so a list too long for
+/// it ends in how many it leaves out. A host is shown whole or counted there,
+/// never shortened.
+fn listed_endpoints(endpoints: &[NetSelector], text: &mut Text, max: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for shown in (0..=endpoints.len()).rev() {
+        let mut items: Vec<_> = endpoints[..shown]
+            .iter()
+            .map(NetSelector::host_port)
+            .collect();
+        match endpoints.len() - shown {
+            0 => {}
+            left if shown == 0 => items.push(format!("{left} too long to show here")),
+            left => items.push(format!("and {left} more")),
+        }
+        lines = packed(&items, text);
+        if lines.len() <= max {
+            break;
+        }
+    }
+    lines
+}
+
+/// `items` with commas between them, several to a line and none split across
+/// two unless it is wider than a line itself.
+fn packed(items: &[String], text: &mut Text) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let comma = if i + 1 < items.len() { "," } else { "" };
+        let item = format!("{item}{comma}");
+        if let Some(line) = lines.last_mut() {
+            let joined = format!("{line} {item}");
+            if text.width(&joined, VALUE_PX) <= CONTENT_W {
+                *line = joined;
+                continue;
+            }
+        }
+        lines.extend(hanging(&item, "", "  ", text));
+    }
+    lines
+}
+
+/// The realm, and how much of it. For an `egress` grant the hosts follow
+/// ([`listed_endpoints`]).
 fn resource_text(realm: &RealmId, resource: &ResourceRef) -> String {
     match resource {
         ResourceRef::WholeRealm => format!("the whole of {realm}"),
+        ResourceRef::Net(_) | ResourceRef::Template(_) => format!("{realm}, to connect to"),
         ResourceRef::Node(node) => format!(
             "part of {realm}: node {} and everything inside it",
             node.id()
-        ),
-        ResourceRef::Net(net) => format!("{realm}, to connect to {}", net.to_wire()),
-        // The name and the count, where the card that asked had the whole list:
-        // this block has two lines, and here a human is matching a row to
-        // something they already approved.
-        ResourceRef::Template(template) => format!(
-            "{realm}, to connect to the {} listed in egress template {}",
-            count(template.hosts().len(), "endpoint", "endpoints"),
-            template.name()
         ),
     }
 }
@@ -3388,7 +3455,7 @@ mod tests {
         }
         let live = grants_text(&content);
         for expected in [
-            "to connect to net:example.com:443",
+            "Over realm-0, to connect to example.com:443",
             "Allows egress",
             "Revoking closes its connections. What was sent stays sent.",
         ] {
@@ -3401,27 +3468,80 @@ mod tests {
         let used = grants_text(&content);
         let expected = "Used. Its connection may still be open; revoking closes it.";
         assert!(used.contains(expected), "{expected:?} is not in {used:?}");
+    }
 
-        // A template's row: which one, and how much of it.
+    /// A template's row on the panel, over `hosts`.
+    fn template_detail(hosts: Vec<crate::grants::NetSelector>) -> GrantsContent {
+        let mut content = grants_fixture();
         if let Some(GrantsDetail::Grant {
-            resource, spent, ..
+            resource, verbs, ..
         }) = &mut content.detail
         {
-            let hosts = crate::consent::tests::template_fixture().endpoints;
             let template = crate::grants::EgressTemplate::new("browsing".into(), hosts);
             *resource = ResourceRef::Template(template);
-            *spent = None;
+            *verbs = Verb::EGRESS;
         }
-        let template = grants_text(&content);
+        content
+    }
+
+    /// **A template's row names the hosts its card named, and never the name
+    /// that card left out** (P2.7.5): whoever wants to cut one host off finds it
+    /// here. A full list of ordinary hosts fits.
+    #[test]
+    fn a_selected_template_grant_names_its_hosts() {
+        let hosts = crate::consent::tests::template_fixture().endpoints;
+        let text = grants_text(&template_detail(hosts));
         for expected in [
-            "to connect to the 5 endpoints listed in egress template browsing",
+            "Over realm-0, to connect to www.example.com:443, static.example.com:443, \
+             fonts.example.net:443, 192.0.2.10:8080, [2001:db8::1]:443 Allows egress",
             "Revoking closes its connections. What was sent stays sent.",
         ] {
-            assert!(
-                template.contains(expected),
-                "{expected:?} is not in {template:?}"
-            );
+            assert!(text.contains(expected), "{expected:?} is not in {text:?}");
         }
+        assert!(!text.contains("browsing"), "{text:?}");
+
+        let full: Vec<_> = (10..10 + MAX_ENDPOINT_LINES)
+            .map(|n| NetSelector::parse(&format!("net:static{n}.example.com:443")).unwrap())
+            .collect();
+        let text = grants_text(&template_detail(full.clone()));
+        for host in &full {
+            assert!(text.contains(&host.host_port()), "{text:?}");
+        }
+    }
+
+    /// A list the block has no room for says how many hosts it leaves out, and
+    /// splits none in a way that reads as two.
+    #[test]
+    fn a_long_host_list_counts_what_it_leaves_out() {
+        let mut text = Text::new();
+        let hosts: Vec<_> = (10..26)
+            .map(|n| {
+                let host = format!("net:h{n}.{}.test:443", "w".repeat(20));
+                NetSelector::parse(&host).unwrap()
+            })
+            .collect();
+        for max in 1..=16 {
+            let lines = listed_endpoints(&hosts, &mut text, max);
+            assert!(lines.len() <= max, "{lines:?}");
+            assert!(lines
+                .iter()
+                .all(|line| text.width(line, VALUE_PX) <= CONTENT_W));
+            let all = lines.join(" ");
+            let shown = all.matches(":443").count();
+            let prefix: Vec<_> = hosts[..shown].iter().map(NetSelector::host_port).collect();
+            let expected = match hosts.len() - shown {
+                0 => prefix.join(", "),
+                left => format!("{}, and {left} more", prefix.join(", ")),
+            };
+            assert_eq!(all, expected);
+        }
+        let label = "w".repeat(60);
+        let endless = format!("net:{label}.{label}.{label}.{label}.test:443");
+        let endless = [NetSelector::parse(&endless).unwrap()];
+        let one = listed_endpoints(&endless, &mut text, 1);
+        assert_eq!(one, ["1 too long to show here"]);
+        let whole = listed_endpoints(&endless, &mut text, usize::MAX);
+        assert!(whole.len() > 1 && whole[1..].iter().all(|line| line.starts_with("  ")));
     }
 
     fn handed_detail(live: bool, realm_copy: RealmCopy, ask: AskedFor) -> GrantsContent {
@@ -3509,6 +3629,18 @@ mod tests {
             *name = crate::paint::transcript::encode(&[0xff; 255]);
             *dev_ino = (u64::MAX, u64::MAX);
         }
+        let wide = |n: usize| {
+            let host = format!("net:{}{n}.{}.test:443", "w".repeat(50), "w".repeat(60));
+            NetSelector::parse(&host).unwrap()
+        };
+        let mut template = template_detail((0..8).map(wide).collect());
+        if let Some(GrantsDetail::Grant {
+            principal, realm, ..
+        }) = &mut template.detail
+        {
+            *principal = PrincipalIdentity::parse(&long_name).unwrap();
+            *realm = RealmId::new("W".repeat(64));
+        }
         let mut none = grants_fixture();
         none.detail = None;
         none.panel.highlight = None;
@@ -3519,6 +3651,7 @@ mod tests {
         for (label, content) in [
             ("a grant with everything long", every_verb),
             ("a file with everything long", long_file),
+            ("a template with everything long", template),
             (
                 "a folder",
                 handed_detail(true, RealmCopy::NotSent, AskedFor::Dir),
@@ -3532,6 +3665,8 @@ mod tests {
             );
             assert_eq!(size(&content), expected, "{label}");
         }
+        let margin = 2 * (super::super::TRUST_FRAME_THICKNESS + super::super::TRUST_BAND_HEIGHT);
+        assert!(expected.1 + margin <= 720, "{} rows", expected.1);
     }
 
     /// The two buttons are the panel's own, and neither is a petition choice.

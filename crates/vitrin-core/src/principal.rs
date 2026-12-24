@@ -2630,6 +2630,7 @@ impl PrincipalServer {
             grant_wire_id: petition.grant_wire_id,
             consent_wire_id: petition.consent_wire_id,
             resource: &petition.resource,
+            endpoints: &petition.endpoints(ctx.realms),
             requested: RequestedAuthority {
                 verbs: petition.verbs,
                 persistence: petition.persistence,
@@ -2981,14 +2982,13 @@ impl PrincipalServer {
                 petition: None,
             });
         }
-        let (outcome, effective, issuer, endpoints) = match &resolution.verdict {
+        let (outcome, effective, issuer) = match &resolution.verdict {
             Verdict::Granted { grant: approved } => (
                 Outcome::Granted,
                 Some(approved.effective),
                 Some(approved.issuer),
-                approved.resource.endpoints(),
             ),
-            Verdict::Declined { outcome } => (*outcome, None, None, &[][..]),
+            Verdict::Declined { outcome } => (*outcome, None, None),
         };
         recorder.record(Event::PetitionResolved {
             connection: self.connection,
@@ -2997,7 +2997,6 @@ impl PrincipalServer {
             effective,
             grant_id: row,
             issuer,
-            endpoints,
         });
         if resolution.emit_closed {
             let closed = consent::events::State {

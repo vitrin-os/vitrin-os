@@ -319,6 +319,14 @@ const LABEL_CONNECTS_TO: &str = "Connects to";
 /// 253 characters; `the_longest_endpoint_is_on_the_card_whole` holds that this
 /// many lines carry any of them.
 const MAX_ENDPOINT_LINES: usize = 12;
+/// The label over the addresses that endpoint's name leads to (P2.7.4), which
+/// are all the grant will reach. No such field for a host that is an address:
+/// the endpoint says it already.
+const LABEL_ONLY_AT: &str = "Only at the addresses that name points to now";
+/// Lines the addresses may take. All of them are drawn, for the reason above:
+/// an address left off the card is one nobody approved.
+/// `every_pinned_address_is_on_the_card` holds that this is enough for any pin.
+const MAX_ADDRESS_LINES: usize = 12;
 const LABEL_EXPIRES: &str = "Expires";
 /// What an unbounded (`expiry_ms == 0`) petition says. Honest about where the
 /// bound then comes from: the rung the human picks below.
@@ -497,7 +505,9 @@ const VERB_CATALOGUE: [(Verb, &str, &str); 8] = [
     // connections", which D-048 left to whether live connections end with the
     // grant: they do. And the realm's app is named, because its connections
     // are judged under this same grant. The last clause is D-048's and stays:
-    // revocation does not reach bytes already exchanged.
+    // revocation does not reach bytes already exchanged. The clause D-048
+    // staged for P2.7.4, about the addresses, does not fit in the line's
+    // budget beside these; [`LABEL_ONLY_AT`] says it above the addresses.
     (
         Verb::EGRESS,
         "egress",
@@ -1026,6 +1036,21 @@ fn rows(prompt: &PromptContent, text: &mut Text) -> Vec<Row> {
             line(&mut rows, wrapped, VALUE_PX, VALUE_FG);
         }
         rows.push(Row::Space(GROUP_GAP));
+        // **Where that is** (P2.7.4, issue #198), for a name: what the grant
+        // row will be pinned to, so what is approved is what is written here.
+        let pinned = prompt
+            .pinned
+            .iter()
+            .filter(|_| endpoint.address().is_none());
+        for pinned in pinned {
+            let all: Vec<String> = pinned.addresses().iter().map(ToString::to_string).collect();
+            line(&mut rows, LABEL_ONLY_AT.to_string(), LABEL_PX, MUTED_FG);
+            rows.push(Row::Space(LABEL_GAP));
+            for wrapped in text.wrap(&all.join(", "), VALUE_PX, CONTENT_W, MAX_ADDRESS_LINES) {
+                line(&mut rows, wrapped, VALUE_PX, VALUE_FG);
+            }
+            rows.push(Row::Space(GROUP_GAP));
+        }
     }
     let mut requests = verb_lines(prompt.verbs);
     requests.push(rate_line(prompt));
@@ -2070,14 +2095,53 @@ mod tests {
             ("net:[2001:db8::1]:443".into(), "[2001:db8::1]:443".into()),
         ] {
             let mut prompt = crate::consent::tests::egress_fixture();
-            prompt.endpoint = Some(crate::grants::NetSelector::parse(&selector).unwrap());
+            let endpoint = crate::grants::NetSelector::parse(&selector).unwrap();
+            let is_name = endpoint.address().is_none();
+            prompt.endpoint = Some(endpoint);
             let lines = line_texts(&prompt, &mut text);
             let at = lines.iter().position(|l| l == LABEL_CONNECTS_TO).unwrap();
-            let end = lines.iter().position(|l| l == LABEL_REQUESTS).unwrap();
+            let after = if is_name {
+                LABEL_ONLY_AT
+            } else {
+                LABEL_REQUESTS
+            };
+            let end = lines.iter().position(|l| l == after).unwrap();
             assert_eq!(lines[at + 1..end].concat(), shown);
         }
         let plain = line_texts(&prompt_fixture(), &mut text);
         assert!(!plain.iter().any(|l| l == LABEL_CONNECTS_TO), "{plain:?}");
+    }
+
+    /// **What the human approves is what the grant is pinned to**, all of it
+    /// (issue #198): the most addresses a pin can hold, each as long as one can
+    /// be written.
+    #[test]
+    fn every_pinned_address_is_on_the_card() {
+        let mut text = Text::new();
+        let widest = |n| {
+            std::net::Ipv6Addr::new(
+                0xdddd,
+                0xdddd,
+                0xdddd,
+                0xdddd,
+                0xdddd,
+                0xdddd,
+                0xdddd,
+                0xdd00 + n,
+            )
+        };
+        let addresses: Vec<std::net::IpAddr> = (0..vitrin_egress_proxy::MAX_ADDRESSES as u16)
+            .map(|n| widest(n).into())
+            .collect();
+        let mut prompt = crate::consent::tests::egress_fixture();
+        prompt.pinned = crate::grants::PinnedAddrs::new(&addresses);
+        let lines = line_texts(&prompt, &mut text);
+        let at = lines.iter().position(|l| l == LABEL_ONLY_AT).unwrap();
+        let end = lines.iter().position(|l| l == LABEL_REQUESTS).unwrap();
+        // A line may end inside an address, so spaces say nothing here.
+        let drawn = lines[at + 1..end].concat().replace(' ', "");
+        let expected: Vec<String> = addresses.iter().map(ToString::to_string).collect();
+        assert_eq!(drawn, expected.join(","));
     }
 
     /// Every text line one card renders, in order — the lines a human reads.

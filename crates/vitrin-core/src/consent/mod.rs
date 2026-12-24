@@ -281,6 +281,10 @@ pub(crate) struct PromptContent {
     /// ([`crate::petitions`] admits the verb over nothing else), and here for
     /// [`Self::command`]'s reason: the verb's line says "named above".
     pub endpoint: Option<crate::grants::NetSelector>,
+    /// **The addresses that endpoint's host leads to** (P2.7.4, issue #198),
+    /// which are the only ones an approval reaches: what is shown here is what
+    /// the grant row is then pinned to. `Some` exactly when `endpoint` is.
+    pub pinned: Option<crate::grants::PinnedAddrs>,
     /// **The interactive panel this card draws**, or `None` for the ordinary
     /// one-shot prompt.
     ///
@@ -1018,6 +1022,7 @@ pub(crate) mod tests {
             // card is a separate fixture beside it.
             command: None,
             endpoint: None,
+            pinned: None,
             // No panel: this fixture backs `consent_prompt_golden`, and the
             // golden is the load-bearing proof that adding the interactive
             // path changed nothing about the card this core actually draws.
@@ -1246,6 +1251,7 @@ pub(crate) mod tests {
             max_event_rate: std::num::NonZeroU32::new(20).unwrap(),
             command: None,
             endpoint: None,
+            pinned: None,
             panel: None,
         }
     }
@@ -1259,6 +1265,10 @@ pub(crate) mod tests {
                 crate::grants::NetSelector::parse("net:api.example.com:443")
                     .expect("the fixture endpoint parses"),
             ),
+            pinned: crate::grants::PinnedAddrs::new(&[
+                std::net::Ipv4Addr::new(192, 0, 2, 7).into(),
+                "2001:db8::7".parse().expect("an address"),
+            ]),
             ..designate_fixture()
         }
     }

@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
@@ -23,9 +23,10 @@ use rustix::event::{poll, PollFd, PollFlags};
 use rustix::net::{shutdown, Shutdown};
 use vitrin_egress_proxy::{ToCore, ToProxy, ASKS_PER_SEC, DIAL_TIMEOUT, VERSION};
 use vitrin_ipc::{Connection, TransportError};
+use vitrin_protocol::generated::vitrin_egress::Failure;
 use vitrin_protocol::generated::vitrin_grant::Refusal;
 
-use crate::dial::{dial, DialError};
+use crate::dial::{dial, lookup, DialError};
 use crate::front::{Front, Request, Step};
 use crate::relay::relay;
 
@@ -38,6 +39,10 @@ const MAX_OPENED: usize = 512;
 /// How many of those one grant may have, so that one agent cannot keep the
 /// others from connecting.
 const MAX_PER_GRANT: usize = 128;
+/// Names that may be looked up at once. One more is answered
+/// [`ToCore::Faulted`]. The core bounds what it asks for as well, but a lookup
+/// it has given up on still has a thread here.
+const MAX_LOOKUPS: usize = 512;
 /// How long a program may take to say where it wants to go.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Enough for the C library's resolver, and far less than the default for
@@ -46,8 +51,13 @@ const STACK: usize = 256 * 1024;
 
 /// The core's answer to one [`ToCore::Ask`].
 enum Verdict {
-    Allow,
-    Refuse { code: Refusal, retry_after_ms: u32 },
+    Allow(Vec<IpAddr>),
+    /// Allowed, and there is nothing to connect to.
+    Fail(Failure),
+    Refuse {
+        code: Refusal,
+        retry_after_ms: u32,
+    },
 }
 
 /// Who a connection was made for.
@@ -85,6 +95,8 @@ struct State {
     asks: HashMap<u32, SyncSender<Verdict>>,
     /// Dropping a realm's entry wakes and ends its accepting thread.
     realms: HashMap<u32, OwnedFd>,
+    /// Names being looked up.
+    lookups: usize,
 }
 
 impl State {
@@ -128,6 +140,7 @@ pub fn serve(mut core: Connection) -> io::Result<()> {
             live: HashMap::new(),
             asks: HashMap::new(),
             realms: HashMap::new(),
+            lookups: 0,
         }),
         ended: Condvar::new(),
     });
@@ -194,13 +207,24 @@ impl Link {
                     state.cut_where(|c| c.whose == Whose::Realm(realm));
                     self.ended.notify_all();
                 }
-                (ToProxy::Allow { ask, grant }, _) => {
+                (
+                    ToProxy::Allow {
+                        ask,
+                        grant,
+                        addresses,
+                    },
+                    _,
+                ) => {
                     let mut state = self.state();
                     if let Some(connection) = state.live.get_mut(&ask) {
                         connection.grant = Some(grant);
                     }
-                    answer(&mut state, ask, Verdict::Allow);
+                    answer(&mut state, ask, Verdict::Allow(addresses));
                 }
+                (ToProxy::Fail { ask, reason }, _) => {
+                    answer(&mut self.state(), ask, Verdict::Fail(reason));
+                }
+                (ToProxy::Lookup { ask, host }, _) => self.look_up(ask, host)?,
                 (
                     ToProxy::Refuse {
                         ask,
@@ -220,11 +244,11 @@ impl Link {
                     ToProxy::Open {
                         ask,
                         grant,
-                        host,
+                        addresses,
                         port,
                     },
                     _,
-                ) => self.open(ask, grant, host, port)?,
+                ) => self.open(ask, grant, addresses, port)?,
                 (ToProxy::Ended { grant }, _) => {
                     self.state().cut_where(|c| c.grant == Some(grant));
                 }
@@ -335,8 +359,39 @@ impl Link {
         }
     }
 
+    /// Look one name up, on a thread of its own: nothing here can hurry it.
+    fn look_up(self: &Arc<Self>, ask: u32, host: String) -> io::Result<()> {
+        let mut state = self.state();
+        let room = state.lookups < MAX_LOOKUPS;
+        state.lookups += usize::from(room);
+        drop(state);
+        if !room {
+            return self.send(&ToCore::Faulted { ask }, None);
+        }
+        let link = Arc::clone(self);
+        let started = spawn("lookup", move || {
+            let frame = match lookup(&host, DIAL_TIMEOUT) {
+                Ok(addresses) => ToCore::Found { ask, addresses },
+                Err(e) => unmade(ask, e),
+            };
+            link.state().lookups -= 1;
+            let _ = link.send(&frame, None);
+        });
+        if started.is_err() {
+            self.state().lookups -= 1;
+            return self.send(&ToCore::Faulted { ask }, None);
+        }
+        Ok(())
+    }
+
     /// Carry out a principal's admitted request.
-    fn open(self: &Arc<Self>, ask: u32, grant: u64, host: String, port: u16) -> io::Result<()> {
+    fn open(
+        self: &Arc<Self>,
+        ask: u32,
+        grant: u64,
+        addresses: Vec<IpAddr>,
+        port: u16,
+    ) -> io::Result<()> {
         let mut state = self.state();
         if state.is_full_for(grant) {
             drop(state);
@@ -353,10 +408,22 @@ impl Link {
             },
         );
         drop(state);
-        match spawn("connection", move || entered.deliver(ask, &host, port)) {
+        match spawn("connection", move || entered.deliver(ask, &addresses, port)) {
             Ok(()) => Ok(()),
             Err(_) => self.send(&ToCore::Faulted { ask }, None),
         }
+    }
+}
+
+/// What the core is told of a lookup or a connection that came to nothing.
+fn unmade(ask: u32, why: DialError) -> ToCore {
+    match why {
+        DialError::Far(reason) => ToCore::Failed { ask, reason },
+        DialError::Here(e) => {
+            eprintln!("vitrin-egress-proxy: cannot connect or look a name up: {e}");
+            ToCore::Faulted { ask }
+        }
+        DialError::Unwanted => ToCore::Faulted { ask },
     }
 }
 
@@ -403,11 +470,11 @@ impl Entered {
     /// one so far.
     fn reach(
         &self,
-        host: &str,
+        addresses: &[IpAddr],
         port: u16,
         near: Option<&UnixStream>,
     ) -> Result<TcpStream, DialError> {
-        let far = dial(host, port, DIAL_TIMEOUT, || !self.is_cut())?;
+        let far = dial(addresses, port, DIAL_TIMEOUT, || !self.is_cut())?;
         let handle = |fd: BorrowedFd<'_>| fd.try_clone_to_owned().map_err(DialError::Here);
         let far_handle = handle(far.as_fd())?;
         let near_handle = near.map(|near| handle(near.as_fd())).transpose()?;
@@ -456,7 +523,8 @@ impl Entered {
                 code,
                 retry_after_ms,
             }) => dialect.refused(code, retry_after_ms),
-            Some(Verdict::Allow) => match self.reach(&request.host, request.port, None) {
+            Some(Verdict::Fail(reason)) => dialect.failed(reason),
+            Some(Verdict::Allow(addresses)) => match self.reach(&addresses, request.port, None) {
                 Ok(far) => {
                     if near.write_all(&dialect.connected()).is_ok() {
                         relay(&near, &far, &early);
@@ -478,10 +546,12 @@ impl Entered {
     /// A principal's connection. Its end is one half of a socket pair and
     /// never the TCP socket: that one can be disconnected and pointed at
     /// another host by whoever holds it.
-    fn deliver(self, ask: u32, host: &str, port: u16) {
+    fn deliver(self, ask: u32, addresses: &[IpAddr], port: u16) {
         let made = UnixStream::pair()
             .map_err(DialError::Here)
-            .and_then(|(near, theirs)| Ok((self.reach(host, port, Some(&near))?, near, theirs)));
+            .and_then(|(near, theirs)| {
+                Ok((self.reach(addresses, port, Some(&near))?, near, theirs))
+            });
         let frame = match made {
             Ok((far, near, theirs)) => {
                 let sent = self.link.send(&ToCore::Connected { ask }, Some(&theirs));
@@ -494,11 +564,7 @@ impl Entered {
             // Its row ended while it was being made, and the core has already
             // answered for it.
             Err(DialError::Unwanted) => return,
-            Err(DialError::Far(reason)) => ToCore::Failed { ask, reason },
-            Err(DialError::Here(e)) => {
-                eprintln!("vitrin-egress-proxy: cannot connect: {e}");
-                ToCore::Faulted { ask }
-            }
+            Err(e) => unmade(ask, e),
         };
         let _ = self.link.send(&frame, None);
     }
@@ -579,6 +645,7 @@ mod tests {
             live: HashMap::new(),
             asks: HashMap::new(),
             realms: HashMap::new(),
+            lookups: 0,
         };
         let fill = |state: &mut State, grant, until: usize| {
             for id in state.live.len()..until {

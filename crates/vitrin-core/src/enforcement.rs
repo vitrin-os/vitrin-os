@@ -42,6 +42,17 @@
 //! without one answers `internal`. The same funnel judges the connections the
 //! apps in a realm ask that proxy for ([`EgressAsker::Realm`]).
 //!
+//! **A connection to a name is judged twice** (P2.7.4, issue #198), because
+//! where a name leads is not known until somebody asks, and asking is itself
+//! something to have authority for: a lookup sends the name out of the machine.
+//! The first time everything but the addresses is judged, and a use that passes
+//! is sent to be looked up ([`Onward::LookUp`], [`UseOutcome::Resolving`]): it
+//! has taken its token, so the grant's rate bounds the lookups too, and nothing
+//! is voiced, journaled or spent of a `once`. The second time the whole chain
+//! runs again with what was found, and step 5a' compares that with the
+//! addresses in the grant's row. A host written as an address leads to itself,
+//! so it is judged once, by the same comparison.
+//!
 //! # The one-path property (grep-provable)
 //!
 //! "Exactly one code path to the check" is this module's acceptance
@@ -85,6 +96,11 @@
 //!   than a review finding. A node in transition's settle estimate
 //!   (`TreeSlot::settle_epoch`, P2.3.4) is read at that site too, and only
 //!   there;
+//!
+//! - and the **address pin** (P2.7.4): [`GrantTable::connection_reach`], the
+//!   comparison of where a connection leads with the addresses in the grant's
+//!   row, is called from exactly one non-test site in the crate, step 5a' here.
+//!   The proxy is told addresses and compares nothing;
 //!
 //! all of these are asserted by this module's `single_enforcement_path` test,
 //! which scans the crate's sources -- the reviewer's grep, run by CI.
@@ -359,19 +375,21 @@
 //! preemption holds, the bucket, and the coalescing windows.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 use std::num::NonZeroU32;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::time::{Duration, Instant};
 
 use vitrin_ipc::TransportError;
 use vitrin_protocol::generated::vitrin_actuator_pointer::ButtonState;
+use vitrin_protocol::generated::vitrin_egress::Failure;
 use vitrin_protocol::generated::vitrin_grant::{self as grant, Refusal, Verb};
 use vitrin_protocol::generated::vitrin_launcher as launcher;
 
 use crate::capture::{self, RealmViewFrame};
 use crate::designation::{AskedFor, DesignationId};
 use crate::egress::ConnectId;
-use crate::grants::{GrantId, GrantTable, NetEndpoint, NodeSelector, RealmId};
+use crate::grants::{GrantId, GrantTable, Lookup, NetEndpoint, NodeSelector, OutOfReach, RealmId};
 use crate::identity::PrincipalIdentity;
 use crate::input::{PhysicalPresenceMap, SeatInput, SeatInputKind};
 use crate::petitions::PetitionRegistry;
@@ -524,7 +542,7 @@ pub(crate) enum UseKind {
     /// `net:` resource selector names.
     ///
     /// Carries what was asked for, which step 5a' compares with what the
-    /// grant names, byte for byte. The *grammar* of the endpoint stays where
+    /// grant names and is pinned to. The *grammar* of the endpoint stays where
     /// grammar lives: [`crate::principal`]'s dispatch checks the IDL's `port`
     /// domain (1-65535, fatal `invalid_argument`), and the proxy's own framing
     /// does for an app's.
@@ -536,6 +554,41 @@ pub(crate) enum UseKind {
 pub(crate) struct EgressAsk {
     pub endpoint: NetEndpoint,
     pub asker: EgressAsker,
+    /// Its host was looked up, and the use is judged for the second time.
+    /// `None` the first time, and always for a host written as an address.
+    pub looked_up: Option<LookedUp>,
+}
+
+impl EgressAsk {
+    /// What looking the host up came to, once that is known.
+    pub fn found(&self) -> Option<&Lookup> {
+        self.looked_up.as_ref()?.found.as_ref()
+    }
+}
+
+/// The end of one [`Onward::LookUp`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LookedUp {
+    /// The row the use was judged on before it, whose token it took. An app's
+    /// connection may be judged on another now, which has a rate of its own.
+    pub under: GrantId,
+    /// `None` when no answer is coming, which is `internal` unless the grant
+    /// has a reason of its own by now.
+    pub found: Option<Lookup>,
+}
+
+/// What the chokepoint has done about a connection it did not refuse, by the
+/// one process that can ([`UseEnv::connect`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Onward {
+    /// Nothing but the addresses is left to judge: look the host up, and have
+    /// the use judged again with what is found.
+    LookUp,
+    /// Admitted: connect to one of these addresses, in this order, and to
+    /// nothing else.
+    Connect(Vec<IpAddr>),
+    /// Admitted, and the host leads nowhere: say so to whoever asked.
+    Nowhere(Failure),
 }
 
 /// Who asked for a connection.
@@ -930,14 +983,15 @@ pub(crate) struct UseEnv<'a> {
     /// the verb bit without shipping a picker cannot silently start
     /// admitting.
     pub designate: &'a mut dyn FnMut(DesignateAsk<'_>) -> Result<DesignationId, DesignateRefusal>,
-    /// **Where an admitted `request_connect` goes** (P2.7.3, issue #197): ask
-    /// the proxy to connect to this endpoint for as long as this row lives.
+    /// **Where a connection goes that was not refused** (P2.7.3, issue #197):
+    /// to the proxy, to be looked up or made for as long as this row lives.
     /// Asynchronous like [`Self::designate`], and `None` when there is no
     /// proxy to ask, which the chokepoint answers `internal`.
     ///
-    /// Not consulted for a connection an app asked for: the proxy is already
-    /// holding that one, and the admission itself is its answer.
-    pub connect: &'a mut dyn FnMut(GrantId, &NetEndpoint) -> Option<ConnectId>,
+    /// The number returned names what is owed. An admitted connection an app
+    /// asked for has none: the proxy is already holding that one, so telling it
+    /// is the end of it, and the return is not read.
+    pub connect: &'a mut dyn FnMut(GrantId, &NetEndpoint, Onward) -> Option<ConnectId>,
 }
 
 /// Why an admitted designation raised no picker.
@@ -1128,10 +1182,22 @@ pub(crate) enum UseOutcome {
         connect: ConnectId,
         spent_once: bool,
     },
+    /// **Not judged yet** (P2.7.4): the host of a connection has to be looked
+    /// up first, and then the use is judged again. It took a token of the
+    /// grant's rate and nothing else, and nothing was said, so there is nothing
+    /// to journal.
+    Resolving { grant: GrantId, connect: ConnectId },
     /// Refused with this code; `voiced` says whether a `refused` event
     /// was actually emitted (`false` = coalesced away under the delivery
-    /// classification's MAY-bounds -- possible only for actuations).
-    Refused { code: Refusal, voiced: bool },
+    /// classification's MAY-bounds -- possible only for actuations). `reach`
+    /// says why a connection was outside its grant, for the flight recorder
+    /// alone: on the wire that is `not_granted`, like all authority a grant
+    /// does not have.
+    Refused {
+        code: Refusal,
+        voiced: bool,
+        reach: Option<OutOfReach>,
+    },
     /// A node-addressed actuation the grant authorized but the core did
     /// not perform, answered `vitrin_grant.stale` (P2.3.2): the target is
     /// not as an act at `expected_epoch` requires. Nothing was delivered,
@@ -1235,7 +1301,9 @@ impl UseOutcome {
                 spent_once,
                 attention_claimed: false,
             }),
-            UseOutcome::Refused { .. } | UseOutcome::Stale { .. } => None,
+            UseOutcome::Resolving { .. }
+            | UseOutcome::Refused { .. }
+            | UseOutcome::Stale { .. } => None,
         }
     }
 }
@@ -1248,6 +1316,7 @@ impl UseOutcome {
 struct Refuse {
     code: Refusal,
     retry_after_ms: u32,
+    reach: Option<OutOfReach>,
 }
 
 impl Refuse {
@@ -1255,13 +1324,21 @@ impl Refuse {
         Self {
             code,
             retry_after_ms: 0,
+            reach: None,
         }
     }
 
     fn rate_limited(retry_after_ms: u32) -> Self {
         Self {
-            code: Refusal::RateLimited,
             retry_after_ms,
+            ..Self::code(Refusal::RateLimited)
+        }
+    }
+
+    fn out_of_reach(why: OutOfReach) -> Self {
+        Self {
+            reach: Some(why),
+            ..Self::code(Refusal::NotGranted)
         }
     }
 }
@@ -1284,6 +1361,11 @@ enum Denial {
     EpochAhead {
         grant: GrantId,
         expected_epoch: u32,
+    },
+    /// Nothing refuses this connection so far, and where it leads is not known
+    /// ([`Onward::LookUp`]).
+    Unresolved {
+        grant: GrantId,
     },
 }
 
@@ -1495,13 +1577,24 @@ impl Chokepoint {
         // compare-and-swap at step 5a'' and clicked by the operation it
         // admits, so the click lands where the node was judged to be.
         let mut click_point: Option<(f64, f64)> = None;
+        // Where a connection may go, found by step 5a' and gone to by the
+        // operation it admits.
+        let mut reached: Option<Lookup> = None;
 
         let decision: Result<crate::grants::Allowed, Denial> = 'decide: {
             // Step 3, grant: a handle that never resolved `granted`
             // confers nothing (use while pending, or after any
             // non-granted resolution).
             let Some(row) = req.grant_row else {
-                break 'decide Err(Denial::Refuse(Refuse::code(Refusal::NotGranted)));
+                break 'decide Err(Denial::Refuse(match &req.kind {
+                    // An app presents no grant of its own, so having none here
+                    // means that none in its realm names where it is going.
+                    UseKind::Egress(EgressAsk {
+                        asker: EgressAsker::Realm(_),
+                        ..
+                    }) => Refuse::out_of_reach(OutOfReach::Name),
+                    _ => Refuse::code(Refusal::NotGranted),
+                }));
             };
             // Steps 3-4, grant liveness + verbs (+ the expiry constraint,
             // checked on use): the grant table's single judgement.
@@ -1520,18 +1613,23 @@ impl Chokepoint {
             if req.kind.refused_by_a_vacant_realm() && live_view(env.realm_view).is_none() {
                 break 'decide Err(Denial::Refuse(Refuse::code(Refusal::NoSurface)));
             }
-            // 5a', the endpoint (P2.7.3): an `egress` grant reaches the one
-            // host and port it names, compared byte for byte, and for an
-            // app's connection only the realm that app is in. Anything else is
-            // authority the row does not hold.
+            // 5a', the endpoint (P2.7.3, P2.7.4): an `egress` grant reaches the
+            // one host and port it names, at the addresses it was pinned to,
+            // and for an app's connection only the realm that app is in.
+            // Anything else is authority the row does not hold.
             if let UseKind::Egress(ask) = &req.kind {
                 let in_realm = match &ask.asker {
                     EgressAsker::Principal => true,
                     EgressAsker::Realm(realm) => env.grant_realm == Some(realm),
                 };
-                if !in_realm || !grants.names_endpoint(allowed.grant_id, &ask.endpoint) {
+                if !in_realm {
                     break 'decide Err(Denial::Refuse(Refuse::code(Refusal::NotGranted)));
                 }
+                reached =
+                    match grants.connection_reach(allowed.grant_id, &ask.endpoint, ask.found()) {
+                        Ok(reached) => reached,
+                        Err(why) => break 'decide Err(Denial::Refuse(Refuse::out_of_reach(why))),
+                    };
             }
             // 5a', node scope (P2.2.6, module docs "Node-scoped grants"): a
             // `node:` grant reaches its node's subtree in the view's tree
@@ -1715,12 +1813,26 @@ impl Chokepoint {
                 }
             }
             // Step 5d, the rate constraint -- the final gate, so a token
-            // is spent iff the use is otherwise admitted.
+            // is spent iff the use is otherwise admitted. A connection that was
+            // looked up under this row took its token before that.
+            let paid = matches!(&req.kind, UseKind::Egress(EgressAsk {
+                looked_up: Some(looked_up), ..
+            }) if looked_up.under == allowed.grant_id);
             let state = self.states.entry(req.grant_wire_id).or_default();
             let bucket = state
                 .bucket
                 .get_or_insert_with(|| TokenBucket::full(allowed.max_event_rate, now));
-            match bucket.take(allowed.max_event_rate, now) {
+            let token = if paid {
+                Ok(())
+            } else {
+                bucket.take(allowed.max_event_rate, now)
+            };
+            match token {
+                Ok(()) if matches!(req.kind, UseKind::Egress(_)) && reached.is_none() => {
+                    Err(Denial::Unresolved {
+                        grant: allowed.grant_id,
+                    })
+                }
                 Ok(()) => Ok(allowed),
                 Err(retry_after_ms) => {
                     break 'decide Err(Denial::Refuse(Refuse::rate_limited(retry_after_ms)))
@@ -1738,7 +1850,21 @@ impl Chokepoint {
                 return Ok(UseOutcome::Refused {
                     code: refuse.code,
                     voiced,
+                    reach: refuse.reach,
                 });
+            }
+            Err(Denial::Unresolved { grant }) => {
+                // Once: a lookup that had no answer is not asked for again.
+                let connect = match &req.kind {
+                    UseKind::Egress(ask) if ask.looked_up.is_none() => {
+                        (env.connect)(grant, &ask.endpoint, Onward::LookUp)
+                    }
+                    _ => None,
+                };
+                return match connect {
+                    Some(connect) => Ok(UseOutcome::Resolving { grant, connect }),
+                    None => self.refuse_unconnected(req.grant_wire_id, now, send),
+                };
             }
             Err(Denial::Stale {
                 grant,
@@ -1870,6 +1996,7 @@ impl Chokepoint {
                         Ok(UseOutcome::Refused {
                             code: Refusal::Internal,
                             voiced,
+                            reach: None,
                         })
                     }
                 }
@@ -1939,6 +2066,7 @@ impl Chokepoint {
                         Ok(UseOutcome::Refused {
                             code: Refusal::Internal,
                             voiced,
+                            reach: None,
                         })
                     }
                 }
@@ -1968,6 +2096,7 @@ impl Chokepoint {
                     return Ok(UseOutcome::Refused {
                         code: Refusal::Internal,
                         voiced,
+                        reach: None,
                     });
                 };
                 // Realm-view coordinates outside the view are clamped,
@@ -2072,6 +2201,7 @@ impl Chokepoint {
                     return Ok(UseOutcome::Refused {
                         code: Refusal::Internal,
                         voiced,
+                        reach: None,
                     });
                 };
                 let act = match req.kind {
@@ -2116,6 +2246,7 @@ impl Chokepoint {
                     return Ok(UseOutcome::Refused {
                         code: Refusal::Internal,
                         voiced,
+                        reach: None,
                     });
                 };
                 match (env.launch)(LaunchAsk {
@@ -2164,14 +2295,25 @@ impl Chokepoint {
                             now,
                             send,
                         )?;
-                        Ok(UseOutcome::Refused { code, voiced })
+                        Ok(UseOutcome::Refused {
+                            code,
+                            voiced,
+                            reach: None,
+                        })
                     }
                 }
             }
             // P2.7.3 (issue #197). An app's connection is held by the proxy
-            // that asked, so the admission is the whole answer. A principal's
+            // that asked, so telling it is the whole answer. A principal's
             // is made by the proxy now, and its terminal follows.
             UseKind::Egress(ask) => {
+                let onward = match reached {
+                    Some(Ok(addresses)) => Onward::Connect(addresses),
+                    Some(Err(reason)) => Onward::Nowhere(reason),
+                    // Not admitted at 5d without one of the two.
+                    None => Onward::Nowhere(Failure::ResolutionFailed),
+                };
+                let connect = (env.connect)(allowed.grant_id, &ask.endpoint, onward);
                 if let EgressAsker::Realm(_) = ask.asker {
                     return Ok(UseOutcome::Admitted {
                         grant: allowed.grant_id,
@@ -2181,31 +2323,13 @@ impl Chokepoint {
                         attention_claimed,
                     });
                 }
-                match (env.connect)(allowed.grant_id, &ask.endpoint) {
+                match connect {
                     Some(connect) => Ok(UseOutcome::Connecting {
                         grant: allowed.grant_id,
                         connect,
                         spent_once,
                     }),
-                    // The IDL's answer for a mechanism that is not there.
-                    None => {
-                        tracing::warn!(
-                            "a connection was admitted and no egress proxy could take it on; \
-                             refusing internal"
-                        );
-                        let voiced = self.voice_refusal(
-                            req.grant_wire_id,
-                            verb,
-                            Refuse::code(Refusal::Internal),
-                            false,
-                            now,
-                            send,
-                        )?;
-                        Ok(UseOutcome::Refused {
-                            code: Refusal::Internal,
-                            voiced,
-                        })
-                    }
+                    None => self.refuse_unconnected(req.grant_wire_id, now, send),
                 }
             }
             // **The arm that waits on a human** (issue #343): a designation
@@ -2236,6 +2360,7 @@ impl Chokepoint {
                     return Ok(UseOutcome::Refused {
                         code: Refusal::Internal,
                         voiced,
+                        reach: None,
                     });
                 };
                 match (env.designate)(DesignateAsk {
@@ -2308,11 +2433,36 @@ impl Chokepoint {
                             now,
                             send,
                         )?;
-                        Ok(UseOutcome::Refused { code, voiced })
+                        Ok(UseOutcome::Refused {
+                            code,
+                            voiced,
+                            reach: None,
+                        })
                     }
                 }
             }
         }
+    }
+
+    /// The IDL's answer for a connection no proxy could take on: `internal`,
+    /// the mechanism that is not there.
+    fn refuse_unconnected<F>(
+        &mut self,
+        grant_wire_id: u32,
+        now: Instant,
+        send: &mut F,
+    ) -> Result<UseOutcome, TransportError>
+    where
+        F: FnMut(&[u8], Option<BorrowedFd<'_>>) -> Result<(), TransportError>,
+    {
+        tracing::warn!("no egress proxy could take a connection on; refusing internal");
+        let refuse = Refuse::code(Refusal::Internal);
+        let voiced = self.voice_refusal(grant_wire_id, Verb::EGRESS, refuse, false, now, send)?;
+        Ok(UseOutcome::Refused {
+            code: refuse.code,
+            voiced,
+            reach: None,
+        })
     }
 
     /// Refuse a connection that was admitted and then could not be handed over
@@ -2816,6 +2966,7 @@ mod tests {
                         port: 443,
                     },
                     asker: EgressAsker::Principal,
+                    looked_up: None,
                 }),
                 vec!["names_a_realm"],
             ),
@@ -3169,6 +3320,11 @@ mod tests {
         let cause_read = format!("stale_{}", "cause");
         let comparison = format!("compare_and_{}", "swap");
         let stale_event = format!("events::{}tale", "S");
+        // (6b) **Exactly one comparison with an address pin** (P2.7.4, issue
+        // #198): what a connection leads to against what its grant's row
+        // holds. A second caller would be a second place that decided where a
+        // grant goes.
+        let pin_comparison = format!("connection_{}", "reach");
 
         // Each identifier is allowed in its home module (definition +
         // that module's own unit tests) and in enforcement.rs -- nowhere
@@ -3245,6 +3401,13 @@ mod tests {
                 needle: &stale_event,
                 excused: &[],
                 home: "enforcement.rs",
+                in_enforcement: 1,
+            },
+            Rule {
+                what: "address-pin comparison",
+                needle: &pin_comparison,
+                excused: &[],
+                home: "grants.rs",
                 in_enforcement: 1,
             },
         ];
@@ -3537,6 +3700,7 @@ mod tests {
                         max_event_rate: rate(1000),
                         persistence: crate::grants::PersistenceRung::WhileRunning,
                         issuer: crate::grants::Issuer::HumanConsent,
+                        pinned_addrs: None,
                     },
                     now,
                 )
@@ -3631,7 +3795,7 @@ mod tests {
                         layout: &mut |act| panic!("no layout act expected: {act:?}"),
                         launch: &mut |ask| panic!("no launch expected: {ask:?}"),
                         designate: &mut |_| panic!("no designation expected"),
-                        connect: &mut |_, to| panic!("no connection expected: {to:?}"),
+                        connect: &mut |_, to, _| panic!("no connection expected: {to:?}"),
                     },
                     Instant::now(),
                     &mut |bytes, fd| {
@@ -4104,6 +4268,7 @@ mod tests {
                     max_event_rate: std::num::NonZeroU32::new(20).unwrap(),
                     persistence: rung,
                     issuer: crate::grants::Issuer::HumanConsent,
+                    pinned_addrs: None,
                 },
                 at,
             )
@@ -4180,7 +4345,7 @@ mod tests {
                         });
                         answer
                     },
-                    connect: &mut |_, to| panic!("no connection expected: {to:?}"),
+                    connect: &mut |_, to, _| panic!("no connection expected: {to:?}"),
                 },
                 now,
                 &mut |_frame, _fd| Ok(()),
@@ -4232,7 +4397,8 @@ mod tests {
                 outcome,
                 UseOutcome::Refused {
                     code: Refusal::Internal,
-                    voiced: true
+                    voiced: true,
+                    ..
                 }
             ),
             "a served verb with no mechanism behind it must answer internal and voice it, \
@@ -4368,7 +4534,8 @@ mod tests {
         assert!(
             UseOutcome::Refused {
                 code: Refusal::Internal,
-                voiced: true
+                voiced: true,
+                reach: None,
             }
             .admission()
             .is_none(),

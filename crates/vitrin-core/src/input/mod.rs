@@ -5748,6 +5748,7 @@ pub(crate) mod tests {
                     max_event_rate: std::num::NonZeroU32::new(20).unwrap(),
                     persistence: PersistenceRung::WhileRunning,
                     issuer: Issuer::HumanConsent,
+                    pinned_addrs: None,
                 },
                 now,
             )
@@ -5821,7 +5822,7 @@ pub(crate) mod tests {
                         // silently answering.
                         launch: &mut |ask| panic!("no launch expected: {ask:?}"),
                         designate: &mut |ask| panic!("no designation expected: {ask:?}"),
-                        connect: &mut |_, to| panic!("no connection expected: {to:?}"),
+                        connect: &mut |_, to, _| panic!("no connection expected: {to:?}"),
                     },
                     now,
                     &mut |_principal_frame, _fd| Ok(()),

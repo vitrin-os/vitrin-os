@@ -268,8 +268,8 @@ use crate::capture::RealmViewFrame;
 use crate::designation::AskedFor;
 use crate::egress::{ConnectEnd, ConnectId};
 use crate::enforcement::{
-    Chokepoint, EgressAsk, EgressAsker, LayoutMode, NodeAct, UseEnv, UseKind, UseOutcome,
-    UseRequest, UseViolation,
+    Chokepoint, EgressAsk, EgressAsker, LayoutMode, LookedUp, NodeAct, Onward, UseEnv, UseKind,
+    UseOutcome, UseRequest, UseViolation,
 };
 use crate::grants::{GrantId, GrantTable, InsertError, NetEndpoint, RealmId};
 use crate::identity::{PresentedCredential, PrincipalIdentity, Verifier, VerifyOutcome};
@@ -870,7 +870,8 @@ enum Phase {
 
 /// One `request_connect` whose terminal has not gone out (P2.7.3).
 enum OwedConnect {
-    /// Admitted, and the proxy is connecting.
+    /// Not refused, and with the proxy: admitted and being connected, or being
+    /// looked up to be judged again.
     Waiting {
         facet_id: u32,
         connect: ConnectId,
@@ -1121,9 +1122,9 @@ pub(crate) struct ServerCtx<'a> {
         crate::designation::DesignationId,
         crate::enforcement::DesignateRefusal,
     >,
-    /// **Where an admitted `request_connect` goes** (P2.7.3, issue #197):
+    /// **Where a connection goes that was not refused** (P2.7.3, issue #197):
     /// [`crate::enforcement::UseEnv::connect`].
-    pub connect: &'a mut dyn FnMut(GrantId, &NetEndpoint) -> Option<ConnectId>,
+    pub connect: &'a mut dyn FnMut(GrantId, &NetEndpoint, Onward) -> Option<ConnectId>,
     /// The core's single flight-recorder handle (P1.4.5,
     /// [`crate::recorder`]): every handshake outcome, petition lifecycle
     /// transition, consent transition, and enforcement decision this
@@ -1811,6 +1812,7 @@ impl PrincipalServer {
         let kind = UseKind::Egress(EgressAsk {
             endpoint: endpoint.clone(),
             asker: EgressAsker::Principal,
+            looked_up: None,
         });
         let waits = self.connects.contains_key(&grant_wire_id);
         let mut held = None;
@@ -1823,11 +1825,13 @@ impl PrincipalServer {
             }
         })?;
         let owed = match outcome {
-            UseOutcome::Connecting { connect, .. } => Some(OwedConnect::Waiting {
-                facet_id,
-                connect,
-                endpoint,
-            }),
+            UseOutcome::Connecting { connect, .. } | UseOutcome::Resolving { connect, .. } => {
+                Some(OwedConnect::Waiting {
+                    facet_id,
+                    connect,
+                    endpoint,
+                })
+            }
             _ => held.map(|frame| OwedConnect::Answered(frame, None)),
         };
         if let Some(owed) = owed {
@@ -1839,36 +1843,88 @@ impl PrincipalServer {
         Ok(())
     }
 
+    /// Judge a `request_connect` again, now that its host was looked up
+    /// (P2.7.4). It keeps its place in line whatever is decided, and the answer
+    /// goes out through [`Self::deliver_connects`]. Returns whether there is
+    /// one.
+    ///
+    /// Not counted against the refused-use ceiling, which closes a connection
+    /// from inside its own dispatch. What bounds these is the grant's rate,
+    /// which each took a token of before its lookup.
+    pub fn judge_looked_up(
+        &mut self,
+        connect: ConnectId,
+        looked_up: LookedUp,
+        ctx: &mut ServerCtx<'_>,
+    ) -> bool {
+        let Some((grant_wire_id, facet_id, endpoint)) = self.waiting(connect) else {
+            return false;
+        };
+        let kind = UseKind::Egress(EgressAsk {
+            endpoint: endpoint.clone(),
+            asker: EgressAsker::Principal,
+            looked_up: Some(looked_up),
+        });
+        let mut said = Vec::new();
+        let outcome = self.judge(facet_id, grant_wire_id, kind, ctx, &mut |frame, _| {
+            said = frame.to_vec();
+            Ok(())
+        });
+        let owed = match outcome {
+            Ok(UseOutcome::Connecting { connect, .. }) => OwedConnect::Waiting {
+                facet_id,
+                connect,
+                endpoint,
+            },
+            _ => OwedConnect::Answered(said, None),
+        };
+        let answered = matches!(owed, OwedConnect::Answered(..));
+        if let Some(place) = self.waiting_mut(connect) {
+            *place = owed;
+        }
+        answered
+    }
+
+    /// The `request_connect` waiting on `connect`: the grant and the facet it
+    /// came on, and where to.
+    fn waiting(&self, connect: ConnectId) -> Option<(u32, u32, NetEndpoint)> {
+        self.connects.iter().find_map(|(grant, queue)| {
+            queue.iter().find_map(|owed| match owed {
+                OwedConnect::Waiting {
+                    facet_id,
+                    connect: id,
+                    endpoint,
+                } if *id == connect => Some((*grant, *facet_id, endpoint.clone())),
+                _ => None,
+            })
+        })
+    }
+
+    fn waiting_mut(&mut self, connect: ConnectId) -> Option<&mut OwedConnect> {
+        self.connects
+            .values_mut()
+            .flatten()
+            .find(|owed| matches!(owed, OwedConnect::Waiting { connect: id, .. } if *id == connect))
+    }
+
     /// Settle one admitted `request_connect`, and send nothing: the answer may
     /// carry a descriptor and may have to wait its turn, so it goes out through
     /// [`Self::deliver_connects`]. Returns whether this connection was owed it.
     pub fn settle_connect(&mut self, connect: ConnectId, end: ConnectEnd, now: Instant) -> bool {
-        let found = self.connects.iter_mut().find_map(|(grant, queue)| {
-            queue
-                .iter_mut()
-                .find(|owed| matches!(owed, OwedConnect::Waiting { connect: id, .. } if *id == connect))
-                .map(|owed| (*grant, owed))
-        });
-        let Some((grant_wire_id, owed)) = found else {
-            return false;
-        };
-        let OwedConnect::Waiting {
-            facet_id, endpoint, ..
-        } = &*owed
-        else {
+        let Some((grant_wire_id, facet_id, endpoint)) = self.waiting(connect) else {
             return false;
         };
         let (frame, fd) = match end {
             ConnectEnd::Connected(fd) => (
                 vitrin_protocol::terminals::egress_connected_frame(
-                    *facet_id,
+                    facet_id,
                     &endpoint.host,
                     endpoint.port,
                 ),
                 Some(fd),
             ),
             ConnectEnd::Failed(reason) => (
-                egress::events::ConnectFailed { reason }.encode(*facet_id),
+                egress::events::ConnectFailed { reason }.encode(facet_id),
                 None,
             ),
             ConnectEnd::Denied(code) => {
@@ -1885,7 +1941,9 @@ impl PrincipalServer {
                 (said, None)
             }
         };
-        *owed = OwedConnect::Answered(frame, fd);
+        if let Some(place) = self.waiting_mut(connect) {
+            *place = OwedConnect::Answered(frame, fd);
+        }
         true
     }
 
@@ -1914,9 +1972,9 @@ impl PrincipalServer {
         Ok(())
     }
 
-    /// Judge one connection an app asked the egress proxy for (P2.7.3), and
-    /// say what the proxy is to be told: the row that admitted it, or the
-    /// chokepoint's refusal with its hint.
+    /// Judge one connection an app asked the egress proxy for (P2.7.3). The
+    /// refusal the proxy is to be told, with its hint, or `Ok`: what to tell it
+    /// then has gone to [`ServerCtx::connect`].
     ///
     /// `row` is one of this connection's grants, so the use is judged on the
     /// same rate bucket and the same `once` as the holder's own; or `None`, on
@@ -1928,7 +1986,7 @@ impl PrincipalServer {
         row: Option<GrantId>,
         ask: EgressAsk,
         ctx: &mut ServerCtx<'_>,
-    ) -> Result<GrantId, (grant::Refusal, u32)> {
+    ) -> Result<(), (grant::Refusal, u32)> {
         // Object id 0 is never allocated, so it names no grant.
         let grant_wire_id = row.and_then(|row| self.grant_wire_id(row)).unwrap_or(0);
         let mut said = None;
@@ -1942,9 +2000,9 @@ impl PrincipalServer {
                 Ok(())
             },
         );
-        match outcome.ok().and_then(UseOutcome::admission) {
-            Some(admission) => Ok(admission.grant),
-            None => Err(said.unwrap_or((grant::Refusal::Internal, 0))),
+        match outcome {
+            Ok(UseOutcome::Admitted { .. } | UseOutcome::Resolving { .. }) => Ok(()),
+            _ => Err(said.unwrap_or((grant::Refusal::Internal, 0))),
         }
     }
 
@@ -2189,6 +2247,10 @@ impl PrincipalServer {
             .chokepoint
             .enforce_use(request, ctx.grants, ctx.petitions, env, ctx.now, send)
             .map_err(PrincipalFault::Transport)?;
+        // Half a judgement is not a decision: the entry is the second half's.
+        if let UseOutcome::Resolving { .. } = outcome {
+            return Ok(outcome);
+        }
         ctx.recorder.record(Event::UseDecision {
             connection: self.connection,
             facet_wire_id: facet_id,
@@ -2662,6 +2724,9 @@ impl PrincipalServer {
                 send(&queued.encode(req.consent), None)?;
                 Ok(())
             }
+            // No prompt will come, so no prompt lifecycle has begun; what waits
+            // is a lookup.
+            Admission::LookingUp => Ok(()),
             Admission::Resolved(resolution) => {
                 self.deliver_resolution(resolution, ctx.grants, ctx.recorder, now, send)
                     .map_err(|e| {
@@ -2981,13 +3046,14 @@ impl PrincipalServer {
                 petition: None,
             });
         }
-        let (outcome, effective, issuer) = match &resolution.verdict {
+        let (outcome, effective, issuer, pinned) = match &resolution.verdict {
             Verdict::Granted { grant: approved } => (
                 Outcome::Granted,
                 Some(approved.effective),
                 Some(approved.issuer),
+                approved.pinned.as_ref(),
             ),
-            Verdict::Declined { outcome } => (*outcome, None, None),
+            Verdict::Declined { outcome } => (*outcome, None, None, None),
         };
         recorder.record(Event::PetitionResolved {
             connection: self.connection,
@@ -2996,6 +3062,7 @@ impl PrincipalServer {
             effective,
             grant_id: row,
             issuer,
+            pinned,
         });
         if resolution.emit_closed {
             let closed = consent::events::State {
@@ -3162,6 +3229,7 @@ fn node_act(object_id: u32, node: u32, expected_epoch: u32) -> Result<NodeAct, P
 pub(crate) mod tests {
     use std::cell::Cell;
     use std::collections::HashMap;
+    use std::net::IpAddr;
     use std::os::fd::AsFd;
     use std::path::PathBuf;
 
@@ -3313,7 +3381,11 @@ pub(crate) mod tests {
         launch_answer: Option<crate::enforcement::LaunchRefusal>,
         /// Every connection the chokepoint handed to the egress proxy, in
         /// order: `ConnectId`s count from 0 in it.
-        connects: Vec<(GrantId, NetEndpoint)>,
+        connects: Vec<(GrantId, NetEndpoint, Onward)>,
+        /// The names it was asked to look up, by the row they were judged on.
+        lookups: Vec<GrantId>,
+        /// What it finds.
+        leads_to: Vec<IpAddr>,
         /// Whether the rig has a proxy to hand one to.
         has_proxy: bool,
         /// The rig's single flight-recorder handle (P1.4.5): every test in
@@ -3357,6 +3429,8 @@ pub(crate) mod tests {
                 launches: Vec::new(),
                 launch_answer: None,
                 connects: Vec::new(),
+                lookups: Vec::new(),
+                leads_to: vec![A],
                 has_proxy: false,
                 recorder,
                 log_path,
@@ -3458,6 +3532,7 @@ pub(crate) mod tests {
             launches,
             launch_answer,
             connects,
+            lookups,
             has_proxy,
             recorder,
             ..
@@ -3480,11 +3555,8 @@ pub(crate) mod tests {
                     .ok_or(crate::enforcement::LaunchRefusal::Internal),
             }
         };
-        let mut connect_sink = |grant: GrantId, endpoint: &NetEndpoint| {
-            has_proxy.then(|| {
-                connects.push((grant, endpoint.clone()));
-                ConnectId::new(connects.len() as u32 - 1)
-            })
+        let mut connect_sink = |grant: GrantId, endpoint: &NetEndpoint, onward: Onward| {
+            has_proxy.then(|| take_on(connects, lookups, grant, endpoint, onward))
         };
         let realm_is_live = |realm: &RealmId| live_realms.contains(realm);
         for _ in 0..n {
@@ -3655,6 +3727,60 @@ pub(crate) mod tests {
     /// Route one resolution to its connection's emission path, against the
     /// rig's shared grant table at the rig's injected clock (rows are
     /// minted at delivery).
+    /// The rig's proxy: the connections it is asked for are numbered from 0,
+    /// and the lookups from [`FIRST_LOOKUP`].
+    fn take_on(
+        connects: &mut Vec<(GrantId, NetEndpoint, Onward)>,
+        lookups: &mut Vec<GrantId>,
+        grant: GrantId,
+        endpoint: &NetEndpoint,
+        onward: Onward,
+    ) -> ConnectId {
+        if onward == Onward::LookUp {
+            lookups.push(grant);
+            return ConnectId::new(FIRST_LOOKUP + lookups.len() as u32 - 1);
+        }
+        connects.push((grant, endpoint.clone(), onward));
+        ConnectId::new(connects.len() as u32 - 1)
+    }
+
+    const FIRST_LOOKUP: u32 = 1000;
+
+    /// Where the rig's name leads, and somewhere else.
+    const A: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
+    const B: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 2));
+
+    /// Judge something outside a dispatch, as `session` does.
+    fn outside_dispatch<R>(
+        shared: &mut Shared,
+        verifier: &dyn Verifier,
+        judge: impl FnOnce(&mut ServerCtx<'_>) -> R,
+    ) -> R {
+        let (connects, lookups) = (&mut shared.connects, &mut shared.lookups);
+        judge(&mut ServerCtx {
+            verifier,
+            petitions: &mut shared.petitions,
+            realms: &shared.realms,
+            grants: &mut shared.grants,
+            now: shared.now,
+            realm_view: &|_| None,
+            realm_tree: &|_| None,
+            realm_is_live: &|_| false,
+            physical_realm: None,
+            presence: &shared.presence,
+            attention: &shared.attention,
+            actuations: &mut |_, _| panic!("no actuation expected"),
+            layout: &mut |_| panic!("no layout act expected"),
+            launch: &mut |_| panic!("no launch expected"),
+            own_designation_pending: false,
+            designate: &mut |_| panic!("no designation expected"),
+            connect: &mut |grant, endpoint, onward| {
+                Some(take_on(connects, lookups, grant, endpoint, onward))
+            },
+            recorder: &mut shared.recorder,
+        })
+    }
+
     fn deliver(
         server: &mut PrincipalServer,
         core: &mut Connection,
@@ -7122,12 +7248,24 @@ pub(crate) mod tests {
             .unwrap();
         client.send_message(&get_egress(10), None).unwrap();
         process_n(&mut server, &mut core, verifier, &mut shared, 2).unwrap();
+        look_up_petition(&mut server, &mut core, &mut shared);
         expect_consent_state(&mut client, 5, ConsentState::Closed);
         assert_eq!(expect_resolved(&mut client, 4).outcome, Outcome::Granted);
         (server, core, client, shared)
     }
 
-    /// Ask for `host:port` on the rig's facet, once.
+    /// Look up the host of the one petition that waits for it, as `session`
+    /// does.
+    fn look_up_petition(server: &mut PrincipalServer, core: &mut Connection, shared: &mut Shared) {
+        let (petition, _) = shared.petitions.to_look_up().remove(0);
+        let found = Ok(shared.leads_to.clone());
+        if let Some(resolution) = shared.petitions.looked_up(petition, &found) {
+            deliver(server, core, shared, resolution);
+        }
+    }
+
+    /// Ask for `host:port` on the rig's facet, once, and look it up if the
+    /// server asks for that.
     fn ask_to_connect(
         (server, core, client, shared): &mut (PrincipalServer, Connection, Connection, Shared),
         verifier: &dyn Verifier,
@@ -7137,7 +7275,18 @@ pub(crate) mod tests {
         client
             .send_message(&request_connect(10, host, port), None)
             .unwrap();
+        let lookups = shared.lookups.len();
         process_n(server, core, verifier, shared, 1).expect("an answer, never a violation");
+        if let Some(&under) = shared.lookups.get(lookups) {
+            let connect = ConnectId::new(FIRST_LOOKUP + lookups as u32);
+            let found = Some(Ok(shared.leads_to.clone()));
+            let looked_up = LookedUp { under, found };
+            if outside_dispatch(shared, verifier, |ctx| {
+                server.judge_looked_up(connect, looked_up, ctx)
+            }) {
+                deliver_connects(server, core);
+            }
+        }
     }
 
     /// Send what the server owes, as `session` does in a woken turn.
@@ -7177,9 +7326,14 @@ pub(crate) mod tests {
             expect_refused(&mut rig.2, 4, Verb::EGRESS, Refusal::NotGranted);
         }
         assert!(rig.3.connects.is_empty());
+        assert!(
+            rig.3.lookups.is_empty(),
+            "and nothing was looked up for them"
+        );
         ask_to_connect(&mut rig, &verifier, "example.com", 443);
         assert_eq!(rig.3.connects.len(), 1);
         assert_eq!(rig.3.connects[0].1, example());
+        assert_eq!(rig.3.connects[0].2, Onward::Connect(vec![A]));
 
         let (mut server, mut core, mut client, shared) = rig;
         let (ours, _far) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -7197,6 +7351,113 @@ pub(crate) mod tests {
         assert_eq!(uses[0].u64("connect.port"), 80);
         assert_eq!(uses[5].str("connect.host"), "example.com");
         assert_eq!(uses[5].str("connect.asked_by"), "principal");
+        assert_eq!(uses[0].str("refusal_reason"), "name_not_in_grant");
+        assert_eq!(uses[4].str("refusal_reason"), "address_not_in_pin");
+        assert!(uses[5].path("refusal_reason").is_none());
+    }
+
+    /// Acceptance, issue #198: the name leads somewhere else than it did when
+    /// the grant was made, and somewhere else is not what was approved. An
+    /// address gets the answer the name gets, by the same comparison.
+    #[test]
+    fn a_connection_goes_to_the_pinned_addresses_and_nowhere_else() {
+        let _fd = crate::capture::tests::fd_lock();
+        let verifier = demo_verifier();
+        let mut rig = egress_rig(&verifier, 0, 0);
+        let connected = |addresses: &[IpAddr]| Some(Onward::Connect(addresses.to_vec()));
+        let c = IpAddr::from([192, 0, 2, 3]);
+        let (a, b) = (A.to_string(), B.to_string());
+        let mapped = format!("::ffff:{a}");
+        for (case, host, leads_to, expected) in [
+            ("as approved", "example.com", vec![A], connected(&[A])),
+            ("rebound", "example.com", vec![B], None),
+            (
+                "rebound in part",
+                "example.com",
+                vec![B, A, c],
+                connected(&[A]),
+            ),
+            ("the pinned address itself", &a, vec![], connected(&[A])),
+            ("and as IPv6 writes it", &mapped, vec![], connected(&[A])),
+            ("another address", &b, vec![], None),
+        ] {
+            rig.3.leads_to = leads_to;
+            let before = rig.3.connects.len();
+            ask_to_connect(&mut rig, &verifier, host, 443);
+            let made = rig.3.connects.get(before).map(|(_, _, to)| to.clone());
+            assert_eq!(made, expected, "{case}");
+            if made.is_none() {
+                // In line behind the connections that are still being made.
+                assert!(!rig.0.connects.is_empty(), "{case}");
+            }
+        }
+        assert_eq!(rig.3.lookups.len(), 3, "an address is not looked up");
+
+        let log = rig.3.log();
+        let uses = crate::recorder::tests::of_kind(&log, "use_decision");
+        let refused: Vec<_> = uses
+            .iter()
+            .filter(|entry| entry.str("decision") == "refused")
+            .collect();
+        assert_eq!(refused.len(), 2);
+        for entry in &refused {
+            assert_eq!(entry.str("refusal"), "not_granted");
+            assert_eq!(entry.str("refusal_reason"), "address_not_in_pin");
+        }
+        assert_eq!(refused[0].str("connect.host"), "example.com");
+        assert_eq!(refused[1].str("connect.host"), b);
+    }
+
+    /// What is looked up is judged again, with everything else about the grant
+    /// as it is by then, and its answer keeps the place it had in line.
+    #[test]
+    fn a_lookup_ends_in_one_answer_whatever_it_came_to() {
+        let _fd = crate::capture::tests::fd_lock();
+        let verifier = demo_verifier();
+        let mut rig = egress_rig(&verifier, 0, 0);
+        for _ in 0..3 {
+            rig.2
+                .send_message(&request_connect(10, "example.com", 443), None)
+                .unwrap();
+        }
+        let (mut server, mut core, mut client, mut shared) = rig;
+        process_n(&mut server, &mut core, &verifier, &mut shared, 3).unwrap();
+        assert_eq!(shared.lookups.len(), 3);
+        let under = shared.lookups[0];
+        let judge = |server: &mut PrincipalServer, shared: &mut Shared, nth: u32, found| {
+            let looked_up = LookedUp { under, found };
+            let connect = ConnectId::new(FIRST_LOOKUP + nth);
+            outside_dispatch(shared, &verifier, |ctx| {
+                server.judge_looked_up(connect, looked_up, ctx)
+            })
+        };
+        // The third is refused at once and has to wait for the two before it.
+        assert!(judge(&mut server, &mut shared, 2, None), "no answer came");
+        let nowhere = Some(Err(egress::Failure::ResolutionFailed));
+        assert!(!judge(&mut server, &mut shared, 0, nowhere));
+        let nowhere = Onward::Nowhere(egress::Failure::ResolutionFailed);
+        assert_eq!(shared.connects[0].2, nowhere, "admitted, and it ends there");
+        deliver_connects(&mut server, &mut core);
+        sync_fence(
+            &mut server,
+            &mut core,
+            &mut client,
+            &verifier,
+            &mut shared,
+            40,
+        );
+        let end = ConnectEnd::Failed(egress::Failure::ResolutionFailed);
+        assert!(server.settle_connect(ConnectId::new(0), end, shared.now));
+        shared.grants.revoke(under);
+        assert!(judge(&mut server, &mut shared, 1, Some(Ok(vec![A]))));
+        deliver_connects(&mut server, &mut core);
+        let msg = recv_event(&mut client, "a `connect_failed`");
+        let (_, event) = egress::events::ConnectFailed::decode(&msg.bytes, msg.fd).unwrap();
+        assert_eq!(event.reason, egress::Failure::ResolutionFailed);
+        expect_refused(&mut client, 4, Verb::EGRESS, Refusal::Revoked);
+        expect_refused(&mut client, 4, Verb::EGRESS, Refusal::Internal);
+        // Judged is judged.
+        assert!(!judge(&mut server, &mut shared, 1, Some(Ok(vec![A]))));
     }
 
     /// The IDL: one terminal per request, in request order. A connection that
@@ -7289,6 +7550,7 @@ pub(crate) mod tests {
             .unwrap();
         client.send_message(&get_egress(10), None).unwrap();
         process_n(&mut server, &mut core, &verifier, &mut shared, 2).unwrap();
+        look_up_petition(&mut server, &mut core, &mut shared);
         let first = shared.petitions.pending_ids()[0];
         let approve = ScriptedDecision::Approve {
             verbs: Verb::EGRESS,
@@ -7338,39 +7600,41 @@ pub(crate) mod tests {
         expect_error(&mut client, WireError::ResourceExhausted);
     }
 
-    /// Judge a connection an app in `realm` asked the proxy for.
+    /// Judge a connection an app in `realm` asked the proxy for, and once more
+    /// if it is looked up.
     fn judge_app(
         server: &mut PrincipalServer,
         shared: &mut Shared,
         verifier: &dyn Verifier,
         row: Option<GrantId>,
         realm: &str,
-    ) -> Result<GrantId, (Refusal, u32)> {
+    ) -> Result<(), (Refusal, u32)> {
+        let lookups = shared.lookups.len();
+        judge_app_once(server, shared, verifier, row, realm, None)?;
+        let Some(&under) = shared.lookups.get(lookups) else {
+            return Ok(());
+        };
+        let found = Some(Ok(shared.leads_to.clone()));
+        let again = Some(LookedUp { under, found });
+        judge_app_once(server, shared, verifier, row, realm, again)
+    }
+
+    fn judge_app_once(
+        server: &mut PrincipalServer,
+        shared: &mut Shared,
+        verifier: &dyn Verifier,
+        row: Option<GrantId>,
+        realm: &str,
+        looked_up: Option<LookedUp>,
+    ) -> Result<(), (Refusal, u32)> {
         let ask = EgressAsk {
             endpoint: example(),
             asker: EgressAsker::Realm(RealmId::new(realm)),
+            looked_up,
         };
-        let mut ctx = ServerCtx {
-            verifier,
-            petitions: &mut shared.petitions,
-            realms: &shared.realms,
-            grants: &mut shared.grants,
-            now: shared.now,
-            realm_view: &|_| None,
-            realm_tree: &|_| None,
-            realm_is_live: &|_| false,
-            physical_realm: None,
-            presence: &shared.presence,
-            attention: &shared.attention,
-            actuations: &mut |_, _| panic!("no actuation expected"),
-            layout: &mut |_| panic!("no layout act expected"),
-            launch: &mut |_| panic!("no launch expected"),
-            own_designation_pending: false,
-            designate: &mut |_| panic!("no designation expected"),
-            connect: &mut |_, _| panic!("the proxy already holds the connection"),
-            recorder: &mut shared.recorder,
-        };
-        server.judge_app_connection(row, ask, &mut ctx)
+        outside_dispatch(shared, verifier, |ctx| {
+            server.judge_app_connection(row, ask, ctx)
+        })
     }
 
     /// An app's connection is its grant holder's use: the same row, the same
@@ -7382,7 +7646,7 @@ pub(crate) mod tests {
         let (mut server, mut core, mut client, mut shared) = egress_rig(&verifier, 1, 0);
         let row = shared
             .grants
-            .row_for_endpoint(&RealmId::new("realm-0"), &example(), shared.now)
+            .row_for_endpoint(&RealmId::new("realm-0"), &example(), None, shared.now)
             .expect("the grant covers it");
         let judge = |server: &mut PrincipalServer, shared: &mut Shared, row, realm| {
             judge_app(server, shared, &verifier, row, realm)
@@ -7394,8 +7658,9 @@ pub(crate) mod tests {
         );
         assert_eq!(
             judge(&mut server, &mut shared, Some(row), "realm-0"),
-            Ok(row)
+            Ok(())
         );
+        assert_eq!(shared.connects[0].2, Onward::Connect(vec![A]));
         let (code, retry) = judge(&mut server, &mut shared, Some(row), "realm-0").unwrap_err();
         assert_eq!(code, Refusal::RateLimited);
         assert!(retry > 0, "the holder's own bucket, with its hint");
@@ -7425,6 +7690,39 @@ pub(crate) mod tests {
         let apps = crate::recorder::tests::of_kind(&log, "use_decision");
         assert_eq!(apps.len(), 5, "admitted and refused alike");
         assert_eq!(apps[1].str("connect.realm"), "realm-0");
+        assert_eq!(apps[4].str("refusal_reason"), "name_not_in_grant");
+    }
+
+    /// A lookup takes its token from the grant it was made under. Judged under
+    /// another one afterwards, the connection owes that one its own.
+    #[test]
+    fn a_connection_takes_one_token_from_the_grant_it_is_made_under() {
+        let _fd = crate::capture::tests::fd_lock();
+        let verifier = demo_verifier();
+        let (mut server, _core, _client, mut shared) = egress_rig(&verifier, 1, 0);
+        let row =
+            shared
+                .grants
+                .row_for_endpoint(&RealmId::new("realm-0"), &example(), None, shared.now);
+        let mut again = |under| {
+            let found = Some(Ok(vec![A]));
+            let looked_up = Some(LookedUp { under, found });
+            judge_app_once(
+                &mut server,
+                &mut shared,
+                &verifier,
+                row,
+                "realm-0",
+                looked_up,
+            )
+        };
+        let other = GrantId::from_u64_for_test(u64::MAX);
+        for _ in 0..2 {
+            assert_eq!(again(row.unwrap()), Ok(()), "paid before its lookup");
+        }
+        assert_eq!(again(other), Ok(()), "the one token of this grant");
+        let (code, _) = again(other).unwrap_err();
+        assert_eq!(code, Refusal::RateLimited);
     }
 
     /// **A pending grant refuses its facets' uses too**, and it is the same

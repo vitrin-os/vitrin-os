@@ -10,14 +10,15 @@
 //! cannot fill yet, which are present-but-null so the schema never breaks
 //! when later phases fill them (each names its filling phase on its doc
 //! comment). Fields the PRD marks optional but the MVP cannot state are
-//! *type-level* null where possible: [`FocusCondition`],
-//! [`ProvenanceRef`] and [`PinnedAddrs`] are empty enums, so a row cannot
-//! even represent a value there -- present-but-null enforced by
-//! construction, not convention. [`PinnedAddrs`] is the one column added
-//! after the PRD's list (P2.7.2, issue #196): the addresses a `net:`
-//! host resolved to at grant time, kept in the row rather than in the
-//! egress proxy so a proxy restart cannot re-resolve away from what the
-//! human approved. Rows are keyed by the verifier-canonical
+//! *type-level* null where possible: [`FocusCondition`] and
+//! [`ProvenanceRef`] are empty enums, so a row cannot even represent a
+//! value there -- present-but-null enforced by construction, not
+//! convention. [`PinnedAddrs`] is the one column added after the PRD's
+//! list (P2.7.2, issue #196; filled since P2.7.4, issue #198): the
+//! addresses a `net:` host resolved to at grant time, kept in the row
+//! rather than in the egress proxy so a proxy restart cannot re-resolve
+//! away from what the human approved. Every `egress` row has one and no
+//! other row does ([`GrantTable::insert`]). Rows are keyed by the verifier-canonical
 //! [`PrincipalIdentity`] the identity layer binds (P1.4.1, issue #25) --
 //! the grant table never sees free client text.
 //!
@@ -179,9 +180,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::net::IpAddr;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::time::{Duration, Instant};
 
+use vitrin_egress_proxy::MAX_ADDRESSES;
+use vitrin_protocol::generated::vitrin_egress::Failure;
 use vitrin_protocol::generated::vitrin_grant::{Persistence as WirePersistence, Refusal, Verb};
 use vitrin_protocol::tree::Tree;
 
@@ -477,9 +481,8 @@ impl NodeSelector {
 /// The host is kept as the **bytes the petition presented**, not as a
 /// resolved address: what the human approves is the selector, and the
 /// addresses it resolved to at approval time belong in a separate row
-/// column ([`GrantRow::pinned_addrs`], **present-but-null until P2.7.4**)
-/// so that a rebind cannot silently redirect authority the human already
-/// granted. Nothing resolves anything today.
+/// column ([`GrantRow::pinned_addrs`]) so that a rebind cannot silently
+/// redirect authority the human already granted.
 ///
 /// **Comparison is byte-exact, so one endpoint can have more than one
 /// selector string** -- the consequence is stated here rather than left
@@ -676,10 +679,10 @@ impl NetSelector {
         }
     }
 
-    /// Whether this is the selector for `endpoint`: the same bytes and the
-    /// same port, and no normalising of either side (type docs).
-    pub fn names(&self, endpoint: &NetEndpoint) -> bool {
-        self.host() == endpoint.host && self.port.get() == endpoint.port
+    /// The host as the address it is, when it is one: there is nothing to
+    /// look up, and a grant for it is pinned to it.
+    pub fn address(&self) -> Option<IpAddr> {
+        address_of(self.host())
     }
 
     /// The host exactly as the selector spelled it (no brackets).
@@ -750,7 +753,8 @@ impl NetSelector {
 /// It is served on the same terms: a session with no `--egress-proxy` admits
 /// the use and answers `internal`. Admission grants it only over one `net:`
 /// endpoint ([`crate::petitions`]), and the chokepoint compares every
-/// connection with that endpoint byte for byte.
+/// connection with that endpoint and with the addresses it was pinned to
+/// (P2.7.4, [`PinnedAddrs`]).
 ///
 /// **Moving `realm_launch` in is the single largest widening this
 /// constant has taken**, and it is worth naming here rather than only at
@@ -1006,25 +1010,43 @@ impl ProvenanceRef {
     }
 }
 
-/// `pinned_addrs`: the IP addresses the grant's `net:` host resolved to
-/// **at grant time** -- the addresses the human actually approved when
-/// they approved a name.
+/// `pinned_addrs` (P2.7.4, issue #198): the IP addresses the grant's `net:`
+/// host led to **at grant time** -- the addresses the human approved when
+/// they approved a name, and the only ones the grant reaches. A host that is
+/// itself an address is pinned to that address.
 ///
-/// **Present-but-null until P2.7.4**, which resolves DNS in the
-/// out-of-core egress proxy and fills this column, after which the
-/// enforcement chokepoint refuses any connection to an address the pin
-/// does not contain -- including a literal-IP connection under a
-/// name-scoped grant. An empty enum, on the [`ProvenanceRef`] /
-/// [`FocusCondition`] precedent: a row today cannot fabricate a pin, and
-/// the null is type-enforced rather than conventional.
+/// At least one, each once in its canonical form (an IPv4-mapped IPv6 address
+/// is the IPv4 address), in the order the resolver gave them, which is the
+/// order they are tried in. Of a longer answer the first [`MAX_ADDRESSES`]
+/// are kept: the grant then reaches less than the name does, never more.
 ///
 /// **The column is here rather than in the proxy on purpose.** A pin held
 /// in proxy memory is lost on a proxy restart, and a restarted proxy
 /// re-resolves -- so a DNS rebind would win simply by outlasting a
 /// process. In the row it survives the restart, is revoked with the row,
 /// and is auditable in the same journal as every other authority fact.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PinnedAddrs {}
+///
+/// Nothing changes it afterwards. When a name moves for good, the grant for it
+/// stops reaching it, and what reaches the new addresses is a new grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PinnedAddrs(Vec<IpAddr>);
+
+impl PinnedAddrs {
+    /// `None` for no addresses: a pin that admits nothing is not a pin.
+    pub fn new(addresses: &[IpAddr]) -> Option<Self> {
+        let mut kept = Vec::new();
+        for address in addresses.iter().map(IpAddr::to_canonical) {
+            if !kept.contains(&address) && kept.len() < MAX_ADDRESSES {
+                kept.push(address);
+            }
+        }
+        (!kept.is_empty()).then_some(Self(kept))
+    }
+
+    pub fn addresses(&self) -> &[IpAddr] {
+        &self.0
+    }
+}
 
 /// `issuer` (PRD Doc 2 section 5.2): which authority created the row.
 /// Version 1 has exactly the two consent paths of Phase 1 -- plus, in test
@@ -1120,15 +1142,58 @@ pub(crate) struct GrantRow {
     /// [`MAX_DELEGATION_DEPTH`] deep (D-052, closing Q4), and
     /// [`GrantTable::insert_delegated`] is the only path that sets it.
     pub parent_grant_id: Option<GrantId>,
-    /// Present-but-null until P2.7.4 (see [`PinnedAddrs`]): the addresses
-    /// this grant's `net:` host resolved to at grant time. `None` on every
-    /// non-egress row, and on every row this core can build today.
+    /// The addresses this grant's `net:` host led to at grant time (see
+    /// [`PinnedAddrs`]). `Some` on every row that carries `egress` and `None`
+    /// on every other: the insert path refuses anything else.
     pub pinned_addrs: Option<PinnedAddrs>,
     /// When the row was created (the insert call's injected clock
     /// reading); the anchor `constraints.expiry` counts from.
     pub issued_at: Instant,
     /// Which core-side authority created the row.
     pub issuer: Issuer,
+}
+
+impl GrantRow {
+    /// What a connection to `endpoint` under this row may be made to.
+    ///
+    /// `found` is what looking the host up came to, or `None` before that.
+    /// `Ok(None)` then says that everything but the addresses is as the grant
+    /// has it, so there is a reason to look. `Ok(Some(..))` is the end of it:
+    /// the addresses the host leads to **and** the pin holds, or the failure
+    /// `found` states, which reaches nothing.
+    ///
+    /// **An address and a name meet the same comparison.** A host written as an
+    /// address leads to that address, whatever the grant's own spelling is; a
+    /// name leads to what was found, once it is the grant's own name byte for
+    /// byte. What is compared with the pin is the addresses, both times.
+    fn reach(
+        &self,
+        endpoint: &NetEndpoint,
+        found: Option<&Lookup>,
+    ) -> Result<Option<Lookup>, OutOfReach> {
+        let net = self
+            .resource_ref
+            .net_selector()
+            .filter(|net| net.port().get() == endpoint.port)
+            .ok_or(OutOfReach::Name)?;
+        let leads_to = match (address_of(&endpoint.host), found) {
+            (Some(address), _) => vec![address],
+            (None, _) if net.host() != endpoint.host => return Err(OutOfReach::Name),
+            (None, None) => return Ok(None),
+            (None, Some(Err(reason))) => return Ok(Some(Err(*reason))),
+            (None, Some(Ok(addresses))) => addresses.clone(),
+        };
+        let pinned = self.pinned_addrs.as_ref().map(PinnedAddrs::addresses);
+        let held: Vec<IpAddr> = leads_to
+            .iter()
+            .map(IpAddr::to_canonical)
+            .filter(|address| pinned.is_some_and(|pinned| pinned.contains(address)))
+            .collect();
+        if held.is_empty() {
+            return Err(OutOfReach::Address);
+        }
+        Ok(Some(Ok(held)))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1141,7 +1206,7 @@ pub(crate) struct GrantRow {
 /// petition -- with wire defaults already resolved (`expiry_ms = 0` to
 /// `None`, `max_event_rate = 0` to the server's concrete default ceiling).
 /// The spec deliberately has no fields for `provenance_ref`,
-/// `parent_grant_id`, `focus_condition`, `one_shot`, or `pinned_addrs`:
+/// `parent_grant_id`, `focus_condition`, or `one_shot`:
 /// this core cannot state them, so no caller can smuggle one in.
 #[derive(Debug, Clone)]
 pub(crate) struct GrantSpec {
@@ -1153,10 +1218,13 @@ pub(crate) struct GrantSpec {
     pub max_event_rate: NonZeroU32,
     pub persistence: PersistenceRung,
     pub issuer: Issuer,
+    /// What the petition's host led to: `Some` exactly when `verbs` has
+    /// `egress`, or the insert refuses the spec.
+    pub pinned_addrs: Option<PinnedAddrs>,
 }
 
-/// Why [`GrantTable::insert`] refused to create a row. Both cases are
-/// caller bugs upstream of the table (the wire layer already makes an
+/// Why [`GrantTable::insert`] refused to create a row. Every case is a
+/// caller bug upstream of the table (the wire layer already makes an
 /// empty verb set fatal `invalid_argument`, and `expiry_ms` is `u32`
 /// milliseconds, far inside `Instant` range), surfaced as typed errors
 /// rather than panics: the TCB does not panic on reachable input.
@@ -1175,6 +1243,12 @@ pub(crate) enum InsertError {
     /// root, past [`MAX_DELEGATION_DEPTH`] (D-052): its parent is itself a
     /// child, and a child is never a parent.
     DelegationTooDeep { parent: GrantId, depth: u32 },
+    /// The spec carries `egress` and no addresses. Such a row would reach
+    /// wherever its name leads, which is what [`PinnedAddrs`] exists to stop.
+    UnpinnedEgress,
+    /// The spec has addresses and no `egress`: a pin on authority it does not
+    /// narrow.
+    PinWithoutEgress,
 }
 
 impl fmt::Display for InsertError {
@@ -1195,6 +1269,12 @@ impl fmt::Display for InsertError {
                 "delegated grant under {parent} would sit at depth {depth}, past the \
                  cap of {MAX_DELEGATION_DEPTH}"
             ),
+            InsertError::UnpinnedEgress => {
+                f.write_str("grant spec carries egress with no pinned address")
+            }
+            InsertError::PinWithoutEgress => {
+                f.write_str("grant spec pins addresses without carrying egress")
+            }
         }
     }
 }
@@ -1231,11 +1311,44 @@ pub(crate) struct Allowed {
 ///
 /// What was *asked for*, next to [`NetSelector`], which is what was granted.
 /// The host is a string from a client or an app and nothing has checked it;
-/// it is compared ([`NetSelector::names`]) and journaled escaped.
+/// it is compared ([`GrantTable::connection_reach`]) and journaled escaped.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct NetEndpoint {
     pub host: String,
     pub port: u16,
+}
+
+/// What looking a host name up came to: the addresses it leads to now, at
+/// least one, or why there are none.
+pub(crate) type Lookup = Result<Vec<IpAddr>, Failure>;
+
+/// The address `host` spells, or `None` for a name. Rust's own parser, which
+/// takes no short or non-decimal IPv4 form: `127.1` is a name here, and no
+/// grant names it ([`NetSelector::parse`]).
+fn address_of(host: &str) -> Option<IpAddr> {
+    host.parse::<IpAddr>().ok().map(|ip| ip.to_canonical())
+}
+
+/// Why a row does not reach an endpoint. The wire answer is `not_granted`
+/// either way; the journal keeps the two apart, because the second one is what
+/// a DNS rebind looks like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutOfReach {
+    /// The grant is for another host or another port.
+    Name,
+    /// The host and port are the grant's, or the host is an address, and none
+    /// of the addresses it leads to is one the grant was pinned to.
+    Address,
+}
+
+impl OutOfReach {
+    /// The journal's word for it.
+    pub fn label(self) -> &'static str {
+        match self {
+            OutOfReach::Name => "name_not_in_grant",
+            OutOfReach::Address => "address_not_in_pin",
+        }
+    }
 }
 
 /// What a row says about a connection that was admitted under it (P2.7.3):
@@ -1526,6 +1639,13 @@ impl GrantTable {
                 return Err(InsertError::DelegationTooDeep { parent, depth });
             }
         }
+        // Here, where every row is built, so an egress row without its
+        // addresses cannot exist and nothing downstream has to ask.
+        match (spec.verbs.contains(Verb::EGRESS), &spec.pinned_addrs) {
+            (true, None) => return Err(InsertError::UnpinnedEgress),
+            (false, Some(_)) => return Err(InsertError::PinWithoutEgress),
+            (true, Some(_)) | (false, None) => {}
+        }
         let deadline = match spec.expiry {
             Some(expiry) => Some(
                 issued_at
@@ -1551,15 +1671,15 @@ impl GrantTable {
                 one_shot: None,
             },
             persistence: spec.persistence,
-            // Present-but-null: filled by Phase 3 provenance (E3.7) and
-            // P2.7.4's DNS pinning respectively. `GrantSpec` has no field
-            // for either, so no caller can smuggle one in through this path.
+            // Present-but-null: filled by Phase 3 provenance (E3.7).
+            // `GrantSpec` has no field for it, so no caller can smuggle one
+            // in through this path.
             provenance_ref: None,
             // `None` from `insert`. From `insert_delegated` it is the
             // parent the depth check above has just accepted, which is
             // the only way it is ever `Some`.
             parent_grant_id: parent,
-            pinned_addrs: None,
+            pinned_addrs: spec.pinned_addrs,
             issued_at,
             issuer: spec.issuer,
         };
@@ -1699,24 +1819,37 @@ impl GrantTable {
         self.entries.get(&grant).map(|entry| &entry.row.realm_id)
     }
 
-    /// Whether `grant`'s resource is `endpoint` itself. A row over anything
-    /// else, the whole realm included, names no endpoint.
-    pub fn names_endpoint(&self, grant: GrantId, endpoint: &NetEndpoint) -> bool {
+    /// What a connection to `endpoint` under `grant` may be made to
+    /// ([`GrantRow::reach`]). A row over anything but an endpoint, the whole
+    /// realm included, reaches none.
+    ///
+    /// **The one comparison with a pin**, called from the chokepoint and
+    /// nowhere else.
+    pub fn connection_reach(
+        &self,
+        grant: GrantId,
+        endpoint: &NetEndpoint,
+        found: Option<&Lookup>,
+    ) -> Result<Option<Lookup>, OutOfReach> {
         self.entries
             .get(&grant)
-            .and_then(|entry| entry.row.resource_ref.net_selector())
-            .is_some_and(|net| net.names(endpoint))
+            .ok_or(OutOfReach::Name)?
+            .row
+            .reach(endpoint, found)
     }
 
     /// **Which row an app's connection is presented under** (P2.7.3).
     ///
     /// A program in a realm names an endpoint and no grant, so the core looks
-    /// for one: a row over that realm and exactly that endpoint. This picks
+    /// for one: a row over that realm and that host and port, or, for a host
+    /// written as an address, over that realm and port. This picks
     /// which row is *judged* and never whether it allows anything: the row
     /// goes to the chokepoint like any a client names, and no row at all goes
     /// there too, as the `not_granted` it is.
     ///
-    /// A live row before a dead one, so that a second grant for the same
+    /// A live row that reaches the endpoint first, so that a second grant
+    /// approved after a name moved is found beside the first. Then a live row
+    /// before a dead one, so that a second grant for the same
     /// endpoint outlives the first; a `while_running` row before a `once`, so
     /// that a connection does not use up single-use authority another row
     /// covers; then the newest. Dead rows are answered because their refusal
@@ -1725,24 +1858,28 @@ impl GrantTable {
         &self,
         realm: &RealmId,
         endpoint: &NetEndpoint,
+        found: Option<&Lookup>,
         now: Instant,
     ) -> Option<GrantId> {
         self.rows(now)
-            .filter(|(row, _)| {
-                row.realm_id == *realm
-                    && row
-                        .resource_ref
-                        .net_selector()
-                        .is_some_and(|net| net.names(endpoint))
-            })
-            .max_by_key(|(row, state)| {
-                (
-                    *state == GrantState::Active,
+            .filter(|(row, _)| row.realm_id == *realm)
+            .filter_map(|(row, state)| {
+                let reaches = match row.reach(endpoint, found) {
+                    Ok(_) => true,
+                    Err(OutOfReach::Address) => false,
+                    Err(OutOfReach::Name) => return None,
+                };
+                let live = state == GrantState::Active;
+                Some((
+                    live && reaches,
+                    live,
+                    reaches,
                     row.persistence == PersistenceRung::WhileRunning,
                     row.grant_id,
-                )
+                ))
             })
-            .map(|(row, _)| row.grant_id)
+            .max()
+            .map(|(.., grant)| grant)
     }
 
     /// Whether a connection admitted under `grant` may stay open at `now`.
@@ -2141,6 +2278,26 @@ mod tests {
             max_event_rate: rate(20),
             persistence: PersistenceRung::WhileRunning,
             issuer: Issuer::AutoApprovePolicy,
+            pinned_addrs: verbs.contains(Verb::EGRESS).then(|| pin(&[A])),
+        }
+    }
+
+    /// Two addresses no test connects to.
+    const A: &str = "192.0.2.1";
+    const B: &str = "192.0.2.2";
+
+    fn ips(addresses: &[&str]) -> Vec<IpAddr> {
+        addresses.iter().map(|ip| ip.parse().unwrap()).collect()
+    }
+
+    fn pin(addresses: &[&str]) -> PinnedAddrs {
+        PinnedAddrs::new(&ips(addresses)).unwrap()
+    }
+
+    fn endpoint(host: &str, port: u16) -> NetEndpoint {
+        NetEndpoint {
+            host: host.into(),
+            port,
         }
     }
 
@@ -2402,10 +2559,7 @@ mod tests {
     fn a_connection_is_presented_under_the_row_that_serves_it_best() {
         let t0 = t0();
         let mut table = GrantTable::new();
-        let endpoint = NetEndpoint {
-            host: "example.com".into(),
-            port: 443,
-        };
+        let endpoint = endpoint("example.com", 443);
         let mut row = |persistence, resource: &str, realm: &str| {
             let mut spec = spec("vitrin://local/agent/a", Verb::EGRESS, None);
             spec.resource_ref = ResourceRef::Net(net(resource));
@@ -2424,7 +2578,7 @@ mod tests {
         );
         row(PersistenceRung::WhileRunning, same, "realm-1");
         let realm = RealmId::new("realm-0");
-        let pick = |table: &GrantTable| table.row_for_endpoint(&realm, &endpoint, t0);
+        let pick = |table: &GrantTable| table.row_for_endpoint(&realm, &endpoint, None, t0);
 
         assert_eq!(pick(&table), Some(running), "single use is kept for last");
         table.revoke(running);
@@ -2703,38 +2857,198 @@ mod tests {
         );
     }
 
+    /// Acceptance, issue #198: at the insert boundary, so no caller can build
+    /// an egress row that reaches wherever its name leads.
     #[test]
-    fn pinned_addrs_is_null_on_every_row_this_core_can_build() {
-        // Acceptance, issue #196: the column is present-but-null **by
-        // construction**. Two independent things hold it, and the test
-        // asserts both because either alone can be undone without the
-        // other noticing.
-        //
-        // 1. `GrantSpec` has no field for it, so the one insert path
-        //    cannot be handed a value (checked here over the specs a test
-        //    can build, and over the row-`Debug` schema test above).
-        // 2. `PinnedAddrs` is an empty enum, so no value exists to hand
-        //    it. That is what makes the null type-enforced rather than
-        //    conventional -- and it is why this assertion reads as
-        //    tautological *today*: it stops being one the moment P2.7.4
-        //    gives the type a variant, which is exactly when a row could
-        //    start carrying an unaudited pin.
+    fn a_row_has_a_pin_exactly_when_it_carries_egress() {
         let t0 = t0();
         let mut table = GrantTable::new();
-        for verbs in [
-            Verb::OBSERVE,
-            Verb::OBSERVE | Verb::ACTUATE_TEXT,
-            Verb::REALM_LAUNCH,
-        ] {
-            let id = table.insert(spec(DEMO, verbs, None), t0).unwrap();
-            let (row, _) = table.get(id, t0).unwrap();
-            assert!(
-                row.pinned_addrs.is_none(),
-                "a row built from today's GrantSpec carries a DNS pin no \
-                 human approved"
-            );
+        let mut insert = |verbs, pinned_addrs: Option<PinnedAddrs>| {
+            let spec = GrantSpec {
+                pinned_addrs,
+                ..spec(DEMO, verbs, None)
+            };
+            let row = table.insert(spec, t0)?;
+            Ok(table.get(row, t0).unwrap().0.pinned_addrs.clone())
+        };
+        for (_, bit) in Verb::ENTRIES {
+            let verbs = Verb::from_bits(*bit).unwrap();
+            let (bare, pinned) = (insert(verbs, None), insert(verbs, Some(pin(&[A]))));
+            if verbs == Verb::EGRESS {
+                assert_eq!(bare, Err(InsertError::UnpinnedEgress));
+                assert_eq!(pinned, Ok(Some(pin(&[A]))));
+            } else {
+                assert_eq!(bare, Ok(None), "{verbs:?}");
+                assert_eq!(pinned, Err(InsertError::PinWithoutEgress), "{verbs:?}");
+            }
         }
+        assert_eq!(PinnedAddrs::new(&[]), None, "and a pin is never empty");
+        // The delegated path builds its rows in the same place.
+        let root = table.insert(spec(DEMO, Verb::EGRESS, None), t0).unwrap();
+        let bare = GrantSpec {
+            pinned_addrs: None,
+            ..spec(DEMO, Verb::EGRESS, None)
+        };
+        assert_eq!(
+            table.insert_delegated(root, bare, t0),
+            Err(InsertError::UnpinnedEgress)
+        );
     }
+
+    #[test]
+    fn a_pin_holds_each_address_once_in_order_and_no_more_than_the_bound() {
+        let given = [B, "::ffff:192.0.2.1", A, B, "2001:db8::1"];
+        assert_eq!(pin(&given).addresses(), ips(&[B, A, "2001:db8::1"]));
+        let many: Vec<IpAddr> = (0..=255).map(|n| [192, 0, 2, n].into()).collect();
+        let kept = PinnedAddrs::new(&many).unwrap();
+        assert_eq!(kept.addresses(), &many[..MAX_ADDRESSES]);
+    }
+
+    #[test]
+    fn a_row_reaches_its_own_name_and_port_at_its_pinned_addresses() {
+        let t0 = t0();
+        let mut table = GrantTable::new();
+        let mut grant = |resource: &str, pinned: &[&str]| {
+            let mut spec = spec(DEMO, Verb::EGRESS, None);
+            spec.resource_ref = ResourceRef::Net(net(resource));
+            spec.pinned_addrs = Some(pin(pinned));
+            table.insert(spec, t0).unwrap()
+        };
+        let name = grant("net:example.com:443", &[A, "2001:db8::1"]);
+        let address = grant("net:192.0.2.1:443", &[A]);
+        let to = |addresses: &[&str]| Some(Ok(ips(addresses)));
+        let nowhere: Option<Lookup> = Some(Err(Failure::ResolutionFailed));
+        let (off_name, off_pin) = (Err(OutOfReach::Name), Err(OutOfReach::Address));
+        for (case, row, host, port, found, expected) in [
+            (
+                "not looked up yet",
+                name,
+                "example.com",
+                443,
+                None,
+                Ok(None),
+            ),
+            ("pinned", name, "example.com", 443, to(&[A]), Ok(to(&[A]))),
+            (
+                "some of it pinned: those and no others",
+                name,
+                "example.com",
+                443,
+                to(&[B, "2001:db8::1"]),
+                Ok(to(&["2001:db8::1"])),
+            ),
+            (
+                "rebound",
+                name,
+                "example.com",
+                443,
+                to(&[B]),
+                off_pin.clone(),
+            ),
+            (
+                "gone",
+                name,
+                "example.com",
+                443,
+                nowhere.clone(),
+                Ok(nowhere),
+            ),
+            (
+                "other port",
+                name,
+                "example.com",
+                80,
+                to(&[A]),
+                off_name.clone(),
+            ),
+            (
+                "other name",
+                name,
+                "www.example.com",
+                443,
+                to(&[A]),
+                off_name.clone(),
+            ),
+            (
+                "other case",
+                name,
+                "Example.com",
+                443,
+                to(&[A]),
+                off_name.clone(),
+            ),
+            ("pinned address", name, A, 443, None, Ok(to(&[A]))),
+            (
+                "another spelling of it",
+                name,
+                "::ffff:192.0.2.1",
+                443,
+                None,
+                Ok(to(&[A])),
+            ),
+            ("other address", name, B, 443, None, off_pin.clone()),
+            (
+                "an address is not looked up",
+                name,
+                B,
+                443,
+                to(&[A]),
+                off_pin.clone(),
+            ),
+            (
+                "pinned address, other port",
+                name,
+                A,
+                80,
+                None,
+                off_name.clone(),
+            ),
+            ("an address grant", address, A, 443, None, Ok(to(&[A]))),
+            ("its other addresses", address, B, 443, None, off_pin),
+            (
+                "a name for it",
+                address,
+                "example.com",
+                443,
+                to(&[A]),
+                off_name,
+            ),
+        ] {
+            let got = table.connection_reach(row, &endpoint(host, port), found.as_ref());
+            assert_eq!(got, expected, "{case}");
+        }
+        let realm = table.insert(spec(DEMO, Verb::OBSERVE, None), t0).unwrap();
+        let got = table.connection_reach(realm, &endpoint(A, 443), None);
+        assert_eq!(got, Err(OutOfReach::Name), "a whole realm is no endpoint");
+    }
+
+    /// Two grants for one name, made before and after it moved, stand beside
+    /// each other. A connection is judged on the one that reaches where the
+    /// name leads now.
+    #[test]
+    fn a_connection_is_presented_under_the_row_pinned_to_where_it_goes() {
+        let t0 = t0();
+        let mut table = GrantTable::new();
+        let mut grant = |pinned: &str| {
+            let mut spec = spec(DEMO, Verb::EGRESS, None);
+            spec.resource_ref = ResourceRef::Net(net("net:example.com:443"));
+            spec.pinned_addrs = Some(pin(&[pinned]));
+            table.insert(spec, t0).unwrap()
+        };
+        let (new, old) = (grant(B), grant(A));
+        let realm = RealmId::new("realm-0");
+        let pick = |table: &GrantTable, host: &str, found: Option<Lookup>| {
+            table.row_for_endpoint(&realm, &endpoint(host, 443), found.as_ref(), t0)
+        };
+        assert_eq!(pick(&table, "example.com", None), Some(old), "the newest");
+        assert_eq!(pick(&table, "example.com", Some(Ok(ips(&[B])))), Some(new));
+        assert_eq!(pick(&table, B, None), Some(new), "an address likewise");
+        // One neither reaches is judged on a live one, and refused by it.
+        table.revoke(old);
+        assert_eq!(pick(&table, "192.0.2.3", None), Some(new));
+        assert_eq!(pick(&table, "www.example.com", None), None);
+    }
+
     // -- the published renderings of the served/unserved partition ---------
 
     /// The published spelling of every wire verb bit, plus the assertion that
@@ -3781,8 +4095,8 @@ mod tests {
 
         // Every PRD Doc 2 section 5.2 field, by name, in the one Debug
         // rendering -- the row shape is the schema, verbatim -- plus the
-        // one column added since (`pinned_addrs`, P2.7.2), which is listed
-        // here for the same reason: a column the row carries and this list
+        // one column added since (`pinned_addrs`, P2.7.2; null on every row
+        // without `egress`), which is listed here for the same reason: a column the row carries and this list
         // omits is a column nothing checks the nullity of.
         for field in [
             "grant_id",

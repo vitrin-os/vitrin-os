@@ -4,7 +4,7 @@
 //! here: these say only that the proxy does what it is told.
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::thread;
@@ -21,6 +21,7 @@ const SOON: Duration = Duration::from_secs(10);
 /// Long enough to notice something that must not happen.
 const A_WHILE: Duration = Duration::from_millis(200);
 const REALM: u32 = 4;
+const HERE: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 /// The core's end of a link whose version exchange is done.
 struct Core(Connection);
@@ -69,11 +70,19 @@ impl Core {
         self.tell(ToProxy::Open {
             ask,
             grant: 99,
-            host: "127.0.0.1".into(),
+            addresses: vec![HERE],
             port,
         });
         let reason = Failure::Refused;
         assert_eq!(self.hear().0, ToCore::Failed { ask, reason });
+    }
+
+    fn allow(&mut self, ask: u32, grant: u64) {
+        self.tell(ToProxy::Allow {
+            ask,
+            grant,
+            addresses: vec![HERE],
+        });
     }
 
     fn asked(&mut self) -> (u32, String, u16) {
@@ -143,7 +152,7 @@ fn admitted(core: &mut Core, realm: &TcpListener, port: u16, grant: u64) -> TcpS
     let mut stream = connect(realm, port);
     let (ask, host, asked_port) = core.asked();
     assert_eq!((host.as_str(), asked_port), ("127.0.0.1", port));
-    core.tell(ToProxy::Allow { ask, grant });
+    core.allow(ask, grant);
     assert!(head(&mut stream).starts_with("HTTP/1.1 200 "));
     assert!(echoes(&mut stream));
     stream
@@ -171,7 +180,7 @@ fn socks5_is_served_on_the_same_port() {
     stream.write_all(&request).unwrap();
     let (ask, host, asked_port) = core.asked();
     assert_eq!((host.as_str(), asked_port), ("localhost", port));
-    core.tell(ToProxy::Allow { ask, grant: 1 });
+    core.allow(ask, 1);
     let mut reply = [0; 10];
     stream.read_exact(&mut reply).unwrap();
     assert_eq!(reply[..2], [5, 0]);
@@ -218,7 +227,7 @@ fn a_row_that_dies_right_after_allowing_leaves_nothing_connected() {
     for grant in 1..=20 {
         let mut stream = connect(&realm, port);
         let (ask, ..) = core.asked();
-        core.tell(ToProxy::Allow { ask, grant });
+        core.allow(ask, grant);
         core.tell(ToProxy::Ended { grant });
         let mut rest = Vec::new();
         let _ = stream.read_to_end(&mut rest);
@@ -251,7 +260,7 @@ fn a_connection_whose_realm_ended_while_it_waited_is_never_made() {
     core.tell(ToProxy::Unlisten { realm: REALM });
     assert!(ends(&mut stream));
     // The core sends no answer then. One that does arrive finds nobody.
-    core.tell(ToProxy::Allow { ask, grant: 1 });
+    core.allow(ask, 1);
     thread::sleep(A_WHILE);
     assert_eq!(origin.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
@@ -276,7 +285,7 @@ fn a_principal_is_given_a_socket_that_cannot_be_pointed_elsewhere() {
     core.tell(ToProxy::Open {
         ask: 11,
         grant: 5,
-        host: "127.0.0.1".into(),
+        addresses: vec![HERE],
         port,
     });
     let (frame, fd) = core.hear();
@@ -304,7 +313,7 @@ fn nothing_reaches_a_principal_that_was_not_reading_when_its_row_died() {
     core.tell(ToProxy::Open {
         ask: 11,
         grant: 5,
-        host: "127.0.0.1".into(),
+        addresses: vec![HERE],
         port,
     });
     let mut stream = UnixStream::from(core.hear().1.unwrap());
@@ -326,6 +335,48 @@ fn nothing_reaches_a_principal_that_was_not_reading_when_its_row_died() {
 #[test]
 fn a_far_end_that_refuses_is_a_failure_and_not_a_fault() {
     Core::new().fails_to_open(12);
+}
+
+#[test]
+fn a_name_is_looked_up_when_the_core_asks_and_at_no_other_time() {
+    let mut core = Core::new();
+    let realm = core.realm();
+    let mut stream = program(&realm);
+    write!(stream, "CONNECT host.invalid:80 HTTP/1.1\r\n\r\n").unwrap();
+    // The question comes with the name unresolved: whether to look it up is
+    // the core's to say.
+    let (ask, host, _) = core.asked();
+    assert_eq!(host, "host.invalid");
+    core.tell(ToProxy::Lookup { ask: 21, host });
+    let reason = Failure::ResolutionFailed;
+    assert_eq!(core.hear().0, ToCore::Failed { ask: 21, reason });
+    core.tell(ToProxy::Fail { ask, reason });
+    let head = head(&mut stream);
+    assert!(!head.starts_with("HTTP/1.1 200 "), "{head}");
+    assert!(ends(&mut stream));
+
+    core.tell(ToProxy::Lookup {
+        ask: 22,
+        host: "localhost".into(),
+    });
+    match core.hear().0 {
+        ToCore::Found { ask: 22, addresses } => assert!(addresses.contains(&HERE)),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The name a program wrote decides nothing here: the addresses the core sends
+/// are the ones connected to.
+#[test]
+fn an_allowed_connection_goes_to_the_addresses_it_was_allowed() {
+    let (mut core, port) = (Core::new(), echo());
+    let realm = core.realm();
+    let mut stream = program(&realm);
+    write!(stream, "CONNECT host.invalid:{port} HTTP/1.1\r\n\r\n").unwrap();
+    let (ask, ..) = core.asked();
+    core.allow(ask, 1);
+    assert!(head(&mut stream).starts_with("HTTP/1.1 200 "));
+    assert!(echoes(&mut stream));
 }
 
 #[test]

@@ -390,6 +390,7 @@ pub(crate) mod tests {
                     max_event_rate: NonZeroU32::new(20).unwrap(),
                     persistence: PersistenceRung::WhileRunning,
                     issuer: Issuer::HumanConsent,
+                    pinned_addrs: None,
                 },
                 now,
             )
@@ -679,6 +680,7 @@ pub(crate) mod tests {
                     max_event_rate: NonZeroU32::new(20).unwrap(),
                     persistence: PersistenceRung::Once,
                     issuer: Issuer::HumanConsent,
+                    pinned_addrs: None,
                 },
                 now,
             )
@@ -720,6 +722,7 @@ pub(crate) mod tests {
                     max_event_rate: NonZeroU32::new(20).unwrap(),
                     persistence: PersistenceRung::WhileRunning,
                     issuer: Issuer::HumanConsent,
+                    pinned_addrs: None,
                 },
                 now,
             )

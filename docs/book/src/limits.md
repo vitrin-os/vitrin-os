@@ -1306,7 +1306,7 @@ of a confined realm, exists only when you start it and pass its socket to
   end up off the screen you cannot answer it. It times out and grants nothing.
 - **A template's card may not show every address.** It shows every host, and then
   as many of the addresses they lead to as there is room for, those on this
-  machine and on private networks first, ending in how many are not shown. The
+  machine first, ending in how many are not shown. The
   grant is held to all of them, each host to its own, and they are in the flight
   recorder.
 - **Asking for a name already looks it up.** The lookup is made before the card

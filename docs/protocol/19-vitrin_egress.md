@@ -63,14 +63,17 @@ approved.
 
 For a name, a second field, **Only at the addresses that name points to now**,
 lists every address the grant will be [pinned
-to](04-vitrin_grant.md#a-net-grant-is-pinned-to-addresses). A template's card
+to](04-vitrin_grant.md#a-net-grant-is-pinned-to-addresses). A host that is an
+address has no such field, unless it is an IPv4 address written as an IPv6 one:
+`[::ffff:7f00:1]` is `127.0.0.1`, and the card says so. A template's card
 has the same field, **Only at the addresses those names point to now**, for all
 of its names together, and it is the one list on the card that can be cut: a
 full template leaves no room for every address of 16 hosts. The addresses then
-take the lines that are left, those on this machine and on private networks
-first, and the last line ends in how many are not shown. Beside the longest
-names no line is left, and the label over the endpoints says how many addresses
-there are. The flight recorder has all of them, each under its host.
+take the lines that are left, those on this machine first and those on private
+networks next, and the last line ends in how many are not shown. Beside the
+longest names no line is left, and the label over the endpoints has the first
+address and how many more there are. The flight recorder has all of them, each
+under its host.
 
 This line follows the verb's name:
 

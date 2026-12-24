@@ -325,8 +325,8 @@ const LABEL_CONNECTS_TO: &str = "Connects to";
 /// `the_tallest_template_card_fits_the_default_output` measures it.
 pub(crate) const MAX_ENDPOINT_LINES: usize = 16;
 /// The label over the addresses that endpoint's name leads to (P2.7.4), which
-/// are all the grant will reach. No such field for a host that is an address:
-/// the endpoint says it already.
+/// are all the grant will reach. No such field for a host that is an address
+/// ([`says_where_it_leads`]).
 const LABEL_ONLY_AT: &str = "Only at the addresses that name points to now";
 /// The same for a template's names.
 const LABEL_ONLY_AT_THOSE: &str = "Only at the addresses those names point to now";
@@ -987,12 +987,12 @@ fn draw_panel(
 }
 
 /// Where the names on a card lead (P2.7.4, issue #198), and nothing for a card
-/// with no name on it: an address is on it already. The ones on this machine
-/// and on private networks come first, so that a public name that leads to one
-/// cannot hide it behind others where a template's card has to stop.
+/// with no name on it: an address is on it already. For a template the ones on
+/// this machine come first and then those on private networks, so that a name
+/// that leads to one cannot hide it behind others where the card has to stop.
 fn pinned_addresses(prompt: &PromptContent) -> Vec<String> {
     let names = prompt.endpoints.iter();
-    let names = names.filter(|net| net.address().is_none());
+    let names = names.filter(|net| !says_where_it_leads(net));
     let mut addresses: Vec<IpAddr> = Vec::new();
     for pinned in names.filter_map(|net| prompt.pinned.of(net.host())) {
         for address in pinned.addresses() {
@@ -1002,7 +1002,7 @@ fn pinned_addresses(prompt: &PromptContent) -> Vec<String> {
         }
     }
     if prompt.endpoints.len() > 1 {
-        addresses.sort_by_key(|address| !is_nearby(address));
+        addresses.sort_by_key(distance);
     }
     addresses.iter().map(IpAddr::to_string).collect()
 }
@@ -1028,15 +1028,29 @@ fn pinned_room(prompt: &PromptContent, text: &mut Text) -> usize {
     TEMPLATE_LINES.saturating_sub(taken)
 }
 
-/// Whether `address` is on this machine or on a private network, by the ranges
-/// set aside for that. It chooses what a human sees first and decides nothing.
-fn is_nearby(address: &IpAddr) -> bool {
-    match address {
+/// Whether `net`'s host is the address it leads to, as a human reads it. An
+/// IPv4 address written as an IPv6 one is not: `[::ffff:7f00:1]` is
+/// `127.0.0.1` and does not look it.
+fn says_where_it_leads(net: &NetSelector) -> bool {
+    let written: Option<IpAddr> = net.host().parse().ok();
+    written.is_some_and(|ip| ip.to_canonical() == ip)
+}
+
+/// 0 for an address on this machine, 1 on a private network and 2 anywhere
+/// else, by the ranges set aside for that. It chooses what a human sees first
+/// and decides nothing.
+fn distance(address: &IpAddr) -> u8 {
+    let private = match address {
         IpAddr::V4(ip) => {
             let shared = ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
-            ip.is_loopback() || ip.is_private() || ip.is_link_local() || shared
+            ip.is_private() || ip.is_link_local() || shared
         }
-        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
+    };
+    match address.is_loopback() {
+        true => 0,
+        false if private => 1,
+        false => 2,
     }
 }
 
@@ -1092,11 +1106,12 @@ fn rows(prompt: &PromptContent, text: &mut Text) -> Vec<Row> {
     if !prompt.endpoints.is_empty() {
         let pinned = pinned_addresses(prompt);
         let room = pinned_room(prompt, text);
-        // A full template beside the longest names has no line for them. How
-        // many there are is said all the same.
-        let label = match pinned.len() {
-            n if n > 0 && room == 0 => {
-                format!("{LABEL_CONNECTS_TO}, only at the {n} addresses those names point to now")
+        // A full template beside the longest names has no line for them. The
+        // first, and how many more there are, is said all the same.
+        let label = match &pinned[..] {
+            [first, more @ ..] if room == 0 => {
+                let more = more.len();
+                format!("{LABEL_CONNECTS_TO}, only at {first} and {more} more those names point to")
             }
             _ => LABEL_CONNECTS_TO.to_string(),
         };
@@ -2332,6 +2347,29 @@ mod tests {
         addresses.iter().map(String::as_str).collect()
     }
 
+    /// An IPv4 address can be written as an IPv6 one, and then the card says
+    /// which it is: a human who reads `[::ffff:7f00:1]` has not read that the
+    /// connection goes to this machine.
+    #[test]
+    fn an_address_in_disguise_is_shown_as_what_it_is() {
+        let mut text = Text::new();
+        let mut prompt = crate::consent::tests::egress_fixture();
+        for (host, led, said) in [
+            ("[::ffff:7f00:1]", "127.0.0.1", true),
+            ("[::ffff:127.0.0.1]", "127.0.0.1", true),
+            ("127.0.0.1", "127.0.0.1", false),
+            ("[2001:0db8::1]", "2001:db8::1", false),
+        ] {
+            let net = NetSelector::parse(&format!("net:{host}:22")).unwrap();
+            prompt.pinned = pins(&[(net.host(), &[led])]);
+            prompt.endpoints = vec![net];
+            let lines = line_texts(&prompt, &mut text);
+            let at = lines.iter().position(|line| line == LABEL_ONLY_AT);
+            let under = at.map(|at| lines[at + 1].as_str());
+            assert_eq!(under, said.then_some(led), "{host}");
+        }
+    }
+
     /// A template's card says where its names lead as far as there is room, how
     /// many addresses it does not show, and first the ones that are nearby.
     #[test]
@@ -2350,17 +2388,22 @@ mod tests {
             "192.0.2.7, 2001:db8::7, 198.51.100.4, 198.51.100.5, 203.0.113.9, 2001:db8:f::9"
         );
 
-        let nearby = [
-            "127.0.0.1",
-            "10.1.2.3",
-            "169.254.169.254",
-            "100.64.0.1",
-            "::1",
-            "fd00::1",
-            "fe80::1",
-        ];
-        for near in nearby {
-            let mut many: Vec<_> = (0..15).map(widest).collect();
+        // This machine is before a private network, and that before the rest.
+        let public: Vec<_> = (0..15).map(widest).collect();
+        let private: Vec<_> = public
+            .iter()
+            .map(|ip| ip.replacen("dddd", "fddd", 1))
+            .collect();
+        for (near, others) in [
+            ("127.0.0.1", &private),
+            ("::1", &private),
+            ("10.1.2.3", &public),
+            ("169.254.169.254", &public),
+            ("100.64.0.1", &public),
+            ("fd00::1", &public),
+            ("fe80::1", &public),
+        ] {
+            let mut many = others.clone();
             many.push(near.into());
             prompt.endpoints = (0..MAX_ENDPOINT_LINES)
                 .map(|n| NetSelector::parse(&format!("net:h{n}.test:443")).unwrap())
@@ -2376,6 +2419,21 @@ mod tests {
             assert!(shown.starts_with(near), "{shown}");
             assert!(shown.ends_with(" more"), "{shown}");
         }
+
+        // With 128 private ones and no more than two lines, `::1` is there.
+        let full = std::mem::take(&mut prompt.pinned);
+        for (n, net) in prompt.endpoints.iter().enumerate() {
+            let mut led: Vec<_> = (0..8).map(|i| format!("10.0.{n}.{i}")).collect();
+            led.extend((n == 15).then(|| "::1".to_owned()));
+            let led = pins(&[(net.host(), &each(&led))]);
+            prompt
+                .pinned
+                .pin(net.host(), led.of(net.host()).unwrap().clone());
+        }
+        let few = shown(&prompt, &mut text);
+        assert!(few.starts_with("::1, 10.0.0.0, "), "{few}");
+        assert!(few.ends_with(" more"), "{few}");
+        prompt.pinned = full;
 
         // As tall as it gets, for any number of hosts beside a long identity.
         prompt.principal =
@@ -2477,8 +2535,12 @@ mod tests {
         assert!(card.height + margin <= 800, "{} rows", card.height);
         // Its addresses had no line left, so their number is with the hosts.
         let lines = line_texts(&prompt, &mut text);
-        let said = "Connects to, only at the 2 addresses those names point to now";
+        let said = "Connects to, only at 192.0.2.1 and 1 more those names point to";
         assert!(lines.iter().any(|line| line == said), "{lines:?}");
+        let most = MAX_ENDPOINT_LINES * vitrin_egress_proxy::MAX_ADDRESSES - 1;
+        let widest = said.replace("192.0.2.1", &widest(0));
+        let widest = widest.replace("and 1 ", &format!("and {most} "));
+        assert!(text.width(&widest, LABEL_PX) <= CONTENT_W);
     }
 
     /// Every text line one card renders, in order — the lines a human reads.

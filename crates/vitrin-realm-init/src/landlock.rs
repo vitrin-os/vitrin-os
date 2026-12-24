@@ -335,6 +335,23 @@ struct RulesetAttr {
     scoped: u64,
 }
 
+/// Everything this build asks `landlock_create_ruleset` for at `rung`.
+fn ruleset_attr(rung: u32) -> RulesetAttr {
+    RulesetAttr {
+        handled_access_fs: handled_access_fs(rung),
+        // Deliberately zero; see this module's docs.
+        handled_access_net: 0,
+        scoped: scoped(rung),
+    }
+}
+
+/// [`ruleset_attr`] as `(handled_access_fs, handled_access_net, scoped)`.
+#[cfg(test)]
+pub fn ruleset_attr_for_test(rung: u32) -> (u64, u64, u64) {
+    let attr = ruleset_attr(rung);
+    (attr.handled_access_fs, attr.handled_access_net, attr.scoped)
+}
+
 /// `struct landlock_path_beneath_attr`, which the kernel declares
 /// **`__attribute__((packed))`** -- 12 bytes, not 16.
 #[repr(C, packed)]
@@ -564,12 +581,7 @@ pub fn create_ruleset(rung: u32) -> Result<Ruleset, Fail> {
     let bottom = rung.min(vitrin_realm_init::LANDLOCK_MIN_ABI);
     let mut rung = rung;
     loop {
-        let attr = RulesetAttr {
-            handled_access_fs: handled_access_fs(rung),
-            // Deliberately zero; see this module's docs.
-            handled_access_net: 0,
-            scoped: scoped(rung),
-        };
+        let attr = ruleset_attr(rung);
         // SAFETY: `attr` is a live, fully initialized struct and the size
         // passed is this build's own `size_of` for it.
         let rc = unsafe {
@@ -1178,6 +1190,14 @@ fn grant(path: &str, rights: u64, required: bool) -> Result<Grant, Fail> {
 /// the cross-realm GPU-memory side channels it carries are real and
 /// unaddressed" survives this rung intact, and that page's ladder bullets say
 /// so.
+///
+/// # Adding to this table is a widening, and it has to be named
+///
+/// A new grant needs a row in [`vitrin_realm_init::widening::WIDENINGS`] saying
+/// which escape class it reopens, and it is pushed here as a row of its own,
+/// also for a path that already has one: `landlock_add_rule` unions the rules
+/// on one path. Changing the rights of an existing row fails
+/// `widening_tests.rs` whatever that table says.
 fn grants(config: &Config) -> Result<Vec<Grant>, Fail> {
     let mut out = Vec::new();
 
@@ -1276,6 +1296,31 @@ fn grants(config: &Config) -> Result<Vec<Grant>, Fail> {
     }
 
     Ok(out)
+}
+
+/// Every rule [`apply_with`] adds at `rung`: [`grants`], masked by the rung.
+///
+/// Masked because a rule naming an unhandled bit is `EINVAL` -- which is also
+/// what makes a capped session behave exactly like the older kernel it is
+/// imitating rather than erroring differently.
+///
+/// A function of its own so `widening_tests.rs` compares what is handed to the
+/// kernel, not a table one step before it.
+fn rules(config: &Config, rung: u32) -> Result<Vec<Grant>, Fail> {
+    let mut rules = grants(config)?;
+    for rule in &mut rules {
+        rule.rights &= handled_access_fs(rung);
+    }
+    Ok(rules)
+}
+
+/// [`rules`] flattened to `(path, rights)`.
+#[cfg(test)]
+pub fn rules_for_test(config: &Config, rung: u32) -> Result<Vec<(CString, u64)>, Fail> {
+    Ok(rules(config, rung)?
+        .into_iter()
+        .map(|entry| (entry.path, entry.rights))
+        .collect())
 }
 
 /// [`grants`] flattened to `(path, rights)`, for the file-bind measurement.
@@ -1403,14 +1448,9 @@ pub(crate) fn apply_with(
         );
     }
 
-    let handled = handled_access_fs(rung);
     let result = (|| {
-        for entry in grants(config)? {
-            // Masked by the rung, because a rule naming an unhandled bit is
-            // `EINVAL` -- which is also what makes a capped session behave
-            // exactly like the older kernel it is imitating rather than
-            // erroring differently.
-            match add_path_rule(ruleset.fd(), &entry.path, entry.rights & handled) {
+        for entry in rules(config, rung)? {
+            match add_path_rule(ruleset.fd(), &entry.path, entry.rights) {
                 Ok(()) => {}
                 Err(fail) if !entry.required && fail.errno == libc::ENOENT => {}
                 Err(fail) => return Err(fail),

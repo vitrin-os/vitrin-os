@@ -192,7 +192,16 @@ class FirefoxRealm(IntegrationTest):
             )
         return binary
 
-    def boot(self, page: pathlib.Path, suffix: str = ""):
+    def launch(self, url: str) -> tuple[str, list[str], tuple[str, ...]]:
+        """The realm's app as (command, args, binds beside the page's own).
+
+        Firefox itself. `test_real_a11y_confinement.py` puts a small program
+        in front of it, to run probes beside the browser in one realm.
+        """
+        firefox = str(pathlib.Path(self.firefox_bin).resolve())
+        return firefox, ["--profile", IN_REALM_HOME, "--no-remote", url], ()
+
+    def boot(self, page: pathlib.Path, suffix: str = "", landlock: str | None = None):
         """A core whose realm runs Firefox on `page` (a file under PAGES)."""
         self._boots += 1
         rt = self.work / f"rt{self._boots}"
@@ -203,17 +212,18 @@ class FirefoxRealm(IntegrationTest):
             part.chmod(0o700)
         (profile / "user.js").write_text(PROFILE_TEMPLATE.read_text() + "".join(GATE_PREFS))
         env = dict(BASE_ENV)
-        url = page.resolve().as_uri() + suffix
+        command, args, binds = self.launch(page.resolve().as_uri() + suffix)
         for attempt in range(1, BOOTS + 1):
             try:
                 return self.core(
                     size=REALM_SIZE,
                     shim=str(self.shim_bin),
-                    command=str(pathlib.Path(self.firefox_bin).resolve()),
-                    args=["--profile", IN_REALM_HOME, "--no-remote", url],
+                    command=command,
+                    args=args,
                     env_allow=tuple(env),
                     extra_env=env,
-                    binds=(str(page.resolve().parent),),
+                    binds=(str(page.resolve().parent), *binds),
+                    landlock=landlock,
                     runtime_dir=str(rt),
                     log_file=str(self.work / f"core{self._boots}.log"),
                 )

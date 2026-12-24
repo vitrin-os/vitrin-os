@@ -56,10 +56,12 @@ and that was false. Read from `crates/vitrin-realm-init/src/landlock.rs`'s
   can still connect to every socket there and still create and write
   directories, regular files, FIFOs and symlinks. A toolkit that keeps a
   private socket or renames a file into place there — AT-SPI's peer-to-peer
-  socket under `$XDG_RUNTIME_DIR/at-spi2-*` is the known one — now fails at
-  that step. Measured once by hand with P2.1.3's bus live (2026-12-18, Arch
-  kernel 7.3.9, Landlock ABI 11, a GTK 3 app on `at-spi2-atk`, not held by a
-  test): asked for its peer-to-peer address the way a screen reader asks
+  socket under `$XDG_RUNTIME_DIR/at-spi2-*` and Firefox's own Wayland proxy,
+  `wayland-proxy-*`, are the known ones — now fails at that step. The proxy was
+  found by P2.6.12's trace (below), and in that run the page still loaded,
+  scrolled and reached the SDK. The AT-SPI socket was measured once by hand
+  with P2.1.3's bus live (2026-12-18, Arch kernel 7.3.9, Landlock ABI 11, a
+  GTK 3 app on `at-spi2-atk`, not held by a test): asked for its peer-to-peer address the way a screen reader asks
   (`GetApplicationBusAddress`), the app answers an empty string, logs that it
   could not bind `/run/vitrin/at-spi2-*/socket` (`EACCES`) and leaves the
   empty directory behind; under `--app-landlock=off` the same app answers the
@@ -168,8 +170,10 @@ measurement says **three**: `/home` is not denied, it is absent. The prediction
 was wrong, in the direction that overstated the boundary, and it is deleted
 rather than left standing beside the run that replaced it.
 
-**Nothing in CI re-collects this and nothing will notice when it has aged
-again.** It is a measurement session someone sits through — twenty core starts
+**Nothing in CI re-collects those forty paths and nothing will notice when
+they have aged again.** (The three refused ones are the exception. Since
+P2.6.12 CI asserts them on every run, in a realm running Firefox, and traces
+what else that realm is refused; see below.) It is a measurement session someone sits through — twenty core starts
 across the two app locations, two isolation settings each — not an edit, and
 what a reader is checking this page against is a run rather than a gate. It
 belongs to [#187](https://github.com/vitrin-os/vitrin-os/issues/187), the issue
@@ -207,6 +211,51 @@ enumerated and denies a handful of empty directories; seccomp's deny set is
 enumerated and denies thirteen syscalls.** Neither is a boundary around
 "everything an app might do". Both are lists, and a list is exactly as large
 as it is.
+
+**Both lists were first measured in realms with accessibility switched off,**
+which is not how a realm runs any more. Since P2.6.12
+([#336](https://github.com/vitrin-os/vitrin-os/issues/336)) CI measures them
+again beside the shim's private `dbus-daemon`, the toolkit's AT-SPI bridge and
+GSettings' dconf backend, all running for the pinned Firefox. The two policies
+carry **0 named widenings**, and the first run needed none:
+
+| | Measured 2026-12-24 |
+|---|---|
+| Run | [Actions 51622746514](https://github.com/vitrin-os/vitrin-os/actions/runs/51622746514), commit `80ee190` |
+| Machine | the `ubuntu-26.04` runner, kernel 7.0.0-1024-azure, Landlock ABI 8, rung 8 obtained |
+| App | Firefox 140.12.0esr, beside the shim's `dbus-daemon`, with dconf loaded |
+| seccomp | all 13 rows answered their errno in the realm. `bpf`, `perf_event_open` and `userfaultfd` fail on that kernel outside a realm too, so for those three the run does not show what the filter adds |
+| Refused by the filter in ordinary use | nothing: no traced call met a row |
+| Refused by Landlock in ordinary use | `bind` on `/run/vitrin/wayland-proxy-4`, by the app's own domain |
+| Refused on purpose | listing `/` and `/vitrin`, the harvest's first and last call |
+| Traced | about 5,100 failed calls from about 180 processes and threads in each arm; the `--landlock=off` arm met no `EACCES`, `EPERM` or `EXDEV` |
+
+That is one run. What every CI run holds:
+
+- `tests/integration/test_real_a11y_confinement.py` proves from the host that
+  the stack is running and that nothing pins it off, then probes every row of
+  the seccomp table for its exact errno, and the Landlock rungs a realm can
+  observe, beside the running browser.
+- `landlock-denials.sh --check` traces the same realm with Landlock and
+  without, and fails on a refusal nobody has ruled on.
+  `tests/integration/denials.py` lists the refusals that may stay, and why. It
+  sees the calls it traces: those that name a path, `connect`, `bind`, `ioctl`
+  and `ftruncate`, and the ones the deny-list denies. A refused `sendmsg`, or a
+  process the filter killed, is not among them. The verdict and the raw traces
+  are the `a11y-confinement` artifact of the CI run, which GitHub deletes after
+  90 days.
+- `vitrin-realm-init`'s own tests compare the compiled seccomp filter, and the
+  Landlock rules and ruleset it composes at every rung, with what they were.
+  One that got looser fails them unless
+  `crates/vitrin-realm-init/src/widening.rs` names it, with the PRD §15 escape
+  class it reopens. In Landlock's case it also has to be a grant of its own; an
+  edited mask is refused either way. The few lines that hand the composed
+  policy to the kernel are not covered by those tests; the realm above is what
+  runs them.
+
+It is one app, on GTK 3, on one page, on the CI runner's kernel. GTK 4, Qt,
+Chromium and AccessKit apps have not been traced this way, and a path the
+traced run never reached for is a path this says nothing about.
 
 Four things about that filter that a reader must not have to infer:
 

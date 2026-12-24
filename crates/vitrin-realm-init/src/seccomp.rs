@@ -280,6 +280,10 @@ pub const ROW_COUNT: usize = 13;
 
 /// **The filter table.** One row per denied syscall or syscall+argument
 /// predicate; the BPF below is its compilation and adds nothing.
+///
+/// Taking a row out, or letting one more argument through, is a widening: it
+/// needs a named row in [`crate::widening::WIDENINGS`], or the crate's tests
+/// fail.
 pub const ROWS: &[Row] = &[
     Row {
         name: "keyctl",

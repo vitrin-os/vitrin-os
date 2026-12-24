@@ -86,6 +86,7 @@
 //! `/proc/<pid>/root` and the canary set -- see `vitrin_core::spawn`.
 
 pub mod seccomp;
+pub mod widening;
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;

@@ -3627,6 +3627,30 @@ pub const DERIVED: &[Derived] = &[
         ],
     },
     Derived {
+        id: "confinement-policy-widenings",
+        says: "how many times the seccomp deny-list or the Landlock grants were loosened since \
+               they shipped. `neither policy needed widening` is a published measurement, and it \
+               is false the day a widening lands.",
+        issue: "#336 (P2.6.12) re-measured both policies beside a live accessibility stack, and \
+                asks that the published surfaces move with the policies.",
+        // The literal is held to `WIDENINGS.len()` by
+        // `the_published_widening_count_is_the_tables_own`, and the table to
+        // the policies by `neither_policy_is_looser_than_it_was_without_a_named_row`,
+        // both in `widening_tests.rs`. This row is the last step, to the page.
+        source: Source::File {
+            path: "crates/vitrin-realm-init/src/widening.rs",
+            reads: &[Read {
+                after: "pub const WIDENING_COUNT: usize = ",
+                shape: Shape::Digits,
+            }],
+        },
+        renderings: &[Rendering {
+            path: LIMITS,
+            render: named_widenings,
+            context: "named widenings",
+        }],
+    },
+    Derived {
         id: "seccomp-rows-demonstrated",
         says: "how many of the deny-list's rows were DEMONSTRATED against a positive control on \
                the kernel the published measurement was taken on. The row count says how much \
@@ -4373,6 +4397,8 @@ pub const COVERED_DERIVED: &[&str] = &[
     // deny-list -- which is the half of "deny-list" a reader is actually
     // being told.
     "seccomp-deny-list-rows",
+    // #336's: zero today, and the page has to say so for as long as it is.
+    "confinement-policy-widenings",
     // #188's second, and the only derived value here that is a MEASUREMENT
     // rather than a build constant: how much of that deny-list is confinement
     // the filter adds on a real kernel. It was spelled as an English word on
@@ -4491,6 +4517,11 @@ fn floor_bold_in_this(v: &[String]) -> String {
 /// rows ...".
 fn seccomp_rows(v: &[String]) -> String {
     format!("{} denied syscall rows", v[0])
+}
+
+/// `docs/book/src/limits.md`: "... carry **0 named widenings** for it".
+fn named_widenings(v: &[String]) -> String {
+    format!("{} named widenings", v[0])
 }
 
 /// `README.md` and `SECURITY.md`: "... 11 of the 13 denied syscall rows are

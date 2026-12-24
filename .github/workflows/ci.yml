@@ -406,7 +406,7 @@ jobs:
         # test here; what a second itemised census would add is a block
         # readers learn to scroll past.
         #
-        # The TEN steps in this workflow that DO name a filter each carry
+        # The THIRTEEN steps in this workflow that DO name a filter each carry
         # their own floor, because for them "matched nothing" and "passed"
         # print the same exit code:
         #
@@ -442,6 +442,11 @@ jobs:
         #   * `integration`'s epoch/CAS gate (★P2.3.7), which filters
         #     `unittest discover` to `test_real_epoch_cas.py` and asserts
         #     `Ran N` with N >= 1 the same way, for the same reason.
+        #   * `integration`'s two accessibility-confinement steps (P2.6.12),
+        #     which filter `unittest discover` to
+        #     `test_real_a11y_confinement.py`: the first asserts `Ran N` with
+        #     N >= 1 the same way, and the second is `landlock-denials.sh
+        #     --check`, which fails unless a test passed in both of its runs.
         #
         # The `vitrin-ipc` and `session-keymap` slices below name no filter
         # and are unbounded for the same reason this step is.
@@ -1782,7 +1787,12 @@ jobs:
     # needed about 27 minutes. 40 leaves room for the next gate and for a
     # slow runner without hiding a hang for long; each gate that is added
     # here should say what it costs, and this number moves with them.
-    timeout-minutes: 40
+    #
+    # P2.6.12's two steps moved it to 55. Without them the job takes 31
+    # minutes (Actions run 51348390509). They took 18 and 15 seconds on their
+    # first run (51622746514); the room is for their own caps, 8 and 15, which
+    # are what a hang in either would use up.
+    timeout-minutes: 55
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -1866,7 +1876,7 @@ jobs:
           # check on a file no one had claimed to write. The extraction below
           # is anchored to array ENTRIES (two-space indent, then the name) so
           # a comment can never nominate a gate.
-          for gate in test_real_trust_band.py test_two_realms.py test_layout.py test_input_switch.py test_attention.py test_real_clipboard.py test_screenshot.py test_real_gestures.py test_real_confinement.py test_launch.py test_shell.py test_real_seccomp.py test_real_powerbox.py test_real_egress.py test_real_node_text.py test_real_node_capture.py test_real_in_transition.py test_nested_window.py; do
+          for gate in test_real_trust_band.py test_two_realms.py test_layout.py test_input_switch.py test_attention.py test_real_clipboard.py test_screenshot.py test_real_gestures.py test_real_confinement.py test_launch.py test_shell.py test_real_seccomp.py test_real_powerbox.py test_real_egress.py test_real_node_text.py test_real_node_capture.py test_real_in_transition.py test_nested_window.py test_real_a11y_confinement.py; do
             if [ ! -f "tests/integration/$gate" ]; then
               echo "::error::named property gate tests/integration/$gate is missing -- unittest discover would not collect it and this job would stay green with that property's evidence contributing nothing. Restore it, or retire it from run.sh's PROPERTY_GATES, this list, and tests/integration/README.md's gate table together."
               missing=1
@@ -1881,13 +1891,14 @@ jobs:
           # machine -- a false red, found the first time this step was run
           # locally rather than on the runner.
           runsh_gates=$(awk '/^PROPERTY_GATES=\(/,/^\)/' tests/integration/run.sh \
-            | LC_ALL=C grep -oE '^  test_[a-z_]+\.py' | tr -d ' ' | sort -u)
+            | LC_ALL=C grep -oE '^  test_[a-z0-9_]+\.py' | tr -d ' ' | sort -u)
           ci_gates=$(printf '%s\n' test_real_trust_band.py test_two_realms.py \
             test_layout.py test_input_switch.py test_attention.py \
             test_real_clipboard.py test_screenshot.py test_real_gestures.py \
             test_real_confinement.py test_launch.py test_shell.py \
             test_real_seccomp.py test_real_powerbox.py test_real_egress.py \
             test_real_node_text.py test_real_node_capture.py test_real_in_transition.py test_nested_window.py \
+            test_real_a11y_confinement.py \
             | sort -u)
           if [ "$runsh_gates" != "$ci_gates" ]; then
             echo "::error::this job's copy of run.sh's PROPERTY_GATES has drifted. It has drifted three times before, each time leaving named gates unguarded while this job stayed green. Diff follows; edit run.sh, this list and tests/integration/README.md's gate table together."
@@ -2451,6 +2462,65 @@ jobs:
         with:
           name: semantic-deltas
           path: ${{ runner.temp }}/semantic-deltas.json
+          if-no-files-found: ignore
+
+      - name: "Confinement beside the a11y stack, P2.6.12 (real vitrind -> real vitrin-shim -> Firefox + probes)"
+        # tests/integration/test_real_a11y_confinement.py: every row of the
+        # seccomp table and the Landlock rungs, probed in a realm whose
+        # private bus, AT-SPI bridge and dconf backend the run first proves
+        # live. A property gate. Same browser, same FAIL-not-skip rule and
+        # same `Ran N >= 1` bound as the steps above. The two packages are
+        # what makes GSettings load dconf at all: the backend, and the desktop
+        # schemas GTK looks up before it asks for one.
+        if: hashFiles('tests/integration/run.sh') != ''
+        timeout-minutes: 8
+        env:
+          VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
+        run: |
+          sudo apt-get install -y -qq dconf-gsettings-backend gsettings-desktop-schemas
+          mkdir -p "${RUNNER_TEMP}/a11y-confinement"
+          log="${RUNNER_TEMP}/a11y-confinement/gate.log"
+          PYTHONPATH="$PWD/sdk/python/src" VITRIN_REPO="$PWD" \
+            python3 -m unittest discover -s tests/integration -p 'test_real_a11y_confinement.py' -v \
+            2>&1 | tee "$log"
+          status="${PIPESTATUS[0]}"
+          { echo "## Confinement beside the a11y stack, P2.6.12"; echo ""; grep '^\[a11y-confinement\]' "$log" | sed 's/^/- /' || true; } >> "$GITHUB_STEP_SUMMARY"
+          [ "$status" -eq 0 ] || exit "$status"
+          ran="$(sed -n 's/^Ran \([0-9][0-9]*\) test.*/\1/p' "$log" | tail -1)"
+          if [ -z "$ran" ] || [ "$ran" -lt 1 ]; then
+            echo "::error::the a11y confinement gate collected ${ran:-no} test(s): the name filter matched nothing, so this step measured nothing. Restore tests/integration/test_real_a11y_confinement.py under that name, or retire this step in the same commit."
+            exit 1
+          fi
+          echo "A11y confinement gate: ${ran} test(s) actually ran"
+
+      - name: "What the a11y stack was refused, P2.6.12 (the same realm under strace, with and without Landlock)"
+        # The other half of the measurement: the gate above says the policies
+        # hold, this says what the live stack reached for and did not get.
+        # RED on any refusal tests/integration/denials.py has no ruling for.
+        # The way to green is a decision, never a wider policy by default: a
+        # ruling there, or a grant with its named row in
+        # crates/vitrin-realm-init/src/widening.rs.
+        if: hashFiles('tests/integration/run.sh') != ''
+        timeout-minutes: 15
+        env:
+          VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
+        run: |
+          sudo apt-get install -y -qq strace
+          out="${RUNNER_TEMP}/a11y-confinement"
+          status=0
+          bash tests/integration/landlock-denials.sh --check --out "$out" \
+            test_real_a11y_confinement.py || status=$?
+          if [ -f "$out/test_real_a11y_confinement.py.verdict.md" ]; then
+            { echo "### What the stack was refused"; echo ""; cat "$out/test_real_a11y_confinement.py.verdict.md"; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+
+      - name: Keep the a11y confinement measurement
+        if: always() && hashFiles('tests/integration/run.sh') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: a11y-confinement
+          path: ${{ runner.temp }}/a11y-confinement
           if-no-files-found: ignore
 
       - name: Integration suite DORMANT

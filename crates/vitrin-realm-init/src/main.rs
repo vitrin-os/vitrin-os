@@ -59,6 +59,8 @@ use vitrin_realm_init::{
 };
 
 mod landlock;
+#[cfg(test)]
+mod widening_tests;
 
 extern "C" {
     /// The environment this process was `execve`'d with -- exactly what

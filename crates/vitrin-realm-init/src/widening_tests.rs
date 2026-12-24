@@ -7,9 +7,9 @@
 
 use std::path::PathBuf;
 
-use vitrin_realm_init::seccomp::{EscapeClass, Predicate, Row, ROWS};
+use vitrin_realm_init::seccomp::{compile, EscapeClass, Insn, Predicate, Row, ROWS};
 use vitrin_realm_init::widening::{Loosens, Widening, WIDENINGS, WIDENING_COUNT};
-use vitrin_realm_init::{Config, LandlockRequest, TmpfsCaps};
+use vitrin_realm_init::{Config, LandlockRequest, TmpfsCaps, LANDLOCK_BUILD_MAX_RUNG};
 
 use crate::landlock;
 
@@ -89,9 +89,10 @@ fn every_branch_config() -> Config {
     }
 }
 
-fn shipped_grants() -> Vec<(String, u64)> {
-    landlock::grants_for_test(&every_branch_config())
-        .expect("the grant table is composed, not enforced")
+/// The rules a realm at `rung` hands the kernel.
+fn shipped_rules(rung: u32) -> Vec<(String, u64)> {
+    landlock::rules_for_test(&every_branch_config(), rung)
+        .expect("the rules are composed, not enforced")
         .into_iter()
         .map(|(path, rights)| (path.into_string().expect("a UTF-8 path"), rights))
         .collect()
@@ -102,6 +103,34 @@ fn baseline_grants() -> Vec<(String, u64)> {
         .iter()
         .map(|&(path, rights)| (path.to_string(), rights))
         .collect()
+}
+
+/// What the kernel would answer one call with: the shipped program, run by the
+/// few classic-BPF instructions `compile` emits.
+fn answer(program: &[Insn], arch: u32, nr: u32, arg0: u64) -> u32 {
+    let mut at = 0;
+    let mut loaded = 0;
+    loop {
+        let insn = program[at];
+        at += 1;
+        match insn.code {
+            // `struct seccomp_data`: nr, arch, instruction pointer, arguments.
+            0x20 => {
+                loaded = match insn.k {
+                    0 => nr,
+                    4 => arch,
+                    16 => arg0 as u32,
+                    20 => (arg0 >> 32) as u32,
+                    k => panic!("the program reads offset {k}, which no row judges"),
+                }
+            }
+            0x15 => at += usize::from(if loaded == insn.k { insn.jt } else { insn.jf }),
+            0x35 => at += usize::from(if loaded >= insn.k { insn.jt } else { insn.jf }),
+            0x05 => at += insn.k as usize,
+            0x06 => return insn.k,
+            code => panic!("an instruction `compile` never emitted: {code:#x}"),
+        }
+    }
 }
 
 /// Everything wrong with `rows` and `grants`, given the widenings that were
@@ -218,8 +247,85 @@ fn widening(loosens: Loosens) -> Widening {
 /// green is a row in `widening.rs`, never an edit to the copies above.
 #[test]
 fn neither_policy_is_looser_than_it_was_without_a_named_row() {
-    let found = complaints(ROWS, &shipped_grants(), WIDENINGS);
+    let found = complaints(ROWS, &shipped_rules(LANDLOCK_BUILD_MAX_RUNG), WIDENINGS);
     assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+/// The table is one step before the filter. The program compiled from it
+/// answers what the table says, for every syscall number and beyond, and kills
+/// a call made through another ABI, whose numbers the table does not know.
+#[test]
+fn the_compiled_filter_is_no_looser_than_the_table() {
+    const KILL: u32 = 0x8000_0000;
+    const ALLOW: u32 = 0x7fff_0000;
+    const ERRNO: u32 = 0x0005_0000;
+    const X86_64: u32 = 0xc000_003e;
+    const AARCH64: u32 = 0xc000_00b7;
+    const I386: u32 = 0x4000_0003;
+    const ARM: u32 = 0x4000_0028;
+    let native = if cfg!(target_arch = "x86_64") {
+        X86_64
+    } else {
+        AARCH64
+    };
+    let program = compile(ROWS).expect("the shipped table compiles");
+
+    let mut args: Vec<u64> = vec![0, 40, u64::MAX];
+    for row in ROWS {
+        if let Predicate::ArgNotIn { allowed, .. } = row.predicate {
+            // Each value let through, and the same value with a high word.
+            args.extend(allowed.iter().map(|&v| u64::from(v)));
+            args.extend(allowed.iter().map(|&v| u64::from(v) | 1 << 32));
+        }
+    }
+    for nr in 0..1024u32 {
+        let row = ROWS.iter().find(|row| row.nr == libc::c_long::from(nr));
+        for &arg in &args {
+            let want = match row.map(|row| (row.errno as u32, row.predicate)) {
+                None => ALLOW,
+                Some((errno, Predicate::Always)) => ERRNO | errno,
+                Some((errno, Predicate::ArgNotIn { allowed, .. })) => {
+                    if allowed.iter().any(|&v| u64::from(v) == arg) {
+                        ALLOW
+                    } else {
+                        ERRNO | errno
+                    }
+                }
+            };
+            let got = answer(&program, native, nr, arg);
+            assert_eq!(got, want, "syscall {nr}, argument {arg:#x}");
+        }
+        for arch in [X86_64, AARCH64, I386, ARM] {
+            if arch != native {
+                let got = answer(&program, arch, nr, 0);
+                assert_eq!(got, KILL, "syscall {nr} through ABI {arch:#x}");
+            }
+        }
+        if cfg!(target_arch = "x86_64") {
+            // x32: the native ABI's word, and a bit in the number.
+            let got = answer(&program, native, nr | 0x4000_0000, 0);
+            assert_eq!(got, KILL, "x32 syscall {nr}");
+        }
+    }
+}
+
+/// A lower rung hands over the same rules, less the rights it does not know,
+/// and the ruleset it asks for is the pinned masks and nothing beside them.
+#[test]
+fn no_rung_hands_the_kernel_a_looser_ruleset() {
+    let top = shipped_rules(LANDLOCK_BUILD_MAX_RUNG);
+    for rung in 1..=LANDLOCK_BUILD_MAX_RUNG {
+        // Held as literals by `the_rung_masks_pin_a_measured_table`.
+        let handled = landlock::handled_access_fs_for_test(rung);
+        let scoped = if rung >= 6 { 0x3 } else { 0 };
+        assert_eq!(
+            landlock::ruleset_attr_for_test(rung),
+            (handled, 0, scoped),
+            "rung {rung}"
+        );
+        let masked: Vec<_> = top.iter().map(|(p, r)| (p.clone(), r & handled)).collect();
+        assert_eq!(shipped_rules(rung), masked, "rung {rung}");
+    }
 }
 
 #[test]

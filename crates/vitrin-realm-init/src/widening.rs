@@ -14,8 +14,9 @@
 //!
 //! `src/widening_tests.rs` keeps both policies as they were before the
 //! re-measurement, spelled as literals, and compares the shipped ones against
-//! them. A policy that lets through more than that copy fails the crate's
-//! tests unless a row here names exactly the difference. So:
+//! them: the table and the filter compiled from it, the grants and the rules
+//! each rung makes of them. A policy that lets through more than that copy
+//! fails the crate's tests unless a row here names exactly the difference. So:
 //!
 //! - **seccomp**: taking a row out of `ROWS`, or letting one more argument
 //!   value through a row's predicate, needs a [`Loosens::SyscallRow`] or a

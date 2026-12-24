@@ -201,8 +201,8 @@ and every later terminal on its grant that waits behind it.
 **Pipelining is legal and bounded.** A server bounds how many
 `request_connect`s one connection may have unanswered, and a client past that
 bound is closed, fatal `resource_exhausted`. The reference core's bound is 256.
-It lets one connection have 16 with the proxy at once, and answers one more
-`internal`.
+Of those it lets one connection have 16 at once that the proxy is working on or
+that are connected and wait behind another, and answers one more `internal`.
 
 **If the grant ends first**, a `request_connect` still waiting is answered
 `refused(egress, revoked)` or `refused(egress, expired)`, and no socket is

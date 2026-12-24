@@ -629,14 +629,16 @@ pub(crate) struct Confinement {
     /// `false` exists for one caller, the positive control that proves the
     /// app's denials in `/run/vitrin` are this domain's and not the realm's.
     pub app_landlock: bool,
-    /// Whether this session has an egress proxy (`--egress-proxy`, P2.7.3,
-    /// #197), and so whether each realm gets a listening socket for it and
-    /// the environment that names that socket.
+    /// This session's egress proxy (`--egress-proxy`, P2.7.3, #197), by the
+    /// socket the core reaches it on. With one, each realm gets a listening
+    /// socket for it and the environment that names that socket.
     ///
-    /// It widens nothing by itself: the realm's network namespace still has
-    /// one interface, and what is asked for over that socket is judged by
-    /// the chokepoint, connection by connection.
-    pub egress: bool,
+    /// That widens nothing by itself: the realm's network namespace still has
+    /// one interface, and what is asked for over the listening socket is
+    /// judged by the chokepoint, connection by connection. This path is one
+    /// more that no realm may reach, because whoever reaches it can ask the
+    /// proxy for any connection, as if it were this core.
+    pub egress: Option<PathBuf>,
 }
 
 impl SpawnPaths {
@@ -2081,8 +2083,8 @@ where
         landlock: conf.landlock,
         egress_port: conf
             .egress
-            .then(|| NonZeroU16::new(REALM_ADDR.port()))
-            .flatten(),
+            .as_ref()
+            .and_then(|_| NonZeroU16::new(REALM_ADDR.port())),
     };
     let blob = Frame::Config(Box::new(config)).encode().map_err(|e| {
         refuse(
@@ -2104,7 +2106,7 @@ where
             Path::new(IN_REALM_WAYLAND_SOCKET),
             Path::new(IN_REALM_RUNTIME_DIR),
             Some(Path::new(IN_REALM_HOME)),
-            conf.egress,
+            conf.egress.is_some(),
             lookup,
         )
         .iter()
@@ -2746,14 +2748,16 @@ fn handshake(
         match recv_datagram(cfg, deadline)?.ok_or_else(helper_gone)? {
             (Frame::Child { host_pid }, None) => shim_host_pid = Some(host_pid),
             (Frame::Mounted { count, fingerprint }, None) => mounted = Some((count, fingerprint)),
-            (Frame::Listening, Some(listener)) if conf.egress && egress_listener.is_none() => {
+            (Frame::Listening, Some(listener))
+                if conf.egress.is_some() && egress_listener.is_none() =>
+            {
                 verify_listener(&listener, supervisor_pid)?;
                 egress_listener = Some(listener);
             }
             (other, _) => return Err(unexpected(other)),
         }
     }
-    if conf.egress && egress_listener.is_none() {
+    if conf.egress.is_some() && egress_listener.is_none() {
         return Err(refuse(
             ConfinementFault::EgressListener,
             "the confinement helper did not send the socket the egress proxy is to accept this \
@@ -3451,7 +3455,8 @@ fn verify_root_view(
     // `$HOME` went through a symlink, and journaled that realm as confined
     // (GHSA-hhg4-crvh-2v5q).
     let mut probed = 0usize;
-    for canary in &conf.canaries {
+    let canaries = conf.canaries.iter().map(PathBuf::as_path);
+    for canary in canaries.chain(conf.egress.as_deref().map(proxy_canary)) {
         // Resolved now rather than at startup: this is the identity the realm
         // must not be able to reach *at this instant*, and the whole point of
         // running the probe on every spawn is that startup was a while ago.
@@ -3536,6 +3541,24 @@ fn canary_spellings(canary: &Path) -> io::Result<Vec<(PathBuf, (u64, u64))>> {
         spellings.push((resolved, host));
     }
     Ok(spellings)
+}
+
+/// What to probe for the egress proxy's `socket`: the socket, or while the
+/// proxy has not made it, the nearest directory above it that exists.
+///
+/// The proxy is started by whoever starts this core, before or after it, so
+/// the socket may come later. A realm that cannot reach the directory it will
+/// come in cannot reach it either, and that directory is there to be compared
+/// now.
+fn proxy_canary(socket: &Path) -> &Path {
+    let is_missing = |path: &&Path| {
+        let found = fs::symlink_metadata(path);
+        found.is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    };
+    socket
+        .ancestors()
+        .find(|path| !is_missing(path))
+        .unwrap_or(socket)
 }
 
 /// The mount points the realm can write, from the child's own `mountinfo`.
@@ -5129,7 +5152,7 @@ pub(crate) mod tests {
                 landlock: LandlockRequest::Highest,
                 // The shipped default, for the same reason.
                 app_landlock: true,
-                egress: false,
+                egress: None,
             }
         }
 
@@ -7398,6 +7421,50 @@ pub(crate) mod tests {
         assert_eq!(spawned.isolation().canaries_unreachable, Some(true));
         h.reap(spawned);
         let _ = fs::remove_file(&scratch);
+    }
+
+    #[test]
+    fn a_proxy_socket_that_is_not_there_yet_is_probed_by_its_directory() {
+        let base = fs::canonicalize(scratch()).unwrap();
+        let socket = base.join("run/egress.sock");
+        assert_eq!(proxy_canary(&socket), base);
+        fs::create_dir(base.join("run")).unwrap();
+        assert_eq!(proxy_canary(&socket), base.join("run"));
+        fs::write(&socket, "").unwrap();
+        assert_eq!(proxy_canary(&socket), socket);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// The two start in any order, so a realm must not wait for the proxy's
+    /// socket, and one that could reach it once it is there must not start.
+    #[test]
+    fn a_realm_starts_before_the_egress_proxy_does() {
+        let _fd = fd_lock();
+        vitrin_skip::skip_unless!(vitrin_skip::CONFINEMENT, namespaces());
+        let spawn = |label, dir: Option<&str>| {
+            let mut h = Harness::new(label);
+            let mut confinement = h.confinement();
+            let canary = confinement.canaries[0].clone();
+            let dir = dir.map_or(canary.parent().unwrap(), Path::new);
+            confinement.egress = Some(dir.join("no-such-egress.sock"));
+            let bin = mock_shim_bin();
+            let realm = realm_with_spawn("realm-0", &bin, &["--serve".to_string()], &[]);
+            let paths = h.paths().confined(confinement);
+            let origin = SpawnOrigin::Startup;
+            let spawned = spawn_realm_with_env(&realm, &paths, &mut h.recorder, origin, |_| None);
+            let _ = fs::remove_file(&canary);
+            (h, spawned)
+        };
+
+        let (h, spawned) = spawn("no-proxy-yet", None);
+        let mut spawned = spawned.unwrap();
+        assert!(spawned.isolation().canaries_probed > 1);
+        assert!(spawned.take_egress_listener().is_some());
+        h.reap(spawned);
+
+        let (_h, spawned) = spawn("proxy-in-reach", Some("/usr"));
+        let err = spawned.expect_err("a socket made in /usr would be in the realm");
+        assert_eq!(err.cause_class(), "root_view", "{err}");
     }
 
     #[test]

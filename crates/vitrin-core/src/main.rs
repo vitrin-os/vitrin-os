@@ -3666,9 +3666,6 @@ where
             if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
                 canaries.push(PathBuf::from(home));
             }
-            // Whoever reaches the proxy's socket can ask it for any connection,
-            // as if it were this core.
-            canaries.extend(isolation.egress_proxy.clone());
             let render_nodes = enumerate_render_nodes();
             tracing::info!(
                 realm_init = %realm_init.display(),
@@ -3687,7 +3684,7 @@ where
                 tmpfs: vitrin_realm_init::TmpfsCaps::DEFAULT,
                 landlock: isolation_applied.landlock(),
                 app_landlock: isolation.app_landlock,
-                egress: isolation.egress_proxy.is_some(),
+                egress: isolation.egress_proxy.clone(),
             })
         }
     };

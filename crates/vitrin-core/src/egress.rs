@@ -54,10 +54,11 @@ use crate::principal::PrincipalServer;
 /// own deadline for connecting, and time to say so.
 const OPEN_DEADLINE: Duration = DIAL_TIMEOUT.saturating_add(Duration::from_secs(5));
 
-/// The most `request_connect`s one connection may have the proxy working on at
-/// once. One past it is answered `internal`: each can cost this process a
+/// The most `request_connect`s one connection may have in hand at once: with
+/// the proxy, or answered with a socket that waits for its turn to go out. One
+/// past it is answered `internal`, because each can cost this process a
 /// descriptor.
-const MAX_OPENING: usize = 16;
+pub(crate) const MAX_OPENING: usize = 16;
 
 /// One admitted `request_connect`, by the number the core gave it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -285,14 +286,15 @@ impl Egress {
         self.queue(&frame, None);
     }
 
-    /// Ask the proxy to make a principal's admitted connection. `None` if
-    /// there is no proxy, or it has as many of this connection's as it will
-    /// take at once.
+    /// Ask the proxy to make a principal's admitted connection. `held` is how
+    /// many sockets wait to be handed to that principal already. `None` if
+    /// there is no proxy, or the connection is at [`MAX_OPENING`].
     pub fn open(
         &mut self,
         connection: ConnectionId,
         grant: GrantId,
         endpoint: &NetEndpoint,
+        held: usize,
         now: Instant,
     ) -> Option<ConnectId> {
         let theirs = self
@@ -300,7 +302,7 @@ impl Egress {
             .values()
             .filter(|opening| opening.connection == connection)
             .count();
-        if !self.greeted || theirs >= MAX_OPENING {
+        if !self.greeted || theirs + held >= MAX_OPENING {
             return None;
         }
         let connect = ConnectId(self.next_connect);

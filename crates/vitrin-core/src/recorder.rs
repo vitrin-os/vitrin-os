@@ -224,7 +224,10 @@
 //! most two lines per second (its first refusal and a summary), and one
 //! connection's refusals at most `2 * MAX_RUNS_PER_CONNECTION + 1`,
 //! whatever it sends, plus what its own admitted (hence rate-limited) uses
-//! end. The condition is never silent, and every refusal is counted.
+//! end. The condition is never silent, and every refusal is counted. The
+//! egress proxy asks for all realms on one connection, so there each realm
+//! has a bound of its own and its overflow line names it: one app's flood
+//! does not hide what another app was refused.
 //!
 //! **B1 is untouched by any of this.** The bounding is reachable only from
 //! the [`UseOutcome::Refused`] and [`UseOutcome::Stale`] arms; an `Admitted` entry is never
@@ -388,7 +391,7 @@
 //! flight recorder is not wire-visible and this task has zero protocol
 //! impact.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Write as _};
@@ -487,7 +490,8 @@ const REFUSAL_SUMMARY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How many refusal runs one connection may have open. More distinct
 /// refusals than this at once are only counted (module docs); per
-/// connection, so one agent's flood cannot cost another its entries.
+/// connection, so one agent's flood cannot cost another its entries, and per
+/// realm for the connections its apps ask for ([`RunsKey`]).
 const MAX_RUNS_PER_CONNECTION: usize = 16;
 
 // ---------------------------------------------------------------------------
@@ -958,7 +962,10 @@ pub(crate) enum Event<'a> {
     /// without saying which grant, verb or answer they were (module docs).
     UseRefusalOverflow {
         connection: ConnectionId,
-        /// Counted since the last line of this kind for the connection.
+        /// The realm whose apps asked for them; `None` for the connection's
+        /// own.
+        realm: Option<RealmId>,
+        /// Counted since the last line of this kind for the two above.
         repeats: u64,
         /// Counted over the connection's life.
         total: u64,
@@ -2091,10 +2098,14 @@ impl Event<'_> {
             }
             Event::UseRefusalOverflow {
                 connection,
+                ref realm,
                 repeats,
                 total,
             } => {
                 field_display(out, "connection", connection);
+                if let Some(realm) = realm {
+                    field_display(out, "realm", realm);
+                }
                 field_u64(out, "repeats", repeats);
                 field_u64(out, "total", total);
             }
@@ -3290,7 +3301,12 @@ struct RefusalRun {
     last_seen: Duration,
 }
 
-/// One connection's open refusal runs.
+/// Whose refusal runs share a bound: a connection's, and apart from its own,
+/// those of each realm whose apps' connections were judged on it (P2.7.3).
+/// The egress proxy asks for every realm on one connection.
+type RunsKey = (ConnectionId, Option<RealmId>);
+
+/// The open refusal runs of one [`RunsKey`].
 #[derive(Debug, Default)]
 struct ConnectionRuns {
     /// At most [`MAX_RUNS_PER_CONNECTION`].
@@ -3435,7 +3451,7 @@ pub(crate) struct Recorder {
     /// failed part-way and may have left an unterminated fragment.
     fragment_pending: bool,
     /// Open refusal runs. An entry lives until its connection's teardown.
-    refusal_runs: BTreeMap<ConnectionId, ConnectionRuns>,
+    refusal_runs: BTreeMap<RunsKey, ConnectionRuns>,
 }
 
 /// Open `path` for append with the file's privacy enforced on the
@@ -3790,7 +3806,12 @@ impl Recorder {
         answer: RunAnswer,
     ) -> bool {
         let now = self.started.elapsed();
-        let open = self.refusal_runs.entry(connection).or_default();
+        let realm = connect.and_then(|ask| match &ask.asker {
+            EgressAsker::Principal => None,
+            EgressAsker::Realm(realm) => Some(realm.clone()),
+        });
+        let key = (connection, realm);
+        let open = self.refusal_runs.entry(key.clone()).or_default();
         if let Some(run) = open.runs.iter_mut().find(|run| {
             run.grant_wire_id == grant_wire_id
                 && run.verb == verb
@@ -3825,7 +3846,7 @@ impl Recorder {
                     .overflow_written
                     .is_none_or(|at| now.saturating_sub(at) >= REFUSAL_SUMMARY_INTERVAL)
                 {
-                    let summary = take_overflow(connection, open, now);
+                    let summary = take_overflow(key, open, now);
                     self.write_summary(summary);
                 }
                 return false;
@@ -3859,14 +3880,34 @@ impl Recorder {
     /// them still had outstanding.
     fn end_runs(&mut self, connection: ConnectionId, ends: impl Fn(&RefusalRun) -> bool) {
         let now = self.started.elapsed();
-        let Some(open) = self.refusal_runs.get_mut(&connection) else {
-            return;
-        };
         let mut summaries = Vec::new();
-        open.runs.retain_mut(|run| {
-            let ending = ends(run);
+        for (_, open) in self
+            .refusal_runs
+            .range_mut((connection, None)..)
+            .take_while(|((of, _), _)| *of == connection)
+        {
+            open.runs.retain_mut(|run| {
+                let ending = ends(run);
+                if ending {
+                    summaries.extend(take_summary(connection, run, now));
+                }
+                !ending
+            });
+        }
+        for summary in summaries {
+            self.write_summary(Some(summary));
+        }
+    }
+
+    /// End everything `connection` has open, its overflow counts included.
+    fn end_connection_runs(&mut self, connection: ConnectionId) {
+        self.end_runs(connection, |_| true);
+        let now = self.started.elapsed();
+        let mut summaries = Vec::new();
+        self.refusal_runs.retain(|key, open| {
+            let ending = key.0 == connection;
             if ending {
-                summaries.extend(take_summary(connection, run, now));
+                summaries.extend(take_overflow(key.clone(), open, now));
             }
             !ending
         });
@@ -3875,18 +3916,10 @@ impl Recorder {
         }
     }
 
-    /// End everything `connection` has open, its overflow count included.
-    fn end_connection_runs(&mut self, connection: ConnectionId) {
-        self.end_runs(connection, |_| true);
-        if let Some(mut open) = self.refusal_runs.remove(&connection) {
-            let summary = take_overflow(connection, &mut open, self.started.elapsed());
-            self.write_summary(summary);
-        }
-    }
-
     /// End every open run (shutdown).
     fn flush_all_refusal_runs(&mut self) {
-        let connections: Vec<ConnectionId> = self.refusal_runs.keys().copied().collect();
+        let connections: BTreeSet<ConnectionId> =
+            self.refusal_runs.keys().map(|(of, _)| *of).collect();
         for connection in connections {
             self.end_connection_runs(connection);
         }
@@ -3962,7 +3995,7 @@ fn take_summary(
 
 /// [`take_summary`] for the refusals that fit no run.
 fn take_overflow(
-    connection: ConnectionId,
+    (connection, realm): RunsKey,
     open: &mut ConnectionRuns,
     now: Duration,
 ) -> Option<Event<'static>> {
@@ -3970,6 +4003,7 @@ fn take_overflow(
     let repeats = std::mem::take(&mut open.overflow_suppressed);
     (repeats > 0).then_some(Event::UseRefusalOverflow {
         connection,
+        realm,
         repeats,
         total: open.overflow_total,
     })
@@ -6174,6 +6208,49 @@ pub(crate) mod tests {
         let uncounted: u64 = overflow.iter().map(|e| e.u64("repeats")).sum();
         assert_eq!(of_the_flood + uncounted, u64::from(FLOOD));
         assert_eq!(overflow.last().unwrap().u64("total"), uncounted);
+        cleanup(&path);
+    }
+
+    /// The egress proxy asks for every realm on one connection.
+    #[test]
+    fn one_realms_refused_connections_do_not_hide_anothers() {
+        let _fd = crate::capture::tests::fd_lock();
+        let (mut rec, path) = scratch_recorder("realm-flood");
+        let mut refuse = |realm: &str, host: String| {
+            let ask = EgressAsk {
+                endpoint: crate::grants::NetEndpoint { host, port: 443 },
+                asker: EgressAsker::Realm(RealmId::new(realm)),
+            };
+            rec.record(Event::UseDecision {
+                connection: ConnectionId::from_u64_for_test(1),
+                facet_wire_id: 0,
+                grant_wire_id: 0,
+                verb: Verb::EGRESS,
+                grant_row: None,
+                detail: None,
+                connect: Some(&ask),
+                outcome: &UseOutcome::Refused {
+                    code: Refusal::NotGranted,
+                    voiced: true,
+                },
+            });
+        };
+        for n in 0..500 {
+            refuse("realm-0", format!("h{n}.example"));
+        }
+        refuse("realm-1", "one.example".into());
+        rec.finish();
+
+        let entries = read_log(&path);
+        let full = of_kind(&entries, "use_decision");
+        assert_eq!(full.len(), MAX_RUNS_PER_CONNECTION + 1);
+        let last = full.last().unwrap();
+        assert_eq!(last.str("connect.realm"), "realm-1");
+        assert_eq!(last.str("connect.host"), "one.example");
+        let overflow = of_kind(&entries, "use_refusal_overflow");
+        assert!(overflow.iter().all(|e| e.str("realm") == "realm-0"));
+        let uncounted: u64 = overflow.iter().map(|e| e.u64("repeats")).sum();
+        assert_eq!(uncounted, 500 - MAX_RUNS_PER_CONNECTION as u64);
         cleanup(&path);
     }
 

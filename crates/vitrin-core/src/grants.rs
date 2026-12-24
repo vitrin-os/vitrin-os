@@ -2263,7 +2263,8 @@ mod tests {
         // **`egress` left at P2.7.3 (issue #197)**, the third shrink on the
         // same terms: the out-of-core proxy asks the chokepoint about every
         // connection.
-        for verb in [Verb::OBSERVE_CURSOR] {
+        const STAGED: [Verb; 1] = [Verb::OBSERVE_CURSOR];
+        for verb in STAGED {
             assert!(
                 Verb::from_bits(verb.bits()).is_ok(),
                 "{verb:?} must decode: an out-of-range bit would be fatal, not `unsupported`"

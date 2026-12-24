@@ -92,7 +92,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::ops::ControlFlow;
-use std::os::fd::{BorrowedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -4263,8 +4263,10 @@ fn dispatch_principal<H: RuntimeHost>(
                 // **The connect sink** (P2.7.3, issue #197): the request goes
                 // to the proxy, and its answer settles the obligation.
                 let egress = &mut kernel.egress;
-                let mut connect =
-                    |grant: GrantId, endpoint: &NetEndpoint| egress.open(id, grant, endpoint, now);
+                let held = state.server.held_sockets();
+                let mut connect = |grant: GrantId, endpoint: &NetEndpoint| {
+                    egress.open(id, grant, endpoint, held, now)
+                };
                 let mut launch = |ask: LaunchAsk<'_>| {
                     // Resolved per launch rather than per dispatch: this
                     // reads `$XDG_RUNTIME_DIR` and can fail, and a launch is
@@ -4493,12 +4495,9 @@ fn deliver_agent_copy<H: RuntimeHost>(
 fn attach_egress_proxy<H: RuntimeHost>(host: &mut H) {
     let handle = host.loop_handle();
     let runtime = host.runtime();
-    let Some(mut conn) = runtime.kernel.egress.dial() else {
+    let Some(conn) = runtime.kernel.egress.dial() else {
         return;
     };
-    // The proxy sends a descriptor for each connection a principal is given,
-    // so they come out of the principals' share of the table.
-    conn.set_fd_ceiling(runtime.principal_fd_ceiling);
     let peer = conn.peer_cred();
     let id = runtime.kernel.petitions.register_connection();
     let registered = ConnectionSource::with_outbox(conn)
@@ -4590,8 +4589,18 @@ fn hear_egress_proxy<H: PreemptionHook>(
             port,
         } => return judge_app_connection(runtime, ask, realm, NetEndpoint { host, port }, now),
         ToCore::Connected { ask } => {
-            let fd = msg.fd.ok_or("it sent a connection without its socket")?;
-            (ask, ConnectEnd::Connected(fd.into()))
+            let fd: OwnedFd = msg
+                .fd
+                .ok_or("it sent a connection without its socket")?
+                .into();
+            // These come out of the principals' share of the table, like the
+            // connections they go to ([`crate::admission`]).
+            let end = if fd.as_raw_fd() < runtime.principal_fd_ceiling {
+                ConnectEnd::Connected(fd)
+            } else {
+                ConnectEnd::Denied(Refusal::Internal)
+            };
+            (ask, end)
         }
         ToCore::Failed { ask, reason } => (ask, ConnectEnd::Failed(reason)),
         ToCore::Faulted { ask } => (ask, ConnectEnd::Denied(Refusal::Internal)),
@@ -4622,7 +4631,7 @@ fn judge_app_connection<H: PreemptionHook>(
 ) -> Result<(), &'static str> {
     let Runtime { kernel, conns, .. } = runtime;
     // The realm ended while the question was on its way. The proxy is told
-    // that, and answers the app itself.
+    // that, and lets go of the app's connection.
     let Some(realm) = kernel.egress.realm(realm).cloned() else {
         return Ok(());
     };
@@ -9887,6 +9896,55 @@ mod tests {
             .map(|entry| entry.str("outcome").to_owned())
             .collect();
         assert_eq!(ends, ["connected", "revoked"]);
+    }
+
+    /// Every socket the core holds for an agent is a descriptor the core does
+    /// not have for anything else.
+    #[test]
+    fn the_sockets_held_for_one_agent_are_bounded() {
+        use std::os::fd::AsFd;
+
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = egress_rig("egress-held");
+        let mut proxy = ProxyEnd::attach(&mut rig);
+        let (mut client, _) = egress_agent(&mut rig, 0);
+        let mut open = |rig: &mut Rig, client: &mut Connection| {
+            request_connect(rig, client);
+            match proxy.hear(rig) {
+                ToProxy::Open { ask, .. } => ask,
+                other => panic!("expected an Open, got {other:?}"),
+            }
+        };
+        // The first one is slow. The rest connect at once and wait behind it.
+        let slow = open(&mut rig, &mut client);
+        let rest: Vec<u32> = (1..crate::egress::MAX_OPENING)
+            .map(|_| open(&mut rig, &mut client))
+            .collect();
+        let connected = |proxy: &mut ProxyEnd, rig: &mut Rig, ask| {
+            let (theirs, _) = std::os::unix::net::UnixStream::pair().unwrap();
+            proxy.say(rig, ToCore::Connected { ask }, Some(theirs.as_fd()));
+        };
+        for ask in rest {
+            connected(&mut proxy, &mut rig, ask);
+        }
+        request_connect(&mut rig, &mut client);
+        connected(&mut proxy, &mut rig, slow);
+        rig.pump(Duration::from_millis(60));
+        for _ in 0..crate::egress::MAX_OPENING {
+            let msg = client.recv_message().unwrap().expect("a connected");
+            assert!(msg.fd.is_some());
+        }
+        expect_egress_refusal(&mut client, Refusal::Internal);
+
+        // They come out of the principals' share of the table as well.
+        rig.host.runtime.principal_fd_ceiling = 3;
+        request_connect(&mut rig, &mut client);
+        let ToProxy::Open { ask, .. } = proxy.hear(&mut rig) else {
+            panic!("the core asks for the connection");
+        };
+        connected(&mut proxy, &mut rig, ask);
+        rig.pump(Duration::from_millis(60));
+        expect_egress_refusal(&mut client, Refusal::Internal);
     }
 
     /// The clock ends a grant as surely as a revocation, and the proxy hears

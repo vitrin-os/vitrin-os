@@ -1889,6 +1889,14 @@ impl PrincipalServer {
         true
     }
 
+    /// How many sockets wait here behind an earlier `request_connect`, each a
+    /// descriptor of this process.
+    pub fn held_sockets(&self) -> usize {
+        let owed = self.connects.values().flatten();
+        owed.filter(|owed| matches!(owed, OwedConnect::Answered(_, Some(_))))
+            .count()
+    }
+
     /// Send every `request_connect` terminal whose turn has come. For a turn
     /// in which the embedder can send a descriptor.
     pub fn deliver_connects<F>(&mut self, send: &mut F) -> Result<(), TransportError>

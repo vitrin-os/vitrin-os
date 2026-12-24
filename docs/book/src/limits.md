@@ -1244,8 +1244,9 @@ of a confined realm, exists only when you start it and pass its socket to
 - **A name is looked up again for every connection.** The grant holds the name
   you approved and no address, so whoever controls that name's DNS decides
   where the next connection goes, and that can be `127.0.0.1` on your own host
-  or a machine on your local network. A grant over an address has no such
-  gap. The address pin that closes this for names is
+  or a machine on your local network. The lookup is your host's own, its hosts
+  file and search list included. A grant over an address has no such gap. The
+  address pin that closes this for names is
   [#198](https://github.com/vitrin-os/vitrin-os/issues/198).
 - **It bounds where, never what.** An app or an agent may send anything it can
   read to the endpoint you approved, and the other end may pass it on. The
@@ -1263,6 +1264,10 @@ of a confined realm, exists only when you start it and pass its socket to
   ignores them reaches nothing, and so does one that needs UDP, or its own DNS
   lookups. `http_proxy` names a SOCKS proxy, and a client that only knows HTTP
   proxies cannot fetch a plain `http://` address through it.
+- **There is a ceiling on open connections.** One realm's apps may have 128 at
+  once, and more wait. One grant's agent may have 128, and all agents together
+  512; one more is refused `internal`, so an agent you gave several grants can
+  still use up what others need.
 - **While the proxy is not running, an app waits.** Its connection sits in the
   realm's own queue until a proxy is back to answer. An agent is refused
   `internal` at once.

@@ -1178,6 +1178,14 @@ fn grant(path: &str, rights: u64, required: bool) -> Result<Grant, Fail> {
 /// the cross-realm GPU-memory side channels it carries are real and
 /// unaddressed" survives this rung intact, and that page's ladder bullets say
 /// so.
+///
+/// # Adding to this table is a widening, and it has to be named
+///
+/// A new grant needs a row in [`vitrin_realm_init::widening::WIDENINGS`] saying
+/// which escape class it reopens, and it is pushed here as a row of its own,
+/// also for a path that already has one: `landlock_add_rule` unions the rules
+/// on one path. Changing the rights of an existing row fails
+/// `widening_tests.rs` whatever that table says.
 fn grants(config: &Config) -> Result<Vec<Grant>, Fail> {
     let mut out = Vec::new();
 

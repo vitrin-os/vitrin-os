@@ -12,14 +12,20 @@
 #   bash tests/integration/landlock-denials.sh                  # test_real_gtk.py
 #   bash tests/integration/landlock-denials.sh test_real_app.py test_real_gtk.py
 #   bash tests/integration/landlock-denials.sh --control        # + a Landlock-off run
+#   bash tests/integration/landlock-denials.sh --check --out DIR test_real_a11y_confinement.py
 #
-# It is NOT a gate. It asserts nothing, it is not in `run.sh`'s discovery, and
-# a red test inside it is not a surprise; the denials are what we came for and
-# the exit status reflects the harvest, never the test. (When this was written
-# the GTK gates were themselves red at the shipped default. They are not since
-# 2026-08-15 -- docs/book/src/limits.md,
+# Without `--check` it is NOT a gate. It asserts nothing, it is not in
+# `run.sh`'s discovery, and a red test inside it is not a surprise; the denials
+# are what we came for and the exit status reflects the harvest, never the
+# test. (When this was written the GTK gates were themselves red at the shipped
+# default. They are not since 2026-08-15 -- docs/book/src/limits.md,
 # `landlock-breaks-nested-image-sandboxes` -- so the harvest now comes from
 # passing runs.)
+#
+# **With `--check` it is one** (P2.6.12, issue #336), and CI runs it so. It
+# implies `--control`, and it fails when a run is red or ran nothing, or when
+# the two policies refused something that `denials.py` holds no ruling for.
+# `--out DIR` keeps the artefacts there.
 #
 # ===========================================================================
 # TWO BACKENDS, AND WHY THIS BOX NEEDS THE SECOND ONE
@@ -73,18 +79,27 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO"
 
 CONTROL=0
+CHECK=0
+OUT=""
 MODULES=()
-for arg in "$@"; do
-  case "$arg" in
+while [ $# -gt 0 ]; do
+  case "$1" in
     --control) CONTROL=1 ;;
-    -h|--help) sed -n '3,20p' "${BASH_SOURCE[0]}"; exit 0 ;;
-    *) MODULES+=("$arg") ;;
+    --check) CHECK=1; CONTROL=1 ;;
+    --out) OUT="${2:?--out needs a directory}"; shift ;;
+    -h|--help) sed -n '3,30p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    *) MODULES+=("$1") ;;
   esac
+  shift
 done
 [ ${#MODULES[@]} -eq 0 ] && MODULES=(test_real_gtk.py)
 
 PY="${PYTHON:-python3}"
-OUT="$(mktemp -d -t vitrin-landlock-denials-XXXXXX)"
+if [ -n "$OUT" ]; then
+  mkdir -p "$OUT" && OUT="$(cd "$OUT" && pwd)" || exit 2
+else
+  OUT="$(mktemp -d -t vitrin-landlock-denials-XXXXXX)"
+fi
 echo "==> artefacts: $OUT"
 
 # ---- what this box can actually observe -----------------------------------
@@ -99,12 +114,20 @@ echo "==> landlock abi  : ${abi:-unknown} (from vitrind --print-isolation)"
 echo "==> audit_enabled : ${audit_state:-unknown} (from the boot journal)"
 echo "==> auditd        : ${auditd:-unknown}"
 
+# The check needs the tracer whatever the kernel can log: the audit log has no
+# record of a call the seccomp filter answered, and no control to subtract.
 BACKEND=strace
-if [ "$audit_state" = "audit_enabled=1" ]; then
+if [ "$audit_state" = "audit_enabled=1" ] && [ "$CHECK" -eq 0 ]; then
   BACKEND=audit
 fi
 echo "==> backend       : $BACKEND"
 if [ "$BACKEND" = strace ]; then
+  command -v strace >/dev/null || { echo "strace is not installed" >&2; exit 2; }
+  # The deny-list as shipped, so a row added there is traced here.
+  "$REPO/target/debug/vitrind" --print-seccomp >"$OUT/seccomp-table.txt" || exit 2
+  DENY_LISTED="$("$PY" tests/integration/denials.py syscalls "$OUT/seccomp-table.txt")" || exit 2
+fi
+if [ "$BACKEND" = strace ] && [ "$audit_state" != "audit_enabled=1" ]; then
   cat <<'WHY'
     The kernel's audit subsystem is OFF, so LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON
     would be set and would produce nothing. To use the audit backend instead, as
@@ -124,9 +147,12 @@ fi
 
 # ---- one run --------------------------------------------------------------
 #
-# $1 = label, $2 = the --landlock setting ("" = the shipped default).
+# $1 = the module, $2 = the --landlock setting ("" = the shipped default).
+# Artefacts are named after both, so the control never overwrites the run it
+# is subtracted from.
 run_once() {
-  local label="$1" landlock="$2"
+  local module="$1" landlock="$2"
+  local label="$module.${landlock:-default}"
   local trace="$OUT/$label.strace" log="$OUT/$label.log"
   local since; since="$(date '+%Y-%m-%d %H:%M:%S')"
 
@@ -144,17 +170,31 @@ run_once() {
     env+=("VITRIN_LANDLOCK_AUDIT=1")
   else
     # `-D` keeps vitrind a DIRECT child of the harness -- see the header.
-    # `%file` plus `connect` is every syscall that can be refused by a path
-    # rule or by RESOLVE_UNIX; `status=failed` drops the ~99% of lines that
-    # succeeded, which is what keeps a GTK startup traceable inside the
-    # harness's own 90-second per-test alarm.
-    env+=("VITRIN_CORE_WRAPPER=strace -D -f -qq -s 512 -e trace=%file,connect -e status=failed -o $trace")
+    # `%file` plus the four calls after it is every syscall a Landlock right
+    # can refuse, and the rest are the ones the seccomp table denies.
+    # `status=failed` drops the ~99% of lines that succeeded, which is what
+    # keeps a GTK startup traceable inside the harness's own 90-second per-test
+    # alarm. `-y` prints the path behind a descriptor, without which an
+    # `openat` below one, or an `ioctl`, names nothing. Not `--seccomp-bpf`,
+    # although it is faster: the realm's filter would answer a denied call
+    # before strace saw it.
+    env+=("VITRIN_CORE_WRAPPER=strace -D -f -y -qq -s 512 -e trace=%file,connect,bind,ioctl,ftruncate,$DENY_LISTED -e status=failed -o $trace")
   fi
 
   env "${env[@]}" "$PY" -m unittest discover -s tests/integration \
-      -p "$label" -v >"$log" 2>&1
+      -p "$module" -v >"$log" 2>&1
   local status=$?
-  echo "    unittest exit $status (a red gate here is expected at the shipped default)"
+  if [ "$CHECK" -eq 1 ]; then
+    echo "    unittest exit $status"
+    # A run that failed, or skipped everything, is a harvest of nothing.
+    if [ "$status" -ne 0 ] || ! grep -qE '\.\.\. ok$|^ok$' "$log"; then
+      echo "ERROR: $label did not pass a single test in this run, or failed one:" >&2
+      tail -40 "$log" >&2
+      CHECK_FAILED=1
+    fi
+  else
+    echo "    unittest exit $status (a red gate here is expected at the shipped default)"
+  fi
   grep -E '\.\.\. (ok|FAIL|ERROR|skipped)' "$log" | sed 's/^/      /' || true
 
   if [ "$BACKEND" = audit ]; then
@@ -165,18 +205,22 @@ run_once() {
     } >"$OUT/$label.audit"
     # Landlock's record spells the path as path="..." beside blockers=...
     sed -n 's/.*\(blockers=[^ ]*\).*\(path="[^"]*"\).*/\1\t\2/p' "$OUT/$label.audit" \
-      | sort -u >"$OUT/$label.denials"
+      | LC_ALL=C sort -u >"$OUT/$label.denials"
     grep -oE 'path="[^"]*"' "$OUT/$label.audit" | sed 's/^path="//; s/"$//' \
-      | sort -u >"$OUT/$label.paths"
+      | LC_ALL=C sort -u >"$OUT/$label.paths"
   else
     # `-o` with `-D`: the tracer flushes on exit, which is after the core it
-    # traced. A short settle beats a truncated harvest.
-    sleep 1
-    # The path is the first quoted string on the line for every syscall in
-    # `%file`; `connect` carries it as sun_path="...". Denials only: EACCES is
-    # what a Landlock **path rule** answers, EPERM what the **mount-topology**
-    # denial answers -- and those two are different findings about the same
-    # ruleset, so the errno and the syscall are kept beside the path. Collapsing
+    # traced. A short wait beats a truncated harvest.
+    for _ in $(seq 50); do
+      pgrep -f -- "-o $trace" >/dev/null || break
+      sleep 0.2
+    done
+    # `denials.py` reads the trace: the paths a call named, joined to the
+    # directory descriptor they were relative to. Denials only: EACCES is what
+    # a Landlock **path rule** answers, EXDEV what it answers a move between
+    # two directories, EPERM what the **mount-topology** denial answers -- and
+    # those are different findings about the same ruleset, so the errno and the
+    # syscall are kept beside the path. Collapsing
     # them into a bare path list makes `openat("/")` and `mount(NULL,"/")` read
     # as one denial, which is exactly the confusion this measurement exists to
     # remove: one is a grant the enumeration declined, the other is a right no
@@ -194,26 +238,22 @@ run_once() {
     # 2026-08-15 by flipping that one field with the rights held constant at
     # "everything on `/`": non-zero mask -> EPERM, `handled_access_fs = 0` with
     # only `scoped` set -> the same mount returns 0.
-    sed -nE 's/^[0-9]+[[:space:]]+([a-z_0-9]+)\(.*"(\/[^"]*)".* = -1 (EACCES|EPERM) .*/\3\t\1\t\2/p' \
-      "$trace" 2>/dev/null | sort -u >"$OUT/$label.denials"
-    cut -f3 "$OUT/$label.denials" | sort -u >"$OUT/$label.paths"
+    "$PY" tests/integration/denials.py parse "$trace" | LC_ALL=C sort -u >"$OUT/$label.denials"
+    cut -f3 "$OUT/$label.denials" | LC_ALL=C sort -u >"$OUT/$label.paths"
   fi
   echo "    denials:  $(wc -l <"$OUT/$label.denials") distinct (errno, syscall, path)"
   echo "    paths:    $(wc -l <"$OUT/$label.paths") distinct"
 }
 
+CHECK_FAILED=0
 for module in "${MODULES[@]}"; do
   run_once "$module" ""
   if [ "$CONTROL" -eq 1 ]; then
-    mv "$OUT/$module.paths" "$OUT/$module.default.paths"
-    mv "$OUT/$module.denials" "$OUT/$module.default.denials"
     run_once "$module" "off"
-    mv "$OUT/$module.paths" "$OUT/$module.off.paths"
-    mv "$OUT/$module.denials" "$OUT/$module.off.denials"
-    comm -23 "$OUT/$module.default.denials" "$OUT/$module.off.denials" \
-      >"$OUT/$module.attributable.denials"
-    comm -23 "$OUT/$module.default.paths" "$OUT/$module.off.paths" \
-      >"$OUT/$module.attributable.paths"
+    for kind in denials paths; do
+      LC_ALL=C comm -23 "$OUT/$module.default.$kind" "$OUT/$module.off.$kind" \
+        >"$OUT/$module.attributable.$kind"
+    done
   fi
 done
 
@@ -221,16 +261,12 @@ done
 echo ""
 echo "==========================================================================="
 for module in "${MODULES[@]}"; do
-  default_denials="$OUT/$module.denials"
-  default_paths="$OUT/$module.paths"
-  [ -f "$default_denials" ] || default_denials="$OUT/$module.default.denials"
-  [ -f "$default_paths" ] || default_paths="$OUT/$module.default.paths"
   echo "$module -- SHIPPED DEFAULT ($BACKEND backend, errno / syscall / path)"
   echo "==========================================================================="
-  cat "$default_denials"
+  cat "$OUT/$module.default.denials"
   echo ""
   echo "--- distinct denied paths ---"
-  cat "$default_paths"
+  cat "$OUT/$module.default.paths"
   if [ "$CONTROL" -eq 1 ]; then
     echo ""
     echo "--- also denied at --landlock=off, so NOT the ruleset's doing ---"
@@ -242,3 +278,24 @@ for module in "${MODULES[@]}"; do
 done
 echo "==========================================================================="
 echo "raw traces and unittest logs: $OUT"
+[ "$CHECK" -eq 1 ] || exit 0
+
+# ---- the check ------------------------------------------------------------
+for module in "${MODULES[@]}"; do
+  echo ""
+  echo "$module -- every refusal the two policies made, and who ruled on it"
+  # The directories the realms bound, which the module prints: their parents
+  # are ungranted on purpose, and no two machines have the same ones.
+  bound=()
+  while IFS= read -r dir; do
+    [ -n "$dir" ] && bound+=(--bound "$dir")
+  done < <(sed -n 's/^.*\] binds: //p' "$OUT/$module.default.log" "$OUT/$module.off.log" \
+             | tr ':' '\n' | LC_ALL=C sort -u)
+  "$PY" tests/integration/denials.py check \
+      --default "$OUT/$module.default.strace" --control "$OUT/$module.off.strace" \
+      --deny-list "$OUT/seccomp-table.txt" "${bound[@]}" >"$OUT/$module.verdict.md"
+  verdict=$?
+  cat "$OUT/$module.verdict.md"
+  [ "$verdict" -eq 0 ] || CHECK_FAILED=1
+done
+exit "$CHECK_FAILED"

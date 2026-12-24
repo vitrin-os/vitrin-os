@@ -405,6 +405,14 @@ impl Egress {
         over
     }
 
+    /// Whether the proxy may have a connection open under `grant`.
+    ///
+    /// May: it was told of the grant and not yet that it ended, and it does
+    /// not say when a connection closes.
+    pub fn may_be_open(&self, grant: GrantId) -> bool {
+        self.told.contains(&grant)
+    }
+
     /// The next instant [`Self::sweep`] has something to do by the clock
     /// alone.
     pub fn next_deadline(&self, grants: &GrantTable, now: Instant) -> Option<Instant> {

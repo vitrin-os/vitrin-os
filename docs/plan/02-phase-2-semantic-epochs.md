@@ -394,7 +394,7 @@ D-047 reads as the enumeration it was, not as a claim of completeness.
 
 ### E2.6 — Filesystem powerbox v0
 
-- **Goal:** realms spawn with an empty mount namespace + Landlock; the core-owned picker returns already-open fds over `SCM_RIGHTS`; subtree grants; basic (non-durable) standing grants (PRD P12, Doc 2 §12).
+- **Goal:** realms spawn with an empty mount namespace + Landlock; the core-owned picker returns already-open fds over `SCM_RIGHTS`; subtree grants; the non-durable standing grant Phase 1 already held as a `while_running` row becomes something the human can list and revoke one at a time (PRD P12, Doc 2 §12; [D-053](20-decision-log.md#d-053--the-standing-grant-is-while_running-and-the-human-sees-and-revokes-it-on-a-card-the-core-draws)).
 - **Dependencies:** A2 realm spawn (this epic extends it — closing Phase 1's documented D9 gap); A3 consent surface (the picker is core-rendered); **Q11 decided at epic start** (the realm-vs-Unix-user boundary shapes the namespace/UID layout).
 - **Design decisions:**
   - Landlock ABI floor + degradation ladder for older kernels (PRD caveat: documented per tier, never silently weakened).
@@ -510,6 +510,32 @@ D-047 reads as the enumeration it was, not as a claim of completeness.
 > isolated VT** and is intended to be executed in a hardware run (its DRM
 > assertion body is not yet implemented); **M2.5 stays open until it
 > and ★P2.7.6 ([#200](https://github.com/vitrin-os/vitrin-os/issues/200)) pass.**
+
+> **EXECUTED 2026-12-24 BY P2.6.10
+> ([#194](https://github.com/vitrin-os/vitrin-os/issues/194), recorded as
+> [D-053](20-decision-log.md#d-053--the-standing-grant-is-while_running-and-the-human-sees-and-revokes-it-on-a-card-the-core-draws)).
+> The row offered two answers, and the first one shipped: the object is A3's
+> `while_running` row, and what was missing was the human's view of it.**
+> Appended rather than rewritten; the row above stands as the plan it was.
+>
+> **The audit the row asks for**, PRD Doc 2 §12's five adjectives against what
+> Phase 1 and the earlier P2.6 tasks had already delivered:
+>
+> | §12 says a standing grant is | Before this task | Now |
+> |---|---|---|
+> | a first-class object in the grant table | **Yes.** An ordinary `GrantRow`, consented at the `while_running` rung | unchanged |
+> | visible in the connected-apps panel | **No.** `GrantTable::rows` could enumerate; only the dead-man sweep read it, and nothing showed it to a human | the core-drawn grants panel lists every live grant and what each has handed over |
+> | revocable | **All or nothing.** The dead-man chord revokes every grant. `GrantTable::revoke` could end one row and nothing outside tests called it | one grant at a time, from the panel |
+> | journaled | **Yes, except its own revocation.** Decisions, uses and designations (with `(st_dev, st_ino)`, P2.6.6) were journaled; `scope=grant`, `cause=operator` was a spelling nothing could write | `grant_revoked` with that scope and cause |
+> | rate-audited | **Yes.** `max_event_rate` is on every row, the chokepoint enforces it, and each use, admitted or refused, is journaled against its grant (a run of identical refusals as one count) | unchanged |
+>
+> **"Across two realms" is literal.** The issue noted that `MAX_REALMS` was 1
+> and asked for the conflict to be settled in the test. The cap is 16 since
+> WS-E.1.2, so `tests/integration/test_real_grants_panel.py` runs two realms and
+> one principal, and says so in its docstring.
+>
+> **"For a realm" is met by listing the session.** Every row names its realm;
+> there is no per-realm view.
 
 > **EXECUTED 2026-12-24 BY P2.6.12
 > ([#336](https://github.com/vitrin-os/vitrin-os/issues/336)) — the policies are
@@ -1558,7 +1584,7 @@ gap below it stays reserved.
 | Q1 epoch granularity | v0 at E2.3 start; tuned before spec 1.0-cand | P2.3.1 (v0) → P2.3.7 (measure) → P2.9.2 (tune) |
 | Q3 VLM confidence | E2.4 design; field frozen at spec 1.0-cand | P2.1.1 (reserved slots) → P2.4.1 (allocate) |
 | Q4 delegation depth | before spec 1.0-candidate | P2.3.5 |
-| Q9 standing-grant ergonomics | v0 at E2.6 | P2.6.8 (negative half) + P2.6.10 (positive half) |
+| Q9 standing-grant ergonomics | v0 at E2.6 — both halves executed | P2.6.8 (negative half, D-048) + P2.6.10 (positive half, D-053) |
 | Q12 egress ergonomics | v0 at E2.7; full by M3 | P2.7.5 |
 | Q13 consent-ladder human factors | review at E2.6 | P2.6.8, widened to **every verb Phase 2 serves** — each new verb ships admitted-but-refused `unsupported` until its copy exists, the staging `observe_cursor` still uses and `layout_*` used until WS-E.1.4 served both. **NOTE 2026-09-11 ([D-048](20-decision-log.md#d-048--the-durable-rungs-stay-unreachable-by-construction-through-the-change-that-will-one-day-inhabit-provenanceref-designate_file-gets-the-consent-copy-it-was-served-without-egresss-copy-is-staged-rather-than-rendered-and-publish_trees-waits-for-a-bit-that-does-not-exist)):** first review done, DERIVED, owner sign-off pending. **The staging rule was not applied to `designate_file`**: P2.6.6 served it before its considered copy existed, under a minimum line the catalogue test forced, and the exception is recorded rather than the rule rewritten. `egress` rode the rule and its copy is staged for P2.7.3; `publish_tree` has no bit and waits for P2.4.1. **NOTE 2026-12-24:** `egress`'s copy landed with the proxy, in the words D-048's amendment records |
 | Q6 network codec | evaluated during Phase 2 | P2.9.5 |

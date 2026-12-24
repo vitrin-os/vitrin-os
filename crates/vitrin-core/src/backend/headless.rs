@@ -184,14 +184,18 @@ use crate::input::{InputRouter, NoopHook, PhysicalPresenceMap};
 /// two, on identical grounds and in the nested backend's order: the screenshot
 /// chord's trigger *and* its whole effect are reachable from the injector
 /// channel, which is what gives `tests/integration/test_screenshot.py` a gate
-/// that presses a real key rather than asserting the effect half alone. What is
+/// that presses a real key rather than asserting the effect half alone. P2.6.10
+/// (issue #194) adds [`crate::grants_panel::chord::GrantsHook`] inside it, on
+/// the same grounds, for `tests/integration/test_real_grants_panel.py`. What is
 /// **not** stacked here is still the consent grab, the dead-man watcher and the
 /// lock — so "a lock suppresses the screenshot key" stays a nested-mode and
 /// unit-test property, exactly as the attention key's equivalent does.
 #[cfg(feature = "physical-input-injector")]
 type HeadlessHook = crate::clipboard::ClipboardHook<
     crate::screenshot::ScreenshotHook<
-        crate::backlight::BacklightHook<crate::attention::AttentionHook<NoopHook>>,
+        crate::grants_panel::chord::GrantsHook<
+            crate::backlight::BacklightHook<crate::attention::AttentionHook<NoopHook>>,
+        >,
     >,
 >;
 #[cfg(not(feature = "physical-input-injector"))]
@@ -211,6 +215,7 @@ fn headless_hook(
     attention: crate::attention::AttentionChord,
     clipboard: crate::chord::Trigger,
     screenshot: crate::chord::ModChord,
+    grants: crate::chord::ModChord,
     now: &std::rc::Rc<std::cell::Cell<std::time::Instant>>,
 ) -> HeadlessHook {
     crate::clipboard::ClipboardHook::new(
@@ -223,21 +228,24 @@ fn headless_hook(
                 crate::screenshot::ScreenshotSignal::new(screenshot)
                     .expect("the screenshot chord was validated at startup"),
             )),
-            crate::backlight::BacklightHook::new(
-                // Always detached here: `--backlight` is refused outside
-                // `--drm` at parse time, so a headless session has no device
-                // and must not consume the keys. Spelled through the same
-                // constructor the other two backends use rather than as a
-                // literal, so there is one rule and not three.
-                std::rc::Rc::new(std::cell::RefCell::new(
-                    crate::backlight::BacklightSignal::detached(),
-                )),
-                crate::attention::AttentionHook::new(
+            crate::grants_panel::chord::GrantsHook::new(
+                crate::grants_panel::chord::armed_signal(grants),
+                crate::backlight::BacklightHook::new(
+                    // Always detached here: `--backlight` is refused outside
+                    // `--drm` at parse time, so a headless session has no device
+                    // and must not consume the keys. Spelled through the same
+                    // constructor the other two backends use rather than as a
+                    // literal, so there is one rule and not three.
                     std::rc::Rc::new(std::cell::RefCell::new(
-                        crate::attention::AttentionSignal::new(attention),
+                        crate::backlight::BacklightSignal::detached(),
                     )),
-                    std::rc::Rc::clone(now),
-                    NoopHook,
+                    crate::attention::AttentionHook::new(
+                        std::rc::Rc::new(std::cell::RefCell::new(
+                            crate::attention::AttentionSignal::new(attention),
+                        )),
+                        std::rc::Rc::clone(now),
+                        NoopHook,
+                    ),
                 ),
             ),
         ),
@@ -417,6 +425,8 @@ pub fn run(
     clipboard: crate::chord::Trigger,
     #[cfg_attr(not(feature = "physical-input-injector"), allow(unused_variables))]
     screenshot: crate::chord::ModChord,
+    #[cfg_attr(not(feature = "physical-input-injector"), allow(unused_variables))]
+    grants: crate::chord::ModChord,
     agent_cursor: bool,
     status: crate::status::StatusConfig,
     #[cfg(feature = "consent-injector")] consent_injector_fd: Option<std::os::fd::RawFd>,
@@ -436,6 +446,7 @@ pub fn run(
         attention,
         clipboard,
         screenshot,
+        grants,
         agent_cursor,
         status,
         #[cfg(feature = "consent-injector")]
@@ -462,6 +473,8 @@ fn run_inner(
     clipboard: crate::chord::Trigger,
     #[cfg_attr(not(feature = "physical-input-injector"), allow(unused_variables))]
     screenshot: crate::chord::ModChord,
+    #[cfg_attr(not(feature = "physical-input-injector"), allow(unused_variables))]
+    grants: crate::chord::ModChord,
     agent_cursor: bool,
     status: crate::status::StatusConfig,
     #[cfg(feature = "consent-injector")] consent_injector_fd: Option<std::os::fd::RawFd>,
@@ -603,6 +616,8 @@ fn run_inner(
                     clipboard,
                     #[cfg(feature = "physical-input-injector")]
                     screenshot,
+                    #[cfg(feature = "physical-input-injector")]
+                    grants,
                     &now_cell,
                 ),
             ),
@@ -627,6 +642,8 @@ fn run_inner(
         clipboard_trigger: clipboard,
         #[cfg(feature = "physical-input-injector")]
         screenshot_chord: screenshot,
+        #[cfg(feature = "physical-input-injector")]
+        grants_chord: grants,
     };
 
     // Readiness for the injector channel. The `Injector` itself lives in the
@@ -792,6 +809,10 @@ pub(crate) struct HeadlessState {
     /// `screenshot` line presses the gesture the operator actually chose.
     #[cfg(feature = "physical-input-injector")]
     screenshot_chord: crate::chord::ModChord,
+    /// This run's configured grants-panel chord (P2.6.10), for the channel's
+    /// `grants` line, on the same terms.
+    #[cfg(feature = "physical-input-injector")]
+    grants_chord: crate::chord::ModChord,
 }
 
 /// The `physical-input-injector` build's channel service (issue #212): read
@@ -847,6 +868,7 @@ impl HeadlessState {
                 self.attention_chord,
                 self.clipboard_trigger,
                 self.screenshot_chord,
+                self.grants_chord,
             );
             let produced = inputs.len();
             session::route_physical_turn(
@@ -863,6 +885,17 @@ impl HeadlessState {
             self.physical_input = Some(injector);
         }
         alive
+    }
+}
+
+/// A focused control, as the `consent-injector` channel spells it.
+#[cfg(feature = "consent-injector")]
+fn focus_word(focus: crate::picker::session::Focus) -> &'static str {
+    use crate::picker::session::Focus;
+    match focus {
+        Focus::Listing => "listing",
+        Focus::Confirm => "confirm",
+        Focus::Cancel => "cancel",
     }
 }
 
@@ -920,6 +953,7 @@ impl HeadlessState {
                 }
                 Some(Request::Confirm) => self.answer_confirm(),
                 Some(Request::Cancel) => self.answer_cancel(),
+                Some(Request::Grants) => self.answer_grants(),
             }
         }
         true
@@ -1045,11 +1079,7 @@ impl HeadlessState {
                         .cursor()
                         .map_or_else(|| "-".into(), |at| at.to_string()),
                     session.visible(),
-                    match session.focus() {
-                        crate::picker::session::Focus::Listing => "listing",
-                        crate::picker::session::Focus::Confirm => "confirm",
-                        crate::picker::session::Focus::Cancel => "cancel",
-                    },
+                    focus_word(session.focus()),
                 )
             }
             // A grab holding a picker with no session behind it, or the
@@ -1068,16 +1098,69 @@ impl HeadlessState {
         }
     }
 
+    /// Answer `grants`: report the grants panel's rows, or that it is not up
+    /// (P2.6.10, issue #194).
+    ///
+    /// The rows are the ones the panel last drew, in its order, as ids: what a
+    /// row *says* is on the card, and the harness has the card's pixels from
+    /// `describe`. A core with the state and no card, or the reverse, answers
+    /// `none`, because neither is a panel a human could be reading.
+    fn answer_grants(&mut self) {
+        use crate::grants_panel::RowId;
+        let word = |row: RowId| match row {
+            RowId::Grant(id) => format!("grant:{}", id.as_u64()),
+            RowId::Handed(id) => format!("handed:{}", id.get()),
+        };
+        let line = match self.runtime.kernel.grants_panel.as_ref() {
+            Some(panel) if self.grab.raised_grants() => {
+                let rows: Vec<String> = panel.rows().map(word).collect();
+                format!(
+                    "grants shown {} {} {}",
+                    panel.cursor().map_or_else(|| "-".into(), word),
+                    focus_word(panel.focus()),
+                    if rows.is_empty() {
+                        "-".into()
+                    } else {
+                        rows.join(",")
+                    },
+                )
+            }
+            _ => "grants none - - -".to_string(),
+        };
+        if let Some(injector) = self.injector.as_mut() {
+            injector.send_line(&line, None);
+        }
+    }
+
+    /// Which control the keyboard is on, on whichever keyboard-driven card is
+    /// up: the picker or the grants panel. At most one can be.
+    fn card_focus(&self) -> Option<crate::picker::session::Focus> {
+        if self.grab.raised_grants() {
+            return self.runtime.kernel.grants_panel.as_ref().map(|p| p.focus());
+        }
+        self.runtime.kernel.picker.as_ref().map(|s| s.focus())
+    }
+
     /// Queue one picker step, or say why not.
     ///
     /// The whole of what the three driving verbs do: they land in the same
     /// grab queue a physical key lands in, and
     /// `session::service_picker_round` drains and applies them. A step naming
     /// a designation that has since been redeemed or expired is dropped there,
-    /// exactly as a slow human's keystroke is.
+    /// exactly as a slow human's keystroke is. With the grants panel up they
+    /// land in its queue instead, as the same keys would.
     fn queue_picker(&mut self, step: crate::picker::keys::PickerStep) {
         use crate::consent::injector::PickerAck;
         let ack = match self.grab.raised_designation() {
+            None if self.grab.raised_grants() => {
+                tracing::warn!(
+                    ?step,
+                    "consent-injector: synthesizing a human keystroke on the raised grants \
+                     panel (issue #194; this build path never ships)"
+                );
+                self.grab.queue_grants_step(step);
+                PickerAck::Queued
+            }
             Some(id) => {
                 let (peer_pid, peer_uid) = self
                     .injector
@@ -1110,13 +1193,7 @@ impl HeadlessState {
     /// through the same focus ring, rather than a private setter.
     fn answer_confirm(&mut self) {
         use crate::picker::keys::PickerStep;
-        if self
-            .runtime
-            .kernel
-            .picker
-            .as_ref()
-            .is_some_and(|s| s.focus() == crate::picker::session::Focus::Cancel)
-        {
+        if self.card_focus() == Some(crate::picker::session::Focus::Cancel) {
             self.queue_picker_quietly(PickerStep::FocusNext);
         }
         self.queue_picker(PickerStep::Confirm);
@@ -1130,7 +1207,7 @@ impl HeadlessState {
         // number of Tabs a human would press from where the picker is now.
         // Read from the session rather than assumed, because a harness may
         // have moved focus already.
-        let steps = match self.runtime.kernel.picker.as_ref().map(|s| s.focus()) {
+        let steps = match self.card_focus() {
             Some(Focus::Listing) => 2,
             Some(Focus::Confirm) => 1,
             Some(Focus::Cancel) | None => 0,
@@ -1146,6 +1223,8 @@ impl HeadlessState {
     fn queue_picker_quietly(&mut self, step: crate::picker::keys::PickerStep) {
         if let Some(id) = self.grab.raised_designation() {
             self.grab.queue_step(id, step);
+        } else if self.grab.raised_grants() {
+            self.grab.queue_grants_step(step);
         }
     }
 
@@ -1305,6 +1384,27 @@ impl session::RuntimeHost for HeadlessState {
                     injector.note_raised(up);
                 }
             }
+        }
+    }
+
+    /// Drive the grants panel for this dispatch round (P2.6.10, issue #194), on
+    /// the injector build only, for [`Self::service_picker`]'s reason.
+    #[cfg(feature = "consent-injector")]
+    fn service_grants(&mut self, now: std::time::Instant) {
+        if self.injector.is_none() {
+            return;
+        }
+        let size = self.view.output.size;
+        self.grab
+            .set_view((size.w.max(0) as u32, size.h.max(0) as u32));
+        if session::service_grants_round(
+            &mut self.grab,
+            &mut self.runtime,
+            &mut self.view.output.consent,
+            now,
+            session::PromptVisibility::Reachable,
+        ) {
+            self.runtime.dirty = true;
         }
     }
 

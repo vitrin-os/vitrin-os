@@ -169,6 +169,18 @@ sits just below the trusted band. A focus change with no marker up was not
 yours. The costs, including that either of two layout holders may take the
 press, are in [limits](limits.md).
 
+## Revoking one grant
+
+Press **Ctrl-Alt-Home**. The core draws the **grants panel**: every live grant,
+who holds it and over which realm, and every file or folder handed over under
+one. Choose a row with the arrows and press Enter: that grant is revoked and the
+others stay in force. The agent's next use of it raises `Revoked`.
+
+The panel says what a revoke does not undo. A file already handed over is an
+open descriptor, and it keeps working until its realm dies. A connection made
+under an `egress` grant is closed. That and the panel's
+other limits are in [limits](limits.md).
+
 ## The dead-man switch
 
 Hold Escape for one second. Every live grant is revoked.

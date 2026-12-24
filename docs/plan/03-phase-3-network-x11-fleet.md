@@ -259,6 +259,14 @@ provisioning packaging E3.3's to own or to ship without.
 **REALIGNED 2026-08-25 BY D-047.** The bullets above stand. Three of them
 describe a shell this epic no longer gets to design from a blank page.
 
+**A grant and revocation panel already exists too, and the core draws it**
+(added 2026-12-24 by
+[D-053](20-decision-log.md#d-053--the-standing-grant-is-while_running-and-the-human-sees-and-revokes-it-on-a-card-the-core-draws)).
+P2.6.10 ([#194](https://github.com/vitrin-os/vitrin-os/issues/194)) needed one
+before any shell realm existed. So the panel this epic plans is a second, richer
+one (last-used times, the live journal), and the epic decides whether the core's
+card stays as the one that works when no shell does.
+
 **A shell already exists, and it is not built on E2.5.**
 `examples/shell/run_shell.py` — WS-E.1.5,
 [#211](https://github.com/vitrin-os/vitrin-os/issues/211), closed **2026-08-08**

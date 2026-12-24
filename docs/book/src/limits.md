@@ -1739,7 +1739,10 @@ and this is **what a shell realm may reach that an app realm may not**:
   would carry it can gain a constructor only behind the `provenance` cargo
   feature, and nothing in this repository enables that feature — no default, no
   CI job, no script). So the consent is **once per
-  core start**, and there is no connected-apps surface to forget it from later.
+  core start**. Since P2.6.10
+  ([#194](https://github.com/vitrin-os/vitrin-os/issues/194)) it can be taken
+  back one grant at a time, on the core's
+  grants panel (its limits are below), without ending the session.
   D-046 further asks that the card **render** a disabled "remember me" with its
   reason rather than omit it. That is a **reversal of what this core does
   today**, not a description of it: a durable rung is currently *absent* from
@@ -1766,7 +1769,7 @@ the trusted band, and it shows **three facts**: the focused realm's name, the
 battery, and a clock. There is no tray, no notifications, no workspace
 switcher, and no click targets — it is not interactive at all, because a
 principal cannot receive physical input (above) and the core does not want
-another core-owned gesture for a status bar (it already owns eight; they are
+another core-owned gesture for a status bar (it already owns nine; they are
 enumerated under `principal-has-no-hotkey` below). Three further limits belong
 with it:
 
@@ -1822,13 +1825,14 @@ with it:
 <!-- limit: principal-has-no-hotkey -->
 **A principal cannot receive physical input either, so no client has a
 hotkey.** There is no `observe_input` verb and none is designed. The core owns
-**eight** physical gestures — the dead-man chord, the attention chord, the two
+**nine** physical gestures — the dead-man chord, the attention chord, the two
 clipboard chords (Ctrl-Shift-Insert and Shift-Insert), the lock chord, the
-screenshot chord, and, on a `--drm` session started with `--backlight` and only
-then, the two brightness keys — and owns them *precisely because* the human's
-off-switch, the human's attention gesture, a cross-realm transfer, the act of
-locking a screen, a picture of one's own screen and a panel you can actually
-read must not depend on a client being alive and correct. (On `--drm` the core
+screenshot chord, the grants chord (Ctrl-Alt-Home), and, on a `--drm` session
+started with `--backlight` and only then, the two brightness keys — and owns
+them *precisely because* the human's off-switch, the human's attention gesture,
+a cross-realm transfer, the act of locking a screen, a picture of one's own
+screen, the list of who may do what to you and a panel you can actually read
+must not depend on a client being alive and correct. (On `--drm` the core
 also consumes the twelve `Ctrl-Alt-F<N>` chords, which is a different thing
 again: they hand the seat to another console rather than doing anything inside
 this session, so they are not on that list and are described under VT switching
@@ -1841,6 +1845,43 @@ reserving a chord on behalf of whichever client asked first, which is
 window-management policy the core deliberately does not have. What follows for
 a user is concrete: **every layout change starts as a line you type into a
 terminal**, and the terminal has to be somewhere you can reach.
+
+**The grants panel revokes one grant, and does not take back what that grant
+already handed over.** Ctrl-Alt-Home (`--grants-chord` moves it) shows every live
+grant and every file or folder handed over under one. The core draws it, on the
+consent card's terms: framed in the session's colour, never in a capture, and
+driven only by your own keyboard. Its limits:
+
+- **A delivered file is not recalled.** Revoking the grant stops future
+  designations and kills the grant row; every descriptor already delivered keeps
+  working until its realm dies. The panel says so in those words, and keeps
+  listing the file after its grant is gone. A connection is different: revoking
+  an `egress` grant closes the ones made under it, and recalls nothing they had
+  already sent.
+- **The list says what was handed over, not what is still open.** The core cannot
+  see an agent close a descriptor, or pass a copy on, so a file stays listed for
+  the rest of the session. An agent runs outside every realm, so its own copy can
+  outlive the realm too, and the panel then says that it may.
+- **A choice you had already made when you revoke still goes out.** If the file
+  is chosen and only its delivery is waiting, revoking the grant does not stop
+  that delivery. The dead-man switch does not either.
+- **It is one card at a time, like every other card.** Pressed while a consent
+  card or the file picker is up, the chord brings the panel up next, ahead of
+  anything else that is waiting. While the screen is locked it does nothing.
+  While the panel is up, other cards wait and their own deadlines keep running,
+  so a petition can time out behind it. The panel closes itself after 60 seconds
+  without a key it understands.
+- **A mouse button the agent was holding down stays down in the app.** The
+  agent's release is refused like any other use, and the core does not send one
+  for it. The dead-man switch and an expiry leave it the same way.
+- **Its key is spoken for.** `--dead-man-chord home` and `--clipboard-key home`
+  worked before this chord existed. They are now refused at startup unless
+  `--grants-chord` is moved to another key.
+- **It shows this session only.** No grant outlives the core, so there is no
+  history to see, and it does not say when a grant was last used. The flight
+  recorder does.
+- **A plain `--headless` core has no panel**, because it has no keyboard to
+  raise it with. It has no dead-man chord either, so there you end the agent.
 
 <!-- limit: no-touch-no-tablet -->
 **The seat serves a pointer and a keyboard: there is no touch and no tablet.**
@@ -2343,9 +2384,9 @@ So, in this release:
   are consumed in every realm and never delivered. Same as every other Linux
   compositor; stated because this project states what it takes. `f1`…`f12` are
   also no longer available to `--dead-man-chord`, `--lock-chord`,
-  `--clipboard-key` or `--screenshot-chord` under `--drm`, and a command line
-  that asks for one is refused at startup rather than silently rearming your
-  off-switch every time you leave the terminal.
+  `--clipboard-key`, `--screenshot-chord` or `--grants-chord` under `--drm`, and
+  a command line that asks for one is refused at startup rather than silently
+  rearming your off-switch every time you leave the terminal.
 - **Know your own VT number before you start.** The startup banner logs it.
   A human who can leave and cannot come back is only half rescued.
 - **If a switch fails, you will see it on the panel**, in a red band that names

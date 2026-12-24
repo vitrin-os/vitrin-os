@@ -2256,6 +2256,77 @@ is never a deployment setting.
 
 ---
 
+### D-053 — The standing grant is `while_running`, and the human sees and revokes it on a card the core draws
+
+**Status:** accepted (2026-12-24), append-only. **DERIVED, owner sign-off
+pending** on decision 2. **Executes** the P2.6.10 row of
+[02-phase-2-semantic-epochs.md](02-phase-2-semantic-epochs.md) §2 E2.6
+([#194](https://github.com/vitrin-os/vitrin-os/issues/194)), whose audit of PRD
+Doc 2 §12's five adjectives is recorded under that table. It is the positive
+half of Q9's v0 posture; [D-048](#d-048--the-durable-rungs-stay-unreachable-by-construction-through-the-change-that-will-one-day-inhabit-provenanceref-designate_file-gets-the-consent-copy-it-was-served-without-egresss-copy-is-staged-rather-than-rendered-and-publish_trees-waits-for-a-bit-that-does-not-exist)
+is the negative half.
+
+**Decision 1: no new object.** A standing grant in v0 is a `while_running` row
+in the grant table. No table, rung, verb or wire message is added for it.
+
+**Decision 2: the connected-apps surface is the grants panel, drawn by the core
+and raised by a physical chord.** `--grants-chord`, default Ctrl-Alt-Home, is
+the core's ninth physical gesture. It costs what the lock chord cost:
+`--dead-man-chord home`, valid until now, is refused at startup unless
+`--grants-chord` is moved. The panel lists every live grant in the
+session and every file or folder handed over under one, and revokes one grant.
+D-046's decision 2 already named #194's panel as the "forget it later" surface;
+this settles who draws it. Three other shapes were rejected:
+
+- **A command-line tool or a control socket.** Agents run as the operator's own
+  uid, and so does every app at `--isolation=off`. Whatever the operator could
+  type, they could too, so the list would be readable and the revoke would be
+  theirs.
+- **A wire request, for a shell to draw the list.** It would let one principal
+  enumerate what the others hold. Whether a shell may ever be given that is
+  E3.8's question, and it needs a verb and its own consent copy.
+- **Ship nothing and publish the gap.** The row allows it. It would leave ending
+  the agent, or revoking everything, as the only way to take back one grant.
+
+**Decision 3: revoking is a row flip, and the chokepoint still does the
+refusing.** The panel judges nothing. The next use of a revoked grant is refused
+`revoked` at the one enforcement site, from the same row every use is judged by.
+A file request that grant had open is refused with it.
+
+**The panel is the next card, whatever is queued.** An agent holding
+`designate_file` can ask again the moment a picker closes. A chord that did
+nothing while a card was up would therefore fail against exactly the grant the
+panel exists to end, so it is heard under a card and answered before the next
+one. It is not heard while the session is locked.
+
+**Decision 4: the panel says what a revoke does not undo, in the IDL's words.**
+A delivered descriptor is not recalled (R2.10), so the panel prints
+`vitrin_powerbox`'s sentence. A test compares it with the IDL and with
+[13-vitrin_powerbox.md](../protocol/13-vitrin_powerbox.md). A delivered file
+stays listed for the rest of the session, after its grant is gone and after its
+realm has died: the agent holds a copy of its own outside every realm, and an app
+must not be able to take a file off the list by exiting. A connection is the
+exception: the egress proxy closes those made under a grant when it ends, so an
+`egress` row says that a revoke closes them, and a `once` grant that was used
+stays listed while its connection may be open.
+
+**The tension with E3.8, stated rather than resolved.**
+[03-phase-3-network-x11-fleet.md](03-phase-3-network-x11-fleet.md) E3.8 plans a
+grant and revocation panel drawn by an unprivileged shell, under an invariant of
+zero lines added to the trusted core. This panel adds lines to the trusted core,
+one phase earlier. The reasons are the first two rejections above: today there is
+no shell realm, and no way to tell a shell what others hold without telling an
+agent too. E3.8 keeps its richer view (last-used times, the live journal). It
+decides, when it is built, whether this card remains as the one that works when
+no shell does.
+
+**What this entry does not do.** It does not close Q9, whose full answer with
+durable rungs is E3.7's. It recalls no descriptor. It adds no panel to a plain
+`--headless` session, which has no keyboard to raise one. It adds no last-used
+time and no history. Its limits are published in `docs/book/src/limits.md`.
+
+---
+
 ## Part B — Open questions (PRD §20), with owners and decide-by gates
 
 Each row: the PRD §20 question (kept verbatim there; summarized here), the epic(s) it blocks, and the milestone or moment by which a decision must exist. Epic IDs refer to [02-phase-2-semantic-epochs.md](02-phase-2-semantic-epochs.md) and [03-phase-3-network-x11-fleet.md](03-phase-3-network-x11-fleet.md); milestones to [00-roadmap.md](00-roadmap.md).
@@ -2270,7 +2341,7 @@ Each row: the PRD §20 question (kept verbatim there; summarized here), the epic
 | Q6 | Network buffer codec | E3.1 | evaluation during Phase 2; decision at E3.1 start |
 | Q7 | Identity-standard churn (AIMS, MCP auth) | none (mitigated by D-008) | standing review each milestone via the liaison table (WS-A) |
 | Q8 | Bus factor | project survival; M4 gate input | ongoing (WS-C); "funded second contributor" is the first grant's explicit budget goal |
-| Q9 | Standing-grant ergonomics for gesture-less software | E2.6 (v0), E3.7 (full) | v0 posture (non-durable rungs only) at E2.6; full answer with provenance at E3.7. **AMENDMENT 2026-09-11:** the v0 posture is **executed** by [D-048](#d-048--the-durable-rungs-stay-unreachable-by-construction-through-the-change-that-will-one-day-inhabit-provenanceref-designate_file-gets-the-consent-copy-it-was-served-without-egresss-copy-is-staged-rather-than-rendered-and-publish_trees-waits-for-a-bit-that-does-not-exist) (P2.6.8, [#192](https://github.com/vitrin-os/vitrin-os/issues/192)) — the durable rungs need a provenance value and the `provenance` feature that could ever supply one is enabled by no build in the tree, held by `cargo xtask limits-check`. The full answer at E3.7 stands; this row is not closed |
+| Q9 | Standing-grant ergonomics for gesture-less software | E2.6 (v0), E3.7 (full) | v0 posture (non-durable rungs only) at E2.6; full answer with provenance at E3.7. **AMENDMENT 2026-09-11:** the v0 posture is **executed** by [D-048](#d-048--the-durable-rungs-stay-unreachable-by-construction-through-the-change-that-will-one-day-inhabit-provenanceref-designate_file-gets-the-consent-copy-it-was-served-without-egresss-copy-is-staged-rather-than-rendered-and-publish_trees-waits-for-a-bit-that-does-not-exist) (P2.6.8, [#192](https://github.com/vitrin-os/vitrin-os/issues/192)) — the durable rungs need a provenance value and the `provenance` feature that could ever supply one is enabled by no build in the tree, held by `cargo xtask limits-check`. **AMENDMENT 2026-12-24:** the positive half is [D-053](#d-053--the-standing-grant-is-while_running-and-the-human-sees-and-revokes-it-on-a-card-the-core-draws) (P2.6.10, [#194](https://github.com/vitrin-os/vitrin-os/issues/194)) — `while_running` is the standing grant, and the core-drawn grants panel lists and revokes one. The full answer at E3.7 stands; this row is not closed |
 | Q10 | Atomic-save patterns over FUSE synthetic paths | E3.6 | empirical; compat matrix at M3 |
 | Q11 | Principal boundary vs. Unix-user boundary; PRD Doc 2 §4.5 promises every realm its "own PID / IPC / UID" while the only reachable-without-privilege mechanism gives a distinct uid *inside a user namespace*, not on the host | **E2.6 + E2.7 spawn/namespace layout**; E2.1's in-realm bus path (Track B) | **CLOSED by [D-020](#d-020--the-realm-boundary-is-a-namespace-boundary-intra-user-by-default-in-namespace-uidgid-and-a-residue-that-lives-outside-every-realm)** (2026-08-06): intra-user by default, per-realm uid/gid inside an unprivileged user namespace, a reserved in-realm path for the private a11y bus socket, host-level sidecars outside every realm, and a measured refuse-to-start floor. **Residual, tracked there, not here:** per-UID provisioning packaging — E3.3; confinement of the host-level sidecars (the VLM sidecar's unmediated host network access) — M3; the hardened and paranoid tiers of [D-010](#d-010--per-realm-isolation-dial)'s dial — unscheduled |
 | Q12 | Egress-designation ergonomics (browser realms) | E2.7 (v0), fleet UX | v0 posture (per-realm template allowlists, no blanket grants) at E2.7; full answer by M3 |

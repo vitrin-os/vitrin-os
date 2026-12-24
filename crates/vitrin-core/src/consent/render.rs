@@ -43,9 +43,12 @@
 
 use vitrin_protocol::generated::vitrin_grant::Verb;
 
+use std::time::Duration;
+
 use super::{Choice, PanelContent, PromptContent};
-use crate::designation::AskedFor;
-use crate::grants::{PersistenceRung, RealmId};
+use crate::designation::{AskedFor, DesignationId};
+use crate::grants::{GrantId, PersistenceRung, RealmId, ResourceRef};
+use crate::grants_panel::register::RealmCopy;
 use crate::identity::PrincipalIdentity;
 use crate::paint::canvas::{Canvas, Rect};
 use crate::paint::script::Group;
@@ -524,6 +527,10 @@ pub(crate) enum CardAction {
     Confirm,
     /// The picker's refusal.
     Cancel,
+    /// The grants panel's commit: revoke the grant behind the selected row.
+    Revoke,
+    /// The grants panel's way out.
+    Close,
 }
 
 impl CardAction {
@@ -541,6 +548,10 @@ impl CardAction {
             // `cancelled`, and a `once` rung is spent by it -- and a caption
             // that read as dismissing a window would understate that.
             CardAction::Cancel => "Cancel, give nothing",
+            CardAction::Revoke => "Revoke selected",
+            // Says what leaving costs, which is nothing: a human who opened
+            // the panel to look must not wonder what closing it did.
+            CardAction::Close => "Close, change nothing",
         }
     }
 }
@@ -577,7 +588,9 @@ impl ButtonBox {
                 choice,
                 rect: self.rect,
             }),
-            CardAction::Confirm | CardAction::Cancel => None,
+            CardAction::Confirm | CardAction::Cancel | CardAction::Revoke | CardAction::Close => {
+                None
+            }
         }
     }
 }
@@ -696,6 +709,14 @@ pub(crate) fn rasterize(prompt: &PromptContent) -> Card {
 pub(crate) fn rasterize_picker(content: &PickerContent) -> Card {
     let mut text = Text::new();
     let rows = picker_rows(content, &mut text);
+    draw_card(&mut text, &rows)
+}
+
+/// Lay out and draw the **grants panel's card** (P2.6.10, issue #194):
+/// [`rasterize_picker`]'s sibling, through the same [`draw_card`].
+pub(crate) fn rasterize_grants(content: &GrantsContent) -> Card {
+    let mut text = Text::new();
+    let rows = grants_rows(content, &mut text);
     draw_card(&mut text, &rows)
 }
 
@@ -1386,6 +1407,324 @@ fn picker_rows(content: &PickerContent, text: &mut Text) -> Vec<Row> {
         line(&mut rows, &wrapped, LABEL_PX, MUTED_FG);
     }
     rows
+}
+
+// ---------------------------------------------------------------------------
+// The grants panel's card (P2.6.10, issue #194)
+// ---------------------------------------------------------------------------
+
+/// Everything the grants panel's card says.
+///
+/// [`PickerContent`]'s rule holds: every field is a typed core value, and the
+/// only variable text is a [`Transcript`]. A file's name is here because the
+/// human has to recognise the file, and it is attacker-influenced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GrantsContent {
+    /// How many grants are live in the session, over every realm.
+    pub grants: usize,
+    /// How many files and folders were handed over, over every realm.
+    pub handed: usize,
+    /// The list.
+    pub panel: PanelContent,
+    /// The selected row in full, or `None` with nothing selected.
+    pub detail: Option<GrantsDetail>,
+    /// Which control the keyboard is on.
+    pub focus: Focus,
+}
+
+/// What the one use of a spent `once` grant left open, which a revoke ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StillOpen {
+    /// A file request no human has answered yet.
+    FileAsk,
+    /// A connection the egress proxy was told to make. The core is not told
+    /// when one closes, so it may be over.
+    Connection,
+}
+
+/// The selected row in full.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GrantsDetail {
+    /// A live grant.
+    Grant {
+        grant: GrantId,
+        principal: PrincipalIdentity,
+        realm: RealmId,
+        resource: ResourceRef,
+        verbs: Verb,
+        persistence: PersistenceRung,
+        expiry: Option<Duration>,
+        /// For a `once` grant that was used, what that use left open.
+        spent: Option<StillOpen>,
+        /// How many files and folders were handed over under it.
+        handed: usize,
+    },
+    /// A file or folder that was handed over.
+    Handed {
+        designation: DesignationId,
+        name: Transcript,
+        ask: AskedFor,
+        principal: PrincipalIdentity,
+        realm: RealmId,
+        realm_copy: RealmCopy,
+        /// The pair the journal records for the same designation.
+        dev_ino: (u64, u64),
+        grant: GrantId,
+        /// Whether that grant is still live, so whether there is anything
+        /// left to revoke.
+        live: bool,
+    },
+}
+
+const TITLE_GRANTS: &str = "Live grants";
+
+/// **What revoking does not undo**, on the card where the human revokes.
+///
+/// The IDL's own words (`vitrin_powerbox`, "Revocation cannot recall a
+/// delivered fd"), which `docs/protocol/13-vitrin_powerbox.md` uses too.
+/// `the_residue_sentence_is_the_idls_own` reads both files, so the three
+/// cannot come to say different things.
+pub(crate) const GRANTS_RESIDUE: &str =
+    "Revoking the grant stops future designations and kills the grant row; \
+     every descriptor already delivered keeps working until its realm dies.";
+
+const GRANTS_NONE: &str = "No grant is live, and nothing was handed over in this session.";
+const GRANTS_UNSELECTED: &str = "Nothing is selected.";
+
+/// [`PICKER_HINT`]'s sibling, with its first sentence and its last for the
+/// same two reasons.
+const GRANTS_HINT: &str =
+    "Stop typing for a moment first. Arrows choose a row and Enter revokes its grant, Tab reaches \
+     the buttons. Escape does not close this card - it is the emergency chord.";
+
+/// How many lines the detail block takes, whatever it says.
+///
+/// A constant for [`PANEL_ROWS`]' reason: a card whose height followed the
+/// selection would move its own buttons while the human walks the list.
+const DETAIL_LINES: usize = 8;
+
+/// The panel card's rows, top to bottom.
+fn grants_rows(content: &GrantsContent, text: &mut Text) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let small = |rows: &mut Vec<Row>, text: &mut Text, s: &str| {
+        for wrapped in text.wrap(s, LABEL_PX, CONTENT_W, 3) {
+            rows.push(Row::Line {
+                text: wrapped,
+                px: LABEL_PX,
+                rgb: MUTED_FG,
+            });
+        }
+    };
+
+    rows.push(Row::Line {
+        text: TITLE_GRANTS.to_string(),
+        px: TITLE_PX,
+        rgb: TITLE_FG,
+    });
+    rows.push(Row::Space(6));
+    small(
+        &mut rows,
+        text,
+        &format!(
+            "{} live in this session. {} handed over in it.",
+            count(content.grants, "grant is", "grants are"),
+            count(
+                content.handed,
+                "file or folder was",
+                "files or folders were"
+            ),
+        ),
+    );
+    rows.push(Row::Space(14));
+    rows.push(Row::Rule);
+    rows.push(Row::Space(14));
+
+    rows.push(Row::Panel(content.panel.clone()));
+    rows.push(Row::Space(GROUP_GAP));
+    rows.extend(detail_rows(content, text));
+
+    rows.push(Row::Space(GROUP_GAP));
+    rows.push(Row::Rule);
+    rows.push(Row::Space(14));
+    small(&mut rows, text, GRANTS_RESIDUE);
+    rows.push(Row::Space(14));
+    rows.push(Row::Buttons {
+        actions: vec![CardAction::Revoke, CardAction::Close],
+        focused: match content.focus {
+            Focus::Listing => None,
+            Focus::Confirm => Some(0),
+            Focus::Cancel => Some(1),
+        },
+    });
+    rows.push(Row::Space(10));
+    small(&mut rows, text, GRANTS_HINT);
+    rows
+}
+
+/// `n` with the wording that agrees with it.
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// The detail block: [`DETAIL_LINES`] lines, padded with blank ones.
+fn detail_rows(content: &GrantsContent, text: &mut Text) -> Vec<Row> {
+    // The lines are the core's own words around typed values. The one name a
+    // stranger chose goes in through the other door, as a transcript.
+    let mut rows = Vec::new();
+    let mut say = |rows: &mut Vec<Row>, s: &str, max: usize| {
+        for wrapped in text.wrap(s, VALUE_PX, CONTENT_W, max) {
+            rows.push(Row::Line {
+                text: wrapped,
+                px: VALUE_PX,
+                rgb: VALUE_FG,
+            });
+        }
+    };
+    match &content.detail {
+        None if content.panel.total == 0 => say(&mut rows, GRANTS_NONE, 1),
+        None => say(&mut rows, GRANTS_UNSELECTED, 1),
+        Some(GrantsDetail::Grant {
+            grant,
+            principal,
+            realm,
+            resource,
+            verbs,
+            persistence,
+            expiry,
+            spent,
+            handed,
+        }) => {
+            say(&mut rows, &format!("{grant}, held by {principal}"), 2);
+            say(
+                &mut rows,
+                &format!("Over {}", resource_text(realm, resource)),
+                2,
+            );
+            say(&mut rows, &format!("Allows {}", verb_names(*verbs)), 2);
+            say(&mut rows, &lifetime_text(*persistence, *expiry), 1);
+            say(
+                &mut rows,
+                &match (spent, resource) {
+                    // A single use is one request, so nothing was handed over
+                    // yet.
+                    (Some(StillOpen::FileAsk), _) => {
+                        "Used. The file it asked for is still waiting for your answer.".to_string()
+                    }
+                    (Some(StillOpen::Connection), _) => {
+                        "Used. Its connection may still be open; revoking closes it.".to_string()
+                    }
+                    // Unlike a file, a connection does end with its grant.
+                    (None, ResourceRef::Net(_)) => {
+                        "Revoking closes its connections. What was sent stays sent.".to_string()
+                    }
+                    (None, _) => format!(
+                        "{} handed over under it",
+                        count(*handed, "file or folder was", "files or folders were")
+                    ),
+                },
+                1,
+            );
+        }
+        Some(GrantsDetail::Handed {
+            designation,
+            name,
+            ask,
+            principal,
+            realm,
+            realm_copy,
+            dev_ino: (dev, ino),
+            grant,
+            live,
+        }) => {
+            rows.push(Row::Transcribed {
+                text: name.clone(),
+                width: CONTENT_W,
+            });
+            say(
+                &mut rows,
+                match ask {
+                    AskedFor::File { write: false } => "A file, opened to read",
+                    AskedFor::File { write: true } => "A file, opened to read and change",
+                    AskedFor::Dir => "A folder, and everything under it",
+                },
+                1,
+            );
+            say(
+                &mut rows,
+                // The agent's name last: it is the part a long one may cost.
+                &match realm_copy {
+                    RealmCopy::Sent => format!("Given to the app in {realm}, and to {principal}"),
+                    RealmCopy::NotSent => format!("For {realm}, given only to {principal}"),
+                    RealmCopy::Ended => {
+                        format!("{realm} has ended. A copy may still be held by {principal}")
+                    }
+                },
+                3,
+            );
+            say(
+                &mut rows,
+                &format!("{designation}: device {dev}, inode {ino}"),
+                1,
+            );
+            say(
+                &mut rows,
+                &if *live {
+                    format!("Handed over under {grant}. Revoking here revokes {grant}.")
+                } else {
+                    format!("Handed over under {grant}, which is gone. Nothing is left to revoke.")
+                },
+                2,
+            );
+        }
+    }
+    let blank = text.line_metrics(VALUE_PX).height;
+    rows.resize_with(DETAIL_LINES.max(rows.len()), || Row::Space(blank));
+    rows
+}
+
+/// The realm, and how much of it.
+fn resource_text(realm: &RealmId, resource: &ResourceRef) -> String {
+    match resource {
+        ResourceRef::WholeRealm => format!("the whole of {realm}"),
+        ResourceRef::Node(node) => format!(
+            "part of {realm}: node {} and everything inside it",
+            node.id()
+        ),
+        ResourceRef::Net(net) => format!("{realm}, to connect to {}", net.to_wire()),
+    }
+}
+
+/// The verbs by name. What each one does is on the card that granted it;
+/// here a human is matching a grant to something they already approved.
+fn verb_names(verbs: Verb) -> String {
+    let names: Vec<&str> = VERB_CATALOGUE
+        .iter()
+        .filter(|(verb, _, _)| verbs.contains(*verb))
+        .map(|(_, name, _)| *name)
+        .collect();
+    if names.is_empty() {
+        return "(no verbs)".to_string();
+    }
+    names.join(", ")
+}
+
+/// How long the grant lasts, as it was granted.
+///
+/// Never a countdown, for the consent card's own reason (module docs): the
+/// pixels must not be a function of the clock.
+fn lifetime_text(persistence: PersistenceRung, expiry: Option<Duration>) -> String {
+    let rung = match persistence {
+        PersistenceRung::Once => "For a single use",
+        PersistenceRung::WhileRunning => "For as long as it is running",
+    };
+    match expiry {
+        None => format!("{rung}, with no time limit"),
+        // `expiry_ms` is a `u32` on the wire, so this cannot saturate.
+        Some(limit) => format!(
+            "{rung}, and at most {} after approval",
+            duration_text(u32::try_from(limit.as_millis()).unwrap_or(u32::MAX))
+        ),
+    }
 }
 
 /// Draw one transcript at `baseline`, tinting each run and eliding to
@@ -2570,6 +2909,7 @@ mod tests {
             })
             .collect();
         cards.push(vec![CardAction::Confirm, CardAction::Cancel]);
+        cards.push(vec![CardAction::Revoke, CardAction::Close]);
 
         let mut text = Text::new();
         let (mut refuses, mut gives) = (Vec::new(), Vec::new());
@@ -2578,10 +2918,13 @@ mod tests {
             let mut canvas = Canvas::new(&mut rgba, CARD_WIDTH, BUTTON_H).unwrap();
             for b in draw_buttons(&mut canvas, &mut text, actions, None, 0) {
                 match b.action {
-                    CardAction::Decide(Choice::Deny) | CardAction::Cancel => refuses.push(b.rect),
-                    CardAction::Decide(Choice::Allow(_)) | CardAction::Confirm => {
-                        gives.push(b.rect)
+                    // Close gives nothing away and takes nothing back.
+                    CardAction::Decide(Choice::Deny) | CardAction::Cancel | CardAction::Close => {
+                        refuses.push(b.rect)
                     }
+                    CardAction::Decide(Choice::Allow(_))
+                    | CardAction::Confirm
+                    | CardAction::Revoke => gives.push(b.rect),
                 }
             }
         }
@@ -2839,6 +3182,249 @@ mod tests {
         let mut other_ask = picker_fixture();
         other_ask.ask = AskedFor::Dir;
         assert_ne!(base.rgba, rasterize_picker(&other_ask).rgba);
+    }
+
+    fn grants_fixture() -> GrantsContent {
+        crate::consent::tests::grants_fixture()
+    }
+
+    fn grants_text(content: &GrantsContent) -> String {
+        line_texts_of(grants_rows(content, &mut Text::new())).join(" ")
+    }
+
+    /// Whitespace, case and markup apart: how the residue sentence is compared
+    /// with the two documents that say it.
+    fn plain(text: &str) -> String {
+        text.replace(['*', '`'], "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    }
+
+    /// **The card says what revoking does not undo, in the words the IDL and
+    /// the protocol page use** (issue #194). Read out of both files, so none of
+    /// the three can be reworded alone.
+    #[test]
+    fn the_residue_sentence_is_the_idls_own() {
+        let sentence = plain(GRANTS_RESIDUE);
+        for (name, text) in [
+            (
+                "protocol/vitrin-v0.xml",
+                include_str!("../../../../protocol/vitrin-v0.xml"),
+            ),
+            (
+                "docs/protocol/13-vitrin_powerbox.md",
+                include_str!("../../../../docs/protocol/13-vitrin_powerbox.md"),
+            ),
+        ] {
+            assert!(
+                plain(text).contains(&sentence),
+                "{name} no longer says: {GRANTS_RESIDUE}"
+            );
+        }
+        assert!(
+            plain(&grants_text(&grants_fixture())).contains(&sentence),
+            "the card must carry the whole sentence, not a truncated one"
+        );
+    }
+
+    /// Every fact a human needs to tell one grant from another is on the card.
+    #[test]
+    fn a_selected_grant_is_spelled_out() {
+        let text = grants_text(&grants_fixture());
+        for expected in [
+            "2 grants are live in this session",
+            "2 files or folders were handed over",
+            "grant-3, held by vitrin://local/agent/editor",
+            "the whole of realm-0",
+            "Allows observe, designate_file",
+            "For as long as it is running",
+            "1 h after approval",
+            "1 file or folder was handed over under it",
+        ] {
+            assert!(text.contains(expected), "{expected:?} is not in {text:?}");
+        }
+        let mut never = grants_fixture();
+        if let Some(GrantsDetail::Grant { expiry, .. }) = &mut never.detail {
+            *expiry = None;
+        }
+        assert!(grants_text(&never).contains("with no time limit"));
+        if let Some(GrantsDetail::Grant { spent, .. }) = &mut never.detail {
+            *spent = Some(StillOpen::FileAsk);
+        }
+        assert!(grants_text(&never).contains("still waiting for your answer"));
+    }
+
+    /// A connection ends with its grant, which a file does not, so an `egress`
+    /// row says so in place of the count of files.
+    #[test]
+    fn a_selected_egress_grant_says_a_revoke_closes_its_connections() {
+        let mut content = grants_fixture();
+        if let Some(GrantsDetail::Grant {
+            resource, verbs, ..
+        }) = &mut content.detail
+        {
+            let net = crate::grants::NetSelector::parse("net:example.com:443").unwrap();
+            *resource = ResourceRef::Net(net);
+            *verbs = Verb::EGRESS;
+        }
+        let live = grants_text(&content);
+        for expected in [
+            "to connect to net:example.com:443",
+            "Allows egress",
+            "Revoking closes its connections. What was sent stays sent.",
+        ] {
+            assert!(live.contains(expected), "{expected:?} is not in {live:?}");
+        }
+        assert!(!live.contains("handed over under it"), "{live:?}");
+        if let Some(GrantsDetail::Grant { spent, .. }) = &mut content.detail {
+            *spent = Some(StillOpen::Connection);
+        }
+        let used = grants_text(&content);
+        let expected = "Used. Its connection may still be open; revoking closes it.";
+        assert!(used.contains(expected), "{expected:?} is not in {used:?}");
+    }
+
+    fn handed_detail(live: bool, realm_copy: RealmCopy, ask: AskedFor) -> GrantsContent {
+        let mut content = grants_fixture();
+        content.detail = Some(GrantsDetail::Handed {
+            designation: DesignationId::from_u32_for_test(9),
+            name: crate::paint::transcript::encode(b"notes.txt"),
+            ask,
+            principal: PrincipalIdentity::parse("vitrin://local/agent/editor").unwrap(),
+            realm: RealmId::new("realm-0"),
+            realm_copy,
+            dev_ino: (2049, 77),
+            grant: GrantId::from_u64_for_test(3),
+            live,
+        });
+        content
+    }
+
+    /// A handed-over file says who was given it, which entry of the journal it
+    /// is, and whether there is anything left to revoke. A realm that ended
+    /// does not end the agent's copy, and the card says that too.
+    #[test]
+    fn a_selected_file_says_who_was_given_it_and_what_is_left_to_revoke() {
+        let read = AskedFor::File { write: false };
+        let live = grants_text(&handed_detail(true, RealmCopy::Sent, read));
+        for expected in [
+            "opened to read",
+            "Given to the app in realm-0, and to vitrin://local/agent/editor",
+            "device 2049, inode 77",
+            "Revoking here revokes grant-3",
+        ] {
+            assert!(live.contains(expected), "{expected:?} is not in {live:?}");
+        }
+        let gone = grants_text(&handed_detail(false, RealmCopy::NotSent, AskedFor::Dir));
+        for expected in ["A folder", "given only to vitrin://", "Nothing is left"] {
+            assert!(gone.contains(expected), "{expected:?} is not in {gone:?}");
+        }
+        let write = AskedFor::File { write: true };
+        let ended = grants_text(&handed_detail(true, RealmCopy::Ended, write));
+        for expected in [
+            "read and change",
+            "realm-0 has ended. A copy may still be held by vitrin://local/agent/editor",
+        ] {
+            assert!(ended.contains(expected), "{expected:?} is not in {ended:?}");
+        }
+    }
+
+    /// **Walking the list never resizes the card**, whatever is selected and
+    /// however long the names are: the buttons must not move under a finger.
+    #[test]
+    fn the_grants_card_has_one_size() {
+        let size = |content: &GrantsContent| {
+            let card = rasterize_grants(content);
+            let buttons: Vec<_> = card.controls.iter().map(|b| b.rect).collect();
+            (card.width, card.height, buttons)
+        };
+        let expected = size(&grants_fixture());
+        let long_name = format!("vitrin://local/agent/{}", "w".repeat(300));
+        let long = PrincipalIdentity::parse(&long_name).unwrap();
+        let mut every_verb = grants_fixture();
+        every_verb.detail = Some(GrantsDetail::Grant {
+            grant: GrantId::from_u64_for_test(u64::MAX),
+            principal: long.clone(),
+            realm: RealmId::new("a-realm-with-a-rather-long-name-of-its-own"),
+            resource: ResourceRef::Node(
+                crate::grants::NodeSelector::parse("node:4294967295").unwrap(),
+            ),
+            verbs: VERB_CATALOGUE
+                .iter()
+                .fold(Verb::OBSERVE, |all, (verb, _, _)| all | *verb),
+            persistence: PersistenceRung::WhileRunning,
+            expiry: Some(Duration::from_millis(u64::from(u32::MAX))),
+            spent: None,
+            handed: 1_000_000,
+        });
+        let mut long_file = handed_detail(false, RealmCopy::Ended, AskedFor::File { write: true });
+        if let Some(GrantsDetail::Handed {
+            principal,
+            name,
+            dev_ino,
+            ..
+        }) = &mut long_file.detail
+        {
+            *principal = long;
+            *name = crate::paint::transcript::encode(&[0xff; 255]);
+            *dev_ino = (u64::MAX, u64::MAX);
+        }
+        let mut none = grants_fixture();
+        none.detail = None;
+        none.panel.highlight = None;
+        let mut empty = none.clone();
+        empty.panel.rows.clear();
+        empty.panel.total = 0;
+        (empty.grants, empty.handed) = (0, 0);
+        for (label, content) in [
+            ("a grant with everything long", every_verb),
+            ("a file with everything long", long_file),
+            (
+                "a folder",
+                handed_detail(true, RealmCopy::NotSent, AskedFor::Dir),
+            ),
+            ("nothing selected", none),
+            ("nothing to select", empty),
+        ] {
+            assert!(
+                detail_rows(&content, &mut Text::new()).len() <= DETAIL_LINES,
+                "{label}: the detail block overflows its lines"
+            );
+            assert_eq!(size(&content), expected, "{label}");
+        }
+    }
+
+    /// The two buttons are the panel's own, and neither is a petition choice.
+    #[test]
+    fn the_grants_card_offers_revoke_and_close_and_no_choice() {
+        for (focus, focused) in [
+            (Focus::Listing, None),
+            (Focus::Confirm, Some(0)),
+            (Focus::Cancel, Some(1)),
+        ] {
+            let mut content = grants_fixture();
+            content.focus = focus;
+            let rows = grants_rows(&content, &mut Text::new());
+            assert!(rows.iter().any(|row| matches!(
+                row,
+                Row::Buttons { actions, focused: f }
+                    if *actions == [CardAction::Revoke, CardAction::Close] && *f == focused
+            )));
+            let card = rasterize_grants(&content);
+            assert!(card.buttons.is_empty(), "no button here answers a petition");
+            assert_eq!(card.controls.len(), 2);
+        }
+    }
+
+    #[test]
+    fn the_grants_card_is_opaque_everywhere() {
+        let card = rasterize_grants(&grants_fixture());
+        assert!(card
+            .rgba
+            .chunks_exact(BYTES_PER_PIXEL)
+            .all(|p| p[3] == 0xff));
     }
 
     /// The picker card is opaque everywhere, which is what lets

@@ -394,6 +394,10 @@ pub(crate) const GUARD_INTERVAL: Duration = Duration::from_millis(500);
 pub(crate) enum Subject {
     Petition(PetitionId),
     Designation(DesignationId),
+    /// The grants panel (P2.6.10, issue #194). It carries no id because there
+    /// is one panel and nothing is waiting on it: nobody asked for it but the
+    /// human.
+    Grants,
 }
 
 /// One decision the human took on a prompt, waiting for the embedder to
@@ -428,7 +432,7 @@ struct ArmedPrompt {
     raised_at: Instant,
     /// Since when no key has been pressed, while a picker is still waiting
     /// for the keyboard to go quiet; `None` once it listens (module docs:
-    /// the guard interval). Read for a designation only.
+    /// the guard interval). Read for the two keyboard-driven cards only.
     waiting_for_quiet: Option<Instant>,
     /// The subject's own deadline, copied at raise: a petition's consent
     /// deadline from the registry, a designation's from its ledger ticket.
@@ -634,6 +638,9 @@ pub(crate) struct ConsentGrab {
     /// embedder may drain after the picker was lowered, and a step must never
     /// land on whatever designation happens to be up when it is drained.
     steps: VecDeque<(DesignationId, PickerStep)>,
+    /// Steps a key produced on the raised **grants panel**, not yet drained
+    /// (FIFO). Its own queue for `steps`' reason: another round drains it.
+    grants_steps: VecDeque<PickerStep>,
     /// Navigations taken and not yet drained (FIFO).
     ///
     /// Bounded by [`MAX_NAVIGATIONS`] rather than by one-per-prompt, because
@@ -687,6 +694,7 @@ impl ConsentGrab {
             decisions: VecDeque::new(),
             navigations: VecDeque::new(),
             steps: VecDeque::new(),
+            grants_steps: VecDeque::new(),
             input_age: Duration::ZERO,
         }
     }
@@ -788,11 +796,11 @@ impl ConsentGrab {
         // subject enum: with the old petition-only accessor this test read
         // `None` while a picker held the human's input, and a petition card
         // would have been raised straight over it.
-        if let Some(Subject::Designation(current)) = self.raised() {
+        if let Some(current @ (Subject::Designation(_) | Subject::Grants)) = self.raised() {
             tracing::warn!(
-                %current,
+                ?current,
                 incoming = %petition,
-                "refusing to replace a raised picker with a consent prompt; lower it first"
+                "refusing to replace a raised card with a consent prompt; lower it first"
             );
             return None;
         }
@@ -929,6 +937,7 @@ impl ConsentGrab {
                 // the decisions' own reason: they are answers to a card that
                 // is no longer on screen.
                 Subject::Designation(id) => self.steps.retain(|(step_id, _)| *step_id != id),
+                Subject::Grants => self.grants_steps.clear(),
             }
         }
         self.armed = None;
@@ -1054,7 +1063,7 @@ impl ConsentGrab {
     pub fn raised_petition(&self) -> Option<PetitionId> {
         match self.prompt.as_ref()?.subject {
             Subject::Petition(petition) => Some(petition),
-            Subject::Designation(_) => None,
+            Subject::Designation(_) | Subject::Grants => None,
         }
     }
 
@@ -1062,8 +1071,13 @@ impl ConsentGrab {
     pub fn raised_designation(&self) -> Option<DesignationId> {
         match self.prompt.as_ref()?.subject {
             Subject::Designation(id) => Some(id),
-            Subject::Petition(_) => None,
+            Subject::Petition(_) | Subject::Grants => None,
         }
+    }
+
+    /// Whether the grants panel holds the grab.
+    pub fn raised_grants(&self) -> bool {
+        self.raised() == Some(Subject::Grants)
     }
 
     /// **Raise a picker for `designation`**: seize physical input for it,
@@ -1135,8 +1149,14 @@ impl ConsentGrab {
             );
             return false;
         }
+        self.arm_keyboard_card(Subject::Designation(designation), deadline, now);
+        true
+    }
+
+    /// Seize physical input for a card the keyboard drives.
+    fn arm_keyboard_card(&mut self, subject: Subject, deadline: Instant, now: Instant) {
         self.prompt = Some(ArmedPrompt {
-            subject: Subject::Designation(designation),
+            subject,
             // No card, so no centering: the hit tests below derive an origin
             // from this and every one of them misses, which is the same
             // fail-closed posture [`Self::new`]'s zero view takes.
@@ -1149,10 +1169,70 @@ impl ConsentGrab {
                 panel: None,
             }),
         });
-        // A press held from before the picker cannot arm anything of its:
+        // A press held from before the card cannot arm anything of its:
         // arming requires a press this gate consumed.
         self.armed = None;
+    }
+
+    /// **Raise the grants panel** (P2.6.10, issue #194) until `deadline`.
+    ///
+    /// [`Self::raise_picker`]'s sibling, with its rules: refused while any
+    /// card is up, no choice rectangle, and drawn by a second call
+    /// ([`Self::show_grants`]).
+    pub fn raise_grants(&mut self, deadline: Instant, now: Instant) -> bool {
+        if let Some(current) = self.raised() {
+            tracing::debug!(
+                ?current,
+                "not raising the grants panel: a card is already up"
+            );
+            return false;
+        }
+        self.arm_keyboard_card(Subject::Grants, deadline, now);
         true
+    }
+
+    /// Draw, or redraw, the raised grants panel. `true` when something
+    /// visible changed; `false`, having drawn nothing, unless the panel holds
+    /// the grab.
+    pub fn show_grants(
+        &mut self,
+        content: crate::consent::GrantsContent,
+        surface: &mut ConsentSurface,
+    ) -> bool {
+        self.raised_grants() && surface.show_grants(content)
+    }
+
+    /// Take the grants panel down and release the grab. A no-op while another
+    /// card holds it, as [`Self::lower_picker`] is.
+    pub fn lower_grants(&mut self, surface: &mut ConsentSurface) {
+        if !self.raised_grants() {
+            return;
+        }
+        surface.dismiss();
+        self.prompt = None;
+        self.grants_steps.clear();
+        self.armed = None;
+    }
+
+    /// Keep the grants panel up until `deadline`, because the human just used
+    /// it. No other card's deadline moves: theirs belong to whoever asked.
+    pub fn extend_grants(&mut self, deadline: Instant) {
+        if let Some(prompt) = self.prompt.as_mut() {
+            if prompt.subject == Subject::Grants {
+                prompt.deadline = deadline;
+            }
+        }
+    }
+
+    /// Whether the raised card is past its own deadline, so that it no longer
+    /// holds the human's input.
+    pub fn past_deadline(&self, now: Instant) -> bool {
+        self.prompt.as_ref().is_some_and(|p| now >= p.deadline)
+    }
+
+    /// Drain the next step the human typed at the grants panel, oldest first.
+    pub fn take_grants_step(&mut self) -> Option<PickerStep> {
+        self.grants_steps.pop_front()
     }
 
     /// **Draw (or redraw) the raised picker's card** (P2.6.6, issue #190).
@@ -1353,6 +1433,12 @@ impl ConsentGrab {
         self.push_step(id, step);
     }
 
+    /// [`Self::queue_step`] for the grants panel.
+    #[cfg(any(test, feature = "consent-injector"))]
+    pub(crate) fn queue_grants_step(&mut self, step: PickerStep) {
+        self.push_grants_step(step);
+    }
+
     /// Judge one intake event: the whole grab policy, in one place.
     ///
     /// Takes the whole [`SeatInput`] rather than `(origin, kind)`, and that
@@ -1525,14 +1611,18 @@ impl ConsentGrab {
                 keysym,
                 ..
             } => {
-                if let Subject::Designation(id) = subject {
+                if !matches!(subject, Subject::Petition(_)) {
                     if !self.keyboard_went_quiet(now) {
                         tracing::debug!(
-                            %id,
-                            "key ignored: the keyboard has not been quiet since the picker appeared"
+                            ?subject,
+                            "key ignored: the keyboard has not been quiet since the card appeared"
                         );
                     } else if let Some(step) = decode_picker_key(*keysym) {
-                        self.push_step(id, step);
+                        match subject {
+                            Subject::Petition(_) => {}
+                            Subject::Designation(id) => self.push_step(id, step),
+                            Subject::Grants => self.push_grants_step(step),
+                        }
                     }
                 }
                 Gate::Consume
@@ -1696,6 +1786,18 @@ impl ConsentGrab {
             );
         }
         self.steps.push_back((id, step));
+    }
+
+    /// Queue a step for the grants panel, on [`Self::push_step`]'s terms.
+    fn push_grants_step(&mut self, step: PickerStep) {
+        if self.grants_steps.len() >= MAX_PICKER_STEPS {
+            let dropped = self.grants_steps.pop_front();
+            tracing::warn!(
+                ?dropped,
+                "grants panel step queue is full; the embedder is not draining it"
+            );
+        }
+        self.grants_steps.push_back(step);
     }
 
     /// Update the panel's hover from the pointer's current position.
@@ -1980,6 +2082,12 @@ impl<H: PreemptionHook> PreemptionHook for ConsentGate<H> {
         &self,
     ) -> Option<std::rc::Rc<std::cell::RefCell<crate::screenshot::ScreenshotSignal>>> {
         self.inner.screenshot()
+    }
+
+    fn grants_panel(
+        &self,
+    ) -> Option<std::rc::Rc<std::cell::RefCell<crate::grants_panel::chord::GrantsSignal>>> {
+        self.inner.grants_panel()
     }
 
     fn backlight(
@@ -3339,6 +3447,13 @@ mod tests {
             {
                 None
             }
+
+            fn grants_panel(
+                &self,
+            ) -> Option<std::rc::Rc<std::cell::RefCell<crate::grants_panel::chord::GrantsSignal>>>
+            {
+                None
+            }
             fn backlight(
                 &self,
             ) -> Option<std::rc::Rc<std::cell::RefCell<crate::backlight::BacklightSignal>>>
@@ -4201,6 +4316,126 @@ mod tests {
         let (mut grab, mut surface, _registry, petition, _t0) = armed();
         grab.lower_picker(&mut surface);
         assert_eq!(grab.raised_petition(), Some(petition));
+    }
+
+    /// A grab with the grants panel raised (P2.6.10, issue #194).
+    fn listing_grants(idle: Duration) -> (ConsentGrab, Instant) {
+        let mut grab = ConsentGrab::new();
+        grab.set_view(VIEW);
+        let t0 = t0();
+        assert!(grab.raise_grants(t0 + idle, t0));
+        (grab, t0)
+    }
+
+    /// The panel's keys go to the panel, are all consumed, and Escape is not
+    /// one of them.
+    #[test]
+    fn keys_drive_the_grants_panel_and_nothing_else() {
+        let (mut grab, t0) = listing_grants(Duration::from_secs(60));
+        assert!(grab.raised_grants());
+        assert_eq!(
+            (grab.raised_petition(), grab.raised_designation()),
+            (None, None)
+        );
+        let now = awake(t0);
+        const ESCAPE: u32 = 0xff1b;
+        for keysym in [XK_DOWN, ESCAPE, XK_RETURN] {
+            assert_eq!(
+                grab.judge_parts(Origin::Physical, &key(keysym, KeyState::Pressed), now),
+                Gate::Consume
+            );
+        }
+        assert_eq!(
+            std::iter::from_fn(|| grab.take_grants_step()).collect::<Vec<_>>(),
+            [
+                PickerStep::Move(crate::picker::keys::Motion::Down),
+                PickerStep::Confirm
+            ]
+        );
+        assert!(grab.take_step().is_none(), "no picker was driven");
+        click(&mut grab, (450.0, 350.0), now);
+        assert!(grab.take_decision().is_none(), "and no petition answered");
+    }
+
+    /// A line being typed when the panel appears is not read as its answer,
+    /// and an agent's keys never are.
+    #[test]
+    fn the_grants_panel_waits_for_the_keyboard_and_ignores_an_agent() {
+        let (mut grab, t0) = listing_grants(Duration::from_secs(60));
+        grab.judge_parts(Origin::Physical, &key(XK_RETURN, KeyState::Pressed), t0);
+        assert!(grab.take_grants_step().is_none(), "typed at something else");
+        assert_eq!(
+            grab.judge_parts(
+                Origin::Emulated,
+                &key(XK_RETURN, KeyState::Pressed),
+                awake(t0)
+            ),
+            Gate::Deliver,
+            "an agent's key goes to its app, not to the panel"
+        );
+        assert!(grab.take_grants_step().is_none());
+    }
+
+    /// An abandoned panel gives the keyboard back at its deadline, and only a
+    /// panel's deadline can be moved.
+    #[test]
+    fn the_grants_panel_gives_the_keyboard_back() {
+        let idle = Duration::from_secs(60);
+        let (mut grab, t0) = listing_grants(idle);
+        assert!(!grab.past_deadline(t0));
+        grab.extend_grants(t0 + 2 * idle);
+        assert!(!grab.past_deadline(t0 + idle));
+        assert!(grab.past_deadline(t0 + 2 * idle));
+        assert_eq!(
+            grab.judge_parts(
+                Origin::Physical,
+                &key(XK_DOWN, KeyState::Pressed),
+                t0 + 2 * idle
+            ),
+            Gate::Deliver
+        );
+
+        let (mut grab, _id, t0) = picking(idle);
+        grab.extend_grants(t0 + 2 * idle);
+        assert!(grab.past_deadline(t0 + idle), "a ticket's deadline stands");
+    }
+
+    /// One card at a time, in every order, and neither keyboard-driven card's
+    /// lowering call takes the other one down.
+    #[test]
+    fn the_grants_panel_replaces_no_card_and_no_card_replaces_it() {
+        let mut surface = ConsentSurface::new(crate::consent::TrustedIndicator::for_test());
+        let (mut grab, t0) = listing_grants(Duration::from_secs(60));
+        let (mut registry, petition) = pending_petition(WirePersistence::WhileRunning);
+        assert!(grab
+            .raise(
+                petition,
+                t0,
+                &mut registry,
+                &mut surface,
+                &mut Scratch::new().recorder,
+            )
+            .is_none());
+        assert!(!grab.raise_picker(designation(1), t0 + Duration::from_secs(9), t0));
+        assert!(!grab.raise_grants(t0 + Duration::from_secs(9), t0));
+        grab.lower_picker(&mut surface);
+        assert!(grab.raised_grants());
+
+        assert!(grab.show_grants(crate::consent::tests::grants_fixture(), &mut surface));
+        grab.queue_grants_step(PickerStep::Confirm);
+        grab.lower_grants(&mut surface);
+        assert_eq!(grab.raised(), None);
+        assert!(!surface.card_is_up());
+        assert!(
+            grab.take_grants_step().is_none(),
+            "an answer to a card that is gone answers nothing"
+        );
+
+        let (mut grab, id, t0) = picking(Duration::from_secs(90));
+        assert!(!grab.raise_grants(t0 + Duration::from_secs(9), t0));
+        assert!(!grab.show_grants(crate::consent::tests::grants_fixture(), &mut surface));
+        grab.lower_grants(&mut surface);
+        assert_eq!(grab.raised_designation(), Some(id));
     }
 
     /// The step queue is bounded, and says so when it drops.

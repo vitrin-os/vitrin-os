@@ -579,6 +579,16 @@ pub(crate) struct Kernel {
     /// `ConsentGrab::raise_picker` refuses a second raise from anyone. This
     /// field is what [`service_picker_round`] drives steps into.
     pub picker: Option<crate::picker::session::PickerSession>,
+    /// **The human's grants-panel chord** (P2.6.10, issue #194): the bit the
+    /// hook sets and [`service_grants_round`] takes. Out of the router on the
+    /// same terms as `screenshot` above.
+    pub grants_chord: std::rc::Rc<std::cell::RefCell<crate::grants_panel::chord::GrantsSignal>>,
+    /// **The grants panel currently raised**, if it is. Driven by
+    /// [`service_grants_round`] and by nothing else.
+    pub grants_panel: Option<crate::grants_panel::GrantsPanel>,
+    /// **What has been handed over in this session**: the panel's account of
+    /// what a revoke does not undo. Holds no descriptor.
+    pub handed: crate::grants_panel::register::HandedOver,
 }
 
 /// The realm's live shim session: the protocol server, the out-of-band send
@@ -1069,6 +1079,16 @@ pub(crate) trait RuntimeHost: Sized + 'static {
     /// becoming one decision at startup, and that is not this task's.
     fn service_picker(&mut self, _now: Instant) {}
 
+    /// Service one turn of the **grants panel** (P2.6.10, issue #194): raise it
+    /// if the human pressed its chord, apply what they typed at it, and redraw
+    /// it if the grant table moved. Called once per dispatch round from
+    /// [`post_dispatch`], before [`Self::service_consent`].
+    ///
+    /// The default is a **no-op**, on [`Self::service_consent`]'s terms: a
+    /// backend with no physical input device has nobody to press the chord and
+    /// nobody to answer the card.
+    fn service_grants(&mut self, _now: Instant) {}
+
     /// Service one turn of the lock screen (WS-E.2.2, issue #214): raise it if
     /// the session has gone idle, mirror the gate's state onto the surface, and
     /// journal the facts the gate queued. Called once per dispatch round from
@@ -1150,6 +1170,12 @@ impl<H: PreemptionHook> Runtime<H> {
                 crate::screenshot::ScreenshotSignal::detached(),
             ))
         });
+        // ...and the grants-panel chord (P2.6.10), on identical terms.
+        let grants_chord = router.grants_panel().unwrap_or_else(|| {
+            std::rc::Rc::new(std::cell::RefCell::new(
+                crate::grants_panel::chord::GrantsSignal::detached(),
+            ))
+        });
         // ...and the brightness keys (D-041), on identical terms. A detached
         // signal is the honest answer for a backend with no physical input
         // device, and it is *also* what a session that did not pass
@@ -1203,6 +1229,9 @@ impl<H: PreemptionHook> Runtime<H> {
                 deliveries: crate::picker::delivery::DeliveryTable::default(),
                 picker_root,
                 picker: None,
+                grants_chord,
+                grants_panel: None,
+                handed: crate::grants_panel::register::HandedOver::default(),
                 egress: Egress::new(egress_proxy),
             },
             listener: Some(listener),
@@ -1981,6 +2010,7 @@ fn with_realm_teardown<H: RuntimeHost, T>(
                 retained,
                 clipboard: &mut kernel.clipboard_slot,
                 idle_inhibits: &mut kernel.idle_inhibits,
+                handed: &mut kernel.handed,
                 realms: &mut kernel.realms,
                 recorder: &mut kernel.recorder,
             };
@@ -2388,7 +2418,13 @@ pub(crate) fn service_consent_round<H: PreemptionHook>(
     // "is a *petition's* card up" would raise a consent prompt straight over a
     // live designation: two security questions, one keyboard, and a card whose
     // guard interval starts while the human is mid-keystroke in the other one.
-    if visibility == PromptVisibility::Reachable && grab.raised().is_none() {
+    //
+    // And not while the human is waiting for the grants panel, which is next
+    // ([`service_grants_round`]).
+    if visibility == PromptVisibility::Reachable
+        && grab.raised().is_none()
+        && !runtime.kernel.grants_chord.borrow().asked()
+    {
         if let Some(front) = runtime.kernel.petitions.next_to_show(now) {
             // `raise` borrows two disjoint fields of `runtime.kernel` (the
             // petition registry and the recorder) alongside the `consent`
@@ -2726,7 +2762,11 @@ pub(crate) fn service_picker_round<H: PreemptionHook>(
     // interval where nobody can see it. Steps 1-3 are deliberately NOT gated
     // -- a picker already up must keep draining through a pause, or a
     // confirmed designation would sit unsettled until the seat came back.
-    if visibility == PromptVisibility::Reachable && grab.raised().is_none() {
+    // The grants panel goes first here too, as in `service_consent_round`.
+    if visibility == PromptVisibility::Reachable
+        && grab.raised().is_none()
+        && !runtime.kernel.grants_chord.borrow().asked()
+    {
         if let Some(id) = runtime.kernel.designations.front_open() {
             match raise_picker_for(grab, runtime, consent, id, now) {
                 Ok(()) => changed = true,
@@ -2742,6 +2782,173 @@ pub(crate) fn service_picker_round<H: PreemptionHook>(
     }
 
     changed
+}
+
+/// Drive the **grants panel** for one dispatch round (P2.6.10, issue #194):
+/// take it down if it may not stay, apply what the human typed, raise it if
+/// they asked for it, and redraw it from the tables. Reports whether the
+/// visible output changed.
+///
+/// # The panel is the next card, whatever else is queued
+///
+/// Pressed while another card is up, the chord waits for that card and for
+/// nothing after it: this runs before the other two rounds, and neither raises
+/// a card while the chord is unanswered. Without that, an agent holding
+/// `designate_file` could ask for file after file and keep the human from the
+/// panel that revokes it.
+///
+/// # A raised panel holds the other cards back, for a bounded time
+///
+/// One card at a time is the grab's rule. A petition or a file ask that
+/// arrives while the panel is up waits in its queue, on its own unchanged
+/// deadline, and the panel's own
+/// [`PANEL_IDLE`](crate::grants_panel::PANEL_IDLE) is what keeps an abandoned
+/// one from holding them for ever.
+///
+/// # It judges no authority
+///
+/// A revoke is [`GrantTable::revoke`] on one row, the flip the dead-man switch
+/// makes on every row. Refusing the next use stays the chokepoint's.
+pub(crate) fn service_grants_round<H: PreemptionHook>(
+    grab: &mut ConsentGrab,
+    runtime: &mut Runtime<H>,
+    consent: &mut ConsentSurface,
+    now: Instant,
+    visibility: PromptVisibility,
+) -> bool {
+    use crate::consent::render::StillOpen;
+    use crate::grants_panel::{Applied, GrantsPanel, PANEL_IDLE};
+
+    let mut changed = false;
+
+    // 1. A panel that may not stay: the session locked under it
+    // ([`service_lock_round`] drops the state and leaves the card to this
+    // round), the screen is not the human's any more, or they walked away.
+    // Asking again costs one chord, so nothing is kept for their return.
+    if grab.raised_grants()
+        && (runtime.kernel.grants_panel.is_none()
+            || visibility != PromptVisibility::Reachable
+            || grab.past_deadline(now))
+    {
+        grab.lower_grants(consent);
+        changed = true;
+    }
+    if !grab.raised_grants() {
+        runtime.kernel.grants_panel = None;
+    }
+
+    // 2. What the human typed.
+    while let Some(step) = grab.take_grants_step() {
+        let Some(panel) = runtime.kernel.grants_panel.as_mut() else {
+            break;
+        };
+        grab.extend_grants(now + PANEL_IDLE);
+        match panel.apply(step) {
+            // `refresh` below says whether anything visible moved.
+            Applied::Unchanged | Applied::Changed => {}
+            Applied::Close => {
+                grab.lower_grants(consent);
+                runtime.kernel.grants_panel = None;
+                changed = true;
+            }
+            Applied::Revoke(grant) => {
+                panel.clear_selection();
+                revoke_one_grant(runtime, grant, now);
+                // Whatever is still queued was typed at a list this revoke
+                // has just changed.
+                while grab.take_grants_step().is_some() {}
+            }
+        }
+    }
+
+    // 3. Raise it, over nothing and only where the human can see it. A chord
+    // pressed at a screen that is not theirs is dropped, not kept for their
+    // return.
+    if runtime.kernel.grants_chord.borrow().asked() {
+        let reachable = visibility == PromptVisibility::Reachable;
+        if reachable && grab.raised().is_none() && grab.raise_grants(now + PANEL_IDLE, now) {
+            runtime.kernel.grants_panel = Some(GrantsPanel::new());
+        }
+        if grab.raised_grants() || !reachable {
+            runtime.kernel.grants_chord.borrow_mut().answered();
+        }
+    }
+
+    // 4. Draw what the tables say now.
+    let kernel = &mut runtime.kernel;
+    if let Some(panel) = kernel.grants_panel.as_mut() {
+        let (designations, egress) = (&kernel.designations, &kernel.egress);
+        let still_open = |grant| {
+            if designations.owes_under(grant) {
+                Some(StillOpen::FileAsk)
+            } else {
+                egress.may_be_open(grant).then_some(StillOpen::Connection)
+            }
+        };
+        let content = panel.refresh(&kernel.grants, still_open, &kernel.handed, now);
+        changed |= grab.show_grants(content, consent);
+    }
+    changed
+}
+
+/// Revoke **one** grant because the human asked for it on the panel.
+///
+/// The dead-man switch's sweep, narrowed to a row: flip the state, journal the
+/// flip, and end the file asks the row had admitted and no human had answered
+/// yet, whose cards would otherwise offer something already taken back. The
+/// row's connections are closed by the egress proxy, which [`service_egress`]
+/// tells later in the same turn.
+///
+/// It recalls no file. A descriptor already handed over keeps working, and one
+/// that is parked for its next write
+/// ([`crate::picker::delivery`]) still goes out, exactly as it does under the
+/// dead-man switch: a human confirmed that one.
+fn revoke_one_grant<H: PreemptionHook>(
+    runtime: &mut Runtime<H>,
+    grant: crate::grants::GrantId,
+    now: Instant,
+) {
+    use crate::grants::GrantState;
+    let kernel = &mut runtime.kernel;
+    let transition = match kernel.grants.get(grant, now).map(|(_, state)| state) {
+        Some(GrantState::Active) => "active_to_revoked",
+        // A `once` grant whose one use is not over: listed, because its file
+        // request can still be confirmed, or its connection is still open.
+        Some(GrantState::Spent) => "spent_to_revoked",
+        // Its connection went, it ran out, or something else revoked it, since
+        // the list was drawn. Nothing happens, so nothing is journaled.
+        Some(GrantState::Expired | GrantState::Revoked) | None => {
+            tracing::debug!(%grant, "the grant chosen on the panel was already gone");
+            return;
+        }
+    };
+    kernel.grants.revoke(grant);
+    kernel
+        .recorder
+        .record(crate::recorder::Event::GrantRevoked {
+            grant_id: grant,
+            transition,
+            scope: crate::recorder::REVOKE_SCOPE_GRANT,
+            cause: crate::recorder::REVOKE_CAUSE_OPERATOR,
+        });
+    let ended = runtime.kernel.designations.forget_grant(grant);
+    let asks = ended.len();
+    for ticket in ended {
+        journal_designation(
+            runtime,
+            ticket.id(),
+            Some(&ticket),
+            None,
+            SettleFailure::AuthorityDied,
+        );
+        voice_powerbox_refusal(runtime, &ticket, SettleFailure::AuthorityDied);
+    }
+    tracing::info!(
+        %grant,
+        ended_file_asks = asks,
+        handed_over = runtime.kernel.handed.under(grant).count(),
+        "one grant revoked from the grants panel"
+    );
 }
 
 /// End every outstanding designation, and return the ids that were ended.
@@ -3108,6 +3315,8 @@ fn journal_abandoned<H: PreemptionHook>(
     // have happened. A realm copy that failed after the agent's succeeded is
     // a different, lesser fact, and it is visible in the outcome word.
     let delivered = entry.agent == Half::Sent;
+    // ...and so the agent holds a copy, whatever became of the other half.
+    runtime.kernel.handed.record(&entry);
     runtime
         .kernel
         .recorder
@@ -3132,6 +3341,7 @@ fn journal_delivered<H: PreemptionHook>(
     runtime: &mut Runtime<H>,
     entry: &crate::picker::delivery::InFlight,
 ) {
+    runtime.kernel.handed.record(entry);
     runtime
         .kernel
         .recorder
@@ -3324,6 +3534,10 @@ pub(crate) fn service_lock_round<H: PreemptionHook>(
                 for id in cancel_outstanding_designations(runtime, SettleFailure::TimedOut, now) {
                     tracing::info!(%id, "cancelling a designation: the session just locked");
                 }
+                // And the grants panel, on the same terms: its card comes down
+                // on the next [`service_grants_round`].
+                runtime.kernel.grants_panel = None;
+                runtime.kernel.grants_chord.borrow_mut().answered();
                 crate::recorder::Event::SessionLocked {
                     cause: cause.label(),
                     passphrase: screen.unlock_method() == crate::lock::UnlockMethod::Passphrase,
@@ -5639,7 +5853,7 @@ pub(crate) fn suspend_physical_seat<H: crate::input::PreemptionHook>(
 ) -> usize {
     // Before the drain, deliberately (doc comment above).
     switch.borrow_mut().forget_hold();
-    // Step 3 (doc comment above): the two matchers the *kernel* holds. The
+    // Step 3 (doc comment above): the three matchers the *kernel* holds. The
     // lock's and the VT escape's are forgotten by the backend's pause arm,
     // which is where those two live; these are here because this is the one
     // function that already has the kernel in hand, and because a default
@@ -5652,6 +5866,11 @@ pub(crate) fn suspend_physical_seat<H: crate::input::PreemptionHook>(
     runtime
         .kernel
         .screenshot
+        .borrow_mut()
+        .forget_physical_state();
+    runtime
+        .kernel
+        .grants_chord
         .borrow_mut()
         .forget_physical_state();
 
@@ -6936,7 +7155,10 @@ pub(crate) fn post_dispatch<H: RuntimeHost>(host: &mut H) {
     // A session with no `--screenshot-dir` has no writer, so this is one
     // `Option` check per round.
     journal_screenshot_outcomes(host.split().0);
-    // First, before the dirty gate: raising or lowering a consent prompt is
+    // The grants panel ahead of the other two cards (P2.6.10,
+    // [`service_grants_round`]).
+    host.service_grants(Instant::now());
+    // Then consent, before the dirty gate: raising or lowering a consent prompt is
     // exactly what makes the frame dirty, so it must run before the gate below
     // reads `dirty`. Backends that cannot host a prompt inherit the trait's
     // no-op and pay nothing here.
@@ -7611,12 +7833,12 @@ mod tests {
         }
     }
 
-    /// The rig's hook stack: the two real hooks whose signals the kernel reads
+    /// The rig's hook stack: the real hooks whose signals the kernel reads
     /// back out of the router, and nothing above them.
     ///
-    /// Not `NoopHook`, and for one reason stated three times. `Runtime::new`
-    /// takes the attention signal (WS-E.1.7), the screenshot signal (WS-E.2.4)
-    /// and the brightness-key queue (D-041)
+    /// Not `NoopHook`, and for one reason stated four times. `Runtime::new`
+    /// takes the attention signal (WS-E.1.7), the screenshot signal (WS-E.2.4),
+    /// the grants-panel signal (P2.6.10) and the brightness-key queue (D-041)
     /// *out of the router it is handed*; a rig whose stack carried none of them
     /// would get detached signals nothing ever writes, and every test of either
     /// mechanism would be asserting against a rig that structurally cannot do
@@ -7624,7 +7846,9 @@ mod tests {
     /// lock stay out, exactly as they were: this rig has no display to raise a
     /// prompt on.
     type RigHook = crate::screenshot::ScreenshotHook<
-        crate::backlight::BacklightHook<crate::attention::AttentionHook<NoopHook>>,
+        crate::grants_panel::chord::GrantsHook<
+            crate::backlight::BacklightHook<crate::attention::AttentionHook<NoopHook>>,
+        >,
     >;
 
     struct TestHost {
@@ -7723,6 +7947,24 @@ mod tests {
                 &mut self.view.consent,
                 now,
                 visibility,
+            ) {
+                self.runtime.dirty = true;
+            }
+        }
+
+        /// One panel round over the same grab, so the panel is one more card that
+        /// cannot be up beside another here.
+        fn service_grants(&mut self, now: Instant) {
+            let Some(grab) = self.grab.clone() else {
+                return;
+            };
+            let mut grab = grab.borrow_mut();
+            if service_grants_round(
+                &mut grab,
+                &mut self.runtime,
+                &mut self.view.consent,
+                now,
+                PromptVisibility::Reachable,
             ) {
                 self.runtime.dirty = true;
             }
@@ -7985,28 +8227,36 @@ mod tests {
                                 )
                                 .expect("one binding is never a duplicate"),
                             )),
-                            crate::backlight::BacklightHook::new(
-                                // **Armed**, for `RigHook`'s stated reason: a
-                                // detached signal here would make every
-                                // brightness test assert against a rig that
-                                // structurally cannot do the thing under test.
-                                // Which device it writes to is set per-test on
-                                // `kernel.backlight_device`, and is `None`
-                                // until one is.
-                                std::rc::Rc::new(std::cell::RefCell::new(
-                                    crate::backlight::BacklightSignal::armed(),
-                                )),
-                                crate::attention::AttentionHook::new(
+                            crate::grants_panel::chord::GrantsHook::new(
+                                crate::grants_panel::chord::armed_signal(
+                                    crate::chord::ModChord::parse(
+                                        crate::grants_panel::chord::DEFAULT_GRANTS_CHORD,
+                                    )
+                                    .expect("the default grants chord parses"),
+                                ),
+                                crate::backlight::BacklightHook::new(
+                                    // **Armed**, for `RigHook`'s stated reason: a
+                                    // detached signal here would make every
+                                    // brightness test assert against a rig that
+                                    // structurally cannot do the thing under test.
+                                    // Which device it writes to is set per-test on
+                                    // `kernel.backlight_device`, and is `None`
+                                    // until one is.
                                     std::rc::Rc::new(std::cell::RefCell::new(
-                                        crate::attention::AttentionSignal::new(
-                                            crate::attention::AttentionChord::parse(
-                                                crate::attention::DEFAULT_CHORD,
-                                            )
-                                            .expect("the default attention chord parses"),
-                                        ),
+                                        crate::backlight::BacklightSignal::armed(),
                                     )),
-                                    now,
-                                    NoopHook,
+                                    crate::attention::AttentionHook::new(
+                                        std::rc::Rc::new(std::cell::RefCell::new(
+                                            crate::attention::AttentionSignal::new(
+                                                crate::attention::AttentionChord::parse(
+                                                    crate::attention::DEFAULT_CHORD,
+                                                )
+                                                .expect("the default attention chord parses"),
+                                            ),
+                                        )),
+                                        now,
+                                        NoopHook,
+                                    ),
                                 ),
                             ),
                         ),
@@ -8259,6 +8509,16 @@ mod tests {
 
     /// A grant row carrying `designate_file` over the rig's realm.
     fn designation_grant(rig: &mut Rig, principal: &PrincipalIdentity, now: Instant) -> GrantId {
+        let rung = crate::grants::PersistenceRung::WhileRunning;
+        designation_grant_at(rig, principal, rung, now)
+    }
+
+    fn designation_grant_at(
+        rig: &mut Rig,
+        principal: &PrincipalIdentity,
+        persistence: crate::grants::PersistenceRung,
+        now: Instant,
+    ) -> GrantId {
         rig.host
             .runtime
             .kernel
@@ -8271,7 +8531,7 @@ mod tests {
                     verbs: Verb::DESIGNATE_FILE,
                     expiry: None,
                     max_event_rate: std::num::NonZeroU32::new(20).unwrap(),
-                    persistence: crate::grants::PersistenceRung::WhileRunning,
+                    persistence,
                     issuer: crate::grants::Issuer::HumanConsent,
                 },
                 now,
@@ -9764,6 +10024,14 @@ mod tests {
     /// An agent holding `egress` over `net:example.com:443` on grant 4, with
     /// its facet at 9. Returns the row.
     fn egress_agent(rig: &mut Rig, expiry_ms: u32) -> (Connection, GrantId) {
+        egress_agent_for(rig, expiry_ms, Persistence::WhileRunning)
+    }
+
+    fn egress_agent_for(
+        rig: &mut Rig,
+        expiry_ms: u32,
+        persistence: Persistence,
+    ) -> (Connection, GrantId) {
         let mut client = agent(&rig.socket);
         send_preamble(&mut client);
         let petition = vitrin_realm::requests::RequestGrant {
@@ -9776,7 +10044,7 @@ mod tests {
             verbs: Verb::EGRESS,
             expiry_ms,
             max_event_rate: 0,
-            persistence: Persistence::WhileRunning,
+            persistence,
             flags: 0,
         };
         client.send_message(&petition.encode(3), None).unwrap();
@@ -9896,6 +10164,42 @@ mod tests {
             .map(|entry| entry.str("outcome").to_owned())
             .collect();
         assert_eq!(ends, ["connected", "revoked"]);
+    }
+
+    /// A used `once` grant is on the grants panel while its connection may be
+    /// open, and a revoke there has the proxy close it.
+    #[test]
+    fn the_panel_ends_the_connection_of_a_used_grant() {
+        use crate::grants_panel::RowId;
+        use crate::picker::keys::{Motion, PickerStep};
+
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = egress_rig("egress-panel");
+        let grab = rig.attach_grab();
+        let mut proxy = ProxyEnd::attach(&mut rig);
+        let (mut client, row) = egress_agent_for(&mut rig, 0, Persistence::Once);
+        request_connect(&mut rig, &mut client);
+        assert!(matches!(proxy.hear(&mut rig), ToProxy::Open { .. }));
+
+        let kernel = &rig.host.runtime.kernel;
+        kernel.grants_chord.borrow_mut().ask_for_test();
+        rig.pump(Duration::from_millis(50));
+        let panel = rig.host.runtime.kernel.grants_panel.as_mut();
+        let panel = panel.expect("the chord raised it");
+        assert_eq!(panel.rows().collect::<Vec<_>>(), [RowId::Grant(row)]);
+        for step in [PickerStep::Move(Motion::First), PickerStep::Confirm] {
+            grab.borrow_mut().queue_grants_step(step);
+        }
+        let grant = row.as_u64();
+        assert_eq!(proxy.hear(&mut rig), ToProxy::Ended { grant });
+        expect_egress_refusal(&mut client, Refusal::Revoked);
+        let panel = rig.host.runtime.kernel.grants_panel.as_ref();
+        assert_eq!(panel.expect("still up").rows().count(), 0);
+
+        let entries = rig.entries();
+        let revoked = crate::recorder::tests::of_kind(&entries, "grant_revoked");
+        assert_eq!(revoked.len(), 1);
+        assert_eq!(revoked[0].str("transition"), "spent_to_revoked");
     }
 
     /// Every socket the core holds for an agent is a descriptor the core does
@@ -17526,5 +17830,439 @@ mod tests {
             tree.str("digest"),
             crate::recorder::ObservationDigest::of(&bytes).to_hex()
         );
+    }
+
+    // -- the grants panel (P2.6.10, issue #194) ------------------------------
+
+    use crate::grants_panel::{RowId, PANEL_IDLE};
+    use crate::picker::keys::{Motion, PickerStep};
+
+    /// One round of the panel over the rig, with the surface it draws on.
+    struct PanelRig {
+        rig: Rig,
+        grab: Rc<RefCell<ConsentGrab>>,
+        surface: crate::consent::ConsentSurface,
+        now: Instant,
+    }
+
+    impl PanelRig {
+        fn new(label: &str) -> Self {
+            let mut rig = Rig::new(
+                label,
+                ConsentPolicyArg {
+                    policy: crate::petitions::ConsentPolicy::AutoApprove,
+                    config: PetitionConfig::default(),
+                },
+            );
+            let grab = rig.attach_grab();
+            Self {
+                rig,
+                grab,
+                surface: crate::consent::ConsentSurface::new(
+                    crate::consent::TrustedIndicator::for_test(),
+                ),
+                now: Instant::now(),
+            }
+        }
+
+        fn round_at(&mut self, now: Instant, visibility: PromptVisibility) -> bool {
+            service_grants_round(
+                &mut self.grab.borrow_mut(),
+                &mut self.rig.host.runtime,
+                &mut self.surface,
+                now,
+                visibility,
+            )
+        }
+
+        fn round(&mut self) -> bool {
+            self.round_at(self.now, PromptVisibility::Reachable)
+        }
+
+        fn press_chord(&mut self) {
+            self.rig
+                .host
+                .runtime
+                .kernel
+                .grants_chord
+                .borrow_mut()
+                .ask_for_test();
+        }
+
+        /// The panel up, with nothing selected.
+        fn raise(&mut self) {
+            self.press_chord();
+            assert!(self.round());
+            assert!(self.is_up());
+        }
+
+        fn is_up(&self) -> bool {
+            let up = self.grab.borrow().raised_grants();
+            assert_eq!(
+                (up, up),
+                (
+                    self.surface.card_is_up(),
+                    self.rig.host.runtime.kernel.grants_panel.is_some()
+                ),
+                "the grab, the pixels and the state must agree"
+            );
+            up
+        }
+
+        fn type_steps(&mut self, steps: &[PickerStep]) {
+            for step in steps {
+                self.grab.borrow_mut().queue_grants_step(*step);
+            }
+        }
+    }
+
+    /// **The acceptance property, over the wire**: with three standing grants
+    /// live, revoking one from the panel makes that one's very next request
+    /// refuse `revoked`, while the other two are still served.
+    #[test]
+    fn revoking_one_of_three_grants_leaves_the_other_two_in_force() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = tree_rig("panel-one-of-three");
+        let grab = rig.attach_grab();
+        let mut clients: Vec<Connection> = (0..3).map(|_| agent(&rig.socket)).collect();
+        for client in &mut clients {
+            send_preamble(client);
+            send_observe_petition(client, 0);
+            rig.pump(Duration::from_millis(400));
+            assert_eq!(await_resolution(client), Outcome::Granted);
+        }
+        let mut live: Vec<GrantId> = rig
+            .host
+            .runtime
+            .kernel
+            .grants
+            .rows(Instant::now())
+            .map(|(row, _)| row.grant_id)
+            .collect();
+        live.sort();
+        assert_eq!(live.len(), 3, "fixture check: three live grants");
+
+        rig.host
+            .runtime
+            .kernel
+            .grants_chord
+            .borrow_mut()
+            .ask_for_test();
+        rig.pump(Duration::from_millis(50));
+        {
+            let panel = rig.host.runtime.kernel.grants_panel.as_ref();
+            let listed: Vec<RowId> = panel.expect("the chord raised it").rows().collect();
+            assert_eq!(
+                listed,
+                live.iter().copied().map(RowId::Grant).collect::<Vec<_>>()
+            );
+        }
+        for step in [
+            PickerStep::Move(Motion::First),
+            PickerStep::Move(Motion::Down),
+            PickerStep::Confirm,
+            // Typed at the list as it was. It must not revoke a second one.
+            PickerStep::Move(Motion::First),
+            PickerStep::Confirm,
+        ] {
+            grab.borrow_mut().queue_grants_step(step);
+        }
+        rig.pump(Duration::from_millis(50));
+
+        for client in &mut clients {
+            observe_tree(client);
+        }
+        rig.pump(Duration::from_millis(200));
+        for (at, client) in clients.iter_mut().enumerate() {
+            let terminal = next_tree_terminal(client);
+            if at == 1 {
+                assert_eq!(
+                    terminal,
+                    TreeTerminal::Refused {
+                        verb: Verb::OBSERVE,
+                        code: vitrin_grant::Refusal::Revoked,
+                        retry_after_ms: 0,
+                    }
+                );
+            } else {
+                assert!(
+                    matches!(terminal, TreeTerminal::Tree { .. }),
+                    "grant {at} was not the one revoked, got {terminal:?}"
+                );
+            }
+        }
+
+        let entries = rig.entries();
+        let revoked = crate::recorder::tests::of_kind(&entries, "grant_revoked");
+        assert_eq!(revoked.len(), 1, "one act, one entry");
+        assert_eq!(revoked[0].str("grant_id"), live[1].to_string());
+        assert_eq!(revoked[0].str("transition"), "active_to_revoked");
+        assert_eq!(revoked[0].str("scope"), "grant");
+        assert_eq!(revoked[0].str("cause"), "operator");
+    }
+
+    /// **A single-use grant whose file request is still open is on the panel**,
+    /// and revoking it there ends the request. A confirm on that request would
+    /// still hand a file over, so a list without it would call the session
+    /// clear when it is not.
+    #[test]
+    fn a_spent_grant_with_an_open_file_ask_is_listed_and_revoked() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut p = PanelRig::new("panel-spent");
+        let who = PrincipalIdentity::parse(DEMO_IDENTITY).unwrap();
+        let once = crate::grants::PersistenceRung::Once;
+        let grant = designation_grant_at(&mut p.rig, &who, once, p.now);
+        let deadline = p.now + Duration::from_secs(90);
+        let ask = open_designation(&mut p.rig, &who, grant, deadline);
+        assert!(p.rig.host.runtime.kernel.grants.commit_use(grant));
+        p.raise();
+        let listed = |p: &PanelRig| -> Vec<RowId> {
+            let panel = p.rig.host.runtime.kernel.grants_panel.as_ref();
+            panel.expect("the panel is up").rows().collect()
+        };
+        assert_eq!(listed(&p), [RowId::Grant(grant)]);
+
+        p.type_steps(&[PickerStep::Move(Motion::First), PickerStep::Confirm]);
+        assert!(p.round());
+        assert!(listed(&p).is_empty());
+        assert!(!p.rig.host.runtime.kernel.designations.is_open(ask));
+        let entries = p.rig.entries();
+        let revoked = crate::recorder::tests::of_kind(&entries, "grant_revoked");
+        assert_eq!(revoked.len(), 1);
+        assert_eq!(revoked[0].str("transition"), "spent_to_revoked");
+    }
+
+    /// The chord raises the panel, the panel redraws as the selection moves and
+    /// is still between rounds, and Close takes it down having revoked nothing.
+    #[test]
+    fn the_panel_is_raised_drawn_and_closed() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut p = PanelRig::new("panel-life");
+        let who = PrincipalIdentity::parse(DEMO_IDENTITY).unwrap();
+        let grant = designation_grant(&mut p.rig, &who, p.now);
+        assert!(!p.round(), "no chord, no panel");
+        p.raise();
+        assert!(!p.round(), "an idle round must not keep the frame dirty");
+
+        p.type_steps(&[PickerStep::Move(Motion::Down)]);
+        assert!(p.round(), "a moved selection is a visible change");
+        p.type_steps(&[
+            PickerStep::FocusNext,
+            PickerStep::FocusNext,
+            PickerStep::Confirm,
+        ]);
+        assert!(p.round());
+        assert!(!p.is_up());
+        assert_eq!(p.grab.borrow().raised(), None);
+        assert!(
+            p.rig.host.runtime.kernel.grants.revoke(grant),
+            "closing revoked nothing, so the row was still there to revoke"
+        );
+    }
+
+    /// The panel comes down when its screen is not the human's, when nobody
+    /// has used it for its whole interval, and when the session locks under
+    /// it. A chord pressed with the screen away is dropped, not kept.
+    #[test]
+    fn the_panel_does_not_outstay_its_human() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut p = PanelRig::new("panel-leaves");
+        let t0 = p.now;
+        for away in [
+            PromptVisibility::ScreenNotOurs,
+            PromptVisibility::ScreenIsDark,
+        ] {
+            p.raise();
+            assert!(p.round_at(t0, away));
+            assert!(!p.is_up(), "{away:?}");
+            p.press_chord();
+            assert!(!p.round_at(t0, away));
+            assert!(
+                !p.round(),
+                "the chord pressed at {away:?} raises nothing later"
+            );
+        }
+
+        p.raise();
+        let used = t0 + PANEL_IDLE - Duration::from_secs(1);
+        p.type_steps(&[PickerStep::FocusNext]);
+        p.round_at(used, PromptVisibility::Reachable);
+        p.round_at(t0 + PANEL_IDLE, PromptVisibility::Reachable);
+        assert!(p.is_up(), "a key starts the interval again");
+        assert!(p.round_at(used + PANEL_IDLE, PromptVisibility::Reachable));
+        assert!(!p.is_up());
+
+        p.raise();
+        // What `service_lock_round` leaves behind.
+        p.rig.host.runtime.kernel.grants_panel = None;
+        p.type_steps(&[PickerStep::Confirm]);
+        assert!(p.round());
+        assert!(!p.is_up());
+    }
+
+    /// **An agent cannot keep the human from the panel.** With one file picker
+    /// up and another agent's ask queued behind it, a chord pressed now is
+    /// answered when the first picker goes, ahead of the second.
+    #[test]
+    fn the_panel_is_the_next_card_whatever_is_queued() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut p = PanelRig::new("panel-next");
+        let deadline = p.now + Duration::from_secs(90);
+        let mut asks = Vec::new();
+        for who in [DEMO_IDENTITY, "vitrin://local/agent/zzz"] {
+            let who = PrincipalIdentity::parse(who).unwrap();
+            let grant = designation_grant(&mut p.rig, &who, p.now);
+            asks.push(open_designation(&mut p.rig, &who, grant, deadline));
+        }
+        // What `raise_picker_for` does to the grab, without a listing.
+        assert!(p.grab.borrow_mut().raise_picker(asks[0], deadline, p.now));
+
+        p.press_chord();
+        assert!(!p.round(), "the card that is up stays up");
+        assert_eq!(p.grab.borrow().raised_designation(), Some(asks[0]));
+
+        p.grab.borrow_mut().lower_picker(&mut p.surface);
+        settle_refused(
+            &mut p.rig.host.runtime,
+            asks[0],
+            SettleFailure::Cancelled,
+            p.now,
+        );
+        let now = p.now;
+        service_picker_round(
+            &mut p.grab.borrow_mut(),
+            &mut p.rig.host.runtime,
+            &mut p.surface,
+            now,
+            PromptVisibility::Reachable,
+        );
+        assert_eq!(p.grab.borrow().raised(), None, "the queued ask waited");
+        assert!(p.round());
+        assert!(p.is_up());
+    }
+
+    /// Locking drops the panel, with the step already typed at it.
+    #[test]
+    fn a_lock_takes_the_panel_down() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut p = PanelRig::new("panel-lock");
+        let _blank = p.rig.attach_blank(Duration::from_secs(600));
+        p.raise();
+        let lock = p.rig.lock();
+        let now = p.now;
+        assert!(lock.borrow_mut().raise(crate::lock::LockCause::Chord));
+        let mut surface =
+            crate::lock::LockSurface::new(crate::consent::TrustedIndicator::for_test());
+        service_lock_round(
+            &mut lock.borrow_mut(),
+            &mut surface,
+            &mut p.rig.host.runtime,
+            &p.grab,
+            "esc",
+            now,
+        );
+        assert!(p.round());
+        assert!(!p.is_up());
+    }
+
+    /// Revoking a grant ends the file ask it admitted, with one terminal and
+    /// one journal entry, and leaves another grant's ask waiting.
+    #[test]
+    fn a_revoke_from_the_panel_ends_the_file_ask_that_grant_admitted() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut p = PanelRig::new("panel-ask");
+        let who = PrincipalIdentity::parse(DEMO_IDENTITY).unwrap();
+        let other = PrincipalIdentity::parse("vitrin://local/agent/zzz").unwrap();
+        let first = designation_grant(&mut p.rig, &who, p.now);
+        let second = designation_grant(&mut p.rig, &other, p.now);
+        let deadline = p.now + Duration::from_secs(90);
+        let ended = open_designation(&mut p.rig, &who, first, deadline);
+        let kept = open_designation(&mut p.rig, &other, second, deadline);
+        p.raise();
+        p.type_steps(&[PickerStep::Move(Motion::First), PickerStep::Confirm]);
+        assert!(p.round());
+        let kernel = &p.rig.host.runtime.kernel;
+        assert!(!kernel.designations.is_open(ended));
+        assert!(kernel.designations.is_open(kept));
+        let entry = settled(&mut p.rig);
+        assert_eq!(entry.str("outcome"), "authority_died");
+    }
+
+    /// What a grant handed over stays listed, whatever becomes of the grant
+    /// and of the realm: the agent holds its own copy outside both.
+    #[test]
+    fn what_was_handed_over_outlives_its_grant_and_its_realm() {
+        use crate::grants_panel::register::RealmCopy;
+        use crate::picker::delivery::{Abandoned, Half, InFlight};
+        let _fd = crate::capture::tests::fd_lock();
+        let mut p = PanelRig::new("panel-handed");
+        p.rig
+            .start_realms(&[(crate::realm::WELL_KNOWN_REALM_ID, &["--serve"])]);
+        p.rig.pump(Duration::from_millis(400));
+        let who = PrincipalIdentity::parse(DEMO_IDENTITY).unwrap();
+        let grant = designation_grant(&mut p.rig, &who, p.now);
+        let connection = p.rig.host.runtime.kernel.petitions.register_connection();
+        let entry = |id: u32, agent, shim| InFlight {
+            id: DesignationId::from_u32_for_test(id),
+            fd: rustix::fs::open(
+                "/dev/null",
+                rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .expect("/dev/null opens"),
+            dev_ino: (7, u64::from(id)),
+            ask: AskedFor::File { write: false },
+            grant,
+            principal: PrincipalIdentity::parse(DEMO_IDENTITY).unwrap(),
+            connection,
+            realm: RealmId::new(crate::realm::WELL_KNOWN_REALM_ID),
+            name: b"chosen.txt".to_vec(),
+            facet_id: 20,
+            grant_wire_id: 10,
+            agent,
+            shim,
+            deadline: Instant::now(),
+        };
+        let runtime = &mut p.rig.host.runtime;
+        journal_delivered(runtime, &entry(1, Half::Sent, Half::Sent));
+        // The agent got its copy and the realm's half failed.
+        journal_abandoned(
+            runtime,
+            entry(2, Half::Sent, Half::Failed),
+            Abandoned::SendFailed,
+        );
+        // The agent never got it: nobody holds anything.
+        journal_abandoned(
+            runtime,
+            entry(3, Half::Owed, Half::Owed),
+            Abandoned::ConnectionGone,
+        );
+        let handed = |id| RowId::Handed(DesignationId::from_u32_for_test(id));
+        p.raise();
+        let listed = |p: &PanelRig| -> Vec<RowId> {
+            let panel = p.rig.host.runtime.kernel.grants_panel.as_ref();
+            panel.expect("the panel is up").rows().collect()
+        };
+        assert_eq!(listed(&p), [RowId::Grant(grant), handed(1), handed(2)]);
+
+        p.type_steps(&[PickerStep::Move(Motion::First), PickerStep::Confirm]);
+        assert!(p.round());
+        assert_eq!(listed(&p), [handed(1), handed(2)], "the grant went alone");
+
+        close_realm(
+            &mut p.rig.host,
+            &RealmId::new(crate::realm::WELL_KNOWN_REALM_ID),
+            DeathCause::ConnectionClosed,
+        );
+        p.round();
+        assert_eq!(listed(&p), [handed(1), handed(2)]);
+        assert!(p
+            .rig
+            .host
+            .runtime
+            .kernel
+            .handed
+            .iter()
+            .all(|entry| entry.realm_copy == RealmCopy::Ended));
     }
 }

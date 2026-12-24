@@ -642,7 +642,9 @@
         has no proxy to ask; one whose proxy is away keeps the petition
         waiting, as long as any petition waits. The lookup is made for a
         petitioner nobody has approved yet, and it tells whoever answers
-        for the name that it was made.
+        for the name that it was made. So a server MUST bound how often it
+        makes one for a verified identity, across all of that identity's
+        connections; a petition past the bound waits its turn.
         It is also the one prefix that DOES name its resource on the wire,
         which is the opposite of what "file:" and "dir:" do, and the two
         are not in tension: a host:port is a public name the human is shown
@@ -1317,7 +1319,9 @@
         when it was granted, and both bound every use of it. The host is
         looked up once, before the consent prompt is drawn; the prompt shows
         the addresses, and the grant row holds them, unchanged, for as long
-        as it lives. A host that is an address is pinned to that address. A
+        as it lives. A host that is an address is pinned to that address.
+        The unspecified address (0.0.0.0 or ::) is never pinned: it names no
+        host, and a connection to it reaches the machine that makes it. A
         server MUST NOT make an egress grant that has no pinned address.
 
         At each use the server compares where the connection would lead with

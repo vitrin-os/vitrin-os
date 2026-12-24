@@ -633,9 +633,11 @@ granted, and both bound every use of it.
 **At grant time** the host is looked up once, by the egress proxy, before the
 consent prompt is drawn. The prompt shows the addresses and the grant row holds
 them, unchanged, for as long as it lives. A host that is an address is pinned to
-that address. A server MUST NOT make an `egress` grant that has no pinned
-address; the reference core refuses to build such a row. A petition for a name
-with no address resolves [`unavailable`](#outcome).
+that address. The unspecified address (`0.0.0.0` or `::`) is never pinned: it
+names no host, and a connection to it reaches the machine that makes it. A
+server MUST NOT make an `egress` grant that has no pinned address; the reference
+core refuses to build such a row. A petition for a name with no address resolves
+[`unavailable`](#outcome).
 
 **At each use** the server compares where the connection would lead with that
 pin, in the enforcement chokepoint and before any socket is opened:

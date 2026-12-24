@@ -200,7 +200,10 @@ death.
   [pinned](./04-vitrin_grant.md#a-net-grant-is-pinned-to-addresses) to them.
   The petition waits for that under every policy, and a name with no address
   resolves `unavailable`. So the name leaves the machine for a petitioner nobody
-  has approved yet. The reference core serves the prefix since P2.7.3. With no
+  has approved yet, and a server MUST bound how often it looks one up for a
+  verified identity, across all of that identity's connections; a petition past
+  the bound waits its turn. (This core: eight at once, then one every ten
+  seconds.) The reference core serves the prefix since P2.7.3. With no
   egress proxy it resolves a petition for a name `unavailable`, and answers
   each use of a grant over an address `internal`.
 - **`node:ID` is the second normative grammar** *(served since P2.2.6)*. It

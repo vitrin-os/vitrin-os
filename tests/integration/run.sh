@@ -232,6 +232,14 @@ PROPERTY_GATES=(
                                 # exactly one slot when the cursor does.
                                 # Deliberately NOT a milestone gate: M2.5's is
                                 # ★P2.6.9 (test_real_ransomware.py), the milestone gate above.
+  test_real_grants_panel.py     # P2.6.10 (#194): the core-drawn grants panel lists
+                                # every live grant and every file handed over
+                                # under one, across two real realms, and
+                                # revoking one of three grants on it makes that
+                                # one refuse `revoked` on its next request
+                                # while the other two are still admitted. The
+                                # panel is raised by the real chord on the
+                                # physical-input channel. Not a milestone gate.
   test_real_node_text.py        # GHSA-5w2m-3xjh-843c: under a `node:` grant over
                                 # one entry of a real GTK form, a text with a
                                 # Tab in it is refused whole and no other entry

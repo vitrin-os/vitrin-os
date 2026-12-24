@@ -274,6 +274,7 @@ class PhysicalInputInjector:
         attention                       (one whole tap of the configured chord)
         clipboard promote|offer          (one whole modifier chord)
         screenshot                       (one whole modifier chord)
+        grants                           (one whole modifier chord)
         relative_motion <dx> <dy> <dx-unaccel> <dy-unaccel>
         gesture begin swipe|pinch <fingers>
         gesture update swipe <dx> <dy>
@@ -437,6 +438,15 @@ class PhysicalInputInjector:
         """
         self._expect_ack("screenshot", 4)
 
+    def grants(self) -> None:
+        """Chord the grants panel up (P2.6.10, #194), on `screenshot`'s terms.
+
+        `ctrl+alt+home` is six intake events. This is the only way a harness
+        can raise the panel: the consent channel reads and drives it and has
+        no verb that opens it.
+        """
+        self._expect_ack("grants", 6)
+
     def relative_motion(
         self, dx: float, dy: float, dx_unaccel: float, dy_unaccel: float
     ) -> None:
@@ -559,6 +569,8 @@ class ConsentInjector:
         # having it silently dropped on the floor.
         "picker",
         "picker-ack",
+        # The grants panel's one reply (P2.6.10, issue #194).
+        "grants",
     )
 
     def __init__(self, sock: "socket_mod.socket") -> None:
@@ -841,6 +853,31 @@ class ConsentInjector:
             f"{last!r}. A deployment with no `[[picker]]` table in its realm.toml serves NO "
             "designations and refuses every ask `internal`."
         )
+
+    def grants_panel(self, timeout: float = 30.0) -> dict[str, object]:
+        """Snapshot the grants panel (`grants`), or report that it is not up.
+
+        `state` (`shown`/`none`), `selected` (a row, or `None`), `focus`
+        (`listing`/`confirm`/`cancel`) and `rows`: every row in the order the
+        panel drew them, each ``("grant", id)`` or ``("handed", designation)``.
+        `navigate`, `confirm` and `cancel` drive it while it is up.
+        """
+
+        def row(word: str) -> tuple[str, int]:
+            kind, _, number = word.partition(":")
+            return (kind, int(number))
+
+        self.sock.sendall(b"grants\n")
+        fields = self._next_reply("grants", timeout)
+        if len(fields) != 5:
+            raise InjectorFailed(f"malformed `grants` reply: {fields!r}")
+        state, selected, focus, rows = fields[1:]
+        return {
+            "state": state,
+            "selected": None if selected == "-" else row(selected),
+            "focus": None if focus == "-" else focus,
+            "rows": [] if rows == "-" else [row(word) for word in rows.split(",")],
+        }
 
     def navigate(self, motion: str, timeout: float = 30.0) -> str:
         """Queue one motion (`up`/`down`/`in`/`out`/`first`/`last`/`page-up`/

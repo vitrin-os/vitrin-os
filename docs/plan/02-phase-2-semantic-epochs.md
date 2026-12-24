@@ -1059,7 +1059,10 @@ whatever the petition names; no enum entry was added.
 
 **What it costs, published in `limits.md`.** A name whose addresses really move
 is refused until a new grant is approved. And a petition has its name looked up
-before anybody approves it, which is a DNS query of the petitioner's choosing.
+before anybody approves it, which is a DNS query of the petitioner's choosing. The
+petition caps do not bound that, since a name without an address frees its slot at
+once, so lookups have a rate of their own per identity: eight at once, then one
+every ten seconds. A petition past it waits.
 
 **Evidence.** `tests/integration/test_real_egress_pin.py`, a mock-free property
 gate: a DNS server the harness controls, the shipped proxy and `vitrind`, and an

@@ -1008,11 +1008,14 @@ impl PetitionRegistry {
     }
 
     /// The petitions that wait for their host to be looked up, oldest first,
-    /// each with the host.
-    pub fn to_look_up(&self) -> Vec<(PetitionId, String)> {
+    /// each with who petitioned and the host.
+    pub fn to_look_up(&self) -> Vec<(PetitionId, PrincipalIdentity, String)> {
         self.pending
             .iter()
-            .filter_map(|(&id, p)| Some((id, p.host_to_look_up()?.to_owned())))
+            .filter_map(|(&id, p)| {
+                let host = p.host_to_look_up()?.to_owned();
+                Some((id, p.identity.clone(), host))
+            })
             .collect()
     }
 
@@ -1791,7 +1794,8 @@ mod tests {
         let Admission::Pending { petition } = admission else {
             panic!("it waits for a human, got {admission:?}");
         };
-        assert_eq!(reg.to_look_up(), [(petition, "example.com".to_owned())]);
+        let waiting = (petition, identity(DEMO), "example.com".to_owned());
+        assert_eq!(reg.to_look_up(), [waiting]);
         // Nothing to show yet, and nothing that could be approved unseen. A
         // petition behind it is not held up.
         assert!(reg.prompt_content(petition).is_none());
@@ -1833,7 +1837,7 @@ mod tests {
             let mut reg = registry(policy);
             let conn = reg.register_connection();
             reg.admit(for_a_name(DEMO, conn, 10), t0, &realms(), false);
-            let (petition, _) = reg.to_look_up()[0];
+            let (petition, ..) = reg.to_look_up()[0];
             let nowhere = Err(Failure::ResolutionFailed);
             let resolution = reg.looked_up(petition, &nowhere).expect("the end of it");
             assert!(
@@ -1861,7 +1865,7 @@ mod tests {
             let admission = reg.admit(for_a_name(DEMO, conn, grant_wire_id), t0, &realms(), false);
             assert!(matches!(admission, Admission::LookingUp), "{admission:?}");
         }
-        let [(first, _), (second, _)] = reg.to_look_up()[..] else {
+        let [(first, ..), (second, ..)] = reg.to_look_up()[..] else {
             panic!("both wait");
         };
         let found = led_to(&["192.0.2.1"]);

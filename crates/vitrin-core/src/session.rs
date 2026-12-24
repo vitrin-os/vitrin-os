@@ -5078,7 +5078,7 @@ fn service_egress<H: RuntimeHost>(host: &mut H, now: Instant) {
     if !runtime.kernel.egress.is_configured() {
         // Nobody will ever look a host up here, so a petition for one is for
         // something this session does not have.
-        for (petition, _) in runtime.kernel.petitions.to_look_up() {
+        for (petition, ..) in runtime.kernel.petitions.to_look_up() {
             let nobody = Err(Failure::ResolutionFailed);
             if let Some(resolution) = runtime.kernel.petitions.looked_up(petition, &nobody) {
                 deliver(runtime, resolution, now);
@@ -5099,8 +5099,8 @@ fn service_egress<H: RuntimeHost>(host: &mut H, now: Instant) {
     // Every petition whose host is not looked up yet, whatever left it so: it
     // just came, or the proxy did.
     let kernel = &mut runtime.kernel;
-    for (petition, host) in kernel.petitions.to_look_up() {
-        kernel.egress.look_up_for(petition, &host, now);
+    for (petition, identity, host) in kernel.petitions.to_look_up() {
+        kernel.egress.look_up_for(petition, &identity, &host, now);
     }
     let egress = &mut runtime.kernel.egress;
     let next = egress.next_deadline(&runtime.kernel.grants, now);

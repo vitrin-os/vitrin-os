@@ -7257,7 +7257,7 @@ pub(crate) mod tests {
     /// Look up the host of the one petition that waits for it, as `session`
     /// does.
     fn look_up_petition(server: &mut PrincipalServer, core: &mut Connection, shared: &mut Shared) {
-        let (petition, _) = shared.petitions.to_look_up().remove(0);
+        let (petition, ..) = shared.petitions.to_look_up().remove(0);
         let found = Ok(shared.leads_to.clone());
         if let Some(resolution) = shared.petitions.looked_up(petition, &found) {
             deliver(server, core, shared, resolution);

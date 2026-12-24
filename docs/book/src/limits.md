@@ -1300,12 +1300,17 @@ of a confined realm, exists only when you start it and pass its socket to
 - **What the card shows is what your resolver said then.** Whoever controls the
   name's DNS chooses those addresses, and `127.0.0.1` can be one of them. Read
   them before you approve.
+- **A card with many addresses can be taller than a small screen.** All of them
+  are on it, so a long name with 16 IPv6 addresses makes a card of up to about
+  860 pixels, and a little more for an agent with a long name. Where its buttons
+  end up off the screen you cannot answer it. It times out and grants nothing.
 - **Asking for a name already looks it up.** The lookup is made before the card
   is drawn, so a program that may only *petition* can send a host name of its
   choosing, and whatever it hides in it, to the DNS servers that answer for it,
-  with nobody's approval. What bounds it is the petition caps: four waiting for
-  one identity, and none for a while after you refuse its card. A session
-  without `--egress-proxy` looks nothing up.
+  with nobody's approval. It also learns whether the name has an address. What
+  bounds this is a rate: for one identity, however many connections it opens,
+  eight names at once and then one every ten seconds. A session without
+  `--egress-proxy` looks nothing up.
 - **An app cannot look a name up itself, but may read which server you use.** A
   confined realm has no route to any DNS server. Its `/etc` is the host's,
   though, so where `/etc/resolv.conf` is a plain file rather than a link into

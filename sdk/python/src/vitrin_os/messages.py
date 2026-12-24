@@ -28,13 +28,13 @@ Request opcodes (document order):
 NOT ENCODED HERE, and named rather than left as a gap in the table above:
 `vitrin_grant.get_egress` and everything on `vitrin_egress`. The mint opcode is
 listed because it is principal-facing and this module's tables claim to be that
-half of the IDL, but no codec below emits it: `egress` is outside every
-deployment's served set — what is missing is the out-of-core mediating proxy a
-connection would be made through (P2.7.3) — so an SDK call that minted the
-facet could only ever reach a refusal. Adding the codecs belongs to that task,
-alongside the mechanism that makes an answer possible. That facet's own
-messages are left out of both tables entirely rather than listed and disowned,
-because it is not reachable without its mint.
+half of the IDL, but no codec below emits it, and the client has no call that
+would. The reference core has served `egress` since P2.7.3 (through a proxy the
+operator starts), so this is a missing piece of the SDK and not of the
+deployment. What works without it: a petition for `egress` over one
+`net:HOST:PORT`, whose grant the realm's app then uses through its realm's
+proxy address, with no message on this wire. What does not: asking for a
+connected socket of the agent's own.
 
 `vitrin_view.observe_tree` (request opcode 1) and its `tree_ready` event
 (event opcode 1) were in that paragraph too, on the same argument, until

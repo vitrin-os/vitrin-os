@@ -39,13 +39,10 @@
 //! `UnservedVerbs` is the one set that is a property of the **reference core**
 //! rather than of the wire, and the tool says so rather than blurring it: a
 //! deployment may decline any verb it likes. It is checkable here only because
-//! the two sets coincide today -- `observe_cursor` and `egress` are refused by
-//! *every* deployment (no per-principal cursor delivery; and for `egress`, no
-//! out-of-core mediating proxy -- the facet landed at P2.7.2 and did not make
-//! the verb servable, so this parenthetical reads "no proxy" where it once
-//! read "no facet at all"), which is what the spec surfaces claim, and those
-//! two are also exactly what this core leaves out of `SERVED_VERB_BITS`.
-//! Should a
+//! the two sets coincide today -- `observe_cursor` is refused by *every*
+//! deployment (no per-principal cursor delivery), which is what the spec
+//! surfaces claim, and it is also exactly what this core leaves out of
+//! `SERVED_VERB_BITS`. Should a
 //! verb ever be unserved *here* but servable elsewhere, the spec carriers must
 //! drop the marker rather than be forced to restate a local fact.
 //!
@@ -57,7 +54,8 @@
 //! Then it named **three** after P2.6.6 (#190) had served `designate_file` --
 //! the core-drawn picker gave the chokepoint a sink -- and went on saying "no
 //! consent copy" after P2.6.8 (#192, D-048) had landed the considered line;
-//! two, not three, since P2.6.6. The module built to stop this defect class
+//! two, not three, since P2.6.6, and one since P2.7.3 (#197) served `egress`.
+//! The module built to stop this defect class
 //! was carrying an instance of it in its own header both times, and this file
 //! excludes itself from the scan below, so the only thing that corrects this
 //! paragraph is a reader.
@@ -76,13 +74,14 @@
 //! and a carrier that also states the set's **size in words** appends the word:
 //!
 //! ```text
-//! <!-- vitrin-verb-set: unserved-verbs = observe_cursor, egress | count: two -->
+//! <!-- vitrin-verb-set: unserved-verbs = observe_cursor | count: one -->
 //! ```
 //!
 //! Both examples spell the sets this tree actually derives. The second read
 //! `observe_cursor, egress` and `count: two` before the P2.6.5 and P2.7.2
 //! merges, then `observe_cursor, designate_file, egress` and `count: three`
-//! until P2.6.6 served `designate_file`, and it is `two` again now; this file
+//! until P2.6.6 served `designate_file`, then `two` again until P2.7.3 served
+//! `egress`; this file
 //! excludes itself from the scan ([`files_with_markers`]), so nothing here
 //! goes red when an example goes stale -- which is why they are written from
 //! the derived sets rather than invented, and why a reader who finds them
@@ -482,10 +481,11 @@ fn markers(text: &str) -> Result<Vec<Marker>> {
 ///
 /// **What the window still cannot see**, stated because the alternative is
 /// discovering it in a review: a mention of the same verb *within the window*
-/// but in a different sentence satisfies it. Deleting `egress` from the one
-/// enumerating sentence of `docs/book/src/06-build-your-own-client.md` is
-/// still green here, because `egress` reappears six lines below in an
-/// unrelated sentence about bit allocation. The same deletion in
+/// but in a different sentence satisfies it. While `egress` was unserved,
+/// deleting it from the one enumerating sentence of
+/// `docs/book/src/06-build-your-own-client.md` was still green here, because
+/// `egress` reappears six lines below in an unrelated sentence about bit
+/// allocation. The same deletion in
 /// `protocol/vitrin-v0.rng` IS red. So this catches a passage that forgot a
 /// verb, and does not catch one that forgot a verb it happens to mention
 /// again nearby. The check that carries the weight is the marker's list

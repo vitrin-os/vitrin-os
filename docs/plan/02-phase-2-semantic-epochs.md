@@ -225,6 +225,20 @@ tree, it exports a name space.
 > the same stale clause ("unserved — no picker, no consent copy") and is
 > corrected by the block beneath that table.
 
+> **CORRECTED 2026-12-24 BY P2.7.3
+> ([#197](https://github.com/vitrin-os/vitrin-os/issues/197)) — the egress proxy
+> exists, and the blocks above stand as the dated records they are.** Of the
+> "does not exist" list only **DNS pinning**
+> ([#198](https://github.com/vitrin-os/vitrin-os/issues/198)) is left.
+> `egress` (128) is inside `SERVED_VERB_BITS`, which reads `1 | 2 | 4 | 16 | 32
+> | 64 | 128 | 512` = **759**. So E3.5, E3.6 and E3.7 may name C5's mediation
+> as landed on both sides, with one bound: a grant over a DNS **name** follows
+> that name wherever it resolves at each connection. C5's own exported
+> limitation, that a delivered fd cannot be recalled, is narrower for a socket
+> than for a file: the proxy holds the other end and closes it when the grant
+> ends, and what is not recalled is what was already sent or received. See
+> "P2.7.3, as landed" in §2.
+
 ---
 
 ## 2. Epics and tasks
@@ -861,8 +875,8 @@ five kernels and for no others** — the sentence above stands.
 | ID | Task | Key decisions | Depends on | Acceptance criteria | Track |
 |---|---|---|---|---|---|
 | **P2.7.1** *(re-scoped 2026-08-25 as an in-place correction — **not one of D-047's enumerated changes**, on the P2.6.11 footing: it stands on the shipped code cited in the acceptance cell, not on a decision entry. The **code** landed inside P2.6.2, the **measurement** did not, so this row is neither future work nor already delivered)* | Add CLONE_NEWNET to the realm clone and bring lo up inside the new network namespace, completing the container-per-realm baseline of PRD Doc 2 §4.5 on top of P2.6.2's namespace set. | Loopback-only: no veth, no bridge, no NAT, no routing state anywhere in the TCB (PRD Doc 2 §12). lo is brought up because apps expect it to exist, and that is safe precisely because nothing is listening on it — 'ssh localhost reaches the realm's own empty loopback' is a statement about what is bound, not about what is routable. | P2.6.1, P2.6.2 | Inside the realm the interface set is exactly {lo}, enumerated from the netns. connect() to a host loopback port THE TEST ITSELF OPENED fails ENETUNREACH or ECONNREFUSED, while the same run proves that port reachable from outside the realm (positive control — a refusal against a port nothing was listening on proves nothing). **What landed, and what did not:** `crates/vitrin-realm-init/src/main.rs` carries `libc::CLONE_NEWNET` in the unshare set and calls `bring_loopback_up()`, both inside P2.6.2's helper — so the *deliverable* of this row shipped under another row's issue. Neither acceptance criterion above was taken: nothing enumerates the realm's interface set, and no positive-controlled `connect()` measurement exists. **All that remains of P2.7.1 is its measurement**, and until that runs, no surface may cite the netns as measured. **— MEASURED 2026-09-07 (#195), and this clause is left standing as the record of what was owed rather than deleted; the row is complete.** `tests/integration/test_real_confinement.py`'s `RealConfinementNetns` takes both acceptance criteria and two beyond them, mock-free against the shipped chain, two runs with byte-identical argv: the interface set enumerated from `/proc/self/net/dev` is exactly `{lo}` by **set equality** (the `--isolation=off` arm reported nine on the box that ran it); `connect()` to a host loopback port the harness itself opened **and served for the whole run** refuses `ECONNREFUSED`, with that port proved reachable by the harness before *and* after the realm ran and by the `--isolation=off` app in the same run; an abstract socket bound on the host under a per-run nonce is unreachable and separately controlled the same way — the closure that belongs to the netns rather than to P2.6.2's mount table, since an abstract socket has no path to unmount; and `lo` is UP, RUNNING and carries a byte round-trip between two processes inside the realm, without which all three negatives are equally satisfied by a realm whose networking is merely broken. Each of the four was **watched go red** before being trusted, by running the confined arm at `--isolation=off` and neutralising the earlier claims in turn. The loopback-only half of the key decision — *no veth, no bridge, no NAT, no routing state anywhere in the TCB* — is now a test rather than a reviewer's habit: `crates/vitrin-core/src/spawn.rs`'s `the_realm_gets_a_namespace_and_not_a_network_stack` scans the core **and** the helper and finds all five spellings zero times, and it is a named-spelling guard rather than a completeness claim. **Surfaces may now cite the netns as measured.** | `rust-core` |
-| **P2.7.2** *(vocabulary **and** facet landed at #196; the verb is served by nobody)* | Paired IDL+prose edit adding the egress vocabulary: verb bit egress (128), resource prefix net: with a host:port grammar, and the pinned-address column the grant row needs — then, in a second pass on the same issue, the facet: `vitrin_grant.get_egress` and the `vitrin_egress` interface carrying request_connect(host, port), its connected(fd, host, port) delivery event, and **a third terminal, connect_failed(reason)**, for the case the chokepoint admitted and the far end did not answer. | **Two facets, not one — this row said "one facet, not two" and the dialect refuses it.** `interface/@verb` is **one value per interface**, so an interface declaring `verb="designate_file"` cannot also declare `verb="egress"`, and its egress requests would reach the enforcement chokepoint with no verb to check them against. That is the same rule that forced the layout facet into `vitrin_layout_focus` + `vitrin_layout_arrange`, and the same correction: `vitrin_powerbox` (P2.6.5) carries request_file/request_dir, and egress gets its own facet interface. "The socket analog of request_file" (PRD Doc 2 §18 step 9) survives as the *shape* of the request, not as a claim about which interface hosts it. The grant row grows a pinned_addrs column holding the addresses resolved at grant time, so the pin is grant-table state rather than proxy state and survives a proxy restart — **present-but-null until P2.7.4 fills it**. **A third terminal rather than a new `refusal` code**, and this was an owner-reviewable call: `vitrin_grant.refused` is the enforcement chokepoint's voice and every code in it names something a server *decided*, so a host that is down has no honest code — `not_granted` would tell an agent to stop asking about work it is permitted to do. A transport failure therefore voices on the facet, and `refusal` stays what it is. | P2.6.5, A1 | xmllint --relaxng green; cargo xtask codegen --check green; a proptest over generated selectors asserting every accepted string round-trips to exactly one (host, port) and that no accepted string contains a wildcard, a CIDR or a comma — checked by generation rather than by inspection; every new message in `crates/vitrin-protocol/tests/roundtrip.rs` including the fd-bearing `connected`, and one negative case per new message in `protocol/test-mutations.sh`. **Not met by this task and stated rather than omitted:** the reference core dispatches none of the four new opcodes — `vitrind` answers `get_egress` and `request_connect` `invalid_opcode`, where the IDL says the mint is always legal and the use refuses recoverably. P2.7.3 closes that with the proxy. **That last criterion is discharged for the two REQUEST opcodes and still open for the two events — see "P2.7.2, the conformance clause discharged" below, which is the standing acceptance record for this cell's last criterion and restates it rather than replacing it.** | `protocol` |
-| **P2.7.3** | Build the per-realm egress proxy: a listening socket created inside the realm's netns by setns-then-bind-then-setns-back, served by an out-of-core sidecar speaking SOCKS5 and HTTP CONNECT, which asks the core's enforcement chokepoint per connection and never decides anything itself. | Mechanism = a socket injected into the netns, not veth plus transparent redirect — the recommended v0 in the plan, and the reason is that it gives the TCB a listener instead of a router: no NAT, no nftables state, no packet path in the core. | P2.7.1, P2.7.2, A3 | A designated egress to an HTTP origin the harness starts itself works end to end from inside the realm through real curl. Revocation is MEASURED, not asserted: the latency from revoke to the first refused connection is reported and must be within one round-trip, and live connections are torn down… | `rust-core` |
+| **P2.7.2** *(vocabulary **and** facet landed at #196; the verb is served since P2.7.3)* | Paired IDL+prose edit adding the egress vocabulary: verb bit egress (128), resource prefix net: with a host:port grammar, and the pinned-address column the grant row needs — then, in a second pass on the same issue, the facet: `vitrin_grant.get_egress` and the `vitrin_egress` interface carrying request_connect(host, port), its connected(fd, host, port) delivery event, and **a third terminal, connect_failed(reason)**, for the case the chokepoint admitted and the far end did not answer. | **Two facets, not one — this row said "one facet, not two" and the dialect refuses it.** `interface/@verb` is **one value per interface**, so an interface declaring `verb="designate_file"` cannot also declare `verb="egress"`, and its egress requests would reach the enforcement chokepoint with no verb to check them against. That is the same rule that forced the layout facet into `vitrin_layout_focus` + `vitrin_layout_arrange`, and the same correction: `vitrin_powerbox` (P2.6.5) carries request_file/request_dir, and egress gets its own facet interface. "The socket analog of request_file" (PRD Doc 2 §18 step 9) survives as the *shape* of the request, not as a claim about which interface hosts it. The grant row grows a pinned_addrs column holding the addresses resolved at grant time, so the pin is grant-table state rather than proxy state and survives a proxy restart — **present-but-null until P2.7.4 fills it**. **A third terminal rather than a new `refusal` code**, and this was an owner-reviewable call: `vitrin_grant.refused` is the enforcement chokepoint's voice and every code in it names something a server *decided*, so a host that is down has no honest code — `not_granted` would tell an agent to stop asking about work it is permitted to do. A transport failure therefore voices on the facet, and `refusal` stays what it is. | P2.6.5, A1 | xmllint --relaxng green; cargo xtask codegen --check green; a proptest over generated selectors asserting every accepted string round-trips to exactly one (host, port) and that no accepted string contains a wildcard, a CIDR or a comma — checked by generation rather than by inspection; every new message in `crates/vitrin-protocol/tests/roundtrip.rs` including the fd-bearing `connected`, and one negative case per new message in `protocol/test-mutations.sh`. **Not met by this task and stated rather than omitted:** the reference core dispatches none of the four new opcodes — `vitrind` answers `get_egress` and `request_connect` `invalid_opcode`, where the IDL says the mint is always legal and the use refuses recoverably. P2.7.3 closes that with the proxy. **That last criterion is discharged for the two REQUEST opcodes and still open for the two events — see "P2.7.2, the conformance clause discharged" below, which is the standing acceptance record for this cell's last criterion and restates it rather than replacing it.** | `protocol` |
+| **P2.7.3** *(landed at #197, with two deviations and one clause the IDL overrules: read this row with "P2.7.3, as landed" below)* | Build the per-realm egress proxy: a listening socket created inside the realm's netns by setns-then-bind-then-setns-back, served by an out-of-core sidecar speaking SOCKS5 and HTTP CONNECT, which asks the core's enforcement chokepoint per connection and never decides anything itself. | Mechanism = a socket injected into the netns, not veth plus transparent redirect — the recommended v0 in the plan, and the reason is that it gives the TCB a listener instead of a router: no NAT, no nftables state, no packet path in the core. | P2.7.1, P2.7.2, A3 | A designated egress to an HTTP origin the harness starts itself works end to end from inside the realm through real curl. Revocation is MEASURED, not asserted: the latency from revoke to the first refused connection is reported and must be within one round-trip, and live connections are torn down… | `rust-core` |
 | **P2.7.4** | Resolve DNS in the proxy, pin the resolved addresses into the grant row, and refuse any CONNECT to an address the pin does not contain — including literal-IP CONNECTs under a name-scoped grant. | There is no resolver inside the realm: no /etc/resolv.conf in the mount namespace, no route to a DNS server in the netns. Name resolution is therefore available ONLY through the proxy (SOCKS5h / CONNECT by name), which makes DNS mediation structural rather than a policy the app could route around. | P2.7.3 | A DNS server under the harness's control returns address A at grant time and address B afterwards: the connection to B is refused and journaled with the reason, and the same test proves A still works (positive control). A literal-IP CONNECT to an address the pin does not contain is refused even when the name grant would have covered it after the rebind. | `rust-core` |
 | **P2.7.5** | Land the Q12 interim answer: per-realm egress templates in realm.toml — named, fully enumerated host:port sets rendered in the consent prompt as an enumeration — and measure the prompt count they save. | Q12 v0 posture: no blanket grants (already inexpressible after P2.7.2), browser-realm ergonomics deferred behind a per-realm template allowlist, full answer decide-by M3. A template is a PETITION SHORTCUT, never a pre-approval: it still raises exactly one prompt and the human still chooses from the two-rung ladder. | P2.7.3, P2.6.8 | A measurement, reported as a number into the M2 benchmark set: prompt count for a scripted 10-minute Firefox browsing session with and without the template (the consent-fatigue datum Q12 needs and nobody has). A parse test refusing any entry containing a wildcard, a CIDR, a port range, or more hosts than the cap. | `rust-core` |
 | **P2.7.6** ★ | Land the ssh-localhost demo as a scripted, reproducible adversarial suite — tests/integration/test_real_ssh_localhost.py — proving host loopback unreachable, abstract sockets confined, path sockets absent, zero outbound packets without a grant by capture, and one designated egress that works, expires and revokes. | Third-party binaries are used here deliberately: E2.6's gate has a repo-authored payload and discloses it, so this gate buys the independence back where it is cheap — ssh from OpenSSH, curl, ss/ip are ubiquitous and nobody here wrote them. | P2.7.1, P2.7.3, P2.7.4, P2.7.5, P2.6.2, P2.6.4 | Five measured claims. (1) ssh -o BatchMode=yes localhost fails to connect, while the harness proves the same sshd is reachable from outside the realm in the same run. (2) An abstract socket bound on the host is unreachable from the realm and reachable from outside it. (3) find / -type s inside the realm yields exactly the realm's own sockets | `rust-core` |
@@ -897,6 +911,54 @@ refuses rather than a temporary stand-in for the refusal it will give once the p
 exists, and **P2.7.3 still owes the proxy, the two delivery events and the served
 verb**. What #322 bought is grammar — a conformant version-2 client can mint the facet
 and ask, and survive both.
+
+#### P2.7.3, as landed
+
+**Landed 2026-12-24 ([#197](https://github.com/vitrin-os/vitrin-os/issues/197)).**
+The row above stands as the plan it was; this subsection is its acceptance
+record, and it discharges what the subsection above says P2.7.3 owes: the proxy,
+the two delivery events and the served verb.
+
+**What landed.** `services/egress-proxy/` (`vitrin-egress-proxy`), a host process
+the operator starts and names with `vitrind --egress-proxy SOCKET`; the core's
+half in `crates/vitrin-core/src/egress.rs`; and `egress` in `SERVED_VERB_BITS`,
+petitioned alone over exactly one `net:HOST:PORT`. A grant is used in two ways,
+judged by the same chokepoint on the same row, rate bucket and `once`: the
+principal's own `request_connect`, and an app in the grant's realm that connects
+through its realm's proxy address (`127.0.0.1:1080`, named in `http_proxy`,
+`https_proxy` and `ALL_PROXY`). Without a proxy an admitted `request_connect` is
+answered `internal`. When a grant ends, the proxy closes every connection made
+under it.
+
+**Deviation 1: no `setns`.** The row says the listening socket is made *"by
+setns-then-bind-then-setns-back"*. It is made by the realm's own PID 1 in
+`vitrin-realm-init`, which is already inside the network namespace, and handed
+to the core over `SCM_RIGHTS`; the core checks with `SIOCGSKNS` that it belongs
+to that realm's namespace and passes it to the proxy. `setns` moves one thread,
+and in the core that thread would be the compositor's, inside a realm. The key
+decision, a socket and not a router, is as written.
+
+**Deviation 2: the proxy is one process, not one per realm.** The row's title
+says *"per-realm egress proxy"*. The listening socket is per realm; the process
+behind all of them is one.
+
+**`consent_held` is not refused, although #197 asks for it.** The IDL says an
+egress use is never refused `consent_held` or `preempted`, because it does not
+contend for the human's attention, and the IDL wins over an issue. The core
+does what the IDL says.
+
+**Evidence.** `tests/integration/test_real_egress.py`, a mock-free property gate
+(real `curl` in a confined realm, an origin the harness starts) that measures
+how soon a grant's end refuses the next connection and cuts a live one. It is
+**not** a milestone gate.
+
+**Still open in E2.7.** The address pin (P2.7.4,
+[#198](https://github.com/vitrin-os/vitrin-os/issues/198)): a name is resolved
+again for every connection and `pinned_addrs` stays null. The templates (P2.7.5,
+[#199](https://github.com/vitrin-os/vitrin-os/issues/199)). ★P2.7.6
+([#200](https://github.com/vitrin-os/vitrin-os/issues/200)), which owns the
+packet capture, so *"a realm with no grant emits zero outbound packets"* is not
+measured yet. **M2.5 stays open**: that gate is not written.
 
 ### E2.8 — IME workstream (begins)
 
@@ -1388,6 +1450,13 @@ Three clusters decomposing in parallel independently claimed the same verb bit, 
 > table exists for and none of them moved; see the §1 block for the
 > `SERVED_VERB_BITS` value.
 
+> **CORRECTED 2026-12-24 BY P2.7.3
+> ([#197](https://github.com/vitrin-os/vitrin-os/issues/197)) — the 128 row's
+> "unserved — no proxy" has gone the same way.** The reference core serves
+> `egress` through `vitrin-egress-proxy`, and answers `internal` without one.
+> The page-19 row of the prose-page table below carries the same clause and is
+> corrected here too. No allocation moved.
+
 **The registry is repo-wide, not Phase-2-only.** The 512 row is the proof: WS-E is
 a workstream, not a Phase-2 epic, and its first task drafted `realm_launch` at
 **64** — already `designate_file`'s. A verb value is immutable once landed
@@ -1455,7 +1524,7 @@ gap below it stays reserved.
 | Q4 delegation depth | before spec 1.0-candidate | P2.3.5 |
 | Q9 standing-grant ergonomics | v0 at E2.6 | P2.6.8 (negative half) + P2.6.10 (positive half) |
 | Q12 egress ergonomics | v0 at E2.7; full by M3 | P2.7.5 |
-| Q13 consent-ladder human factors | review at E2.6 | P2.6.8, widened to **every verb Phase 2 serves** — each new verb ships admitted-but-refused `unsupported` until its copy exists, the staging `observe_cursor` still uses and `layout_*` used until WS-E.1.4 served both. **NOTE 2026-09-11 ([D-048](20-decision-log.md#d-048--the-durable-rungs-stay-unreachable-by-construction-through-the-change-that-will-one-day-inhabit-provenanceref-designate_file-gets-the-consent-copy-it-was-served-without-egresss-copy-is-staged-rather-than-rendered-and-publish_trees-waits-for-a-bit-that-does-not-exist)):** first review done, DERIVED, owner sign-off pending. **The staging rule was not applied to `designate_file`**: P2.6.6 served it before its considered copy existed, under a minimum line the catalogue test forced, and the exception is recorded rather than the rule rewritten. `egress` rode the rule and its copy is staged for P2.7.3; `publish_tree` has no bit and waits for P2.4.1 |
+| Q13 consent-ladder human factors | review at E2.6 | P2.6.8, widened to **every verb Phase 2 serves** — each new verb ships admitted-but-refused `unsupported` until its copy exists, the staging `observe_cursor` still uses and `layout_*` used until WS-E.1.4 served both. **NOTE 2026-09-11 ([D-048](20-decision-log.md#d-048--the-durable-rungs-stay-unreachable-by-construction-through-the-change-that-will-one-day-inhabit-provenanceref-designate_file-gets-the-consent-copy-it-was-served-without-egresss-copy-is-staged-rather-than-rendered-and-publish_trees-waits-for-a-bit-that-does-not-exist)):** first review done, DERIVED, owner sign-off pending. **The staging rule was not applied to `designate_file`**: P2.6.6 served it before its considered copy existed, under a minimum line the catalogue test forced, and the exception is recorded rather than the rule rewritten. `egress` rode the rule and its copy is staged for P2.7.3; `publish_tree` has no bit and waits for P2.4.1. **NOTE 2026-12-24:** `egress`'s copy landed with the proxy, in the words D-048's amendment records |
 | Q6 network codec | evaluated during Phase 2 | P2.9.5 |
 
 ---

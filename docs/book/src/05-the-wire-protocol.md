@@ -95,7 +95,7 @@ authentication, because the core created both ends itself.
 | `vitrin_layout_focus` | Focus facet (since wire version 2) — bind the output to the granted realm and send the human's own input there, one act |
 | `vitrin_layout_arrange` | Arrangement facet (since wire version 2) — fill the output, or compose at the app's own size; `place`, `resize`, `raise` and stacking are absent rather than refused |
 | `vitrin_powerbox` | Designation facet (since wire version 2) — ask the human to pick one file or one directory subtree and have the **descriptor** delivered: a file to the realm and the agent, a directory to the agent only; no path crosses the wire in either direction. **Served by `vitrind` since P2.6.6 landed the core-drawn picker** (issue #190); a deployment with no picker root it can open answers `internal` rather than serving a verb with nothing behind it, and the consent copy naming what approving it costs landed at P2.6.8 (issue #192, D-048) |
-| `vitrin_egress` | Egress facet (since wire version 2) — one outbound connection to the single `host:port` the grant names, handed back as a socket fd. **No deployment serves the `egress` verb**: `vitrind` mints the facet and refuses every `request_connect` `not_granted` (issue #322), because the out-of-core mediating proxy does not exist |
+| `vitrin_egress` | Egress facet (since wire version 2) — one outbound connection to the single `host:port` the grant names, handed back as a socket fd. **Served by `vitrind`** through `vitrin-egress-proxy`, a process the operator starts outside the core and names with `--egress-proxy`; a deployment without one answers `internal`. The address a name resolves to is not pinned to the grant yet (issue #198) |
 
 Each has a prose page under
 [`docs/protocol/`](https://github.com/vitrin-os/vitrin-os/tree/main/docs/protocol).
@@ -202,19 +202,13 @@ Version 0 is frozen for Phase 1 — **not forever**. The wire integer is now
   This core **dispatches** the messages as of issue #322 — `get_powerbox`
   mints, and until P2.6.6 both requests on the facet it mints refused
   `not_granted` recoverably. Before #322 it had no arm for any of the three,
-  so sending one was fatal `invalid_opcode` rather than a mint or a refusal;
+  so sending one was fatal `invalid_opcode` rather than a mint or a refusal,
+  and the same held for `get_egress` and `request_connect`;
 - the `egress` verb (128, at P2.7.2) and the `net:HOST:PORT` value its
-  authority is named with. That half landed as **a verb bit and a `resource`
-  grammar, and no message at all**; its facet followed separately. Every
-  deployment still refuses the verb `unsupported`, because the out-of-core
-  proxy a connection would be made through does not exist — a facet is a
-  request to ask through, not a mechanism to answer with. `get_egress` and
-  `vitrin_egress.request_connect` were unhandled on the same terms, and issue
-  #322 closed both halves at once: the **five** requests this core did not
-  dispatch were the two mints and the three facet requests behind them — not
-  the two mints alone, which is what this list said while the two facets were
-  landing on parallel branches, and the count is why one fix had to cover all
-  five;
+  authority is named with. A petition for it names it alone, over exactly one
+  such value; anything else resolves `unsupported`. This core serves it
+  through an out-of-core proxy (P2.7.3), and an app in the realm may use the
+  same grant without any wire message, through its realm's proxy address;
 - the `capacity` refusal code and the `layout_held` outcome;
 - on `vitrin_shim_session`, the cross-realm clipboard, the pointer
   constraints and the idle inhibit (`request_selection`, `offer_selection`,

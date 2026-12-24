@@ -1033,10 +1033,15 @@ pub(crate) struct PinnedAddrs(Vec<IpAddr>);
 
 impl PinnedAddrs {
     /// `None` for no addresses: a pin that admits nothing is not a pin.
+    ///
+    /// `0.0.0.0` and `::` are left out. They name no host, and a connection to
+    /// one reaches the machine that makes it, which is not what a human reads
+    /// on the card.
     pub fn new(addresses: &[IpAddr]) -> Option<Self> {
         let mut kept = Vec::new();
         for address in addresses.iter().map(IpAddr::to_canonical) {
-            if !kept.contains(&address) && kept.len() < MAX_ADDRESSES {
+            let fits = !address.is_unspecified() && kept.len() < MAX_ADDRESSES;
+            if fits && !kept.contains(&address) {
                 kept.push(address);
             }
         }
@@ -2899,6 +2904,10 @@ mod tests {
     fn a_pin_holds_each_address_once_in_order_and_no_more_than_the_bound() {
         let given = [B, "::ffff:192.0.2.1", A, B, "2001:db8::1"];
         assert_eq!(pin(&given).addresses(), ips(&[B, A, "2001:db8::1"]));
+        // Each of these is this machine by another name.
+        let nowhere = ["0.0.0.0", "::", "::ffff:0.0.0.0"];
+        assert_eq!(PinnedAddrs::new(&ips(&nowhere)), None);
+        assert_eq!(pin(&["0.0.0.0", A]).addresses(), ips(&[A]));
         let many: Vec<IpAddr> = (0..=255).map(|n| [192, 0, 2, n].into()).collect();
         let kept = PinnedAddrs::new(&many).unwrap();
         assert_eq!(kept.addresses(), &many[..MAX_ADDRESSES]);

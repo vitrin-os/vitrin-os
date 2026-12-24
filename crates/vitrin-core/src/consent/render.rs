@@ -47,7 +47,7 @@ use std::time::Duration;
 
 use super::{Choice, PanelContent, PromptContent};
 use crate::designation::{AskedFor, DesignationId};
-use crate::grants::{GrantId, PersistenceRung, RealmId, ResourceRef};
+use crate::grants::{GrantId, PersistenceRung, PinnedAddrs, RealmId, ResourceRef};
 use crate::grants_panel::register::RealmCopy;
 use crate::identity::PrincipalIdentity;
 use crate::paint::canvas::{Canvas, Rect};
@@ -323,10 +323,6 @@ const MAX_ENDPOINT_LINES: usize = 12;
 /// are all the grant will reach. No such field for a host that is an address:
 /// the endpoint says it already.
 const LABEL_ONLY_AT: &str = "Only at the addresses that name points to now";
-/// Lines the addresses may take. All of them are drawn, for the reason above:
-/// an address left off the card is one nobody approved.
-/// `every_pinned_address_is_on_the_card` holds that this is enough for any pin.
-const MAX_ADDRESS_LINES: usize = 12;
 const LABEL_EXPIRES: &str = "Expires";
 /// What an unbounded (`expiry_ms == 0`) petition says. Honest about where the
 /// bound then comes from: the rung the human picks below.
@@ -976,6 +972,27 @@ fn draw_panel(
     slots
 }
 
+/// The addresses in as few lines as hold them, and none of them on two: `127.`
+/// at the end of one line and `0.0.1` on the next is not an address a human
+/// recognizes. Every one is there, because one left off the card is one nobody
+/// approved.
+fn address_lines(pinned: &PinnedAddrs, text: &mut Text) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for address in pinned.addresses() {
+        match lines.last_mut() {
+            Some(last) if text.width(&format!("{last}, {address},"), VALUE_PX) <= CONTENT_W => {
+                *last = format!("{last}, {address}");
+            }
+            Some(last) => {
+                last.push(',');
+                lines.push(address.to_string());
+            }
+            None => lines.push(address.to_string()),
+        }
+    }
+    lines
+}
+
 /// The card's rows, top to bottom.
 fn rows(prompt: &PromptContent, text: &mut Text) -> Vec<Row> {
     let mut rows = Vec::new();
@@ -1043,11 +1060,10 @@ fn rows(prompt: &PromptContent, text: &mut Text) -> Vec<Row> {
             .iter()
             .filter(|_| endpoint.address().is_none());
         for pinned in pinned {
-            let all: Vec<String> = pinned.addresses().iter().map(ToString::to_string).collect();
             line(&mut rows, LABEL_ONLY_AT.to_string(), LABEL_PX, MUTED_FG);
             rows.push(Row::Space(LABEL_GAP));
-            for wrapped in text.wrap(&all.join(", "), VALUE_PX, CONTENT_W, MAX_ADDRESS_LINES) {
-                line(&mut rows, wrapped, VALUE_PX, VALUE_FG);
+            for addresses in address_lines(pinned, text) {
+                line(&mut rows, addresses, VALUE_PX, VALUE_FG);
             }
             rows.push(Row::Space(GROUP_GAP));
         }
@@ -2138,10 +2154,16 @@ mod tests {
         let lines = line_texts(&prompt, &mut text);
         let at = lines.iter().position(|l| l == LABEL_ONLY_AT).unwrap();
         let end = lines.iter().position(|l| l == LABEL_REQUESTS).unwrap();
-        // A line may end inside an address, so spaces say nothing here.
-        let drawn = lines[at + 1..end].concat().replace(' ', "");
+        let drawn = &lines[at + 1..end];
+        let whole: Vec<&str> = drawn
+            .iter()
+            .flat_map(|line| line.trim_end_matches(',').split(", "))
+            .collect();
         let expected: Vec<String> = addresses.iter().map(ToString::to_string).collect();
-        assert_eq!(drawn, expected.join(","));
+        assert_eq!(whole, expected, "none left out, and none on two lines");
+        for line in drawn {
+            assert!(text.width(line, VALUE_PX) <= CONTENT_W, "{line}");
+        }
     }
 
     /// Every text line one card renders, in order — the lines a human reads.

@@ -811,8 +811,12 @@ impl ConsentSurface {
     ///
     /// Accepted deliberately, on three grounds. It **fails closed**: an
     /// unanswerable prompt hits the consent timeout and resolves `timed_out`,
-    /// so the outcome is refusal, never a silent grant. It is **not reachable
-    /// in practice**: the card is 560x381 against a 1280x800 default. And the
+    /// so the outcome is refusal, never a silent grant. It takes a **small
+    /// output**: the plain card is 560x381 against a 1280x800 default. An
+    /// `egress` card is as tall as what it names, and a petitioner picks that:
+    /// 741 rows for a short host with [`vitrin_egress_proxy::MAX_ADDRESSES`]
+    /// of the longest addresses, 860 with the widest host too (`limits.md`
+    /// publishes it). None of that may be left off the card instead. And the
     /// fix would be **responsive layout** — a card that reflows to its output
     /// — which is presentation policy PRD Doc 2 §2 keeps out of the core, and
     /// would mean the golden could only ever pin one of infinitely many

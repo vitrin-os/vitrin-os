@@ -212,7 +212,7 @@ use crate::paint::centered;
 use crate::paint::transcript::Transcript;
 pub(crate) use indicator::TrustedIndicator;
 use render::Card;
-pub(crate) use render::PickerContent;
+pub(crate) use render::{GrantsContent, PickerContent};
 
 /// The trusted frame's width, in view pixels (issue #85). Wide enough to read
 /// as a deliberate coloured band around the card rather than a hairline a
@@ -520,6 +520,11 @@ pub(crate) struct ConsentSurface {
     /// here as well — belt and braces, because two cards centred on one view
     /// would put two security questions in the same pixels.
     picker: Option<PickerContent>,
+    /// The **grants panel's card**, if it is up (P2.6.10, issue #194).
+    ///
+    /// A third field for [`Self::picker`]'s reason, and under its rule: at
+    /// most one of the three is ever `Some`.
+    grants: Option<GrantsContent>,
     /// Bumped on every change to `prompt` — the [`crate::scene::Scene`]
     /// pattern (module docs), which is what forces a recomposite when a
     /// prompt appears or disappears.
@@ -545,6 +550,7 @@ impl ConsentSurface {
         Self {
             prompt: None,
             picker: None,
+            grants: None,
             generation: 0,
             card: None,
             card_generation: 0,
@@ -570,12 +576,12 @@ impl ConsentSurface {
     /// Replacing a prompt is legal at this level and is how a queue
     /// advances; `raise`/`lower` own which petition is at the front.
     pub(in crate::consent) fn show(&mut self, prompt: PromptContent) {
-        if self.picker.is_some() {
-            // Unreachable: `ConsentGrab::raise` refuses over a raised picker
+        if self.picker.is_some() || self.grants.is_some() {
+            // Unreachable: `ConsentGrab::raise` refuses over any raised card
             // before it gets here. Refused rather than asserted, because the
             // failure mode of getting it wrong is two security questions in
             // one rectangle, and an assertion vanishes in a release build.
-            tracing::error!("refusing to draw a consent card over a raised picker");
+            tracing::error!("refusing to draw a consent card over a card that is already up");
             return;
         }
         self.prompt = Some(prompt);
@@ -598,14 +604,34 @@ impl ConsentSurface {
     ///
     /// `true` when something visible changed.
     pub(in crate::consent) fn show_picker(&mut self, content: PickerContent) -> bool {
-        if self.prompt.is_some() {
-            tracing::error!("refusing to draw a picker over a raised consent card");
+        if self.prompt.is_some() || self.grants.is_some() {
+            tracing::error!("refusing to draw a picker over a card that is already up");
             return false;
         }
         if self.picker.as_ref() == Some(&content) {
             return false;
         }
         self.picker = Some(content);
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
+    /// Put the **grants panel's card** up, or replace the one that is up.
+    ///
+    /// [`Self::show_picker`]'s sibling and on its terms: called every round,
+    /// idempotent on unchanged content, reachable from outside
+    /// `crate::consent` only through [`grab::ConsentGrab::show_grants`].
+    ///
+    /// `true` when something visible changed.
+    pub(in crate::consent) fn show_grants(&mut self, content: GrantsContent) -> bool {
+        if self.prompt.is_some() || self.picker.is_some() {
+            tracing::error!("refusing to draw the grants panel over a card that is already up");
+            return false;
+        }
+        if self.grants.as_ref() == Some(&content) {
+            return false;
+        }
+        self.grants = Some(content);
         self.generation = self.generation.wrapping_add(1);
         true
     }
@@ -654,10 +680,12 @@ impl ConsentSurface {
     /// releasing the input grab and clearing the registry's `prompt_shown`
     /// flag.
     pub(in crate::consent) fn dismiss(&mut self) {
-        // Both cards, in one call: `lower` and `lower_picker` each know which
-        // subject they own, and a dismiss that cleared only one of them would
-        // leave the other composited with nothing holding the grab.
-        let was_up = self.prompt.take().is_some() | self.picker.take().is_some();
+        // Every card, in one call: each of the grab's lowering paths knows
+        // which subject it owns, and a dismiss that cleared only one of them
+        // would leave another composited with nothing holding the grab.
+        let was_up = self.prompt.take().is_some()
+            | self.picker.take().is_some()
+            | self.grants.take().is_some();
         if was_up {
             self.card = None;
             self.generation = self.generation.wrapping_add(1);
@@ -689,17 +717,17 @@ impl ConsentSurface {
         self.dismiss();
     }
 
-    /// Whether this surface has a card on screen, of **either** kind.
+    /// Whether this surface has a card on screen, of **any** kind.
     ///
-    /// The question every "is something of the core's up" decision means: both
-    /// cards are drawn here and both hold the human's input. Asking
+    /// The question every "is something of the core's up" decision means:
+    /// every card is drawn here and every one holds the human's input. Asking
     /// [`Self::prompt`] instead left a raised picker holding the keyboard
     /// behind a client's own texture (GHSA-45q9-f9p4-7gmm).
     pub fn card_is_up(&self) -> bool {
-        self.prompt.is_some() || self.picker.is_some()
+        self.prompt.is_some() || self.picker.is_some() || self.grants.is_some()
     }
 
-    /// The *petition* prompt currently up, if any. `None` while the picker is
+    /// The *petition* prompt currently up, if any. `None` while another card is
     /// up: to ask whether anything is on screen, use [`Self::card_is_up`].
     pub fn prompt(&self) -> Option<&PromptContent> {
         self.prompt.as_ref()
@@ -713,20 +741,22 @@ impl ConsentSurface {
 
     /// The rasterized card, rendering it if the cache is cold or stale.
     ///
-    /// One cache for two card kinds, keyed on the one generation counter that
-    /// both [`Self::show`] and [`Self::show_picker`] bump — so a picker
+    /// One cache for every card kind, keyed on the one generation counter that
+    /// [`Self::show`], [`Self::show_picker`] and [`Self::show_grants`] bump — so a picker
     /// replacing a prompt (or the reverse) can no more present a stale raster
     /// than a second petition can.
     fn card(&mut self) -> Option<&Card> {
-        if self.prompt.is_none() && self.picker.is_none() {
+        if !self.card_is_up() {
             return None;
         }
         if self.card.is_none() || self.card_generation != self.generation {
-            self.card = match (self.prompt.as_ref(), self.picker.as_ref()) {
-                (Some(prompt), _) => Some(render::rasterize(prompt)),
-                (None, Some(picker)) => Some(render::rasterize_picker(picker)),
-                (None, None) => unreachable!("checked immediately above"),
-            };
+            // At most one is up, so the order is not a priority.
+            self.card = self
+                .prompt
+                .as_ref()
+                .map(render::rasterize)
+                .or_else(|| self.picker.as_ref().map(render::rasterize_picker))
+                .or_else(|| self.grants.as_ref().map(render::rasterize_grants));
             self.card_generation = self.generation;
         }
         self.card.as_ref()
@@ -2125,6 +2155,188 @@ pub(crate) mod tests {
                  the capture says nothing"
             );
         }
+    }
+
+    /// A grants panel with every kind of row on it: two live grants, a file
+    /// under the first, and a folder whose grant is gone, with the first grant
+    /// selected (P2.6.10, issue #194).
+    pub(crate) fn grants_fixture() -> GrantsContent {
+        use crate::paint::transcript::encode;
+        let row = |name: &str, tag: &str| PanelRow {
+            name: encode(name.as_bytes()),
+            tag: Some(encode(tag.as_bytes())),
+        };
+        GrantsContent {
+            grants: 2,
+            handed: 2,
+            panel: PanelContent {
+                rows: vec![
+                    row("realm-0: vitrin://local/agent/editor", "#3"),
+                    row("r\u{e9}port.txt", "file"),
+                    row("realm-1: vitrin://local/agent/mailer", "#5"),
+                    row("photos", "dir"),
+                ],
+                highlight: Some(0),
+                offset: 0,
+                total: 4,
+                query: encode(b""),
+            },
+            detail: Some(render::GrantsDetail::Grant {
+                grant: crate::grants::GrantId::from_u64_for_test(3),
+                principal: PrincipalIdentity::parse("vitrin://local/agent/editor").unwrap(),
+                realm: RealmId::new("realm-0"),
+                resource: crate::grants::ResourceRef::WholeRealm,
+                verbs: Verb::OBSERVE | Verb::DESIGNATE_FILE,
+                persistence: PersistenceRung::WhileRunning,
+                expiry: Some(std::time::Duration::from_secs(3600)),
+                spent: false,
+                handed: 1,
+            }),
+            focus: crate::picker::session::Focus::Listing,
+        }
+    }
+
+    /// **The P2.6.10 visual golden: the grants panel's card, pinned exactly**
+    /// (issue #194). [`picker_card_golden`]'s harness and its caveat: the ink
+    /// map cannot witness a tint, and the `blake3` line can.
+    ///
+    /// ```sh
+    /// VITRIN_REGEN_GOLDEN=1 cargo test -p vitrin-core grants_card_golden
+    /// ```
+    #[test]
+    fn grants_card_golden() {
+        let card = render::rasterize_grants(&grants_fixture());
+        let rendered = format!(
+            "# vitrind grants-panel card -- P2.6.10 visual golden\n\
+             # Regenerate: VITRIN_REGEN_GOLDEN=1 cargo test -p vitrin-core grants_card_golden\n\
+             # One character per 8x8 block of the rasterized card, by MEAN LUMINANCE -- so the\n\
+             # picture below cannot witness a tint. The blake3 line covers the full RGBA buffer.\n\
+             size {}x{}\n\
+             blake3 {}\n\
+             controls {}\n\
+             choices {}\n\
+             {}",
+            card.width,
+            card.height,
+            ObservationDigest::of(&card.rgba).to_hex(),
+            card.controls
+                .iter()
+                .map(|b| format!(
+                    "{}@{},{},{}x{}",
+                    b.action.label().replace(' ', "-"),
+                    b.rect.x,
+                    b.rect.y,
+                    b.rect.w,
+                    b.rect.h
+                ))
+                .collect::<Vec<_>>()
+                .join(" "),
+            // Always none: nothing on this card can answer a petition.
+            card.buttons.len(),
+            ink_map(&card)
+        );
+
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/grants_card.txt");
+        if std::env::var_os("VITRIN_REGEN_GOLDEN").is_some() {
+            std::fs::write(path, &rendered).expect("golden regeneration must be writable");
+        }
+        let committed = std::fs::read_to_string(path)
+            .expect("committed grants golden exists (regenerate: VITRIN_REGEN_GOLDEN=1)");
+        assert_eq!(
+            committed, rendered,
+            "the rendered grants panel no longer matches \
+             crates/vitrin-core/tests/golden/grants_card.txt; if the card's design changed \
+             deliberately, regenerate with VITRIN_REGEN_GOLDEN=1 and read the blake3 line too"
+        );
+    }
+
+    /// The panel is on the human's screen, framed in the session secret, and
+    /// not one colour of it is in a capture: an agent with an observe grant
+    /// must not be able to read who else holds one.
+    #[test]
+    fn the_grants_panel_is_framed_and_never_reaches_a_capture() {
+        const W: u32 = 900;
+        const H: u32 = 900;
+        let indicator = TrustedIndicator::for_test();
+        let mut consent = ConsentSurface::new(indicator);
+        assert!(consent.show_grants(grants_fixture()));
+        let mut scene = crate::scene::Scene::new();
+        scene.commit(
+            crate::scene::SurfaceContent::from_rgba(flat_view(W, H, [90, 90, 90]), W, H)
+                .expect("client surface"),
+        );
+        let capture = scene.compose((W, H).into());
+        let human = crate::backend::compose_human_visible(
+            &scene,
+            &mut consent,
+            &mut crate::lock::LockSurface::new(TrustedIndicator::for_test()),
+            &crate::backend::blank::BlankSurface::for_test(),
+            &mut crate::status::StatusStrip::new(crate::status::StatusConfig::off()),
+            (W, H).into(),
+            false,
+        );
+
+        let card = render::rasterize_grants(&grants_fixture());
+        let (x, y, cw, ch) = consent.card_rect(W, H).expect("the panel is up");
+        assert_eq!((cw, ch), (card.width, card.height));
+        assert!(x >= 0 && y >= 0, "the fixture card fits this view");
+        for row in 0..ch {
+            let run = cw as usize * BYTES_PER_PIXEL;
+            let d = ((y as u32 + row) as usize * W as usize + x as usize) * BYTES_PER_PIXEL;
+            let s = row as usize * run;
+            assert_eq!(&human[d..d + run], &card.rgba[s..s + run], "row {row}");
+        }
+        assert_eq!(
+            px(
+                &human,
+                W,
+                (x - TRUST_FRAME_THICKNESS as i32 / 2) as u32,
+                (y - TRUST_FRAME_THICKNESS as i32 / 2) as u32
+            ),
+            indicator.color(),
+            "without the ring a forged panel is indistinguishable from this one"
+        );
+        let colours = |buf: &[u8]| -> std::collections::HashSet<[u8; 4]> {
+            buf.chunks_exact(BYTES_PER_PIXEL)
+                .map(|p| [p[0], p[1], p[2], p[3]])
+                .collect()
+        };
+        assert!(
+            colours(&card.rgba).len() > 64,
+            "the card has real text on it"
+        );
+        assert!(
+            colours(&capture).is_disjoint(&colours(&card.rgba)),
+            "a colour of the panel reached a captured frame"
+        );
+    }
+
+    /// One card at a time, whichever of the three is up, and dismissing takes
+    /// the panel down with nothing left behind.
+    #[test]
+    fn the_grants_panel_shares_the_screen_with_no_other_card() {
+        let mut surface = ConsentSurface::new(TrustedIndicator::for_test());
+        assert!(surface.show_grants(grants_fixture()));
+        let generation = surface.generation();
+        assert!(!surface.show_grants(grants_fixture()), "nothing changed");
+        assert!(!surface.show_picker(picker_fixture()));
+        surface.show(prompt_fixture());
+        assert!(surface.prompt().is_none());
+        assert_eq!(surface.generation(), generation, "refusals change nothing");
+
+        assert!(surface.card_is_up());
+        surface.dismiss();
+        assert!(!surface.card_is_up());
+        let clean = flat_view(900, 900, [0x40, 0x50, 0x60]);
+        let mut after = clean.clone();
+        surface.composite_over(&mut after, 900, 900);
+        assert_eq!(after, clean);
+
+        surface.show(prompt_fixture());
+        assert!(!surface.show_grants(grants_fixture()));
+        surface.dismiss();
+        surface.show_picker(picker_fixture());
+        assert!(!surface.show_grants(grants_fixture()));
     }
 
     /// A picker and a consent card cannot be on screen at once.

@@ -65,6 +65,7 @@
 //!                     navigate <up|down|in|out|first|last|page-up|page-down>
 //!                     confirm
 //!                     cancel
+//!                     grants
 //!
 //!   core -> harness   vitrin-consent-injector 1            (banner, once)
 //!                     raised <petition_id> <token>          (unsolicited edge)
@@ -76,6 +77,8 @@
 //!                     picker <none|shown> <designation|-> <cursor|-> <visible>
 //!                            <listing|confirm|cancel|-> <selected-hex|->
 //!                     picker-ack <queued|no-picker>
+//!                     grants <none|shown> <row|-> <listing|confirm|cancel|->
+//!                            <row,row,...|->
 //! ```
 //!
 //! # The picker's four verbs (P2.6.6, issue #190)
@@ -99,6 +102,15 @@
 //! directory of ten thousand entries would be an unbounded reply on a channel
 //! whose every other message is bounded, and a harness that needs to find a
 //! row can type into the filter and read `visible` shrink.
+//!
+//! # The grants panel (P2.6.10, issue #194)
+//!
+//! `grants` is a read, as `list` is: the panel's rows in the order it drew
+//! them, each `grant:<id>` or `handed:<designation>`, and which one is
+//! selected. `navigate`, `confirm` and `cancel` drive whichever of the two
+//! keyboard cards is up, as the same keys would; at most one can be. Nothing
+//! here *raises* the panel. Only the physical chord does, so a gate presses it
+//! on the `physical-input-injector` channel.
 //!
 //! **The injector never reports an authority outcome.** It reports *edges*
 //! (a card went up, a card came down) and *message acceptance* (`queued`
@@ -259,6 +271,9 @@ pub(crate) enum Request {
     /// then a `Confirm` — which is exactly the sequence a keyboard produces,
     /// through exactly the same state machine.
     Cancel,
+    /// Snapshot the raised grants panel (P2.6.10). A **read**, as
+    /// [`Self::List`] is.
+    Grants,
 }
 
 /// What the core did with a picker verb. Never an authority outcome, and
@@ -417,6 +432,7 @@ pub(crate) fn parse_request(line: &str) -> Option<Request> {
         "navigate" => Request::Navigate(parse_motion(fields.next()?)?),
         "confirm" => Request::Confirm,
         "cancel" => Request::Cancel,
+        "grants" => Request::Grants,
         _ => return None,
     };
     // A trailing field is a different message, not a decorated one.
@@ -1227,6 +1243,7 @@ mod tests {
             "describe",
             "band",
             "list",
+            "grants",
             "confirm",
             "cancel",
         ] {
@@ -1243,6 +1260,7 @@ mod tests {
         assert_eq!(parse_request("describe"), Some(Request::Describe));
         assert_eq!(parse_request("band"), Some(Request::Band));
         assert_eq!(parse_request("list"), Some(Request::List));
+        assert_eq!(parse_request("grants"), Some(Request::Grants));
         assert_eq!(parse_request("confirm"), Some(Request::Confirm));
         assert_eq!(parse_request("cancel"), Some(Request::Cancel));
         assert_eq!(
@@ -1260,6 +1278,7 @@ mod tests {
         assert_eq!(parse_request("navigate Down"), None);
         assert_eq!(parse_request("navigate down extra"), None);
         assert_eq!(parse_request("list extra"), None);
+        assert_eq!(parse_request("grants extra"), None);
         assert_eq!(parse_request("confirm extra"), None);
         let token = PromptToken::from_bytes([0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]);
         assert_eq!(token.to_hex(), "0123456789abcdef");

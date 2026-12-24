@@ -182,6 +182,12 @@ mod deadman;
 /// of delivery**, because a delivered descriptor is authority the core cannot
 /// recall.
 mod designation;
+/// **The grants panel** (P2.6.10, issue #194): the core-drawn card on which a
+/// human sees every live grant and every file or folder handed over under one,
+/// and revokes one grant without touching the others. Raised by a physical
+/// chord, drawn on the consent surface, never in a capture. It reads and flips
+/// rows of the grant table and judges no use.
+mod grants_panel;
 /// Input intake & routing (P1.3.7): origin tagging at intake (backward
 /// requirement B2), view→surface coordinate mapping, and the preemption
 /// hook point. The nested backend feeds it host input at runtime, and the
@@ -767,6 +773,21 @@ USAGE:
                                 --screenshot-dir was not given (a configured
                                 gesture with nowhere to write is a key that
                                 silently does nothing).
+    vitrind [--grants-chord CHORD]
+                                The chord that raises the GRANTS PANEL: every
+                                live grant, every file or folder handed over
+                                under one, and a way to revoke one grant without
+                                touching the others. Arrows choose, Enter
+                                revokes, Tab reaches the buttons.
+                                MOD[+MOD...]+KEY, same vocabulary as
+                                --lock-chord. Default: ctrl+alt+home. The chord
+                                is CONSUMED, and only the human's own keyboard
+                                can press it. Revoking stops future use and
+                                takes back no file already handed over. Pressed
+                                while another card is up, it brings the panel
+                                up next. Startup FAILS if its key is also
+                                another core chord's. Plain --headless has no
+                                keyboard, so there the panel cannot be raised.
     vitrind [--isolation MODE]  How much confinement every realm this session
                                 spawns gets. `default` (the default) puts each
                                 realm in its own user, mount, PID, IPC, UTS and
@@ -1023,6 +1044,9 @@ enum Action {
         /// really can press it -- which is what gives this mechanism a
         /// mock-free gate at all.
         screenshot: screenshot::ScreenshotConfig,
+        /// The chord that raises the grants panel (P2.6.10, issue #194). In
+        /// every mode, for the reason `screenshot` is.
+        grants: chord::ModChord,
         /// The status strip's policy (WS-E.2.3, issue #215): whether to draw
         /// one, how tall, and which clock.
         ///
@@ -1119,6 +1143,9 @@ enum Action {
         /// The screenshot key's policy (WS-E.2.4, issue #216). Accepted here
         /// as well as on [`Action::RunNested`] -- see that variant's field.
         screenshot: screenshot::ScreenshotConfig,
+        /// The chord that raises the grants panel (P2.6.10, issue #194). In
+        /// every mode, for the reason `screenshot` is.
+        grants: chord::ModChord,
         /// The status strip's policy (WS-E.2.3, issue #215). Accepted here as
         /// well as on [`Action::RunNested`] -- see that variant's field for why
         /// this one is not backend-gated.
@@ -1155,6 +1182,9 @@ enum Action {
         /// additionally requires `--keymap` — see [`Action::RunDrm::keymap`].
         lock: lock::LockConfig,
         screenshot: screenshot::ScreenshotConfig,
+        /// The chord that raises the grants panel (P2.6.10, issue #194). In
+        /// every mode, for the reason `screenshot` is.
+        grants: chord::ModChord,
         status: status::StatusConfig,
         /// `--blank-idle SECS` (WS-E.4.3, issue #223): power the panel down
         /// after SECS with no physical input, `None` for never.
@@ -1365,6 +1395,7 @@ fn parse_args<'a, I: IntoIterator<Item = &'a str>>(args: I) -> Result<Action, St
     let mut lock_chord: Option<chord::ModChord> = None;
     let mut screenshot_dir: Option<PathBuf> = None;
     let mut screenshot_chord: Option<chord::ModChord> = None;
+    let mut grants_chord: Option<chord::ModChord> = None;
     let mut lock_idle: Option<Duration> = None;
     let mut blank_idle: Option<Duration> = None;
     let mut lock_passphrase: Option<PathBuf> = None;
@@ -1499,6 +1530,17 @@ fn parse_args<'a, I: IntoIterator<Item = &'a str>>(args: I) -> Result<Action, St
                     &mut screenshot_chord,
                     "--screenshot-chord",
                     screenshot::DEFAULT_SCREENSHOT_CHORD,
+                    value,
+                )?;
+            }
+            "--grants-chord" => {
+                let value = args.next().ok_or(
+                    "`--grants-chord` requires a chord (e.g. `--grants-chord ctrl+alt+home`)",
+                )?;
+                set_mod_chord(
+                    &mut grants_chord,
+                    "--grants-chord",
+                    grants_panel::chord::DEFAULT_GRANTS_CHORD,
                     value,
                 )?;
             }
@@ -1687,6 +1729,13 @@ fn parse_args<'a, I: IntoIterator<Item = &'a str>>(args: I) -> Result<Action, St
                         &mut screenshot_chord,
                         "--screenshot-chord",
                         screenshot::DEFAULT_SCREENSHOT_CHORD,
+                        value,
+                    )?;
+                } else if let Some(value) = other.strip_prefix("--grants-chord=") {
+                    set_mod_chord(
+                        &mut grants_chord,
+                        "--grants-chord",
+                        grants_panel::chord::DEFAULT_GRANTS_CHORD,
                         value,
                     )?;
                 } else if let Some(value) = other.strip_prefix("--backlight-device=") {
@@ -1911,10 +1960,59 @@ fn parse_args<'a, I: IntoIterator<Item = &'a str>>(args: I) -> Result<Action, St
             }
         }
     }
+    // **The grants-panel chord** (P2.6.10, issue #194), under the rule and the
+    // scope of the check above, one list longer.
+    let grants = grants_chord.unwrap_or_else(|| {
+        chord::ModChord::parse(grants_panel::chord::DEFAULT_GRANTS_CHORD)
+            .expect("the default grants chord is in the vocabulary")
+    });
+    {
+        let mut owned = vec![
+            (
+                dead_man.chord.keysym(),
+                "--dead-man-chord",
+                dead_man.chord.name().to_string(),
+            ),
+            (
+                attention.keysym(),
+                "--attention-chord",
+                attention.name().to_string(),
+            ),
+            (
+                clipboard.keysym(),
+                "--clipboard-key",
+                clipboard.name().to_string(),
+            ),
+            (
+                screenshot_chord.trigger_keysym(),
+                "--screenshot-chord",
+                screenshot_chord.spelling(),
+            ),
+        ];
+        if !matches!(mode, Some(Mode::Headless)) {
+            owned.push((
+                lock_chord.trigger_keysym(),
+                "--lock-chord",
+                lock_chord.spelling(),
+            ));
+        }
+        for (keysym, flag, name) in owned {
+            if grants.trigger_keysym() == keysym {
+                return Err(format!(
+                    "`--grants-chord` `{}` uses the same key as `{flag}` `{name}`: the core's \
+                     physical chords must not share a key. The dead-man watcher detects in the \
+                     router's UNCONDITIONAL observe tap, so a chord sharing its key would arm \
+                     the human's off-switch every time they used it -- and no hook ordering can \
+                     prevent that, because nothing is allowed to blind that tap",
+                    grants.spelling()
+                ));
+            }
+        }
+    }
     // **The VT escape reserves `f1`..`f12` from every other core chord, on
     // bare metal only** (WS-E.3.5, D-031).
     //
-    // Same rule and same reason as the four refusals above, one list longer:
+    // Same rule and same reason as the refusals above, one list longer:
     // the dead-man watcher detects in the router's UNCONDITIONAL observe tap,
     // so a chord sharing a key with `Ctrl-Alt-F<n>` would arm the human's
     // off-switch every single time they left the VT, and no hook ordering can
@@ -1928,8 +2026,8 @@ fn parse_args<'a, I: IntoIterator<Item = &'a str>>(args: I) -> Result<Action, St
     //
     // The cost is published: `deadman::Chord`'s usable vocabulary drops from
     // 19 keys to 7 on bare metal. Nothing collides on a default command line
-    // -- the shipped defaults are `esc`, `super`, `insert`, `ctrl+print` and
-    // `ctrl+alt+delete`, with no F-key among them.
+    // -- the shipped defaults are `esc`, `super`, `insert`, `ctrl+print`,
+    // `ctrl+alt+delete` and `ctrl+alt+home`, with no F-key among them.
     #[cfg(feature = "drm-backend")]
     if matches!(mode, Some(Mode::Drm)) {
         let reserved = vt::reserved_triggers();
@@ -1963,6 +2061,7 @@ fn parse_args<'a, I: IntoIterator<Item = &'a str>>(args: I) -> Result<Action, St
                 "--screenshot-chord",
                 screenshot_chord.spelling(),
             ),
+            (grants.trigger_keysym(), "--grants-chord", grants.spelling()),
         ] {
             if let Some(taken) = reserved.iter().find(|t| t.keysym() == keysym) {
                 return Err(format!(
@@ -2266,6 +2365,7 @@ fn parse_args<'a, I: IntoIterator<Item = &'a str>>(args: I) -> Result<Action, St
                 on_seat_change: lock::SeatChangePolicy::default(),
             },
             screenshot,
+            grants,
             status,
         }),
         (Some(Mode::Nested), Some(_)) => Err("`--size` is only valid with `--headless`".into()),
@@ -2300,6 +2400,7 @@ fn parse_args<'a, I: IntoIterator<Item = &'a str>>(args: I) -> Result<Action, St
                 on_seat_change: lock_on_seat_change.unwrap_or_default(),
             },
             screenshot,
+            grants,
             status,
             blank_idle,
             backlight,
@@ -2354,6 +2455,7 @@ fn parse_args<'a, I: IntoIterator<Item = &'a str>>(args: I) -> Result<Action, St
             #[cfg(feature = "physical-input-injector")]
             physical_input_fd,
             screenshot,
+            grants,
             status,
         }),
         (None, Some(_)) => Err("`--size` requires `--headless`".into()),
@@ -2908,6 +3010,7 @@ fn main() -> ExitCode {
             clipboard,
             lock,
             screenshot,
+            grants,
             status,
         } => {
             init_tracing();
@@ -2935,6 +3038,7 @@ fn main() -> ExitCode {
                         attention,
                         clipboard,
                         screenshot_chord,
+                        grants,
                         lock,
                         status,
                         seed,
@@ -2956,6 +3060,7 @@ fn main() -> ExitCode {
             clipboard,
             lock,
             screenshot,
+            grants,
             status,
             blank_idle,
             backlight,
@@ -2994,6 +3099,7 @@ fn main() -> ExitCode {
                         attention,
                         clipboard,
                         screenshot_chord,
+                        grants,
                         lock,
                         status,
                         blank_idle,
@@ -3027,6 +3133,7 @@ fn main() -> ExitCode {
             #[cfg(feature = "physical-input-injector")]
             physical_input_fd,
             screenshot,
+            grants,
             status,
         } => {
             init_tracing();
@@ -3057,6 +3164,7 @@ fn main() -> ExitCode {
                         attention,
                         clipboard,
                         screenshot_chord,
+                        grants,
                         agent_cursor,
                         status,
                         #[cfg(feature = "consent-injector")]
@@ -4822,6 +4930,7 @@ mod tests {
                 clipboard: default_clipboard(),
                 lock: default_lock(),
                 screenshot: default_screenshot(),
+                grants: default_grants(),
                 status: status::StatusConfig::off(),
             })
         );
@@ -4852,6 +4961,7 @@ mod tests {
                 #[cfg(feature = "physical-input-injector")]
                 physical_input_fd: None,
                 screenshot: default_screenshot(),
+                grants: default_grants(),
                 status: status::StatusConfig::off(),
             })
         );
@@ -4882,6 +4992,7 @@ mod tests {
                 #[cfg(feature = "physical-input-injector")]
                 physical_input_fd: None,
                 screenshot: default_screenshot(),
+                grants: default_grants(),
                 status: status::StatusConfig::off(),
             })
         );
@@ -4905,6 +5016,7 @@ mod tests {
                 #[cfg(feature = "physical-input-injector")]
                 physical_input_fd: None,
                 screenshot: default_screenshot(),
+                grants: default_grants(),
                 status: status::StatusConfig::off(),
             })
         );
@@ -4938,6 +5050,7 @@ mod tests {
                     #[cfg(feature = "physical-input-injector")]
                     physical_input_fd: None,
                     screenshot: default_screenshot(),
+                    grants: default_grants(),
                     status: status::StatusConfig::off(),
                 })
             );
@@ -4957,6 +5070,7 @@ mod tests {
                 clipboard: default_clipboard(),
                 lock: default_lock(),
                 screenshot: default_screenshot(),
+                grants: default_grants(),
                 status: status::StatusConfig::off(),
             })
         );
@@ -5152,8 +5266,8 @@ mod tests {
     /// **The VT escape reserves `f1`..`f12` from every other core chord, on
     /// bare metal only** (WS-E.3.5, D-031).
     ///
-    /// Five flags, one for each core-owned chord, because the consequence is
-    /// the same for all five and it is not "two keys do two things": the
+    /// One case for each core-owned chord that can name such a key, because the
+    /// consequence is the same for all of them and it is not "two keys do two things": the
     /// dead-man watcher detects in the router's UNCONDITIONAL observe tap, so
     /// a chord sharing a key with `Ctrl-Alt-F<n>` arms the human's off-switch
     /// **every single time they leave the VT**, and no hook ordering can stop
@@ -5174,6 +5288,10 @@ mod tests {
                     "/tmp/shots",
                 ],
                 "--screenshot-chord",
+            ),
+            (
+                vec!["--drm", "--grants-chord", "ctrl+alt+f5"],
+                "--grants-chord",
             ),
         ] {
             let err = parse_args(args.clone())
@@ -5673,6 +5791,7 @@ mod tests {
                 #[cfg(feature = "physical-input-injector")]
                 physical_input_fd: None,
                 screenshot: default_screenshot(),
+                grants: default_grants(),
                 status: status::StatusConfig::off(),
             })
         );
@@ -5709,6 +5828,7 @@ mod tests {
                     #[cfg(feature = "physical-input-injector")]
                     physical_input_fd: None,
                     screenshot: default_screenshot(),
+                    grants: default_grants(),
                     status: status::StatusConfig::off(),
                 })
             );
@@ -5733,6 +5853,7 @@ mod tests {
                 clipboard: default_clipboard(),
                 lock: default_lock(),
                 screenshot: default_screenshot(),
+                grants: default_grants(),
                 status: status::StatusConfig::off(),
             })
         );
@@ -5776,6 +5897,7 @@ mod tests {
                     #[cfg(feature = "physical-input-injector")]
                     physical_input_fd: None,
                     screenshot: default_screenshot(),
+                    grants: default_grants(),
                     status: status::StatusConfig::off(),
                 })
             );
@@ -5801,6 +5923,7 @@ mod tests {
                 clipboard: default_clipboard(),
                 lock: default_lock(),
                 screenshot: default_screenshot(),
+                grants: default_grants(),
                 status: status::StatusConfig::off(),
             })
         );
@@ -5859,6 +5982,7 @@ mod tests {
                     #[cfg(feature = "physical-input-injector")]
                     physical_input_fd: None,
                     screenshot: default_screenshot(),
+                    grants: default_grants(),
                     status: status::StatusConfig::off(),
                 })
             );
@@ -5879,6 +6003,7 @@ mod tests {
                 clipboard: default_clipboard(),
                 lock: default_lock(),
                 screenshot: default_screenshot(),
+                grants: default_grants(),
                 status: status::StatusConfig::off(),
             })
         );
@@ -5935,6 +6060,7 @@ mod tests {
                     #[cfg(feature = "physical-input-injector")]
                     physical_input_fd: None,
                     screenshot: default_screenshot(),
+                    grants: default_grants(),
                     status: status::StatusConfig::off(),
                 })
             );
@@ -5955,6 +6081,7 @@ mod tests {
                 clipboard: default_clipboard(),
                 lock: default_lock(),
                 screenshot: default_screenshot(),
+                grants: default_grants(),
                 status: status::StatusConfig::off(),
             })
         );
@@ -6477,6 +6604,7 @@ mod tests {
                     #[cfg(feature = "physical-input-injector")]
                     physical_input_fd: None,
                     screenshot: default_screenshot(),
+                    grants: default_grants(),
                     status: status::StatusConfig::off(),
                 })
             );
@@ -6548,6 +6676,7 @@ mod tests {
                 #[cfg(feature = "physical-input-injector")]
                 physical_input_fd: None,
                 screenshot: default_screenshot(),
+                grants: default_grants(),
                 status: status::StatusConfig::off(),
             })
         );
@@ -6760,6 +6889,11 @@ mod tests {
     /// consumed and writes nothing (WS-E.2.4).
     fn default_screenshot() -> screenshot::ScreenshotConfig {
         screenshot::ScreenshotConfig::default()
+    }
+
+    fn default_grants() -> chord::ModChord {
+        chord::ModChord::parse(grants_panel::chord::DEFAULT_GRANTS_CHORD)
+            .expect("the default parses")
     }
 
     fn default_lock() -> lock::LockConfig {
@@ -7365,6 +7499,73 @@ mod tests {
         }
     }
 
+    /// **The grants-panel chord's startup refusals** (P2.6.10, issue #194),
+    /// for the reasons the screenshot chord's test below gives.
+    #[test]
+    fn a_session_never_comes_up_with_a_grants_chord_that_collides() {
+        let grants_of = |args: &[&str]| match parse_args(args.iter().copied()) {
+            Ok(Action::RunNested { grants, .. } | Action::RunHeadless { grants, .. }) => {
+                Ok(grants.spelling())
+            }
+            Ok(other) => panic!("not a run action: {other:?}"),
+            Err(err) => Err(err),
+        };
+        assert_eq!(grants_of(&["--nested"]).as_deref(), Ok("ctrl+alt+home"));
+        for args in [
+            ["--nested", "--grants-chord", "super+end"].as_slice(),
+            ["--nested", "--grants-chord=super+end"].as_slice(),
+        ] {
+            assert_eq!(grants_of(args).as_deref(), Ok("super+end"), "{args:?}");
+        }
+
+        for (flag, value, key) in [
+            ("--dead-man-chord", "end", "end"),
+            ("--clipboard-key", "end", "end"),
+            ("--lock-chord", "ctrl+shift+end", "end"),
+            ("--screenshot-chord", "ctrl+end", "end"),
+        ] {
+            let mut args = vec!["--nested", "--grants-chord", "ctrl+alt+end", flag, value];
+            if flag == "--screenshot-chord" {
+                args.extend(["--screenshot-dir", "/tmp"]);
+            }
+            let err = grants_of(&args).expect_err("two core-owned gestures on one key");
+            assert!(err.contains("--grants-chord"), "{err}");
+            assert!(err.contains(flag), "the other flag must be named: {err}");
+            assert!(err.contains(key), "{err}");
+            assert!(err.contains("observe tap"), "the WHY must be named: {err}");
+        }
+        // The default collides too, and is caught the same way.
+        let err = grants_of(&["--nested", "--dead-man-chord", "home"])
+            .expect_err("the default grants chord's key is the off-switch");
+        assert!(err.contains("--grants-chord"), "{err}");
+
+        // The lock cannot exist headless, so its defaulted chord is no reason
+        // to refuse one here.
+        assert_eq!(
+            grants_of(&[
+                "--headless",
+                "--consent=auto-approve",
+                "--grants-chord",
+                "ctrl+shift+delete"
+            ])
+            .as_deref(),
+            Ok("ctrl+shift+delete")
+        );
+
+        let err = grants_of(&["--nested", "--grants-chord", "home"])
+            .expect_err("a bare key is not a modifier chord");
+        assert!(err.contains("at least one modifier"), "{err}");
+        let err = grants_of(&[
+            "--nested",
+            "--grants-chord",
+            "ctrl+end",
+            "--grants-chord",
+            "ctrl+end",
+        ])
+        .expect_err("a repeat must not silently pick a winner");
+        assert!(err.contains("given more than once"), "{err}");
+    }
+
     /// **The fifth core-owned chord's startup refusals** (WS-E.2.4, #216).
     ///
     /// Every one of them is a fail-open configuration trap this parser exists
@@ -7552,17 +7753,18 @@ mod tests {
             assert_eq!(config.hold, std::time::Duration::from_millis(400));
             assert_eq!(config.chord.name(), "esc");
         }
-        // Both together. `home` rather than `delete` since WS-E.2.2: the
-        // default lock chord is `ctrl+alt+delete`, and the startup collision
-        // check refuses a dead-man chord that shares its trigger key -- because
+        // Both together. `end` rather than `delete` since WS-E.2.2 or `home`
+        // since P2.6.10: the default lock chord is `ctrl+alt+delete` and the
+        // default grants chord `ctrl+alt+home`, and the startup collision
+        // check refuses a dead-man chord that shares a trigger key -- because
         // the switch detects in the router's unconditional observe tap, so
-        // every lock gesture would arm the human's off-switch. Changing the
+        // every such gesture would arm the human's off-switch. Changing the
         // example is the honest fix; weakening the check would not be.
         let config = dead_man_of(
-            &parse_args(["--nested", "--dead-man-chord=home", "--dead-man-hold=2500"])
+            &parse_args(["--nested", "--dead-man-chord=end", "--dead-man-hold=2500"])
                 .expect("both parse"),
         );
-        assert_eq!(config.chord.name(), "home");
+        assert_eq!(config.chord.name(), "end");
         assert_eq!(config.hold, std::time::Duration::from_millis(2500));
 
         // ...and the collision the change above is about, asserted rather than

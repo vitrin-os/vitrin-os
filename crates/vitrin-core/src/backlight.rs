@@ -886,6 +886,10 @@ impl<H: PreemptionHook> PreemptionHook for BacklightHook<H> {
         self.inner.screenshot()
     }
 
+    fn grants_panel(&self) -> Option<Rc<RefCell<crate::grants_panel::chord::GrantsSignal>>> {
+        self.inner.grants_panel()
+    }
+
     fn backlight(&self) -> Option<Rc<RefCell<BacklightSignal>>> {
         Some(Rc::clone(&self.signal))
     }

@@ -575,6 +575,9 @@ pub(crate) struct RealmTeardown<'a, 'v, H: PreemptionHook> {
     /// the worst it can cause, and the shim's own release (driven by object
     /// destruction) is the *other* layer against it, not a substitute.
     pub idle_inhibits: &'a mut crate::backend::blank::IdleInhibitTable,
+    /// What was handed over, so what went into this realm is marked as having
+    /// outlived it (issue #194). Here for [`Self::clipboard`]'s reason.
+    pub handed: &'a mut crate::grants_panel::register::HandedOver,
     /// The core's single realm registry: where the terminal state lands,
     /// and through it the single vacancy predicate.
     pub realms: &'a mut RealmRegistry,
@@ -1249,6 +1252,10 @@ impl RealmLifecycle {
             );
         }
 
+        // 1e. ...and the grants panel's account of what was handed into it is
+        //     marked, not dropped: an agent's own copy does not die here.
+        teardown.handed.end_realm(&self.realm_id);
+
         if let Some(retained) = teardown.retained.take() {
             if let Err(err) = retained.scrub_retained_frame() {
                 tracing::error!(
@@ -1715,6 +1722,7 @@ mod tests {
         retained: FakeRetained,
         clipboard: crate::clipboard::ClipboardSlot,
         idle_inhibits: crate::backend::blank::IdleInhibitTable,
+        handed: crate::grants_panel::register::HandedOver,
         realms: RealmRegistry,
     }
 
@@ -1731,6 +1739,7 @@ mod tests {
                 retained: FakeRetained::new(),
                 clipboard: crate::clipboard::ClipboardSlot::default(),
                 idle_inhibits: crate::backend::blank::IdleInhibitTable::new(),
+                handed: crate::grants_panel::register::HandedOver::default(),
                 realms: crate::realm::tests::registry_with(&["realm-0"]),
             }
         }
@@ -1745,6 +1754,7 @@ mod tests {
                 retained: Some(&mut self.retained),
                 clipboard: &mut self.clipboard,
                 idle_inhibits: &mut self.idle_inhibits,
+                handed: &mut self.handed,
                 realms: &mut self.realms,
                 recorder: &mut self.recorder,
             }
@@ -2899,6 +2909,27 @@ mod tests {
         );
         let _ = life.shutdown(quick_timing(), &mut rig.teardown());
         let _ = life2.shutdown(quick_timing(), &mut rig2.teardown());
+    }
+
+    /// **What was handed into a realm is marked when the realm is reaped**, the
+    /// path that never reaches `close_realm`, and stays on the list (issue
+    /// #194).
+    #[test]
+    fn a_reaped_realm_marks_what_was_handed_into_it() {
+        use crate::grants_panel::{register::RealmCopy, tests::handed};
+        let _fd = fd_lock();
+        let mut rig = Rig::new("lifecycle-handed");
+        let mut life = rig.spawn_program("/bin/sh", &["-c", "exit 0"]);
+        let agent = "vitrin://local/agent/editor";
+        let grant = crate::grants::GrantId::from_u64_for_test(1);
+        let own = life.realm_id().to_string();
+        rig.handed.insert_for_test(handed(1, grant, agent, &own));
+        rig.handed
+            .insert_for_test(handed(2, grant, agent, "realm-other"));
+        reap_within_deadline(&mut rig, &mut life);
+        let copies: Vec<RealmCopy> = rig.handed.iter().map(|h| h.realm_copy).collect();
+        assert_eq!(copies, [RealmCopy::Ended, RealmCopy::Sent]);
+        let _ = life.shutdown(quick_timing(), &mut rig.teardown());
     }
 
     #[test]

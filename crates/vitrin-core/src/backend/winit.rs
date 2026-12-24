@@ -1580,19 +1580,24 @@ pub(crate) struct NestedView {
 ///    else could preempt is not a lock; its `observe` tap is unconditional **by
 ///    construction** ([`crate::input::ConsumingGate`]), so being outermost costs
 ///    the dead-man switch nothing.
-/// 2. [`ConsentGate`] — a raised prompt owns physical input.
-/// 3. [`DeadManHook`] — the human's off-switch; detection in `observe`, which
+/// 2. [`crate::grants_panel::chord::GrantsHook`] — P2.6.10. Below the lock, so
+///    whoever is standing at a locked session can neither read nor revoke its
+///    grants. **Above the consent grab**, alone among the chords: the panel is
+///    how a human stops one agent, and an agent that keeps one card up after
+///    another must not be able to keep them from it.
+/// 3. [`ConsentGate`] — a raised prompt owns physical input.
+/// 4. [`DeadManHook`] — the human's off-switch; detection in `observe`, which
 ///    every hook above forwards unconditionally.
-/// 4. [`crate::clipboard::ClipboardHook`] — outside the attention hook because
+/// 5. [`crate::clipboard::ClipboardHook`] — outside the attention hook because
 ///    that hook eats both Supers, and a modifier matcher inside it would have a
 ///    permanently wrong `super` bit (WS-E.2.1).
-/// 5. [`crate::screenshot::ScreenshotHook`] — WS-E.2.4. Below the lock, so a
+/// 6. [`crate::screenshot::ScreenshotHook`] — WS-E.2.4. Below the lock, so a
 ///    locked session cannot be photographed by whoever is standing at it;
 ///    below the clipboard, its peer, because the clipboard moves an app's
 ///    bytes across a realm boundary and this only reads; above the attention
 ///    hook, for the clipboard's own reason (a modifier matcher inside it would
 ///    never see a Super press).
-/// 6. [`crate::backlight::BacklightHook`] — D-041. Consumes the two
+/// 7. [`crate::backlight::BacklightHook`] — D-041. Consumes the two
 ///    `XF86MonBrightness*` keys when a session passed `--backlight`, and
 ///    delivers them untouched when it did not. Its position is unobservable
 ///    and says so: the two keysyms it consumes are not modifiers and are in no
@@ -1600,7 +1605,7 @@ pub(crate) struct NestedView {
 ///    changed by what this takes. Below the lock for the reason the screenshot
 ///    hook is — the lock's rule is that somebody who is not the human cannot
 ///    operate the machine, and "operate" must not acquire an exception list.
-/// 7. [`crate::attention::AttentionHook`] — innermost, therefore suppressible
+/// 8. [`crate::attention::AttentionHook`] — innermost, therefore suppressible
 ///    by everything above, which is the correct posture for a mechanism whose
 ///    worst failure is a focus change that does not happen.
 ///
@@ -1608,12 +1613,14 @@ pub(crate) struct NestedView {
 /// because [`crate::lock::gate`] tracks chord modifiers in its `judge` and that
 /// is sound *only* while nothing above it can eat an event.
 pub(crate) type NestedHook = crate::lock::LockGate<
-    ConsentGate<
-        DeadManHook<
-            crate::clipboard::ClipboardHook<
-                crate::screenshot::ScreenshotHook<
-                    crate::backlight::BacklightHook<
-                        crate::attention::AttentionHook<input::NoopHook>,
+    crate::grants_panel::chord::GrantsHook<
+        ConsentGate<
+            DeadManHook<
+                crate::clipboard::ClipboardHook<
+                    crate::screenshot::ScreenshotHook<
+                        crate::backlight::BacklightHook<
+                            crate::attention::AttentionHook<input::NoopHook>,
+                        >,
                     >,
                 >,
             >,
@@ -1712,11 +1719,13 @@ pub(crate) struct NestedState {
 /// `no_surface` judgement gates actuation — an agent can observe *and* actuate
 /// under `--nested`, not only under `--headless`. Everything else — petitions,
 /// consent, the physical dead-man switch — was already identical to headless.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     dead_man: DeadManConfig,
     attention: crate::attention::AttentionChord,
     clipboard: crate::chord::Trigger,
     screenshot: crate::chord::ModChord,
+    grants: crate::chord::ModChord,
     lock: crate::lock::LockConfig,
     status: crate::status::StatusConfig,
     seed: RuntimeSeed,
@@ -1733,6 +1742,7 @@ pub fn run(
         attention,
         clipboard,
         screenshot,
+        grants,
         lock,
         status,
         &mut seed,
@@ -1744,8 +1754,8 @@ pub fn run(
     (recorder, result)
 }
 
-// Eight parameters, one over clippy's default, and each is one of this
-// session's five core-owned gestures or one of the two slots `run` threads the
+// Nine parameters, two over clippy's default, and each is one of this
+// session's core-owned gestures or one of the two slots `run` threads the
 // seed and the recorder back through. Bundling the chords into a struct would
 // hide the one thing this signature is good for: every physical gesture this
 // build owns is named here, once.
@@ -1755,6 +1765,7 @@ fn run_inner(
     attention: crate::attention::AttentionChord,
     clipboard: crate::chord::Trigger,
     screenshot: crate::chord::ModChord,
+    grants: crate::chord::ModChord,
     lock: crate::lock::LockConfig,
     status: crate::status::StatusConfig,
     seed: &mut Option<RuntimeSeed>,
@@ -1930,6 +1941,7 @@ fn run_inner(
          confined app can read any file this core writes. With no --screenshot-dir the \
          chord is still consumed and writes nothing"
     );
+    let grants_signal = crate::grants_panel::chord::armed_signal(grants);
     // The lock screen (WS-E.2.2), named in full at startup for the reason the
     // attention and clipboard chords are: it is a key the core takes away from
     // every app in every realm, and it is the one whose consequence a human
@@ -1978,31 +1990,34 @@ fn run_inner(
         Rc::clone(&now),
         // `NestedHook`, built. The order is that alias's doc comment, which is
         // the single place this decision is written down: the lock outermost,
-        // then the consent grab, the dead-man watcher, the clipboard chords,
-        // the screenshot key and the attention key.
+        // then the grants-panel chord, the consent grab, the dead-man watcher,
+        // the clipboard chords, the screenshot key and the attention key.
         crate::lock::lock_gate(
             Rc::clone(&lock_screen),
             Rc::clone(&now),
-            ConsentGate::new(
-                Rc::clone(&grab),
-                Rc::clone(&now),
-                DeadManHook::new(
-                    Rc::clone(&deadman),
+            crate::grants_panel::chord::GrantsHook::new(
+                Rc::clone(&grants_signal),
+                ConsentGate::new(
+                    Rc::clone(&grab),
                     Rc::clone(&now),
-                    crate::clipboard::ClipboardHook::new(
-                        Rc::clone(&clipboard_signal),
-                        crate::screenshot::ScreenshotHook::new(
-                            Rc::clone(&screenshot_signal),
-                            crate::backlight::BacklightHook::new(
-                                Rc::new(RefCell::new(crate::session::backlight_signal(
-                                    seed.as_ref(),
-                                ))),
-                                crate::attention::AttentionHook::new(
-                                    Rc::new(RefCell::new(crate::attention::AttentionSignal::new(
-                                        attention,
+                    DeadManHook::new(
+                        Rc::clone(&deadman),
+                        Rc::clone(&now),
+                        crate::clipboard::ClipboardHook::new(
+                            Rc::clone(&clipboard_signal),
+                            crate::screenshot::ScreenshotHook::new(
+                                Rc::clone(&screenshot_signal),
+                                crate::backlight::BacklightHook::new(
+                                    Rc::new(RefCell::new(crate::session::backlight_signal(
+                                        seed.as_ref(),
                                     ))),
-                                    Rc::clone(&now),
-                                    input::NoopHook,
+                                    crate::attention::AttentionHook::new(
+                                        Rc::new(RefCell::new(
+                                            crate::attention::AttentionSignal::new(attention),
+                                        )),
+                                        Rc::clone(&now),
+                                        input::NoopHook,
+                                    ),
                                 ),
                             ),
                         ),
@@ -3099,6 +3114,24 @@ impl session::RuntimeHost for NestedState {
         }
     }
 
+    /// Drive the grants panel for this dispatch round (P2.6.10, issue #194).
+    /// [`Self::service_consent`]'s shape, its grab and its borrow reason.
+    fn service_grants(&mut self, now: Instant) {
+        let grab = Rc::clone(&self.grab);
+        let mut grab = grab.borrow_mut();
+        if session::service_grants_round(
+            &mut grab,
+            &mut self.runtime,
+            &mut self.view.consent,
+            now,
+            // `Reachable` for the reason `service_consent` spells out.
+            session::PromptVisibility::Reachable,
+        ) {
+            self.runtime.dirty = true;
+            self.view.backend.window().request_redraw();
+        }
+    }
+
     /// Drive the lock screen for this dispatch round (WS-E.2.2, issue #214).
     ///
     /// Same shape as [`Self::service_consent`] above and for the same borrow
@@ -3966,6 +3999,23 @@ mod tests {
              screenshot key must sit BELOW the lock, so a locked session cannot be \
              photographed by whoever is standing at it. Got {name}"
         );
+    }
+
+    /// **The grants-panel chord sits between the lock and the consent grab**
+    /// (P2.6.10), and each half is a decision. Inside the lock, or whoever is
+    /// standing at a locked session could read and revoke its grants. Outside
+    /// the grab, or an agent that keeps one card up after another could keep
+    /// the human from ever reaching the panel that revokes it.
+    #[test]
+    fn the_grants_chord_is_heard_under_a_card_and_not_under_the_lock() {
+        use std::marker::PhantomData;
+        fn assert_between<H: input::PreemptionHook>(
+            _: PhantomData<
+                crate::lock::LockGate<crate::grants_panel::chord::GrantsHook<ConsentGate<H>>>,
+            >,
+        ) {
+        }
+        assert_between(PhantomData::<NestedHook>);
     }
 
     #[test]

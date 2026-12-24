@@ -216,6 +216,9 @@ pub(crate) enum Request {
     /// it is spelled with is this run's `--screenshot-chord`, not the peer's to
     /// choose.
     Screenshot,
+    /// One whole chord of **this run's configured grants-panel gesture**
+    /// (P2.6.10, issue #194), on [`Request::Screenshot`]'s terms.
+    Grants,
 
     /// Pointer motion as a **delta**, in view pixels (WS-E.4.2, issue #222).
     ///
@@ -300,6 +303,7 @@ pub(crate) fn parse_request(line: &str) -> Option<Request> {
         },
         "attention" => Request::Attention,
         "screenshot" => Request::Screenshot,
+        "grants" => Request::Grants,
         "clipboard" => Request::Clipboard {
             promote: match fields.next()? {
                 "promote" => true,
@@ -411,6 +415,7 @@ pub(crate) fn intake(
     attention: crate::attention::AttentionChord,
     clipboard: crate::chord::Trigger,
     screenshot: crate::chord::ModChord,
+    grants: crate::chord::ModChord,
 ) -> Vec<SeatInput> {
     match request {
         Request::Motion { x, y } => super::intake_physical::<SyntheticHost>(
@@ -498,6 +503,10 @@ pub(crate) fn intake(
         // `super+f5` without this channel knowing.
         Request::Screenshot => {
             let (mods, trigger) = screenshot.scancodes();
+            chord_events(&mods, trigger)
+        }
+        Request::Grants => {
+            let (mods, trigger) = grants.scancodes();
             chord_events(&mods, trigger)
         }
 
@@ -918,8 +927,14 @@ mod tests {
             .expect("the default screenshot chord parses")
     }
 
+    /// This build's default grants-panel chord (P2.6.10).
+    fn panel() -> crate::chord::ModChord {
+        crate::chord::ModChord::parse(crate::grants_panel::chord::DEFAULT_GRANTS_CHORD)
+            .expect("the default grants chord parses")
+    }
+
     #[test]
-    fn the_vocabulary_is_exactly_nine_verbs_and_nothing_decorated() {
+    fn the_vocabulary_is_exactly_ten_verbs_and_nothing_decorated() {
         assert_eq!(parse_request("attention"), Some(Request::Attention));
         // Argument-free: which key it is is the core's configuration, not the
         // peer's to choose, so a decorated line is a different message.
@@ -944,6 +959,9 @@ mod tests {
         assert_eq!(parse_request("screenshot"), Some(Request::Screenshot));
         assert_eq!(parse_request("screenshot full"), None);
         assert_eq!(parse_request("screenshots"), None);
+        assert_eq!(parse_request("grants"), Some(Request::Grants));
+        assert_eq!(parse_request("grants shown"), None);
+        assert_eq!(parse_request("grant"), None);
         assert_eq!(
             parse_request("motion 12.5 -3"),
             Some(Request::Motion { x: 12.5, y: -3.0 })
@@ -1074,6 +1092,7 @@ mod tests {
             chord(),
             trigger(),
             shot(),
+            panel(),
         );
         assert_eq!(motion.len(), 1);
         assert_eq!(motion[0].origin(), Origin::Physical);
@@ -1088,6 +1107,7 @@ mod tests {
             chord(),
             trigger(),
             shot(),
+            panel(),
         );
         assert_eq!(
             button[0].kind(),
@@ -1106,6 +1126,7 @@ mod tests {
             chord(),
             trigger(),
             shot(),
+            panel(),
         );
         assert_eq!(
             scroll[0].kind(),
@@ -1126,6 +1147,7 @@ mod tests {
             chord(),
             trigger(),
             shot(),
+            panel(),
         );
         assert_eq!(
             key[0].kind(),
@@ -1145,7 +1167,7 @@ mod tests {
         // chord's own scancode -- `attention` names a gesture, it is never a
         // second way into the core.
         let chord = chord();
-        let tap = intake(Request::Attention, VIEW, chord, trigger(), shot());
+        let tap = intake(Request::Attention, VIEW, chord, trigger(), shot(), panel());
         let by_hand: Vec<_> = intake(
             Request::Key {
                 evdev: chord.evdev(),
@@ -1155,6 +1177,7 @@ mod tests {
             chord,
             trigger(),
             shot(),
+            panel(),
         )
         .into_iter()
         .chain(intake(
@@ -1166,6 +1189,7 @@ mod tests {
             chord,
             trigger(),
             shot(),
+            panel(),
         ))
         .collect();
         assert_eq!(tap.len(), 2);
@@ -1196,7 +1220,14 @@ mod tests {
         // `key` line uses, so this is a *name* for a gesture and never a second
         // way into the core.
         let shot_chord = shot();
-        let whole = intake(Request::Screenshot, VIEW, chord(), trigger(), shot_chord);
+        let whole = intake(
+            Request::Screenshot,
+            VIEW,
+            chord(),
+            trigger(),
+            shot_chord,
+            panel(),
+        );
         let (mods, key) = shot_chord.scancodes();
         assert_eq!(mods, vec![29], "ctrl");
         assert_eq!(key, 99, "KEY_SYSRQ");
@@ -1209,6 +1240,7 @@ mod tests {
                     chord(),
                     trigger(),
                     shot_chord,
+                    panel(),
                 )
             })
             .collect();
@@ -1234,7 +1266,14 @@ mod tests {
         // It presses THIS RUN's chord, not a constant: a run configured with
         // `super+f5` is exercised with `super+f5` without the harness knowing.
         let other = crate::chord::ModChord::parse("super+f5").expect("in the vocabulary");
-        let whole = intake(Request::Screenshot, VIEW, chord(), trigger(), other);
+        let whole = intake(
+            Request::Screenshot,
+            VIEW,
+            chord(),
+            trigger(),
+            other,
+            panel(),
+        );
         assert_eq!(
             whole[1].kind(),
             &SeatInputKind::Key {
@@ -1249,6 +1288,42 @@ mod tests {
         assert_eq!(parse_request("screenshot"), Some(Request::Screenshot));
         assert_eq!(parse_request("screenshot full"), None);
         assert_eq!(parse_request("screenshots"), None);
+    }
+
+    /// `grants` is this run's configured chord and never a constant, on the
+    /// `screenshot` line's terms.
+    #[test]
+    fn the_grants_line_is_the_configured_chord() {
+        let evdevs = |grants| -> Vec<(KeySource, KeyState)> {
+            intake(Request::Grants, VIEW, chord(), trigger(), shot(), grants)
+                .iter()
+                .map(|event| {
+                    assert_eq!(event.origin(), Origin::Physical);
+                    match event.kind() {
+                        SeatInputKind::Key { source, state, .. } => (*source, *state),
+                        other => panic!("a chord is keys, got {other:?}"),
+                    }
+                })
+                .collect()
+        };
+        for (spelling, mods, trigger) in [
+            ("ctrl+alt+home", vec![29, 56], 102),
+            ("super+end", vec![125], 107),
+        ] {
+            let chord = crate::chord::ModChord::parse(spelling).expect("in the vocabulary");
+            let mut expected: Vec<_> = mods
+                .iter()
+                .map(|m| (KeySource::Device(*m), KeyState::Pressed))
+                .collect();
+            expected.push((KeySource::Device(trigger), KeyState::Pressed));
+            expected.push((KeySource::Device(trigger), KeyState::Released));
+            expected.extend(
+                mods.iter()
+                    .rev()
+                    .map(|m| (KeySource::Device(*m), KeyState::Released)),
+            );
+            assert_eq!(evdevs(chord), expected, "{spelling}");
+        }
     }
 
     #[test]
@@ -1269,6 +1344,7 @@ mod tests {
             chord(),
             trigger(),
             shot(),
+            panel(),
         );
         assert_eq!(relative.len(), 1);
         assert_eq!(relative[0].origin(), Origin::Physical);
@@ -1295,6 +1371,7 @@ mod tests {
                 chord(),
                 trigger(),
                 shot(),
+                panel(),
             );
             assert_eq!(begin.len(), 1);
             assert_eq!(begin[0].origin(), Origin::Physical);
@@ -1310,6 +1387,7 @@ mod tests {
             chord(),
             trigger(),
             shot(),
+            panel(),
         );
         assert_eq!(
             swipe[0].kind(),
@@ -1327,6 +1405,7 @@ mod tests {
             chord(),
             trigger(),
             shot(),
+            panel(),
         );
         assert_eq!(
             pinch[0].kind(),
@@ -1355,6 +1434,7 @@ mod tests {
                 chord(),
                 trigger(),
                 shot(),
+                panel(),
             );
             assert_eq!(end.len(), 1);
             assert_eq!(end[0].origin(), Origin::Physical);
@@ -1384,6 +1464,7 @@ mod tests {
             chord(),
             trigger(),
             shot(),
+            panel(),
         );
         assert_eq!(
             orphan.len(),
@@ -1411,6 +1492,7 @@ mod tests {
             chord(),
             trigger(),
             shot(),
+            panel(),
         )
         .is_empty());
         // A scroll that rounds to nothing is not a zero-valued event.
@@ -1423,6 +1505,7 @@ mod tests {
             chord(),
             trigger(),
             shot(),
+            panel(),
         )
         .is_empty());
     }

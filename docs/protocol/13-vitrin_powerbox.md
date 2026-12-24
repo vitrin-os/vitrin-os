@@ -308,11 +308,13 @@ as here.**
 
 A file descriptor that has crossed a socket is **kernel authority**. No
 revocation, no expiry, no dead-man chord and no core-side bookkeeping closes it
-in another process. Concretely:
+in another process. Revoking the grant stops **future** designations and kills
+the grant row; every descriptor **already delivered** keeps working until its
+realm dies. That holds on both connections, the asking client's and the realm's.
 
-- revoking the grant **stops future designations** and kills the grant row;
-- every descriptor **already delivered** keeps working — on both connections —
-  until its realm dies.
+The human reads the same sentence where they revoke: the reference core prints
+it on its grants panel, which also lists what each grant has handed over. A test
+in the core compares the three texts.
 
 So PRD P2's *"revocation is immediate and transitive"* is **false for
 designations already made**. The residue ends with the **realm**, not with the

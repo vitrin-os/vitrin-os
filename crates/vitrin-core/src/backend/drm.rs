@@ -1213,6 +1213,26 @@ impl session::RuntimeHost for DrmState {
         }
     }
 
+    /// Drive the grants panel for this dispatch round (P2.6.10, issue #194),
+    /// under [`Self::service_consent`]'s visibility gate. It does not hold the
+    /// screen awake, unlike a picker: nothing is waiting on it, and a blank
+    /// takes it down.
+    fn service_grants(&mut self, now: Instant) {
+        let visibility = self.prompt_visibility();
+        let grab = Rc::clone(&self.grab);
+        let mut grab = grab.borrow_mut();
+        if session::service_grants_round(
+            &mut grab,
+            &mut self.runtime,
+            &mut self.view.consent,
+            now,
+            visibility,
+        ) {
+            self.runtime.dirty = true;
+            self.view.request_present();
+        }
+    }
+
     /// Drive the **idle blank and the resume detector** for this round
     /// (WS-E.4.3, issue #223) — the one backend that owns a display controller
     /// and therefore the only one that can override this.
@@ -2210,6 +2230,7 @@ pub fn run(
     attention: crate::attention::AttentionChord,
     clipboard: crate::chord::Trigger,
     screenshot: crate::chord::ModChord,
+    grants: crate::chord::ModChord,
     lock: crate::lock::LockConfig,
     status: crate::status::StatusConfig,
     // `--blank-idle`: how long without physical input before the panel is
@@ -2225,6 +2246,7 @@ pub fn run(
         attention,
         clipboard,
         screenshot,
+        grants,
         lock,
         status,
         blank_idle,
@@ -2238,7 +2260,7 @@ pub fn run(
     (recorder, result)
 }
 
-// Nine parameters: this session's five core-owned gestures, the keymap that
+// Ten parameters: this session's core-owned gestures, the keymap that
 // makes the keyboard able to type them, and the two slots `run` threads the
 // seed and the recorder back through. Bundling them would hide the one thing
 // this signature is good for -- every startup input is named here, once.
@@ -2248,6 +2270,7 @@ fn run_inner(
     attention: crate::attention::AttentionChord,
     clipboard: crate::chord::Trigger,
     screenshot: crate::chord::ModChord,
+    grants: crate::chord::ModChord,
     lock: crate::lock::LockConfig,
     status: crate::status::StatusConfig,
     blank_idle: Option<Duration>,
@@ -2422,6 +2445,7 @@ fn run_inner(
          VIEW -- no trusted band, no consent prompt, no lock screen, no status strip, no \
          agent cursor. With no --screenshot-dir the chord is still consumed and writes nothing"
     );
+    let grants_signal = crate::grants_panel::chord::armed_signal(grants);
     // **The session's one activity clock and its blank state machine**
     // (WS-E.4.3, issue #223). Minted here, before the lock, and handed to
     // three places by `Rc` clone: the lock's gate (which is the only thing that
@@ -2519,26 +2543,29 @@ fn run_inner(
             crate::lock::lock_gate(
                 Rc::clone(&lock_screen),
                 Rc::clone(&now),
-                ConsentGate::new(
-                    Rc::clone(&grab),
-                    Rc::clone(&now),
-                    DeadManHook::new(
-                        Rc::clone(&deadman),
+                crate::grants_panel::chord::GrantsHook::new(
+                    Rc::clone(&grants_signal),
+                    ConsentGate::new(
+                        Rc::clone(&grab),
                         Rc::clone(&now),
-                        crate::clipboard::ClipboardHook::new(
-                            Rc::clone(&clipboard_signal),
-                            crate::screenshot::ScreenshotHook::new(
-                                Rc::clone(&screenshot_signal),
-                                crate::backlight::BacklightHook::new(
-                                    Rc::new(RefCell::new(crate::session::backlight_signal(
-                                        seed.as_ref(),
-                                    ))),
-                                    crate::attention::AttentionHook::new(
-                                        Rc::new(RefCell::new(
-                                            crate::attention::AttentionSignal::new(attention),
-                                        )),
-                                        Rc::clone(&now),
-                                        input::NoopHook,
+                        DeadManHook::new(
+                            Rc::clone(&deadman),
+                            Rc::clone(&now),
+                            crate::clipboard::ClipboardHook::new(
+                                Rc::clone(&clipboard_signal),
+                                crate::screenshot::ScreenshotHook::new(
+                                    Rc::clone(&screenshot_signal),
+                                    crate::backlight::BacklightHook::new(
+                                        Rc::new(RefCell::new(crate::session::backlight_signal(
+                                            seed.as_ref(),
+                                        ))),
+                                        crate::attention::AttentionHook::new(
+                                            Rc::new(RefCell::new(
+                                                crate::attention::AttentionSignal::new(attention),
+                                            )),
+                                            Rc::clone(&now),
+                                            input::NoopHook,
+                                        ),
                                     ),
                                 ),
                             ),
@@ -3386,8 +3413,8 @@ mod tests {
         // `should_queue_flip` reads -- one notion of "is this screen ours",
         // never two that can disagree.
         // **Read off the shared derivation, not off one caller** (P2.6.6).
-        // `service_consent` and `service_picker` both raise a card that seizes
-        // the human's input, and both must ask this same question -- so the
+        // `service_consent`, `service_picker` and `service_grants` each raise a
+        // card that seizes the human's input, and each must ask this same question -- so the
         // predicates are pinned once, here, and each caller is pinned to
         // calling it. Inspecting only `service_consent` would let a picker be
         // raised onto a panel nobody is looking at with every assertion below
@@ -3403,6 +3430,7 @@ mod tests {
         for caller in [
             "fn service_consent(&mut self, now: Instant)",
             "fn service_picker(&mut self, now: Instant)",
+            "fn service_grants(&mut self, now: Instant)",
         ] {
             let body = source()
                 .split(caller)

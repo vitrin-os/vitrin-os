@@ -663,6 +663,29 @@ impl Ledger {
             .filter_map(|id| self.open.remove(&id))
             .collect()
     }
+
+    /// Whether a file ask that `grant` admitted is still waiting for a human.
+    pub(crate) fn owes_under(&self, grant: GrantId) -> bool {
+        self.open.values().any(|ticket| ticket.grant == grant)
+    }
+
+    /// Every ticket one grant admitted, removed.
+    ///
+    /// Called when the human revokes that grant on the grants panel (issue
+    /// #194): the picker's question is about a grant that is gone, so the card
+    /// must not still be able to go up and be confirmed.
+    pub(crate) fn forget_grant(&mut self, grant: GrantId) -> Vec<DesignationTicket> {
+        let theirs: Vec<DesignationId> = self
+            .open
+            .iter()
+            .filter(|(_, t)| t.grant == grant)
+            .map(|(id, _)| *id)
+            .collect();
+        theirs
+            .into_iter()
+            .filter_map(|id| self.open.remove(&id))
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -1027,6 +1050,25 @@ mod tests {
 
         assert_eq!(f.ledger.withdraw_connection(f.connection).len(), 1);
         assert_eq!(f.ledger.outstanding(), 0);
+    }
+
+    /// Revoking one grant ends the asks *it* admitted and nobody else's
+    /// (issue #194), in the same realm as well as another.
+    #[test]
+    fn a_revoked_grant_takes_only_its_own_obligations() {
+        let mut f = Fixture::new();
+        let theirs = f.open_for(IDENT_A, 1, "realm-0", false);
+        let other = f.open_for(IDENT_B, 2, "realm-0", false);
+        let gone: Vec<_> = f
+            .ledger
+            .forget_grant(grant(1))
+            .iter()
+            .map(|t| t.id())
+            .collect();
+        assert_eq!(gone, [theirs]);
+        assert!(!f.ledger.is_open(theirs));
+        assert!(f.ledger.is_open(other));
+        assert!(f.ledger.forget_grant(grant(1)).is_empty());
     }
 
     /// The sweep removes what is due and leaves what is not.

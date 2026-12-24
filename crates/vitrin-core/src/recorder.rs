@@ -428,7 +428,8 @@ const FRAME_FORMAT: &str = "xrgb8888";
 /// entry, and the only one a core serves before a second exists.
 const TREE_FORMAT: &str = "canonical_v1";
 
-/// [`Event::GrantRevoked::scope`] for a single named grant (panel/policy).
+/// [`Event::GrantRevoked::scope`] for a single named grant (the grants panel,
+/// issue #194).
 pub(crate) const REVOKE_SCOPE_GRANT: &str = "grant";
 
 /// [`Event::GrantRevoked::scope`] for every grant of one principal (the
@@ -446,10 +447,8 @@ pub(crate) const REVOKE_SCOPE_PRINCIPAL: &str = "principal";
 /// from an adjacent entry would be reading a coincidence of write order.
 pub(crate) const REVOKE_CAUSE_DEAD_MAN: &str = "dead_man_chord";
 
-/// [`Event::GrantRevoked::cause`] for a revocation taken through a
-/// deliberate single-grant act (the P2 panel; policy). Not yet reachable at
-/// runtime -- the panel is a later phase -- but named here so the vocabulary
-/// is closed from the start rather than growing a default.
+/// [`Event::GrantRevoked::cause`] for a revocation the human took on the
+/// grants panel, one grant at a time ([`crate::grants_panel`], issue #194).
 pub(crate) const REVOKE_CAUSE_OPERATOR: &str = "operator";
 
 /// How many reopen attempts a degraded recorder may make in a burst. Small:
@@ -1061,9 +1060,12 @@ pub(crate) enum Event<'a> {
     /// The proactive expiry sweep found this row dead without a use
     /// ([`GrantTable::expire_due`](crate::grants::GrantTable::expire_due)).
     GrantExpired { grant_id: GrantId },
-    /// A grant was revoked (panel, policy, or the hold-Esc dead-man switch).
+    /// A grant was revoked (the grants panel, or the hold-Esc dead-man switch).
     GrantRevoked {
         grant_id: GrantId,
+        /// `active_to_revoked`, or `spent_to_revoked` for a `once` grant ended
+        /// on the grants panel while the file request that spent it was open.
+        transition: &'static str,
         /// `grant` for a single revoke, `principal` for the sweep over one
         /// principal's rows.
         scope: &'static str,
@@ -2098,11 +2100,12 @@ impl Event<'_> {
             }
             Event::GrantRevoked {
                 grant_id,
+                transition,
                 scope,
                 cause,
             } => {
                 field_display(out, "grant_id", grant_id);
-                field_str(out, "transition", "active_to_revoked");
+                field_str(out, "transition", transition);
                 field_str(out, "scope", scope);
                 field_str(out, "cause", cause);
             }
@@ -3507,6 +3510,7 @@ impl Recorder {
         for &grant_id in revoked {
             self.record(Event::GrantRevoked {
                 grant_id,
+                transition: "active_to_revoked",
                 scope,
                 cause,
             });

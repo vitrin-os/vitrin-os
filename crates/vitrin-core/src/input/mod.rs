@@ -1025,9 +1025,17 @@ pub(crate) trait PreemptionHook {
         &self,
     ) -> Option<std::rc::Rc<std::cell::RefCell<crate::screenshot::ScreenshotSignal>>>;
 
+    /// The grants-panel chord signal this stack carries, if any (P2.6.10,
+    /// issue #194). No default, for the reason the one above gives: a hook that
+    /// forgot to forward it would leave a chord that is consumed and raises
+    /// nothing.
+    fn grants_panel(
+        &self,
+    ) -> Option<std::rc::Rc<std::cell::RefCell<crate::grants_panel::chord::GrantsSignal>>>;
+
     /// The brightness-key queue this stack carries, if any (D-041, issue #303).
     ///
-    /// The same wiring accessor the three above are, for the same reason and
+    /// The same wiring accessor the four above are, for the same reason and
     /// with the same **deliberate absence of a default**: a wrapping hook that
     /// forgot to forward its inner hook's answer would silently report "no
     /// brightness keys", `Runtime::new` would fall back to a detached signal,
@@ -1146,6 +1154,12 @@ impl<G: ConsumingGate, H: PreemptionHook> PreemptionHook for GateOnlyHook<G, H> 
         self.inner.screenshot()
     }
 
+    fn grants_panel(
+        &self,
+    ) -> Option<std::rc::Rc<std::cell::RefCell<crate::grants_panel::chord::GrantsSignal>>> {
+        self.inner.grants_panel()
+    }
+
     /// Forwarded, for the reason above.
     fn backlight(
         &self,
@@ -1192,6 +1206,12 @@ impl PreemptionHook for NoopHook {
     fn screenshot(
         &self,
     ) -> Option<std::rc::Rc<std::cell::RefCell<crate::screenshot::ScreenshotSignal>>> {
+        None
+    }
+
+    fn grants_panel(
+        &self,
+    ) -> Option<std::rc::Rc<std::cell::RefCell<crate::grants_panel::chord::GrantsSignal>>> {
         None
     }
 
@@ -1823,6 +1843,14 @@ impl<H: PreemptionHook> InputRouter<H> {
         &self,
     ) -> Option<std::rc::Rc<std::cell::RefCell<crate::screenshot::ScreenshotSignal>>> {
         self.hook.screenshot()
+    }
+
+    /// The grants-panel chord signal this router's hook stack carries
+    /// (P2.6.10), on the same terms.
+    pub fn grants_panel(
+        &self,
+    ) -> Option<std::rc::Rc<std::cell::RefCell<crate::grants_panel::chord::GrantsSignal>>> {
+        self.hook.grants_panel()
     }
 
     /// The brightness-key queue this router's hook stack carries (D-041), on
@@ -4449,6 +4477,13 @@ pub(crate) mod tests {
         ) -> Option<std::rc::Rc<std::cell::RefCell<crate::screenshot::ScreenshotSignal>>> {
             None
         }
+
+        fn grants_panel(
+            &self,
+        ) -> Option<std::rc::Rc<std::cell::RefCell<crate::grants_panel::chord::GrantsSignal>>>
+        {
+            None
+        }
         fn backlight(
             &self,
         ) -> Option<std::rc::Rc<std::cell::RefCell<crate::backlight::BacklightSignal>>> {
@@ -5168,6 +5203,13 @@ pub(crate) mod tests {
         fn screenshot(
             &self,
         ) -> Option<std::rc::Rc<std::cell::RefCell<crate::screenshot::ScreenshotSignal>>> {
+            None
+        }
+
+        fn grants_panel(
+            &self,
+        ) -> Option<std::rc::Rc<std::cell::RefCell<crate::grants_panel::chord::GrantsSignal>>>
+        {
             None
         }
 

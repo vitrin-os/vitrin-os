@@ -629,6 +629,12 @@ impl<H: PreemptionHook> PreemptionHook for AttentionHook<H> {
         self.inner.screenshot()
     }
 
+    fn grants_panel(
+        &self,
+    ) -> Option<std::rc::Rc<std::cell::RefCell<crate::grants_panel::chord::GrantsSignal>>> {
+        self.inner.grants_panel()
+    }
+
     fn backlight(
         &self,
     ) -> Option<std::rc::Rc<std::cell::RefCell<crate::backlight::BacklightSignal>>> {

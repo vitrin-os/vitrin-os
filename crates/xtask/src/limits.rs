@@ -2515,8 +2515,9 @@ pub const CLAIMS: &[Claim] = &[
                Decided in D-046; built nowhere.",
         issue: "#311 is the decision this claim publishes, and the commit that adds this row \
                 closes it -- so do not read the id as naming open work. #304 is the \
-                shell-as-a-realm work it unblocks; #194 owns the connected-apps surface the \
-                page says does not exist. Only the first is the tracking issue.",
+                shell-as-a-realm work it unblocks; #194 built the grants panel the page says \
+                a shell's consent can be taken back on (D-053). Only the first is the \
+                tracking issue.",
         surfaces: &[
             Anchor {
                 path: LIMITS,
@@ -3104,6 +3105,54 @@ pub const CLAIMS: &[Claim] = &[
     // comment's, because a comment that describes a bound and a constant
     // that sets it can disagree with the build green, and only the second one
     // is what the app meets.
+    // P2.6.10 (#194, D-053): the grants panel's limits, LIMITS-only and without a
+    // marker for the reasons in the comment above. The renderer's own test
+    // holds the residue sentence against the IDL and page 13; this row holds
+    // the reader's page to the renderer, and the two numbers the page prints
+    // to the constants that set them.
+    Claim {
+        id: "a-revoke-does-not-recall-what-was-handed-over",
+        says: "Revoking one grant on the core's grants panel stops future designations and kills \
+               the grant row; every descriptor already delivered keeps working until its realm \
+               dies. The panel is raised by Ctrl-Alt-Home by default and closes itself after 60 \
+               seconds without a key it understands.",
+        issue: "#194 built the panel this bounds, and the commit that adds this row closes it -- \
+                do not read the id as naming open work. The descriptor half has no issue and \
+                cannot have one: it is what a descriptor is (R2.10).",
+        surfaces: &[
+            Anchor {
+                path: LIMITS,
+                needle: "every descriptor already delivered keeps working until its realm dies",
+            },
+            Anchor {
+                path: LIMITS,
+                needle: "The panel closes itself after 60 seconds without a key it understands",
+            },
+            Anchor {
+                path: LIMITS,
+                needle: "the grants chord (Ctrl-Alt-Home)",
+            },
+        ],
+        evidence: &[
+            Evidence::Contains {
+                path: "crates/vitrin-core/src/consent/render.rs",
+                needle: "every descriptor already delivered keeps working until its realm dies",
+                means: "the panel still prints the sentence the page quotes from it. If this \
+                        fires, the card and the page have started telling a human two things \
+                        about what a revoke undoes.",
+            },
+            Evidence::Contains {
+                path: "crates/vitrin-core/src/grants_panel/mod.rs",
+                needle: "pub(crate) const PANEL_IDLE: Duration = Duration::from_secs(60);",
+                means: "the interval the page prints is still the one the panel uses.",
+            },
+            Evidence::Contains {
+                path: "crates/vitrin-core/src/grants_panel/chord.rs",
+                needle: "DEFAULT_GRANTS_CHORD: &str = \"ctrl+alt+home\"",
+                means: "the page and the book name the chord a default session answers to.",
+            },
+        ],
+    },
     Claim {
         id: "designation-reaches-only-a-powerbox-aware-app",
         says: "A designation reaches only a powerbox-aware app that connects to \
@@ -4341,6 +4390,8 @@ pub const COVERED_CLAIMS: &[&str] = &[
     "picker-transcribes-shaped-and-bidi-scripts",
     "picker-transcribes-kanji-outside-the-subset",
     "picker-row-distinctness-is-per-card",
+    // #194's one: what a revoke on the grants panel does not take back.
+    "a-revoke-does-not-recall-what-was-handed-over",
     // #191's six. Five bound the shim's designation relay (LIMITS-only, on
     // #190's precedent); the sixth corrects a count three surfaces stated as
     // one and holds the decision log to keeping BOTH numbers -- the measured

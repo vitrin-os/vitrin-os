@@ -1016,10 +1016,12 @@ class Realm(_Proxy):
 
         Or ``"net:HOST:PORT"``, one outbound endpoint, for ``egress`` alone
         (P2.7.3): while the grant lives the realm's app may connect there
-        through its realm's proxy address. This SDK has no call that asks for
-        a connected socket of the agent's own. ``egress`` over any other
-        resource or beside another verb, any other verb over ``net:``, and any
-        other selector resolve ``Unsupported``.
+        through its realm's proxy address. A host name is looked up before the
+        human is asked, and the grant reaches the addresses it led to then and
+        no others (P2.7.4); one with no address resolves ``unavailable``. This
+        SDK has no call that asks for a connected socket of the agent's own.
+        ``egress`` over any other resource or beside another verb, any other
+        verb over ``net:``, and any other selector resolve ``Unsupported``.
 
         The five new ids follow the multi-new_id rule by construction:
         allocated contiguously from the strictly-increasing watermark

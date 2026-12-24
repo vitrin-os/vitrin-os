@@ -378,7 +378,12 @@ class ConsentTimeout(GrantResolutionError):
 
 
 class RealmUnavailable(GrantResolutionError):
-    """The realm was unknown, vacant, or closed while pending."""
+    """What the petition names is not there.
+
+    The realm was unknown, vacant, or closed while the petition was pending. Or,
+    for an ``egress`` petition, the host its ``net:`` selector names has no
+    address, or the deployment has no egress proxy to look it up.
+    """
 
     OUTCOME = 3
 

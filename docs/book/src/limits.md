@@ -168,8 +168,10 @@ measurement says **three**: `/home` is not denied, it is absent. The prediction
 was wrong, in the direction that overstated the boundary, and it is deleted
 rather than left standing beside the run that replaced it.
 
-**Nothing in CI re-collects this and nothing will notice when it has aged
-again.** It is a measurement session someone sits through — twenty core starts
+**Nothing in CI re-collects those forty paths and nothing will notice when
+they have aged again.** (The three refused ones are the exception. Since
+P2.6.12 CI asserts them on every run, in a realm running Firefox, and traces
+what else that realm is refused; see below.) It is a measurement session someone sits through — twenty core starts
 across the two app locations, two isolation settings each — not an edit, and
 what a reader is checking this page against is a run rather than a gate. It
 belongs to [#187](https://github.com/vitrin-os/vitrin-os/issues/187), the issue
@@ -207,6 +209,31 @@ enumerated and denies a handful of empty directories; seccomp's deny set is
 enumerated and denies thirteen syscalls.** Neither is a boundary around
 "everything an app might do". Both are lists, and a list is exactly as large
 as it is.
+
+**Both lists were first measured in realms with accessibility switched off,**
+which is not how a realm runs any more. Since P2.6.12
+([#336](https://github.com/vitrin-os/vitrin-os/issues/336)) CI measures them
+again beside the shim's private `dbus-daemon`, the toolkit's AT-SPI bridge and
+GSettings' dconf backend, all running for the pinned Firefox. The two policies
+carry **0 named widenings** for it. What stands behind that number:
+
+- `tests/integration/test_real_a11y_confinement.py` proves from the host that
+  the stack is running and that nothing pins it off, then probes every row of
+  the seccomp table for its exact errno, and the Landlock rungs a realm can
+  observe, beside the running browser.
+- `landlock-denials.sh --check` traces the same realm with Landlock and
+  without, and fails on any refusal, by either policy, that nobody has ruled
+  on. The stack **is** refused things: `tests/integration/denials.py` lists
+  which, and why each stays refused. The verdict and the raw traces are the
+  `a11y-confinement` artifact of the CI run.
+- A change that loosens either policy fails `vitrin-realm-init`'s own tests
+  unless `crates/vitrin-realm-init/src/widening.rs` names it, with the PRD §15
+  escape class it reopens. In Landlock's case it also has to be a grant of its
+  own; an edited mask is refused either way.
+
+It is one app, on GTK 3, on one page, on the CI runner's kernel. GTK 4, Qt,
+Chromium and AccessKit apps have not been traced this way, and a path the
+traced run never reached for is a path this says nothing about.
 
 Four things about that filter that a reader must not have to infer:
 

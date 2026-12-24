@@ -497,6 +497,34 @@ D-047 reads as the enumeration it was, not as a claim of completeness.
 > assertion body is not yet implemented); **M2.5 stays open until it
 > and ★P2.7.6 ([#200](https://github.com/vitrin-os/vitrin-os/issues/200)) pass.**
 
+> **EXECUTED 2026-12-24 BY P2.6.12
+> ([#336](https://github.com/vitrin-os/vitrin-os/issues/336)) — the policies are
+> measured beside a live accessibility stack on every CI run, and a widening
+> with no row fails the build; the row above stands as the plan it was.**
+> Appended rather than rewritten.
+>
+> **What landed:** `tests/integration/test_real_a11y_confinement.py`, a property
+> gate that proves the private bus, the AT-SPI bridge and dconf are running for
+> the pinned Firefox and then probes every seccomp row and the observable
+> Landlock rungs beside it; `landlock-denials.sh --check`, which traces the same
+> realm with and without Landlock and fails on a refusal nobody has ruled on;
+> and `crates/vitrin-realm-init/src/widening.rs`, the table a widening has to be
+> in, held to both policies by the crate's own tests. **The table is empty.**
+> The evidence for that is the CI run's `a11y-confinement` artifact, not this
+> sentence, and an unruled refusal there is a decision to make, not a test to
+> relax.
+>
+> **One thing the row says had already changed.** The nine sites that pinned
+> `GTK_A11Y=none`/`NO_AT_BRIDGE=1` lost the pins with P2.1.3
+> ([#325](https://github.com/vitrin-os/vitrin-os/issues/325)). The gate still
+> asserts that nothing pins them, from the environment of the running shim, app
+> and Firefox.
+>
+> **Not covered:** GTK 4, Qt, Chromium and AccessKit apps, whose stacks nobody
+> has traced this way; and rungs 6 and 9, which a realm cannot observe from
+> inside (its namespaces hide every peer rung 6 scopes away, and rung 9's right
+> is granted wherever the realm has a socket).
+
 #### P2.6.3, corrected
 
 The row above is the plan as written before the work started. Landing it found
@@ -1317,6 +1345,11 @@ actually runs the accessibility stack. That is not a filing convenience and it
 has a cost that M2a must state rather than absorb: **the seccomp deny-list and
 Landlock ruleset M2a ships were measured against a realm with accessibility
 off**, so M2a's confinement claim carries that bound until P2.6.12 runs.
+
+> **REALIGNED 2026-12-24 BY P2.6.12
+> ([#336](https://github.com/vitrin-os/vitrin-os/issues/336)) — the bound above
+> is what P2.6.12's gate removes.** It lifts with the first green run of that
+> gate on `main`; §2's block for the row says what the gate holds.
 
 **The "Contains" column is inconsistent, and the rule is this.** M2.2, M2.3 and
 M2.4 exclude their own gate tasks from Contains — the gates are named in the

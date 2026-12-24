@@ -52,13 +52,25 @@ is kept, so every visit is a new connection that the core judges.
 
 ## Results
 
-**No run is recorded here yet.** The first green run of the CI step prints the
-table for this section and the ratio in its job summary, and keeps every number
-as the `egress-prompts` artifact. The test fails unless the session with the
-template had exactly one prompt and the one without had exactly one per site, so
-a green run can only say **1 against 4**. What it adds is the rest of the row:
-the pages loaded, the connections admitted, and which endpoints Firefox tried on
-its own.
+Measured in CI on 2026-12-24 UTC (GitHub Actions run 51678644850, pull request
+#431, commit f57b3db), Firefox ESR 140.12.0esr. **Four prompts without a
+template, one with it: a ratio of 4.0.**
+
+| Session | Prompts shown | Petitions | Length | Pages | Sites | Connections admitted | Refused |
+|---|---|---|---|---|---|---|---|
+| Without a template | **4** | 4 | 603 s | 31 | 4 | 35 | 0 |
+| With a template | **1** | 1 | 604 s | 31 | 4 | 35 | 0 |
+
+"Refused" counts connections to the four sites. In both sessions Firefox also
+tried three endpoints that were on no list, and the core refused them:
+`aus5.mozilla.org:443`, `firefox.settings.services.mozilla.com:443` and
+`push.services.mozilla.com:443`.
+
+The test fails unless the session with the template had exactly one prompt and
+the one without had exactly one per site, so a green run can only say 1 against
+4. What the run adds is the rest of the row: the same pages loaded either way.
+Every run of the CI step prints the table in its job summary and keeps the
+numbers as the `egress-prompts` artifact.
 
 ## What the number means, and what it does not
 

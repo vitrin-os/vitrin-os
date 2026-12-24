@@ -1056,8 +1056,8 @@ pre-approval"* on the real chain: with a template configured, a denied petition
 is one prompt and leaves every listed host refused.
 `tests/integration/test_real_egress_prompts.py` is the measurement, and
 [`docs/benchmarks/egress-prompts.md`](../benchmarks/egress-prompts.md) is where it
-is published. Neither is a milestone gate. **Owed:** the numbers. They come from
-CI's `integration` job, and the page says that no run is recorded yet.
+is published: four prompts without a template and one with it, over a session of
+four sites. Neither is a milestone gate.
 
 **Q12 stays open.** This is its interim answer. The full one is a decide-by-M3
 item, and what the measurement can and cannot say about it is on the benchmark

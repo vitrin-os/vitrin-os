@@ -1789,8 +1789,9 @@ jobs:
     # here should say what it costs, and this number moves with them.
     #
     # P2.6.12's two steps moved it to 55. Without them the job takes 31
-    # minutes (Actions run 51348390509), and theirs carry caps of their own,
-    # 8 and 15, because nobody had timed either on a runner when they landed.
+    # minutes (Actions run 51348390509). They took 18 and 15 seconds on their
+    # first run (51622746514); the room is for their own caps, 8 and 15, which
+    # are what a hang in either would use up.
     timeout-minutes: 55
     steps:
       - name: Checkout

@@ -56,10 +56,12 @@ and that was false. Read from `crates/vitrin-realm-init/src/landlock.rs`'s
   can still connect to every socket there and still create and write
   directories, regular files, FIFOs and symlinks. A toolkit that keeps a
   private socket or renames a file into place there — AT-SPI's peer-to-peer
-  socket under `$XDG_RUNTIME_DIR/at-spi2-*` is the known one — now fails at
-  that step. Measured once by hand with P2.1.3's bus live (2026-12-18, Arch
-  kernel 7.3.9, Landlock ABI 11, a GTK 3 app on `at-spi2-atk`, not held by a
-  test): asked for its peer-to-peer address the way a screen reader asks
+  socket under `$XDG_RUNTIME_DIR/at-spi2-*` and Firefox's own Wayland proxy,
+  `wayland-proxy-*`, are the known ones — now fails at that step. The proxy was
+  found by P2.6.12's trace (below), and in that run the page still loaded,
+  scrolled and reached the SDK. The AT-SPI socket was measured once by hand
+  with P2.1.3's bus live (2026-12-18, Arch kernel 7.3.9, Landlock ABI 11, a
+  GTK 3 app on `at-spi2-atk`, not held by a test): asked for its peer-to-peer address the way a screen reader asks
   (`GetApplicationBusAddress`), the app answers an empty string, logs that it
   could not bind `/run/vitrin/at-spi2-*/socket` (`EACCES`) and leaves the
   empty directory behind; under `--app-landlock=off` the same app answers the
@@ -215,10 +217,20 @@ which is not how a realm runs any more. Since P2.6.12
 ([#336](https://github.com/vitrin-os/vitrin-os/issues/336)) CI measures them
 again beside the shim's private `dbus-daemon`, the toolkit's AT-SPI bridge and
 GSettings' dconf backend, all running for the pinned Firefox. The two policies
-carry **0 named widenings**: they are the ones measured above. Whether that is
-enough for the stack is what each CI run answers, and a red one says it is not.
-**No run is recorded on this page yet**, so read the answer off the job and not
-off this paragraph. What the job holds:
+carry **0 named widenings**, and the first run needed none:
+
+| | Measured 2026-12-24 |
+|---|---|
+| Run | [Actions 51622746514](https://github.com/vitrin-os/vitrin-os/actions/runs/51622746514), commit `80ee190` |
+| Machine | the `ubuntu-26.04` runner, kernel 7.0.0-1024-azure, Landlock ABI 8, rung 8 obtained |
+| App | Firefox 140.12.0esr, beside the shim's `dbus-daemon`, with dconf loaded |
+| seccomp | all 13 rows answered their errno in the realm. `bpf`, `perf_event_open` and `userfaultfd` fail on that kernel outside a realm too, so for those three the run does not show what the filter adds |
+| Refused by the filter in ordinary use | nothing: no traced call met a row |
+| Refused by Landlock in ordinary use | `bind` on `/run/vitrin/wayland-proxy-4`, by the app's own domain |
+| Refused on purpose | listing `/` and `/vitrin`, the harvest's first and last call |
+| Traced | about 5,100 failed calls from about 180 processes and threads in each arm; the `--landlock=off` arm met no `EACCES`, `EPERM` or `EXDEV` |
+
+That is one run. What every CI run holds:
 
 - `tests/integration/test_real_a11y_confinement.py` proves from the host that
   the stack is running and that nothing pins it off, then probes every row of

@@ -511,12 +511,11 @@ D-047 reads as the enumeration it was, not as a claim of completeness.
 > realm with and without Landlock and fails on a refusal nobody has ruled on;
 > and `crates/vitrin-realm-init/src/widening.rs`, the table a widening has to be
 > in, held to both policies by the crate's own tests. **The table is empty.**
-> Whether it may stay empty is what the CI run answers, in its
-> `a11y-confinement` artifact and not in this sentence: the rulings in
-> `denials.py` were written from the policies, before any run. An unruled
-> refusal is a decision to make, not a test to relax. **Owed:** the first green
-> run's verdict, with its date, kernel and Landlock ABI, on `limits.md`, which
-> says until then that no run is recorded there.
+> The first run needed no widening; it is on `limits.md` with its date, kernel
+> and Landlock ABI. The rulings in `denials.py` were written from the policies
+> before it, and it met two of the six. It found one cost nobody had written
+> down: the app's own domain refuses Firefox the socket of its Wayland proxy.
+> An unruled refusal in a later run is a decision to make, not a test to relax.
 >
 > **One thing the row says had already changed.** The nine sites that pinned
 > `GTK_A11Y=none`/`NO_AT_BRIDGE=1` lost the pins with P2.1.3

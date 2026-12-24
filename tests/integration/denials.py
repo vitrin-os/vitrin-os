@@ -204,7 +204,8 @@ RULED_ON: tuple[Ruling, ...] = (
         r"/run/vitrin/.*",
         "The app's own domain (P2.6.11) keeps it from removing, renaming or binding beneath "
         "/run/vitrin, because an app that can may replace the shim's display, designation and "
-        "accessibility sockets. AT-SPI's peer-to-peer socket is the known cost, on limits.md.",
+        "accessibility sockets. AT-SPI's peer-to-peer socket and Firefox's Wayland proxy are the "
+        "known costs, on limits.md.",
     ),
     Ruling(
         "other-process",

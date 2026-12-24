@@ -6,9 +6,11 @@
 
 `vitrin_egress` is the capability object through which the
 [`egress`](04-vitrin_grant.md#verb) verb is exercised: it opens one outbound
-connection to the single `host:port` the grant's
-[`net:` selector](04-vitrin_grant.md#the-net-resource-prefix) names, and hands
-the connected socket to the principal as a file descriptor. It is minted by
+connection to a `host:port` the granted resource names — the one of a [`net:`
+selector](04-vitrin_grant.md#the-net-resource-prefix), or any one of an
+[`egress_template:`](04-vitrin_grant.md#the-egress_template-resource-prefix)'s
+list — and hands the connected socket to the principal as a file descriptor. It
+is minted by
 [`vitrin_grant.get_egress`](04-vitrin_grant.md#get_egress) and is born
 **inert** — it confers nothing until its grant resolves `granted` with
 `egress` in the *effective* verb set, every connection passes the single
@@ -58,15 +60,18 @@ and is rendered since P2.7.3.
 The card names the endpoint in a labelled field of its own, **Connects to**:
 host and port as the grant row holds them, whole, on as many lines as they
 need. It is never cut short, because the end of a host name is the part that
-says whose it is. This line follows the verb's name:
+says whose it is. For a template the field lists every endpoint, each after a
+dash, and the template's own name is not on the card: the list is what is being
+approved. This line follows the verb's name:
 
-> connect, and let this realm's app connect, to the host and port named above as often as its rate limit allows, without asking you again - revoking this grant cuts it off but cannot undo what it already sent or received
+> connect, and let this realm's app connect, to each host and port named above as often as its rate limit allows, without asking you again - revoking this grant cuts it off but cannot undo what it already sent or received
 
-It differs from the line D-048 staged in two places, both to stay true of what
+It differs from the line D-048 staged in three places, all to stay true of what
 was built. *"Cuts it off"* replaces *"stops new connections"*, because the
 proxy closes live connections when the grant ends. *"And let this realm's app
 connect"* was added because [an app may use the grant
-too](#the-other-way-to-use-a-grant-an-app-in-the-realm).
+too](#the-other-way-to-use-a-grant-an-app-in-the-realm). *"Each host and port"*
+replaces *"the host and port"*, because a template names several (P2.7.5).
 
 **Still staged**, until P2.7.4 pins addresses into the grant row: the amendment
 
@@ -181,7 +186,7 @@ its id is never reused.
 
 | arg | type | description |
 |---|---|---|
-| `host` | `string` (max 253 bytes) | the host half of the grant's `net:` selector, byte-exact, IPv6 literals **without** brackets |
+| `host` | `string` (max 253 bytes) | the host half of the granted `host:port`, byte-exact, IPv6 literals **without** brackets |
 | `port` | `uint` | the port half; outside `1`–`65535` is fatal `invalid_argument` |
 
 **Delivery class:** **reply-bearing**. Exactly one terminal event per request,
@@ -279,23 +284,19 @@ Two consequences:
 - `connect_failed` is **unreachable** for a principal whose grant does not
   cover the endpoint, so no probe of this interface can measure the
   reachability of a host the asker was not authorized to reach;
-- a principal that *is* authorized does learn whether that one endpoint
+- a principal that *is* authorized does learn whether a granted endpoint
   answers. That is inside what the grant approved — the authority to reach an
   endpoint is the authority to discover that it is down — and it is named here
   rather than left to be found.
 
 ### Why this request names an endpoint at all
 
-The grant's `net:` selector already names exactly one endpoint, so today these
-arguments look redundant. They are not redundant by design, and a signature is
-frozen forever, so the room has to be here now or never.
-
-`request_grant`'s [`resource`](03-vitrin_realm.md#request_grant) vocabulary
-grows by version **without a new request**, and the ergonomics answer this
-design has already committed to for browser-shaped realms is an *enumerated
-template* — a named, fully enumerated `host:port` set the human approves as an
-enumeration. A grant over such a resource covers more than one endpoint, and
-the request has to say which one it wants.
+Under a `net:` selector these arguments look redundant, because the grant names
+exactly one endpoint. Under an
+[`egress_template:`](04-vitrin_grant.md#the-egress_template-resource-prefix)
+grant they are not: it covers every endpoint the human was shown, and the
+request has to say which one it wants. A signature is frozen forever, so the
+room was left here before the template existed.
 
 **Naming an endpoint is not authority over it.** The chokepoint compares what
 this request names against what the grant `covers`, and the comparison can
@@ -312,9 +313,9 @@ crosses the wire and chooses nothing.
 
 ### How `host` is spelled
 
-`host` carries the host half of the grant's `net:` selector **exactly as that
-selector spells it**, with one difference: an IPv6 literal is carried
-**without** its brackets.
+`host` carries the host half of the grant's `net:` selector, or of one entry of
+its template's list, **exactly as it is spelled there**, with one difference: an
+IPv6 literal is carried **without** its brackets.
 
 The brackets exist only to keep the selector's final colon unambiguous
 (`net:[2001:db8::1]:443`). This request carries the port as its own argument,
@@ -573,10 +574,11 @@ Erring narrow is the only direction that comparison may be wrong in.
 
 ## Growth
 
-- **A second endpoint per grant** arrives as a
-  [`resource`](03-vitrin_realm.md#request_grant) vocabulary change — an
-  enumerated template — not as a change to `request_connect`, whose signature
-  already carries the endpoint for exactly this reason.
+- **A second endpoint per grant** arrived as a
+  [`resource`](03-vitrin_realm.md#request_grant) vocabulary change — the
+  [`egress_template:`](04-vitrin_grant.md#the-egress_template-resource-prefix)
+  prefix (P2.7.5) — and not as a change to `request_connect`, whose signature
+  already carried the endpoint for exactly this reason.
 - **Datagram or other socket types** would be a `since`-gated sibling request
   with its own delivery event, never a type argument added to
   `request_connect`. The grant's `net:` selector names a TCP endpoint today;

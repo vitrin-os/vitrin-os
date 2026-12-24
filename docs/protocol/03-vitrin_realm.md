@@ -131,7 +131,7 @@ grant handle, its consent observer, and the three authority facets.
 | `view` | `new_id` → [`vitrin_view`](./06-vitrin_view.md) | observation facet, inert until granted with `observe` |
 | `pointer` | `new_id` → [`vitrin_actuator_pointer`](./07-vitrin_actuator_pointer.md) | pointer facet, inert until granted with `actuate_pointer` |
 | `text` | `new_id` → [`vitrin_actuator_text`](./08-vitrin_actuator_text.md) | text facet, inert until granted with `actuate_text` |
-| `resource` | `string` (nullable, max 256 bytes) | resource selector within the realm; **null or empty** = the whole realm (the only granularity served before P2.2.6 served `node:`). Vocabulary is type-prefixed (`surface:…`, `node:…`, `file:…`, `dir:…`, `net:HOST:PORT`) and grows by version. |
+| `resource` | `string` (nullable, max 256 bytes) | resource selector within the realm; **null or empty** = the whole realm (the only granularity served before P2.2.6 served `node:`). Vocabulary is type-prefixed (`surface:…`, `node:…`, `file:…`, `dir:…`, `net:HOST:PORT`, `egress_template:NAME`) and grows by version. |
 | `verbs` | `uint` — bitfield [`vitrin_grant.verb`](./04-vitrin_grant.md#verb) | requested verb set; **MUST be non-zero** |
 | `expiry_ms` | `uint` | requested lifetime in milliseconds; `0` = bounded only by the persistence rung |
 | `max_event_rate` | `uint` | requested ceiling in **events per second**, governing observation and actuation alike; `0` = server default ceiling, **never** unlimited |
@@ -194,9 +194,19 @@ death.
   do and is not in tension with them: a `host:port` is a public name the human
   is shown and approves, a path is a secret the picker chooses. A `net:`
   petition names `egress` and no other verb, and an `egress` petition carries
-  one `net:` selector; every other pairing resolves `unsupported` whole. The
+  one `net:` selector or one `egress_template:` name; every other pairing
+  resolves `unsupported` whole. The
   reference core serves the prefix since P2.7.3, and a deployment with no egress
   proxy answers each use `internal`.
+- **`egress_template:NAME` is a shorter way to write several `net:`
+  selectors** *(version 2, served since P2.7.5)*, for `egress` alone on the same
+  terms. `NAME` is a list of endpoints the deployment has written down for this
+  realm: 1 to 32 bytes of ASCII letters, digits, `.`, `_` and `-`. It is one
+  petition, one prompt and one grant, and the prompt shows the endpoints, never
+  the name in their place. A name this realm has no list for resolves
+  `unsupported`, which tells a petitioner that the name is not configured and
+  nothing else. See [the `egress_template:`
+  prefix](./04-vitrin_grant.md#the-egress_template-resource-prefix).
 - **`node:ID` is the second normative grammar** *(served since P2.2.6)*. It
   names one node of the realm view's semantic tree, by the id the view serves,
   **and its subtree**, for `observe`, `actuate_pointer` and `actuate_text` only;

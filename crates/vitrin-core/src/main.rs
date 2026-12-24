@@ -5367,9 +5367,10 @@ mod tests {
         // ...and a key just outside it is still available, so this is a
         // reservation rather than a blanket refusal of everything.
         assert!(parse_args(["--drm", "--dead-man-chord", "insert"]).is_err()); // clipboard's
-        assert!(parse_args(["--drm", "--dead-man-chord", "home"]).is_ok());
+        assert!(parse_args(["--drm", "--dead-man-chord", "home"]).is_err()); // grants panel's
+        assert!(parse_args(["--drm", "--dead-man-chord", "end"]).is_ok());
         // The shipped defaults collide with nothing: esc, super, insert,
-        // ctrl+print, ctrl+alt+delete -- no F-key among them.
+        // ctrl+print, ctrl+alt+delete, ctrl+alt+home -- no F-key among them.
         assert!(parse_args(["--drm"]).is_ok());
         // `--attention-chord` is in the reservation list and is deliberately
         // NOT tested for a refusal: `AttentionChord`'s vocabulary is `super`

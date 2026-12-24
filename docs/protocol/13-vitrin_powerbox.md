@@ -724,6 +724,22 @@ minting before resolution is legal, and "use while pending, through an
 ungranted facet" is one of the things
 [`not_granted`](./04-vitrin_grant.md#refusal) names.
 
+## The socket half: what a `net:` grant names
+
+The other designation this protocol makes is a connection, and it has [a facet
+of its own](./19-vitrin_egress.md). What it shares with this one is the rule that
+the grant holds what the human approved and not a way to find it again. Here
+that is a descriptor instead of a path. There it is this:
+
+> A `net:` grant names a **host** and the **addresses that host resolved to at
+> grant time**. Both bound every use. A server MUST look the host up before the
+> human is asked, MUST hold the addresses in the grant itself, and MUST refuse
+> `not_granted` a connection that would lead to any other address, whether the
+> use names the host or an address.
+
+The full statement is at [the `net:`
+prefix](./04-vitrin_grant.md#a-net-grant-is-pinned-to-addresses).
+
 ## Growth
 
 - **`request_connect` and the `egress` verb — a facet of its own, not a

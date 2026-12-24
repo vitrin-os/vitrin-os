@@ -194,9 +194,15 @@ death.
   do and is not in tension with them: a `host:port` is a public name the human
   is shown and approves, a path is a secret the picker chooses. A `net:`
   petition names `egress` and no other verb, and an `egress` petition carries
-  one `net:` selector; every other pairing resolves `unsupported` whole. The
-  reference core serves the prefix since P2.7.3, and a deployment with no egress
-  proxy answers each use `internal`.
+  one `net:` selector; every other pairing resolves `unsupported` whole. A
+  host that is a DNS name is looked up once, by the egress proxy, **before the
+  human is asked**: the prompt shows the addresses, and the grant is
+  [pinned](./04-vitrin_grant.md#a-net-grant-is-pinned-to-addresses) to them.
+  The petition waits for that under every policy, and a name with no address
+  resolves `unavailable`. So the name leaves the machine for a petitioner nobody
+  has approved yet. The reference core serves the prefix since P2.7.3. With no
+  egress proxy it resolves a petition for a name `unavailable`, and answers
+  each use of a grant over an address `internal`.
 - **`node:ID` is the second normative grammar** *(served since P2.2.6)*. It
   names one node of the realm view's semantic tree, by the id the view serves,
   **and its subtree**, for `observe`, `actuate_pointer` and `actuate_text` only;
@@ -254,7 +260,9 @@ on delivery classification and ordering.
   outcome: `denied` (the human said no, to this petition or to all of them with
   the dead-man switch), `timed_out` (the prompt expired
   unanswered — petitioning again later is legal), `unavailable` (the realm was
-  unknown, vacant, or closed while the petition was pending), `unsupported`
+  unknown, vacant, or closed while the petition was pending, or an `egress`
+  petition names a host that [has no
+  address](./04-vitrin_grant.md#a-net-grant-is-pinned-to-addresses)), `unsupported`
   (well-formed but refused by policy: a durable rung without provenance, a set
   reserved flag, an unserved resource prefix or verb), or `busy` (the
   identity's pending-petition admission cap was reached, or the human refused one

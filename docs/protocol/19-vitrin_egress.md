@@ -32,21 +32,18 @@ vitrind --egress-proxy /run/user/1000/vitrin-egress.sock …
 `vitrind` never starts it. It dials the socket and tries again every second, so
 either process can be restarted alone.
 
-**Without a proxy**, or while it is away, a petition for `egress` is still
-admitted and each admitted use is answered
+**Without a proxy**, or while it is away, each admitted use is answered
 [`refused(egress, internal)`](04-vitrin_grant.md#refused), recoverably, with
 the connection intact. That is the rule
 [`designate_file`](13-vitrin_powerbox.md#served-status) follows with no picker
-root.
+root. A *petition* needs the proxy only when it names a DNS name, because the
+name is [looked up before the human is
+asked](04-vitrin_grant.md#a-net-grant-is-pinned-to-addresses): in a session
+started without `--egress-proxy` it resolves `unavailable` at once, and while a
+configured proxy is away it waits, as long as any petition waits.
 
-Two limits of what is built:
-
-- **The address pin is specified, not implemented** (P2.7.4). A DNS name is
-  resolved by the proxy, on the host, for *every* connection. A name that later
-  resolves elsewhere is followed, the host's own loopback included. See [the
-  `net:` prefix](04-vitrin_grant.md#the-net-resource-prefix).
-- **The proxy is outside every realm's confinement** and has the user's full
-  network access. What the verb bounds is realms, not the system around them.
+**The proxy is outside every realm's confinement** and has the user's full
+network access. What the verb bounds is realms, not the system around them.
 
 ## The consent copy
 
@@ -58,7 +55,10 @@ and is rendered since P2.7.3.
 The card names the endpoint in a labelled field of its own, **Connects to**:
 host and port as the grant row holds them, whole, on as many lines as they
 need. It is never cut short, because the end of a host name is the part that
-says whose it is. This line follows the verb's name:
+says whose it is. For a name, a second field, **Only at the addresses that name
+points to now**, lists every address the grant will be [pinned
+to](04-vitrin_grant.md#a-net-grant-is-pinned-to-addresses).
+This line follows the verb's name:
 
 > connect, and let this realm's app connect, to the host and port named above as often as its rate limit allows, without asking you again - revoking this grant cuts it off but cannot undo what it already sent or received
 
@@ -68,9 +68,10 @@ proxy closes live connections when the grant ends. *"And let this realm's app
 connect"* was added because [an app may use the grant
 too](#the-other-way-to-use-a-grant-an-app-in-the-realm).
 
-**Still staged**, until P2.7.4 pins addresses into the grant row: the amendment
-
-> ` - it reaches only the addresses that name pointed to when you approved`
+D-048 also staged a clause for the end of that line, *"it reaches only the
+addresses that name pointed to when you approved"*. The label of the address
+field says it instead: with the clause the line no longer fits the card, and the
+label stands above the addresses it is about.
 
 **Not said, deliberately: "nothing else on the network".** That is a claim
 about the realm's network namespace, which is a property of the sandbox rather
@@ -129,9 +130,9 @@ What the teardown does not reach:
   does not end it. It lives until the grant's expiry, a revocation, or the
   holder's connection closing.
 
-And while the grant lives, it does not bound **which address a DNS name leads
-to**, until the [address pin](04-vitrin_grant.md#the-net-resource-prefix)
-exists.
+And while the grant lives, it does not say **who is at its addresses**. It holds
+the connection to the addresses the human was shown, and an address that many
+names share is reached for all of them.
 
 ## The other way to use a grant: an app in the realm
 
@@ -142,8 +143,9 @@ A realm has no route out. In a session started with `--egress-proxy` it has a
 proxy address on its own loopback, `127.0.0.1:1080` in the realm's network
 namespace, named in the app's `http_proxy`, `https_proxy` and `ALL_PROXY`. An
 app connects there, names the endpoint over SOCKS5 (by name or by address) or
-HTTP `CONNECT`, and the core looks for a grant over **that realm** and
-**exactly that endpoint**.
+HTTP `CONNECT`, and the core looks for a grant over **that realm** that covers
+the endpoint, by its name or by an address it is [pinned
+to](04-vitrin_grant.md#a-net-grant-is-pinned-to-addresses).
 
 The use is then the grant holder's: judged at the same chokepoint, on the same
 row, from the same rate bucket, and spending the same `once`. So an app can use
@@ -181,7 +183,7 @@ its id is never reused.
 
 | arg | type | description |
 |---|---|---|
-| `host` | `string` (max 253 bytes) | the host half of the grant's `net:` selector, byte-exact, IPv6 literals **without** brackets |
+| `host` | `string` (max 253 bytes) | the host half of the grant's `net:` selector, byte-exact, or one of the addresses it is pinned to; IPv6 literals **without** brackets |
 | `port` | `uint` | the port half; outside `1`–`65535` is fatal `invalid_argument` |
 
 **Delivery class:** **reply-bearing**. Exactly one terminal event per request,
@@ -272,7 +274,14 @@ request's one terminal is **drawn from** — never a count of events it receives
 ### Authority is decided before anything touches the network
 
 The order is **normative**, not an implementation preference. The chokepoint
-answers first; only an admitted use reaches the proxy.
+answers first; only an admitted use is connected.
+
+A use that names a DNS name is judged in **two steps**, because where the name
+leads has to be asked. First everything but the addresses: a use that fails here
+is refused, and its name is not looked up. Then the addresses found, against the
+grant's [pin](04-vitrin_grant.md#a-net-grant-is-pinned-to-addresses), before any
+connection is tried. The rate ceiling is spent once, before the lookup, so it
+bounds the lookups as well.
 
 Two consequences:
 
@@ -327,6 +336,12 @@ one does not cover the other, and erring *narrow* is the only direction this
 comparison may be wrong in. See [the `net:`
 prefix](04-vitrin_grant.md#the-net-resource-prefix) for the full statement,
 including the two spellings-of-one-endpoint cases.
+
+**`host` may instead be an address**, in any legal spelling and again without
+brackets. An address is compared as an address, with the grant's pin and with
+nothing else: one the grant's name led to when it was granted is admitted, and
+any other is refused `not_granted`, exactly as the name would be if it led
+there.
 
 **The 253-byte bound is the DNS name maximum**, stated in its own terms rather
 than derived from `resource`'s 256-byte bound. It is the *looser* of the two:
@@ -396,7 +411,8 @@ nothing else.
   failed while setting the connection up. A proxy is part of *this*
   deployment, so its failure is the server's, not the far end's.
 
-An endpoint other than the one the grant names is `not_granted`. A grant that
+An endpoint other than the one the grant names, or an address it is not pinned
+to, is `not_granted`. A grant that
 ends while a `request_connect` waits on the far end answers it `revoked` or
 `expired`.
 
@@ -461,7 +477,8 @@ coalesced, and it is a **terminal**: the request is over, and no `connected` fol
 **This event is never an authority answer.** Reaching it means the enforcement
 chokepoint **admitted** the use — the grant is live, the verb is in the
 effective set, and the endpoint is covered — and the far end then did not
-answer. Every authority answer, and every failure of *this* server, is
+answer, or the name led to no address to ask. Every authority answer, and every
+failure of *this* server, is
 [`vitrin_grant.refused`](04-vitrin_grant.md#refused) instead. A client that
 treats this event as a lost authority is wrong in the expensive direction: it
 will abandon work it is permitted to do.
@@ -558,6 +575,10 @@ unless it was a `once` grant, which the admission spent.
 `request_connect("API.example.com", 443)` under a grant naming
 `net:api.example.com:443`, and for `request_connect("api.example.com", 80)`.
 Erring narrow is the only direction that comparison may be wrong in.
+
+It is the answer too when the name is right and leads somewhere else than it did
+when the grant was made, and for `request_connect("203.0.113.9", 443)` where
+that address is not in the grant's pin.
 
 ### 5. The grant is revoked
 

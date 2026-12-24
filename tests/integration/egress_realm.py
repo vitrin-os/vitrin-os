@@ -18,13 +18,12 @@ import signal
 import tempfile
 import time
 
-from harness import REPO, IntegrationTest, require_binaries
+from harness import EGRESS_PROXY, IntegrationTest, require_binaries
 
 require_binaries()
 
 from vitrin_os.protocol import Persistence, Verb  # noqa: E402
 
-PROXY_BIN = REPO / "target" / "debug" / "vitrin-egress-proxy"
 PYTHON = "/usr/bin/python3"
 CURL = "/usr/bin/curl"
 PROBE = "egress_probe.py"
@@ -58,7 +57,7 @@ class EgressRealm(IntegrationTest):
                 "Build it (meson setup shim/build shim && meson compile -C shim/build) and "
                 "point the variable at shim/build/vitrin-shim. CI sets it."
             )
-        for program in (shim, PYTHON, CURL, str(PROXY_BIN)):
+        for program in (shim, PYTHON, CURL, str(EGRESS_PROXY)):
             if not (os.path.isfile(program) and os.access(program, os.X_OK)):
                 self.fail(f"{program} is not an executable file, and a real run was requested")
         self.shim_bin = pathlib.Path(shim)
@@ -74,7 +73,7 @@ class EgressRealm(IntegrationTest):
         self.proxy_socket = self.host / "egress.sock"
         self.orders = itertools.count(1)
 
-    def start_core(self) -> None:
+    def start_core(self, **options: object) -> None:
         """The core, told where the proxy listens, and its realm's app."""
         self.live = self.core(
             shim=str(self.shim_bin),
@@ -85,6 +84,7 @@ class EgressRealm(IntegrationTest):
             binds=(str(self.scratch),),
             log_file=str(self.host / "core.log"),
             egress_proxy=self.proxy_socket,
+            **options,
         )
         self.home = self.live.storage_dir()
         self.environment = self.await_json(self.home / "environment.json", 30)
@@ -129,11 +129,15 @@ class EgressRealm(IntegrationTest):
 
     def grant(self, port: int, *, host: str = "127.0.0.1", rate: int = 1000, expiry_ms: int = 0):
         """A new agent holding `egress` over one endpoint of the realm."""
+        return self.grant_over(f"net:{host}:{port}", rate=rate, expiry_ms=expiry_ms)
+
+    def grant_over(self, resource: str, *, rate: int = 1000, expiry_ms: int = 0):
+        """A new agent holding `egress` over `resource`."""
         conn = self.live.connect()
         self.addCleanup(conn.close)
         self.petitioned = time.monotonic()
         grant = conn.request_grant(
-            resource=f"net:{host}:{port}",
+            resource=resource,
             verbs=("egress",),
             persistence=Persistence.WHILE_RUNNING,
             max_event_rate=rate,

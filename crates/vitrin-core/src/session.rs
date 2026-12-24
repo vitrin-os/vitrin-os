@@ -4865,9 +4865,10 @@ fn go_on_looked_up<H: PreemptionHook>(
     now: Instant,
 ) {
     match whose {
-        LookingUp::Petition(petition) => {
+        LookingUp::Petition { petition, host } => {
             let found = found.unwrap_or(Err(Failure::ResolutionFailed));
-            if let Some(resolution) = runtime.kernel.petitions.looked_up(petition, &found) {
+            let petitions = &mut runtime.kernel.petitions;
+            if let Some(resolution) = petitions.looked_up(petition, &host, &found) {
                 deliver(runtime, resolution, now);
             }
         }
@@ -5078,9 +5079,14 @@ fn service_egress<H: RuntimeHost>(host: &mut H, now: Instant) {
     if !runtime.kernel.egress.is_configured() {
         // Nobody will ever look a host up here, so a petition for one is for
         // something this session does not have.
-        for (petition, ..) in runtime.kernel.petitions.to_look_up() {
+        for (petition, _, hosts) in runtime.kernel.petitions.to_look_up() {
             let nobody = Err(Failure::ResolutionFailed);
-            if let Some(resolution) = runtime.kernel.petitions.looked_up(petition, &nobody) {
+            let petitions = &mut runtime.kernel.petitions;
+            // The first is the end of it.
+            let ended = hosts
+                .first()
+                .and_then(|host| petitions.looked_up(petition, host, &nobody));
+            if let Some(resolution) = ended {
                 deliver(runtime, resolution, now);
             }
         }
@@ -5096,11 +5102,11 @@ fn service_egress<H: RuntimeHost>(host: &mut H, now: Instant) {
     for over in over {
         end_wait(runtime, over, now);
     }
-    // Every petition whose host is not looked up yet, whatever left it so: it
-    // just came, or the proxy did.
+    // Every petition with a host that is not looked up yet, whatever left it
+    // so: it just came, or the proxy did.
     let kernel = &mut runtime.kernel;
-    for (petition, identity, host) in kernel.petitions.to_look_up() {
-        kernel.egress.look_up_for(petition, &identity, &host, now);
+    for (petition, identity, hosts) in kernel.petitions.to_look_up() {
+        kernel.egress.look_up_for(petition, &identity, &hosts, now);
     }
     let egress = &mut runtime.kernel.egress;
     let next = egress.next_deadline(&runtime.kernel.grants, now);
@@ -10052,9 +10058,9 @@ mod tests {
         link: Option<Connection>,
         /// The number the core gave the rig's realm.
         realm: u32,
-        /// Where `example.com` leads. Every lookup is answered with it
+        /// Where each name leads. Every lookup is answered from it
         /// ([`Self::hear`]) and counted.
-        leads_to: Vec<IpAddr>,
+        zone: BTreeMap<&'static str, Vec<IpAddr>>,
         lookups: usize,
     }
 
@@ -10079,7 +10085,7 @@ mod tests {
                 listener,
                 link: None,
                 realm: u32::MAX,
-                leads_to: vec![A],
+                zone: BTreeMap::from([("example.com", vec![A])]),
                 lookups: 0,
             };
             proxy.accept(rig);
@@ -10144,9 +10150,8 @@ mod tests {
         }
 
         fn answer_lookup(&mut self, rig: &mut Rig, ask: u32, host: &str) {
-            assert_eq!(host, "example.com");
             self.lookups += 1;
-            let addresses = self.leads_to.clone();
+            let addresses = self.zone[host].clone();
             self.say(rig, ToCore::Found { ask, addresses }, None);
         }
 
@@ -10349,6 +10354,119 @@ mod tests {
         assert_eq!(ends, ["connected", "revoked"]);
     }
 
+    /// **A template is a shortcut to the question, never the answer** (P2.7.5,
+    /// issue #199). Configured, it opens nothing; petitioned, it raises one
+    /// card; denied, every host it lists is refused; allowed, exactly those are
+    /// reached, under one grant.
+    #[test]
+    fn a_template_asks_once_and_a_deny_leaves_nothing_open() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = Rig::new(
+            "egress-template",
+            ConsentPolicyArg {
+                policy: crate::petitions::ConsentPolicy::Interactive,
+                config: PetitionConfig::default(),
+            },
+        );
+        let grab = rig.attach_grab();
+        let mut proxy = ProxyEnd::attach(&mut rig);
+        let hosts = ["a.test:443", "b.test:443", "c.test:8080"];
+        let c = IpAddr::from([192, 0, 2, 3]);
+        proxy.zone = BTreeMap::from([
+            ("a.test", vec![A]),
+            ("b.test", vec![B]),
+            ("c.test", vec![c]),
+        ]);
+        crate::realm::tests::give_egress_template(
+            &mut rig.host.runtime.kernel.realms,
+            "browsing",
+            &hosts,
+        );
+        let mut asks = 0;
+        let mut connect = |rig: &mut Rig, proxy: &mut ProxyEnd, host: &str| {
+            asks += 1;
+            let (name, port) = host.rsplit_once(':').unwrap();
+            match proxy.ask(rig, asks, name, port.parse().unwrap()) {
+                ToProxy::Allow { grant, .. } => Ok(grant),
+                ToProxy::Refuse { code, .. } => Err(code),
+                other => panic!("expected an answer, got {other:?}"),
+            }
+        };
+        // The file alone is no authority.
+        let refused = Err(Refusal::NotGranted);
+        assert_eq!(connect(&mut rig, &mut proxy, hosts[0]), refused);
+
+        let mut client = agent(&rig.socket);
+        send_preamble(&mut client);
+        let mut answer = |rig: &mut Rig, proxy: &mut ProxyEnd, grant: u32, choice| {
+            let petition = vitrin_realm::requests::RequestGrant {
+                grant,
+                consent: grant + 1,
+                view: grant + 2,
+                pointer: grant + 3,
+                text: grant + 4,
+                resource: "egress_template:browsing".into(),
+                verbs: Verb::EGRESS,
+                expiry_ms: 0,
+                max_event_rate: 0,
+                persistence: Persistence::WhileRunning,
+                flags: 0,
+            };
+            client.send_message(&petition.encode(3), None).unwrap();
+            // No card before every host on it has been looked up.
+            for _ in hosts {
+                rig.pump(Duration::from_millis(20));
+                assert_eq!(grab.borrow().raised_petition(), None);
+                match proxy.hear_any(rig) {
+                    ToProxy::Lookup { ask, host } => proxy.answer_lookup(rig, ask, &host),
+                    other => panic!("expected a lookup, got {other:?}"),
+                }
+            }
+            let petition = pump_until_armed(rig, &grab);
+            let decision = Decision { petition, choice };
+            grab.borrow_mut().queue_decision(decision);
+            rig.pump(Duration::from_millis(200));
+            await_resolution_at(&mut client, grant)
+        };
+
+        let denied = answer(&mut rig, &mut proxy, 4, Choice::Deny);
+        assert_eq!(denied, Outcome::Denied);
+        for host in hosts {
+            assert_eq!(connect(&mut rig, &mut proxy, host), refused);
+        }
+
+        let allow = Choice::Allow(PersistenceRung::WhileRunning);
+        let granted = answer(&mut rig, &mut proxy, 9, allow);
+        assert_eq!(granted, Outcome::Granted);
+        let grants: Vec<_> = hosts.map(|host| connect(&mut rig, &mut proxy, host)).into();
+        assert!(grants[0].is_ok() && grants.iter().all(|g| g == &grants[0]));
+        for beside in ["a.test:80", "www.a.test:443", "d.test:443"] {
+            assert_eq!(connect(&mut rig, &mut proxy, beside), refused);
+        }
+        // A host of the list that moves is refused, and at another's address.
+        proxy.zone.insert("a.test", vec![B]);
+        assert_eq!(connect(&mut rig, &mut proxy, hosts[0]), refused);
+        assert_eq!(connect(&mut rig, &mut proxy, hosts[1]), grants[0]);
+
+        // Two petitions, two cards: one each, and none for a refused app.
+        let entries = rig.entries();
+        let of = |kind| crate::recorder::tests::of_kind(&entries, kind);
+        let asked = of("petition_requested");
+        assert_eq!(asked.len(), 2);
+        for petition in &asked {
+            assert_eq!(petition.str("resource"), "egress_template:browsing");
+            assert_eq!(petition.strings("endpoints"), hosts);
+        }
+        let pinned = pinned_addrs(of("petition_resolved")[1]);
+        let each = [("a.test", A), ("b.test", B), ("c.test", c)];
+        assert_eq!(pinned, each.map(|(host, ip)| (host.into(), ip.to_string())));
+        let shown = of("consent_transition")
+            .iter()
+            .filter(|entry| entry.str("state") == "shown")
+            .count();
+        assert_eq!(shown, 2);
+    }
+
     /// A used `once` grant is on the grants panel while its connection may be
     /// open, and a revoke there has the proxy close it.
     #[test]
@@ -10507,7 +10625,7 @@ mod tests {
 
         let answer = proxy.ask(&mut rig, 1, "example.com", 443);
         assert_eq!(answer, allowed(1, grant));
-        proxy.leads_to = vec![B];
+        proxy.zone.insert("example.com", vec![B]);
         for restarted in [false, true] {
             if restarted {
                 proxy.link = None;
@@ -10531,7 +10649,7 @@ mod tests {
         expect_egress_refusal(&mut client, Refusal::NotGranted);
 
         // Of a name that leads to both, only the pinned one is connected to.
-        proxy.leads_to = vec![B, A];
+        proxy.zone.insert("example.com", vec![B, A]);
         let answer = proxy.ask(&mut rig, 5, "example.com", 443);
         assert_eq!(answer, allowed(5, grant));
 
@@ -10544,7 +10662,8 @@ mod tests {
 
         let entries = rig.entries();
         let of = |kind| crate::recorder::tests::of_kind(&entries, kind);
-        assert_eq!(strings(of("petition_resolved")[0], "pinned_addrs"), [&*a]);
+        let pinned = pinned_addrs(of("petition_resolved")[0]);
+        assert_eq!(pinned, [("example.com".to_owned(), a.clone())]);
         let rebound: Vec<_> = of("use_decision")
             .into_iter()
             .filter(|entry| entry.path("refusal_reason").is_some())
@@ -10554,22 +10673,28 @@ mod tests {
             assert_eq!(entry.str("refusal"), "not_granted");
             assert_eq!(entry.str("refusal_reason"), "address_not_in_pin");
             if entry.str("connect.host") == "example.com" {
-                assert_eq!(strings(entry, "connect.resolved_addrs"), [&*b]);
+                assert_eq!(entry.strings("connect.resolved_addrs"), [&*b]);
             }
         }
     }
 
-    fn strings(entry: &crate::recorder::tests::Json, path: &str) -> Vec<String> {
-        match entry.path(path) {
-            Some(crate::recorder::tests::Json::Arr(items)) => items
-                .iter()
-                .map(|item| match item {
-                    crate::recorder::tests::Json::Str(text) => text.clone(),
-                    other => panic!("{path}: {other:?}"),
-                })
-                .collect(),
-            other => panic!("{path}: {other:?}"),
+    /// Each host a grant was pinned for, with each of its addresses.
+    fn pinned_addrs(resolved: &crate::recorder::tests::Json) -> Vec<(String, String)> {
+        use crate::recorder::tests::Json;
+        let Json::Obj(hosts) = resolved.at("pinned_addrs") else {
+            panic!("no hosts in {resolved:?}");
+        };
+        let mut pinned = Vec::new();
+        for (host, addresses) in hosts {
+            let Json::Arr(addresses) = addresses else {
+                panic!("{host}: {addresses:?}");
+            };
+            pinned.extend(addresses.iter().map(|address| match address {
+                Json::Str(address) => (host.clone(), address.clone()),
+                other => panic!("{host}: {other:?}"),
+            }));
         }
+        pinned
     }
 
     /// A petition waits for its host, not for the proxy that was asked first,

@@ -81,6 +81,9 @@ MOCK_SHIM = REPO / "target" / "debug" / "vitrin-mock-shim"
 #: harness rather than a second, driftable SSIM port. Built by the same
 #: `cargo build --workspace` that builds `vitrind`.
 GOLDEN_CMP = REPO / "target" / "debug" / "vitrin-golden-cmp"
+#: The process outside every realm that makes a realm's granted connections
+#: (P2.7.3, issue #197).
+EGRESS_PROXY = REPO / "target" / "debug" / "vitrin-egress-proxy"
 
 #: The demo identity, matching `examples/principals.toml`. Auto-approve is
 #: only permitted when the registry holds nothing but this principal (R6),
@@ -967,6 +970,7 @@ class Core:
         realm_init: str | os.PathLike[str] | None = None,
         picker_root: str | os.PathLike[str] | None = None,
         egress_proxy: str | os.PathLike[str] | None = None,
+        egress_templates: dict[str, list[str]] | None = None,
         nested: bool = False,
         preexec: "Callable[[], None] | None" = None,
     ) -> None:
@@ -1126,6 +1130,13 @@ class Core:
             if picker_root is not None:
                 with open(self.realm, "a") as fh:
                     fh.write(f"\n[[picker]]\nroot = {_toml_string(os.fspath(picker_root))}\n")
+            # `realm-0`'s egress templates (P2.7.5, issue #199), by name.
+            for name, hosts in (egress_templates or {}).items():
+                with open(self.realm, "a") as fh:
+                    fh.write(
+                        f'\n[[egress_template]]\nname = {_toml_string(name)}\nrealm = "realm-0"\n'
+                        f"hosts = {_toml_string_array(hosts)}\n"
+                    )
 
         argv = [
             # Empty unless `VITRIN_CORE_WRAPPER` is set; see
@@ -1689,6 +1700,17 @@ class IntegrationTest(unittest.TestCase):
         started = Core(**kwargs)  # type: ignore[arg-type]
         self._cores.append(started)
         return started
+
+    def egress_proxy(self, socket_path: pathlib.Path) -> subprocess.Popen[str]:
+        """A `vitrin-egress-proxy` listening on `socket_path`, as an operator
+        starts one: this process's child, and killed when the test ends."""
+        proxy = subprocess.Popen(
+            [EGRESS_PROXY, "--listen", socket_path], stdout=subprocess.PIPE, text=True
+        )
+        self.addCleanup(proxy.wait)
+        self.addCleanup(proxy.kill)
+        self.assertIn("listening on", proxy.stdout.readline())
+        return proxy
 
 
 def children_of(pid: int) -> list[int]:

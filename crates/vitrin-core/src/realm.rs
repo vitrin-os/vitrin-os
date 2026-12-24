@@ -41,6 +41,15 @@
 //! | `env_allow` | array of strings | no (default `[]`) | names of environment variables passed through from the core's own environment; see below |
 //! | `autostart` | boolean | no (default `true`) | whether startup forks this realm's app. `false` makes the realm a **template**: addressable and petitionable, never itself running -- see below |
 //!
+//! Two more tables may stand beside them: at most one `[[picker]]` (P2.6.6),
+//! and any number of `[[egress_template]]` (P2.7.5), whose keys are:
+//!
+//! | key | type | required | meaning |
+//! |---|---|---|---|
+//! | `name` | string | **yes** | what a petition names, as `resource = "egress_template:<name>"`; unique in the file, 1 to 32 bytes over `[A-Za-z0-9._-]` |
+//! | `hosts` | array of strings | **yes** | every endpoint it stands for, each a `host:port`; 1 to [`MAX_TEMPLATE_HOSTS`] |
+//! | `realm` | string | when the file declares more than one realm | the realm it is for |
+//!
 //! ## `autostart = false`: a template (WS-E.1.1, issue #207)
 //!
 //! A realm declared `autostart = false` is loaded in
@@ -178,6 +187,28 @@
 //! Name *shape* is validated ([`is_env_name`]): a POSIX portable name, so a
 //! typo like `"LANG=en_US"` is refused rather than becoming an
 //! unsettable variable.
+//!
+//! ## Egress templates: a shorter way to ask, never an answer (P2.7.5, issue #199)
+//!
+//! A realm that browses needs many hosts, and `egress` over one `net:` at a
+//! time asks the human about each. An `[[egress_template]]` writes the hosts
+//! down once, and a petition that names it raises **one** card for all of them.
+//! This is Q12's interim answer (`docs/plan/20-decision-log.md`).
+//!
+//! - **It is not authority.** Loading one grants nothing, and a session under
+//!   an agent that never names it is the session without it. The card, the two
+//!   rungs and the refusal after a Deny are `net:`'s own.
+//! - **The card shows the list, not the name.** A human who approved
+//!   "browsing" would have approved a word. So a list the card could not show
+//!   in full is refused here, while an operator is reading the message, and
+//!   not cut there: [`MAX_TEMPLATE_HOSTS`] entries at most, and few enough
+//!   lines once the long ones are wrapped.
+//! - **No pattern.** Each entry is one host and one port, by the parser a
+//!   `net:` petition goes through ([`NetSelector::parse`]). A wildcard, an
+//!   address range, a port range or two endpoints in one string does not parse.
+//! - **It is one realm's.** `realm` may be left out only where it cannot be
+//!   misread, in a file that declares one realm. An instance launched from a
+//!   realm has that realm's templates.
 //!
 //! # Validation strictness (decided here): refuse, never default
 //!
@@ -418,7 +449,8 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use crate::grants::RealmId;
+use crate::consent::render;
+use crate::grants::{EgressTemplate, NetSelector, NetSelectorError, RealmId};
 use crate::toml_subset::{self, SubsetError};
 
 /// The realm name the IDL fixes: `get_realm`'s description declares
@@ -921,6 +953,9 @@ pub(crate) struct Realm {
     /// the 64-byte wire bound would become a function of how many times an
     /// agent had launched.
     template: Option<RealmId>,
+    /// This realm's `[[egress_template]]` tables (P2.7.5). An instance has its
+    /// template realm's.
+    egress_templates: Vec<EgressTemplate>,
 }
 
 impl Realm {
@@ -1146,6 +1181,7 @@ impl RealmRegistry {
                 // Declared, so it *is* a template root; only
                 // [`Self::mint_instance`] sets this.
                 template: None,
+                egress_templates: spec.egress_templates,
             };
             if realms.insert(spec.id.clone(), realm).is_some() {
                 return Err(ErrorKind::Invalid(format!(
@@ -1218,6 +1254,16 @@ impl RealmRegistry {
     /// lookup; petitions use [`resolve_for_petition`](Self::resolve_for_petition)).
     pub fn get(&self, name: &str) -> Option<&Realm> {
         self.realms.get(&RealmId::new(name))
+    }
+
+    /// The egress template a petition over `realm` may name as `name`, and
+    /// `None` when the file gives that realm none of that name.
+    pub fn egress_template(&self, realm: &RealmId, name: &str) -> Option<&EgressTemplate> {
+        self.realms
+            .get(realm)?
+            .egress_templates
+            .iter()
+            .find(|template| template.name() == name)
     }
 
     /// Record that this realm's app is running under `pid`
@@ -1368,6 +1414,7 @@ impl RealmRegistry {
             // The *declared* root, never the realm launched from: see
             // [`Realm::template`].
             template: Some(parent.template_root().clone()),
+            egress_templates: parent.egress_templates.clone(),
         })
     }
 
@@ -1398,6 +1445,8 @@ pub(crate) struct RealmSpec {
     /// `autostart` (default `true`): whether startup forks this realm's
     /// app, or it is a template to launch instances from (module docs).
     pub autostart: bool,
+    /// The `[[egress_template]]` tables that name this realm.
+    pub egress_templates: Vec<EgressTemplate>,
 }
 
 /// `$XDG_CONFIG_HOME/vitrin/realm.toml`, falling back to
@@ -1657,6 +1706,16 @@ struct RawPicker {
     line_no: usize,
 }
 
+/// One `[[egress_template]]` table under construction.
+#[derive(Default)]
+struct RawEgressTemplate {
+    name: Option<(String, usize)>,
+    hosts: Option<(Vec<String>, usize)>,
+    realm: Option<(String, usize)>,
+    /// Where the table was opened, for a table missing a key.
+    line_no: usize,
+}
+
 /// Parse the strict TOML subset into validated specs. Anything outside the
 /// documented schema is an error, never a guess (module docs).
 fn parse_config(text: &str) -> Result<ParsedConfig, ErrorKind> {
@@ -1666,6 +1725,7 @@ fn parse_config(text: &str) -> Result<ParsedConfig, ErrorKind> {
     // is an operator who believes something about which root is in force, and
     // exactly one of the two beliefs would be right.
     let mut picker: Option<RawPicker> = None;
+    let mut templates: Vec<RawEgressTemplate> = Vec::new();
     // Which table the keys below belong to. `realm.toml` was a file of one
     // table kind until P2.6.6, so key routing was "the last `[[realm]]`"; it
     // is now "the last table of any kind", and the enum is what stops a
@@ -1707,12 +1767,19 @@ fn parse_config(text: &str) -> Result<ParsedConfig, ErrorKind> {
                     });
                     current = Table::Picker;
                 }
+                "[[egress_template]]" => {
+                    templates.push(RawEgressTemplate {
+                        line_no,
+                        ..RawEgressTemplate::default()
+                    });
+                    current = Table::EgressTemplate;
+                }
                 other => {
                     return Err(parse_err(
                         line_no,
                         format!(
-                            "unknown table {other} (this file declares [[realm]] tables and at \
-                             most one [[picker]] table)"
+                            "unknown table {other} (this file declares [[realm]] tables, \
+                             [[egress_template]] tables and at most one [[picker]] table)"
                         ),
                     ));
                 }
@@ -1737,6 +1804,39 @@ fn parse_config(text: &str) -> Result<ParsedConfig, ErrorKind> {
                     return Err(parse_err(
                         line_no,
                         format!("unknown key {other:?} (the [[picker]] schema defines root)"),
+                    ));
+                }
+            }
+            continue;
+        }
+        if current == Table::EgressTemplate {
+            let template = templates.last_mut().expect("the table was just opened");
+            match key {
+                "name" => {
+                    if template.name.is_some() {
+                        return Err(parse_err(line_no, "duplicate `name` key".into()));
+                    }
+                    template.name = Some((toml_subset::basic_string(value, line_no)?, line_no));
+                }
+                "hosts" => {
+                    if template.hosts.is_some() {
+                        return Err(parse_err(line_no, "duplicate `hosts` key".into()));
+                    }
+                    template.hosts = Some((toml_subset::string_array(value, line_no)?, line_no));
+                }
+                "realm" => {
+                    if template.realm.is_some() {
+                        return Err(parse_err(line_no, "duplicate `realm` key".into()));
+                    }
+                    template.realm = Some((toml_subset::basic_string(value, line_no)?, line_no));
+                }
+                other => {
+                    return Err(parse_err(
+                        line_no,
+                        format!(
+                            "unknown key {other:?} (the [[egress_template]] schema defines name, \
+                             hosts, realm)"
+                        ),
                     ));
                 }
             }
@@ -1846,10 +1946,13 @@ fn parse_config(text: &str) -> Result<ParsedConfig, ErrorKind> {
         None => None,
     };
 
-    let specs = raw
+    let mut specs = raw
         .into_iter()
         .map(validate_realm)
         .collect::<Result<Vec<RealmSpec>, ErrorKind>>()?;
+    for raw in templates {
+        add_egress_template(&mut specs, raw)?;
+    }
     Ok(ParsedConfig { specs, picker_root })
 }
 
@@ -1861,6 +1964,7 @@ enum Table {
     None,
     Realm,
     Picker,
+    EgressTemplate,
 }
 
 /// The one wording for "this session may not hold that many realms",
@@ -2062,7 +2166,185 @@ fn validate_realm(raw: RawRealm) -> Result<RealmSpec, ErrorKind> {
         // reading -- a file whose realms silently do not start -- is the
         // one an operator has to ask for.
         autostart: raw.autostart.unwrap_or(true),
+        // Filled in once every table is read ([`add_egress_template`]).
+        egress_templates: Vec::new(),
     })
+}
+
+/// The most endpoints one `[[egress_template]]` may list. A card draws each on
+/// a line of its own, so this is the card's own limit and not a second number.
+pub(crate) const MAX_TEMPLATE_HOSTS: usize = render::MAX_ENDPOINT_LINES;
+
+/// The most bytes a template's `name` may have.
+const MAX_TEMPLATE_NAME_BYTES: usize = 32;
+
+/// Validate one `[[egress_template]]` and give it to the realm it is for
+/// (module docs, "Egress templates").
+fn add_egress_template(specs: &mut [RealmSpec], raw: RawEgressTemplate) -> Result<(), ErrorKind> {
+    let parse_err = |line: usize, detail: String| ErrorKind::Parse { line, detail };
+    let missing = |key: &str| {
+        parse_err(
+            raw.line_no,
+            format!("an [[egress_template]] table with no `{key}` key"),
+        )
+    };
+
+    let (name, name_line) = raw.name.ok_or_else(|| missing("name"))?;
+    if name.is_empty()
+        || name.len() > MAX_TEMPLATE_NAME_BYTES
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err(parse_err(
+            name_line,
+            format!(
+                "`name` {name:?} is not a template name: 1 to {MAX_TEMPLATE_NAME_BYTES} bytes over \
+                 [A-Za-z0-9._-]"
+            ),
+        ));
+    }
+    // Over the whole file, not per realm: one name that meant two lists would
+    // leave a reader of this file or of the journal to guess which.
+    if specs
+        .iter()
+        .flat_map(|spec| &spec.egress_templates)
+        .any(|template| template.name() == name)
+    {
+        return Err(parse_err(
+            name_line,
+            format!("duplicate egress template `name` {name:?}"),
+        ));
+    }
+
+    let (entries, line) = raw.hosts.ok_or_else(|| missing("hosts"))?;
+    if entries.is_empty() {
+        return Err(parse_err(
+            line,
+            format!("egress template {name:?} lists no `hosts`, so it stands for nothing"),
+        ));
+    }
+    if let Some(over) = entries.get(MAX_TEMPLATE_HOSTS) {
+        return Err(parse_err(
+            line,
+            format!(
+                "egress template {name:?} lists {} hosts and the cap is {MAX_TEMPLATE_HOSTS}, so \
+                 {over:?} is one too many: a human approves the list by reading all of it on one \
+                 consent card",
+                entries.len()
+            ),
+        ));
+    }
+    let mut hosts: Vec<NetSelector> = Vec::new();
+    for entry in entries {
+        let host = NetSelector::parse(&format!("{}{entry}", NetSelector::PREFIX)).map_err(|e| {
+            parse_err(
+                line,
+                format!(
+                    "`hosts` entry {entry:?} of egress template {name:?} {}",
+                    host_entry_fault(&entry, e)
+                ),
+            )
+        })?;
+        if hosts.contains(&host) {
+            return Err(parse_err(
+                line,
+                format!("duplicate `hosts` entry {entry:?} in egress template {name:?}"),
+            ));
+        }
+        hosts.push(host);
+    }
+    // Measured by the code that draws the card. A long name takes several
+    // lines, so a list inside the host cap can still be too long to show.
+    let lines = render::endpoint_line_count(&hosts);
+    if lines > render::MAX_ENDPOINT_LINES {
+        return Err(parse_err(
+            line,
+            format!(
+                "egress template {name:?} cannot be shown in full: its hosts take {lines} lines on \
+                 the consent card and the cap is {}. A card that cut the list would ask a human to \
+                 approve a host it does not name",
+                render::MAX_ENDPOINT_LINES
+            ),
+        ));
+    }
+
+    let declared = specs
+        .iter()
+        .map(|spec| spec.id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let spec = match (raw.realm, specs) {
+        (Some((id, line)), specs) => specs
+            .iter_mut()
+            .find(|spec| spec.id.as_str() == id)
+            .ok_or_else(|| {
+                parse_err(
+                    line,
+                    format!(
+                        "egress template {name:?} is for `realm` {id:?}, which no [[realm]] table \
+                         declares. Declared realms: {declared}"
+                    ),
+                )
+            })?,
+        (None, [only]) => only,
+        (None, _) => {
+            return Err(parse_err(
+                raw.line_no,
+                format!(
+                    "egress template {name:?} names no `realm`, and this file does not declare \
+                     exactly one. Declared realms: {declared}"
+                ),
+            ));
+        }
+    };
+    spec.egress_templates.push(EgressTemplate::new(name, hosts));
+    Ok(())
+}
+
+/// What is wrong with one `hosts` entry, in the words of the mistake it looks
+/// like. **It decides nothing**: [`NetSelector::parse`] has already refused
+/// the entry, by the grammar a `net:` petition is held to.
+fn host_entry_fault(entry: &str, error: NetSelectorError) -> &'static str {
+    if entry.starts_with(NetSelector::PREFIX) {
+        return "starts with `net:`, which belongs to the wire: write host:port alone";
+    }
+    if entry.contains(',') {
+        return "holds more than one endpoint: write each as a string of its own";
+    }
+    if entry.contains('*') {
+        return "has a wildcard, and there is none: write out every host the realm needs";
+    }
+    if entry.contains("://") {
+        return "is a URL: write its host:port alone";
+    }
+    if entry.contains('/') {
+        return "is an address range (CIDR), and a template lists single hosts";
+    }
+    let port = entry.rsplit(':').next().unwrap_or_default();
+    match error {
+        NetSelectorError::MalformedHostPort if entry.starts_with(':') => "names no host",
+        NetSelectorError::MalformedHostPort => "names no port: write host:port",
+        NetSelectorError::BadPort if port.is_empty() || port.ends_with(']') => {
+            "names no port: write host:port"
+        }
+        NetSelectorError::BadPort if port == "0" => "names port 0, which nothing can connect to",
+        NetSelectorError::BadPort if port.contains('-') => {
+            "names a range of ports: write one entry for each port"
+        }
+        NetSelectorError::BadPort
+            if !port.starts_with('0') && port.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            "names a port above 65535"
+        }
+        NetSelectorError::BadPort => "has a port that is not a plain decimal number",
+        NetSelectorError::MalformedIpv6 => {
+            "is not host:port: an IPv6 address goes in brackets, as in [2001:db8::1]:443"
+        }
+        NetSelectorError::ForbiddenHostSyntax | NetSelectorError::NotANetSelector => {
+            "names a host that is neither a DNS name nor an IPv4 address written in full"
+        }
+    }
 }
 
 /// A realm id must be usable both on the wire (`get_realm`'s `name`, max
@@ -2262,6 +2544,264 @@ pub(crate) mod tests {
         );
     }
 
+    /// Give `realm-0` of `registry` a template, as a file that declared one
+    /// would have.
+    pub(crate) fn give_egress_template(registry: &mut RealmRegistry, name: &str, hosts: &[&str]) {
+        let hosts = hosts
+            .iter()
+            .map(|host| NetSelector::parse(&format!("net:{host}")).expect("a legal host:port"))
+            .collect();
+        registry
+            .realms
+            .get_mut(&RealmId::new(WELL_KNOWN_REALM_ID))
+            .expect("the registry serves realm-0")
+            .egress_templates
+            .push(EgressTemplate::new(name.into(), hosts));
+    }
+
+    /// One realm, and one template whose `hosts` is written on line 5.
+    fn with_hosts(hosts: &str) -> Result<RealmRegistry, ErrorKind> {
+        registry_from(&format!(
+            "[[realm]]\ncommand = \"/usr/bin/true\"\n[[egress_template]]\nname = \"browsing\"\n\
+             hosts = [{hosts}]\n"
+        ))
+    }
+
+    fn refusal(result: Result<RealmRegistry, ErrorKind>) -> (usize, String) {
+        match result {
+            Err(ErrorKind::Parse { line, detail }) => (line, detail),
+            other => panic!("expected a refusal at a line, got {other:?}"),
+        }
+    }
+
+    fn listed(registry: &RealmRegistry, realm: &str, name: &str) -> Option<Vec<String>> {
+        let template = registry.egress_template(&RealmId::new(realm), name)?;
+        Some(
+            template
+                .hosts()
+                .iter()
+                .map(NetSelector::host_port)
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn an_egress_template_belongs_to_one_realm_and_keeps_its_order() {
+        let one = with_hosts(r#""b.test:443", "a.test:80", "[2001:db8::1]:443""#).unwrap();
+        assert_eq!(
+            listed(&one, "realm-0", "browsing").unwrap(),
+            ["b.test:443", "a.test:80", "[2001:db8::1]:443"]
+        );
+        assert_eq!(listed(&one, "realm-0", "Browsing"), None);
+        assert_eq!(listed(&one, "realm-1", "browsing"), None);
+
+        // Several realms, tables in any order, and an instance has what the
+        // realm it was launched from has.
+        let mut many = registry_from(
+            "[[egress_template]]\nname = \"work\"\nrealm = \"kiosk\"\nhosts = [\"a.test:443\"]\n\
+             [[realm]]\ncommand = \"/a\"\n\
+             [[realm]]\nid = \"kiosk\"\ncommand = \"/a\"\nautostart = false\n",
+        )
+        .unwrap();
+        assert_eq!(listed(&many, "kiosk", "work").unwrap(), ["a.test:443"]);
+        assert_eq!(listed(&many, "realm-0", "work"), None);
+        let kiosk = RealmId::new("kiosk");
+        let minted = many.mint_instance(&kiosk).unwrap();
+        let instance = minted.as_realm_id().clone();
+        assert!(many.insert_instance(&kiosk, minted));
+        assert_eq!(
+            listed(&many, instance.as_str(), "work").unwrap(),
+            ["a.test:443"]
+        );
+    }
+
+    /// No template is a working configuration, as an absent `env_allow` is.
+    #[test]
+    fn a_file_with_no_egress_template_yields_a_realm_with_none() {
+        let registry = registry_from("[[realm]]\ncommand = \"/usr/bin/true\"\n").unwrap();
+        let realm = registry.get(WELL_KNOWN_REALM_ID).unwrap();
+        assert!(realm.egress_templates.is_empty());
+    }
+
+    /// `examples/realm.toml` documents a template an operator can uncomment.
+    #[test]
+    fn the_examples_own_egress_template_loads() {
+        let example = include_str!("../../../examples/realm.toml");
+        let (_, table) = example.split_once("\n#[[egress_template]]\n").unwrap();
+        let mut text =
+            String::from("[[realm]]\ncommand = \"/usr/bin/true\"\n[[egress_template]]\n");
+        for line in table.lines().map_while(|line| line.strip_prefix('#')) {
+            text += line;
+            text += "\n";
+        }
+        let hosts = listed(&registry_from(&text).unwrap(), "realm-0", "docs").unwrap();
+        assert_eq!(hosts.len(), 3);
+        assert!(example.contains(&format!("THE CAP IS {MAX_TEMPLATE_HOSTS} HOSTS")));
+    }
+
+    /// **Every entry that is not one host and one port is refused at its line,
+    /// naming the entry and the mistake** (P2.7.5, issue #199). Each has text of
+    /// its own: an operator who wrote a wildcard and one who forgot a port have
+    /// different things to fix.
+    #[test]
+    fn a_malformed_template_host_is_refused_with_its_own_reason() {
+        let cases = [
+            ("*.example.com:443", "has a wildcard"),
+            ("10.0.0.0/8:443", "is an address range (CIDR)"),
+            ("example.com:443-8443", "names a range of ports"),
+            ("a.com:443,b.com:443", "holds more than one endpoint"),
+            ("example.com", "names no port"),
+            ("example.com:0", "names port 0"),
+            ("example.com:65536", "names a port above 65535"),
+            ("example.com:https", "is not a plain decimal number"),
+            ("https://example.com:443", "is a URL"),
+            ("net:example.com:443", "starts with `net:`"),
+            (":443", "names no host"),
+            ("::1:443", "an IPv6 address goes in brackets"),
+            ("example..com:443", "neither a DNS name nor an IPv4 address"),
+        ];
+        for (at, (entry, why)) in cases.into_iter().enumerate() {
+            let (line, detail) = refusal(with_hosts(&format!("\"ok.test:443\", \"{entry}\"")));
+            assert_eq!(line, 5, "{entry:?} is reported where it is written");
+            for part in [why, &format!("{entry:?}"), "\"browsing\""] {
+                assert!(detail.contains(part), "{part:?} is not in {detail:?}");
+            }
+            for (_, other) in cases.iter().enumerate().filter(|(i, _)| *i != at) {
+                assert!(
+                    !detail.contains(other.1),
+                    "{entry:?} reads as {:?}",
+                    other.1
+                );
+            }
+        }
+        // The rest of the grammar's refusals have words too, and none is
+        // mistaken for one of the above.
+        for (entry, why) in [
+            ("example.com:", "names no port"),
+            ("[2001:db8::1]", "names no port"),
+            ("example.com:0443", "is not a plain decimal number"),
+            ("example.com:+443", "is not a plain decimal number"),
+            ("127.1:443", "neither a DNS name nor an IPv4 address"),
+            ("", "names no port"),
+        ] {
+            let (_, detail) = refusal(with_hosts(&format!("\"{entry}\"")));
+            assert!(detail.contains(why), "{entry:?}: {detail}");
+        }
+    }
+
+    #[test]
+    fn a_template_that_is_not_one_named_list_is_refused_at_its_line() {
+        let realm = "[[realm]]\ncommand = \"/a\"\n";
+        let table = "[[egress_template]]\n";
+        let hosts = "hosts = [\"a.test:443\"]\n";
+        let long = "n".repeat(MAX_TEMPLATE_NAME_BYTES + 1);
+        for (body, at, parts) in [
+            (format!("{table}{hosts}"), 3, &["no `name` key"][..]),
+            (format!("{table}name = \"x\"\n"), 3, &["no `hosts` key"]),
+            (
+                format!("{table}name = \"x\"\nhosts = []\n"),
+                5,
+                &["\"x\"", "no `hosts`"],
+            ),
+            (
+                format!("{table}name = \"\"\n{hosts}"),
+                4,
+                &["not a template name"],
+            ),
+            (
+                format!("{table}name = \"a b\"\n{hosts}"),
+                4,
+                &["\"a b\"", "not a template name"],
+            ),
+            (
+                format!("{table}name = \"{long}\"\n{hosts}"),
+                4,
+                &["not a template name"],
+            ),
+            (
+                format!("{table}name = \"x\"\nname = \"y\"\n"),
+                5,
+                &["duplicate `name` key"],
+            ),
+            (
+                format!("{table}{hosts}{hosts}"),
+                5,
+                &["duplicate `hosts` key"],
+            ),
+            (
+                format!("{table}ports = [\"443\"]\n"),
+                4,
+                &["unknown key \"ports\""],
+            ),
+            (
+                format!("{table}name = \"x\"\n{hosts}{table}name = \"x\"\n{hosts}"),
+                7,
+                &["duplicate egress template", "\"x\""],
+            ),
+            (
+                format!("{table}name = \"x\"\nhosts = [\"a.test:1\", \"a.test:1\"]\n"),
+                5,
+                &["duplicate `hosts` entry", "\"a.test:1\""],
+            ),
+            (
+                format!("{table}name = \"x\"\nrealm = \"kiosk\"\n{hosts}"),
+                5,
+                &["\"kiosk\"", "no [[realm]] table", "realm-0"],
+            ),
+            // With two realms, whose it is has to be said.
+            (
+                format!("[[realm]]\nid = \"b\"\ncommand = \"/a\"\n{table}name = \"x\"\n{hosts}"),
+                6,
+                &["names no `realm`", "realm-0, b"],
+            ),
+        ] {
+            let (line, detail) = refusal(registry_from(&format!("{realm}{body}")));
+            assert_eq!(line, at, "{body}: {detail}");
+            for part in parts {
+                assert!(detail.contains(part), "{part:?} is not in {detail:?}");
+            }
+        }
+    }
+
+    /// **A list the card cannot show in full never becomes a card**: more
+    /// entries than it has lines, or fewer that wrap past them. Read off a
+    /// file, because the message has to name the file, the template and the cap.
+    #[test]
+    fn a_template_the_card_cannot_show_in_full_is_refused_at_load() {
+        let quoted = |hosts: &[String]| {
+            let hosts: Vec<_> = hosts.iter().map(|h| format!("{h:?}")).collect();
+            hosts.join(", ")
+        };
+        let short: Vec<_> = (0..=MAX_TEMPLATE_HOSTS)
+            .map(|n| format!("h{n}.test:443"))
+            .collect();
+        let label = "w".repeat(60);
+        let long: Vec<_> = (0..MAX_TEMPLATE_HOSTS)
+            .map(|n| format!("h{n}.{label}.{label}.test:443"))
+            .collect();
+        assert!(with_hosts(&quoted(&short[..MAX_TEMPLATE_HOSTS])).is_ok());
+        assert!(with_hosts(&quoted(&long[..2])).is_ok());
+
+        for (hosts, parts) in [
+            (&short, ["the cap is 16", "\"h16.test:443\""]),
+            (&long, ["the cap is 16", "cannot be shown in full"]),
+        ] {
+            let extra = format!(
+                "[[egress_template]]\nname = \"browsing\"\nhosts = [{}]\n",
+                quoted(hosts)
+            );
+            let (dir, path, _) = loadable(&extra);
+            let message = RealmRegistry::load(&path).unwrap_err().to_string();
+            fs::remove_dir_all(&dir).ok();
+            for part in [path.to_str().unwrap(), "line 5", "\"browsing\""]
+                .into_iter()
+                .chain(parts)
+            {
+                assert!(message.contains(part), "{part:?} is not in {message:?}");
+            }
+        }
+    }
+
     /// A key before any table header is still a top-level key, and still
     /// refused.
     #[test]
@@ -2360,6 +2900,7 @@ pub(crate) mod tests {
             spawn: spawn_config_with(command, args, env_allow),
             state: RealmState::Configured,
             template: None,
+            egress_templates: Vec::new(),
         }
     }
 
@@ -2373,7 +2914,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn registry_from(text: &str) -> Result<RealmRegistry, ErrorKind> {
+    pub(crate) fn registry_from(text: &str) -> Result<RealmRegistry, ErrorKind> {
         RealmRegistry::from_specs(parse_config(text)?.specs)
     }
 

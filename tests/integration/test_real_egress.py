@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The **egress gate** (P2.7.3, issue #197): a confined realm reaches the one
-endpoint a grant names, through the proxy, until the grant ends.
+endpoint a grant names, through the proxy, until the grant ends. And a template
+of several endpoints is one prompt, never an answer (P2.7.5, issue #199).
 
 Mock-free. The shipped `vitrind` and `vitrin-realm-init`, the built C
 `vitrin-shim`, the shipped `vitrin-egress-proxy` started beside the core as an
@@ -52,8 +53,10 @@ import time
 import unittest
 
 from harness import await_shims, exe_identity, file_identity
-from egress_realm import CURL, PROXY_BIN, REALM_ENV, EgressRealm
+from egress_realm import CURL, REALM_ENV, EgressRealm
 
+from vitrin_os import errors
+from vitrin_os.protocol import Persistence
 from vitrin_os.wire import MessageDecoder, MessageEncoder
 
 #: Connections a realm may ask for at once before the proxy spaces them out
@@ -129,15 +132,10 @@ class RealEgress(EgressRealm):
         self.addCleanup(self.origin.shutdown)
         self.connects = 0
 
-    def start(self) -> None:
+    def start(self, **options: object) -> None:
         """The proxy, then the core: two children of this process."""
-        self.proxy = subprocess.Popen(
-            [PROXY_BIN, "--listen", self.proxy_socket], stdout=subprocess.PIPE, text=True
-        )
-        self.addCleanup(self.proxy.wait)
-        self.addCleanup(self.proxy.kill)
-        self.assertIn("listening on", self.proxy.stdout.readline())
-        self.start_core()
+        self.proxy = self.egress_proxy(self.proxy_socket)
+        self.start_core(**options)
 
     def ask(self, port: int, count: int = 1) -> list[dict]:
         answers = self.tunnels("127.0.0.1", port, count)
@@ -327,6 +325,66 @@ class RealEgress(EgressRealm):
 
         self.live.terminate()
         self.assert_journal()
+
+    def test_a_template_is_one_prompt_and_a_deny_leaves_nothing_open(self) -> None:
+        """A shortcut, not a pre-approval (P2.7.5): with a template configured
+        and a human answering, the first petition is one prompt, and a Deny
+        leaves every host it lists refused."""
+        second, beside = Origin(), Origin()
+        self.addCleanup(second.shutdown)
+        self.addCleanup(beside.shutdown)
+        listed = [self.origin, second]
+        self.start(
+            consent="interactive",
+            consent_injector=True,
+            egress_templates={"browsing": [f"127.0.0.1:{o.port}" for o in listed]},
+        )
+        human = self.live.injector
+        human.await_banner()
+        conn = self.live.connect()
+        self.addCleanup(conn.close)
+
+        def petition(button: str):
+            grant = conn.request_grant(
+                resource="egress_template:browsing",
+                verbs=("egress",),
+                persistence=Persistence.WHILE_RUNNING,
+            )
+            card, token = human.await_raised()
+            self.assertEqual(human.decide(token, button), "queued")
+            human.await_lowered(card)
+            return grant
+
+        def refused_everywhere() -> None:
+            for origin in listed:
+                self.assertEqual(self.ask(origin.port)[0]["refused"], "not_granted")
+                url = f"http://127.0.0.1:{origin.port}/page"
+                self.assertNotEqual(self.curl(url)["status"], 0)
+
+        def prompts() -> tuple[int, int]:
+            entries = self.live.entries()
+            return (
+                sum(e["kind"] == "petition_requested" for e in entries),
+                sum(e["kind"] == "consent_transition" and e["state"] == "shown" for e in entries),
+            )
+
+        # The table alone opens nothing, and an app that is refused asks nobody.
+        refused_everywhere()
+        self.assertEqual(prompts(), (0, 0))
+
+        with self.assertRaises(errors.GrantDenied):
+            petition("deny").await_consent()
+        self.assertEqual(prompts(), (1, 1))
+        refused_everywhere()
+        self.assertEqual(prompts(), (1, 1))
+
+        # One more prompt, and all of the list is open: that and nothing else.
+        petition("allow-while-running").await_consent()
+        for origin in listed:
+            fetched = self.curl(f"http://127.0.0.1:{origin.port}/page")
+            self.assertEqual((fetched["status"], fetched["stdout"]), (0, origin.page))
+        self.assertEqual(self.ask(beside.port)[0]["refused"], "not_granted")
+        self.assertEqual(prompts(), (2, 2))
 
     def assert_journal(self) -> None:
         """Every connection is in the core's own record, with its grant."""

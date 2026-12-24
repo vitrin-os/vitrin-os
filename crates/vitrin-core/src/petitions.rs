@@ -104,14 +104,17 @@
 //! **An `egress` petition for a name waits for the name** (P2.7.4, issue #198).
 //! What the human approves, and what the row then holds, is the addresses the
 //! host led to when they were asked. So such a petition pends under every
-//! policy until the egress proxy has looked its host up
+//! policy until the egress proxy has looked its host up, or every host of the
+//! template it names
 //! ([`PetitionRegistry::to_look_up`], [`PetitionRegistry::looked_up`]): it is
 //! passed over by the prompt queue, no approval of it is accepted, and under
 //! auto-approve, where nothing else would have made it wait, it resolves the
 //! moment the answer comes. It takes an admission slot meanwhile, like any
 //! petition that waits. A host with no address resolves it `unavailable`: what
-//! it names is not there. This process looks nothing up itself, and a host
-//! written as an address leads to that address and waits for nothing.
+//! it names is not there. For a template that is any one of its hosts, because
+//! the alternative is a grant that is not the list the operator wrote. This
+//! process looks nothing up itself, and a host written as an address leads to
+//! that address and waits for nothing.
 //!
 //! **Interactive policy pends for a human decision.**
 //! [`ConsentPolicy::Interactive`] admits the petition into the pending
@@ -257,8 +260,9 @@ use vitrin_protocol::generated::vitrin_grant::{Outcome, Persistence as WirePersi
 
 use crate::consent::{Choice, PromptContent};
 use crate::grants::{
-    GrantId, GrantSpec, GrantTable, InsertError, Issuer, Lookup, NetSelector, NodeSelector,
-    PersistenceRung, PinnedAddrs, RealmId, ResourceRef, NODE_SCOPABLE_VERBS,
+    EgressTemplate, GrantId, GrantSpec, GrantTable, HostPins, InsertError, Issuer, Lookup,
+    NetSelector, NodeSelector, PersistenceRung, PinnedAddrs, RealmId, ResourceRef,
+    NODE_SCOPABLE_VERBS,
 };
 use crate::identity::PrincipalIdentity;
 use crate::realm::RealmRegistry;
@@ -448,9 +452,9 @@ struct PendingPetition {
     /// What within the realm the petition asks for, as admission parsed it
     /// (P2.2.6): carried unchanged to the row, never re-read from the wire.
     resource: ResourceRef,
-    /// The addresses an `egress` petition's host leads to: `None` until it was
-    /// looked up, and on every other petition.
-    pinned: Option<PinnedAddrs>,
+    /// The addresses an `egress` petition's hosts lead to, each from when it
+    /// was looked up. Empty on every other petition.
+    pinned: HostPins,
     /// `admitted_at + consent_timeout`; expired (fail-closed, half-open)
     /// once `now >= deadline`.
     deadline: Instant,
@@ -475,10 +479,22 @@ struct PendingPetition {
 }
 
 impl PendingPetition {
-    /// The host that has to be looked up before this can be shown or granted.
-    fn host_to_look_up(&self) -> Option<&str> {
-        let net = self.resource.net_selector()?;
-        self.pinned.is_none().then(|| net.host())
+    /// Whether every host it names has been looked up, so that it can be shown
+    /// and granted.
+    fn is_looked_up(&self) -> bool {
+        self.pinned.cover(&self.resource)
+    }
+
+    /// The hosts that are still to be, each once.
+    fn hosts_to_look_up(&self) -> Vec<String> {
+        let mut hosts: Vec<String> = Vec::new();
+        for net in self.resource.endpoints() {
+            let host = net.host();
+            if self.pinned.of(host).is_none() && !hosts.iter().any(|h| h == host) {
+                hosts.push(host.to_owned());
+            }
+        }
+        hosts
     }
 }
 
@@ -520,9 +536,9 @@ pub(crate) struct ApprovedGrant {
     /// named, as admission parsed it (P2.2.6). A consent decision narrows
     /// verbs, rung, expiry and rate; it never widens or changes this.
     pub resource: ResourceRef,
-    /// The addresses the human was shown, for an `egress` grant: the row's
+    /// The addresses the human approved, for an `egress` grant: the row's
     /// `pinned_addrs`.
-    pub pinned: Option<PinnedAddrs>,
+    pub pinned: Option<HostPins>,
     /// Which consent path decided: the row's provenance column.
     pub issuer: Issuer,
 }
@@ -543,6 +559,11 @@ pub(crate) struct ApprovedGrant {
 ///   resource says where `egress` may go: `egress` over the whole realm would
 ///   be a connection to anywhere, so it is refused as well.
 ///
+/// - `egress_template:NAME` (P2.7.5): every endpoint the template `NAME` of
+///   `realm` lists, on `net:`'s terms. It is read here once, and the petition
+///   carries the list from here on. A name this realm has no template for is
+///   refused like any selector this core does not serve.
+///
 /// Everything else is `None`: `surface:` (no deployment serves it), a `file:`
 /// or `dir:` named here (the powerbox's selectors name a kind, chosen at the
 /// picker, never a petition's resource), and any selector that does not
@@ -551,18 +572,42 @@ pub(crate) struct ApprovedGrant {
 /// petitioner that holds nothing yet, and the answer would be stale by the
 /// first use anyway. A grant over an id the tree no longer has covers
 /// nothing, which the chokepoint enforces at every use.
-fn served_resource(selector: &str, verbs: Verb) -> Option<ResourceRef> {
+fn served_resource(
+    selector: &str,
+    verbs: Verb,
+    realm: &RealmId,
+    realms: &RealmRegistry,
+) -> Option<ResourceRef> {
     if verbs.contains(Verb::EGRESS) {
-        return (verbs == Verb::EGRESS)
-            .then(|| NetSelector::parse(selector).ok())
-            .flatten()
-            .map(ResourceRef::Net);
+        if verbs != Verb::EGRESS {
+            return None;
+        }
+        return match selector.strip_prefix(EgressTemplate::PREFIX) {
+            Some(name) => realms
+                .egress_template(realm, name)
+                .cloned()
+                .map(ResourceRef::Template),
+            None => NetSelector::parse(selector).ok().map(ResourceRef::Net),
+        };
     }
     if selector.is_empty() {
         return Some(ResourceRef::WholeRealm);
     }
     let node = NodeSelector::parse(selector).ok()?;
     (verbs.bits() & !NODE_SCOPABLE_VERBS == 0).then_some(ResourceRef::Node(node))
+}
+
+impl PetitionRequest {
+    /// Every endpoint this petition's card would show, for the journal: what
+    /// [`PetitionRegistry::admit`] reads its selector as, and nothing for one it
+    /// does not serve.
+    pub(crate) fn endpoints(&self, realms: &RealmRegistry) -> Vec<NetSelector> {
+        realms
+            .resolve_for_petition(&self.realm_name)
+            .and_then(|realm| served_resource(&self.resource, self.verbs, realm, realms))
+            .map(|resource| resource.endpoints().to_vec())
+            .unwrap_or_default()
+    }
 }
 
 impl ApprovedGrant {
@@ -633,7 +678,7 @@ pub(crate) enum Admission {
     Pending {
         petition: PetitionId,
     },
-    /// Approved by policy once its host has been looked up: pending, with no
+    /// Approved by policy once its hosts have been looked up: pending, with no
     /// prompt to come.
     LookingUp,
 }
@@ -668,7 +713,7 @@ pub(crate) enum HumanDecisionError {
     /// here), so this is the fail-closed backstop against a UI bug rather
     /// than a reachable outcome.
     WouldWiden,
-    /// The petition's host has not been looked up, so there is no telling what
+    /// A host of the petition has not been looked up, so there is no telling what
     /// was approved. Unreachable through the prompt, which is not drawn before
     /// that ([`PetitionRegistry::prompt_content`]).
     NotLookedUp,
@@ -867,10 +912,10 @@ impl PetitionRegistry {
             return declined(Outcome::Unsupported);
         };
         // The resource selector: the whole realm, a `node:` the requested
-        // verbs can all be scoped to (P2.2.6), or the `net:` endpoint of an
-        // `egress` (P2.7.3). Every other selector is refused whole, like an
-        // unserved verb bit.
-        let Some(resource) = served_resource(&req.resource, req.verbs) else {
+        // verbs can all be scoped to (P2.2.6), or what an `egress` connects to:
+        // one `net:` endpoint (P2.7.3) or a template of this realm's (P2.7.5).
+        // Every other selector is refused whole, like an unserved verb bit.
+        let Some(resource) = served_resource(&req.resource, req.verbs, &realm, realms) else {
             return declined(Outcome::Unsupported);
         };
 
@@ -952,10 +997,13 @@ impl PetitionRegistry {
         // configured timeout): collapse to immediate expiry, never
         // to a never-expiring prompt.
         let deadline = now.checked_add(self.config.consent_timeout).unwrap_or(now);
-        let pinned = resource
-            .net_selector()
-            .and_then(NetSelector::address)
-            .and_then(|address| PinnedAddrs::new(&[address]));
+        let mut pinned = HostPins::default();
+        for net in resource.endpoints() {
+            let address = net.address().and_then(|ip| PinnedAddrs::new(&[ip]));
+            if let Some(address) = address {
+                pinned.pin(net.host(), address);
+            }
+        }
         let pending = PendingPetition {
             connection: req.connection,
             identity: req.identity,
@@ -971,7 +1019,7 @@ impl PetitionRegistry {
             prompt_shown: false,
             launch_command,
         };
-        let looking_up = pending.host_to_look_up().is_some();
+        let looking_up = !pending.is_looked_up();
         self.pending.insert(petition, pending);
         match self.policy {
             ConsentPolicy::Interactive => Admission::Pending { petition },
@@ -1007,41 +1055,49 @@ impl PetitionRegistry {
         self.finish(petition, Some(effective), Issuer::AutoApprovePolicy)
     }
 
-    /// The petitions that wait for their host to be looked up, oldest first,
-    /// each with who petitioned and the host.
-    pub fn to_look_up(&self) -> Vec<(PetitionId, PrincipalIdentity, String)> {
+    /// The petitions that wait for a host to be looked up, oldest first, each
+    /// with who petitioned and every host it still waits for.
+    pub fn to_look_up(&self) -> Vec<(PetitionId, PrincipalIdentity, Vec<String>)> {
         self.pending
             .iter()
-            .filter_map(|(&id, p)| {
-                let host = p.host_to_look_up()?.to_owned();
-                Some((id, p.identity.clone(), host))
-            })
+            .filter(|(_, p)| !p.is_looked_up())
+            .map(|(&id, p)| (id, p.identity.clone(), p.hosts_to_look_up()))
             .collect()
     }
 
-    /// Take what looking up `petition`'s host came to (P2.7.4). From here on
-    /// that is what the petition is for: the prompt shows these addresses, an
-    /// approval pins them, and nothing looks the host up for it again.
+    /// Take what looking up `host` for `petition` came to (P2.7.4). From here
+    /// on that is what the petition is for: the prompt shows these addresses,
+    /// an approval pins them, and nothing looks the host up for it again.
     ///
-    /// The resolution, if that is the end of it: `granted` under auto-approve,
-    /// and `unavailable` under any policy for a host with no address. `None`
-    /// for a petition that now waits for its human, and for one that is no
-    /// longer pending or was not waiting for this.
-    pub fn looked_up(&mut self, petition: PetitionId, found: &Lookup) -> Option<Resolution> {
+    /// The resolution, if that is the end of it: `granted` under auto-approve
+    /// with the last of its hosts, and `unavailable` under any policy with the
+    /// first that has no address. `None` for a petition that still waits, for
+    /// its human or for another host, and for one that is no longer pending or
+    /// was not waiting for this.
+    pub fn looked_up(
+        &mut self,
+        petition: PetitionId,
+        host: &str,
+        found: &Lookup,
+    ) -> Option<Resolution> {
         let pending = self.pending.get_mut(&petition)?;
-        pending.host_to_look_up()?;
-        pending.pinned = found.as_deref().ok().and_then(PinnedAddrs::new);
-        if pending.pinned.is_none() {
+        if !pending.hosts_to_look_up().iter().any(|h| h == host) {
+            return None;
+        }
+        let Some(addresses) = found.as_deref().ok().and_then(PinnedAddrs::new) else {
             tracing::info!(
                 identity = %pending.identity,
                 resource = ?pending.resource,
+                host,
                 ?found,
                 "a petitioned host has no address"
             );
             let outcome = Outcome::Unavailable;
             return Some(self.settle(petition, |_| Verdict::Declined { outcome }));
-        }
-        matches!(self.policy, ConsentPolicy::AutoApprove).then(|| self.auto_approve(petition))
+        };
+        pending.pinned.pin(host, addresses);
+        let granted = pending.is_looked_up() && matches!(self.policy, ConsentPolicy::AutoApprove);
+        granted.then(|| self.auto_approve(petition))
     }
 
     /// Resolve `timed_out` every pending petition whose deadline has
@@ -1186,11 +1242,11 @@ impl PetitionRegistry {
     /// The petition to put on screen now: [`Self::front_pending`], passing over
     /// identities that are cooling down. Theirs stay queued, and come up when
     /// the cool-down ends if they have not timed out by then. So does one whose
-    /// host is still being looked up: a slow resolver holds up nobody else.
+    /// hosts are still being looked up: a slow resolver holds up nobody else.
     pub fn next_to_show(&self, now: Instant) -> Option<PetitionId> {
         self.pending
             .iter()
-            .find(|(_, p)| !self.cooling(&p.identity, now) && p.host_to_look_up().is_none())
+            .find(|(_, p)| !self.cooling(&p.identity, now) && p.is_looked_up())
             .map(|(&id, _)| id)
     }
 
@@ -1243,11 +1299,11 @@ impl PetitionRegistry {
     /// withdrawn. A prompt for a petition that no longer exists must not be
     /// renderable at all, which is the same exactly-once property removal
     /// from this table already gives every other consumer. `None` as well while
-    /// its host is being looked up: a card that could not name the addresses
+    /// a host is being looked up: a card that could not name the addresses
     /// would ask for something other than what is granted.
     pub fn prompt_content(&self, petition: PetitionId) -> Option<PromptContent> {
         let pending = self.pending.get(&petition)?;
-        if pending.host_to_look_up().is_some() {
+        if !pending.is_looked_up() {
             return None;
         }
         Some(PromptContent {
@@ -1260,7 +1316,7 @@ impl PetitionRegistry {
             // Resolved at admission, from the registry, for `realm_launch`
             // petitions only -- see [`PendingPetition::launch_command`].
             command: pending.launch_command.clone(),
-            endpoint: pending.resource.net_selector().cloned(),
+            endpoints: pending.resource.endpoints().to_vec(),
             pinned: pending.pinned.clone(),
             // **Always `None`, and this is the site that makes that true.**
             // A petition is an ask the core can answer with yes or no; it
@@ -1353,7 +1409,7 @@ impl PetitionRegistry {
                 if !rung.narrows(requested.persistence) {
                     return Err(HumanDecisionError::WouldWiden);
                 }
-                if pending.host_to_look_up().is_some() {
+                if !pending.is_looked_up() {
                     return Err(HumanDecisionError::NotLookedUp);
                 }
                 Some(EffectiveAuthority {
@@ -1410,8 +1466,8 @@ impl PetitionRegistry {
                     identity: p.identity,
                     realm: p.realm,
                     effective,
+                    pinned: effective.verbs.contains(Verb::EGRESS).then_some(p.pinned),
                     resource: p.resource,
-                    pinned: p.pinned,
                     issuer,
                 },
             },
@@ -1518,7 +1574,7 @@ impl PetitionRegistry {
                         "expiry later than the petitioned bound",
                     ));
                 }
-                if pending.host_to_look_up().is_some() {
+                if !pending.is_looked_up() {
                     return Err(ScriptedError::InvalidDecision(
                         "the petitioned host has not been looked up",
                     ));
@@ -1742,9 +1798,15 @@ mod tests {
             let Verdict::Granted { grant } = res.verdict else {
                 panic!("`{resource}` is served, got {:?}", res.verdict);
             };
-            let named = grant.resource.net_selector().map(NetSelector::to_wire);
-            assert_eq!(named.as_deref(), Some(resource));
-            assert_eq!(grant.pinned, pin(&[address]), "an address is its own pin");
+            let named: Vec<_> = grant
+                .resource
+                .endpoints()
+                .iter()
+                .map(NetSelector::to_wire)
+                .collect();
+            assert_eq!(named, [resource]);
+            let own = pins(&[(address, &[address])]);
+            assert_eq!(grant.pinned, Some(own), "an address is its own pin");
         }
         let named = ask(Verb::EGRESS, "net:example.com:443");
         assert!(matches!(named, Admission::LookingUp), "{named:?}");
@@ -1765,13 +1827,17 @@ mod tests {
         expect_declined(ask(Verb::OBSERVE, net), Outcome::Unsupported);
     }
 
-    fn pin(addresses: &[&str]) -> Option<PinnedAddrs> {
-        let addresses: Vec<_> = addresses.iter().map(|ip| ip.parse().unwrap()).collect();
-        PinnedAddrs::new(&addresses)
+    fn pins(hosts: &[(&str, &[&str])]) -> HostPins {
+        let mut pins = HostPins::default();
+        for (host, addresses) in hosts {
+            let addresses = led_to(addresses).unwrap();
+            pins.pin(host, PinnedAddrs::new(&addresses).unwrap());
+        }
+        pins
     }
 
     fn led_to(addresses: &[&str]) -> Lookup {
-        Ok(pin(addresses).unwrap().addresses().to_vec())
+        Ok(addresses.iter().map(|ip| ip.parse().unwrap()).collect())
     }
 
     fn for_a_name(who: &str, connection: ConnectionId, grant_wire_id: u32) -> PetitionRequest {
@@ -1794,7 +1860,7 @@ mod tests {
         let Admission::Pending { petition } = admission else {
             panic!("it waits for a human, got {admission:?}");
         };
-        let waiting = (petition, identity(DEMO), "example.com".to_owned());
+        let waiting = (petition, identity(DEMO), vec!["example.com".to_owned()]);
         assert_eq!(reg.to_look_up(), [waiting]);
         // Nothing to show yet, and nothing that could be approved unseen. A
         // petition behind it is not held up.
@@ -1815,19 +1881,27 @@ mod tests {
         };
         assert_eq!(reg.next_to_show(t0), Some(behind));
 
-        let found = led_to(&["192.0.2.1", "192.0.2.2"]);
-        assert!(reg.looked_up(petition, &found).is_none(), "now the human's");
-        assert_eq!(reg.to_look_up(), []);
+        let mut look_up = |addresses: &[&str]| {
+            let found = led_to(addresses);
+            reg.looked_up(petition, "example.com", &found).is_none()
+        };
+        assert!(look_up(&["192.0.2.1", "192.0.2.2"]), "now the human's");
         // Looked up once: a later answer changes nothing.
-        assert!(reg.looked_up(petition, &led_to(&["192.0.2.3"])).is_none());
+        assert!(look_up(&["192.0.2.3"]));
+        assert_eq!(reg.to_look_up(), []);
         assert_eq!(reg.next_to_show(t0), Some(petition));
         let shown = reg.prompt_content(petition).unwrap().pinned;
-        assert_eq!(shown, pin(&["192.0.2.1", "192.0.2.2"]));
+        let both = pins(&[("example.com", &["192.0.2.1", "192.0.2.2"])]);
+        assert_eq!(shown, both);
         let resolution = reg.resolve_human(petition, allow, t0).unwrap();
         let Verdict::Granted { grant } = resolution.verdict else {
             panic!("allowed, got {:?}", resolution.verdict);
         };
-        assert_eq!(grant.pinned, shown, "what was shown is what is granted");
+        assert_eq!(
+            grant.pinned,
+            Some(shown),
+            "what was shown is what is granted"
+        );
     }
 
     #[test]
@@ -1839,7 +1913,8 @@ mod tests {
             reg.admit(for_a_name(DEMO, conn, 10), t0, &realms(), false);
             let (petition, ..) = reg.to_look_up()[0];
             let nowhere = Err(Failure::ResolutionFailed);
-            let resolution = reg.looked_up(petition, &nowhere).expect("the end of it");
+            let resolution = reg.looked_up(petition, "example.com", &nowhere);
+            let resolution = resolution.expect("the end of it");
             assert!(
                 matches!(
                     resolution.verdict,
@@ -1869,14 +1944,130 @@ mod tests {
             panic!("both wait");
         };
         let found = led_to(&["192.0.2.1"]);
-        let resolution = reg.looked_up(first, &found).expect("granted by policy");
+        let resolution = reg.looked_up(first, "example.com", &found);
+        let resolution = resolution.expect("granted by policy");
         let Verdict::Granted { grant } = resolution.verdict else {
             panic!("granted, got {:?}", resolution.verdict);
         };
-        assert_eq!(grant.pinned, pin(&["192.0.2.1"]));
+        assert_eq!(grant.pinned, Some(pins(&[("example.com", &["192.0.2.1"])])));
         assert_eq!(grant.issuer, Issuer::AutoApprovePolicy);
         reg.withdraw_connection(conn, t0);
-        assert!(reg.looked_up(second, &found).is_none());
+        assert!(reg.looked_up(second, "example.com", &found).is_none());
+    }
+
+    /// **P2.7.5: a template is a way to ask for `egress`, on `net:`'s own
+    /// terms** (issue #199). One petition, one card with every endpoint on it,
+    /// and the same two rungs: a durable one is refused before the template is
+    /// looked at, so no configuration is a way round it.
+    #[test]
+    fn a_template_petition_is_one_card_with_the_whole_list() {
+        let t0 = t0();
+        let mut reg = registry(ConsentPolicy::Interactive);
+        let conn = reg.register_connection();
+        let mut realms = realms();
+        let hosts = ["a.test:443", "b.test:80"];
+        crate::realm::tests::give_egress_template(&mut realms, "browsing", &hosts);
+        let mut wire_id = 0;
+        let mut ask = |verbs: Verb, resource: &str, persistence| {
+            wire_id += 10;
+            let mut req = request(DEMO, conn, wire_id);
+            req.verbs = verbs;
+            req.resource = resource.into();
+            req.persistence = persistence;
+            reg.admit(req, t0, &realms, false)
+        };
+
+        let named = "egress_template:browsing";
+        for rung in [WirePersistence::UntilRevoked, WirePersistence::Always] {
+            expect_declined(ask(Verb::EGRESS, named, rung), Outcome::Unsupported);
+        }
+        let running = WirePersistence::WhileRunning;
+        for resource in [
+            "egress_template:",
+            "egress_template:absent",
+            "egress_template:Browsing",
+            "browsing",
+            "net:browsing",
+        ] {
+            expect_declined(ask(Verb::EGRESS, resource, running), Outcome::Unsupported);
+        }
+        for verbs in [Verb::OBSERVE, Verb::EGRESS | Verb::OBSERVE] {
+            expect_declined(ask(verbs, named, running), Outcome::Unsupported);
+        }
+
+        let Admission::Pending { petition } = ask(Verb::EGRESS, named, running) else {
+            panic!("a template is never an approval");
+        };
+        assert_eq!(reg.pending_total(), 1, "one card for the whole list");
+        for (host, address) in [("a.test", "192.0.2.1"), ("b.test", "192.0.2.2")] {
+            assert!(reg.prompt_content(petition).is_none(), "and not before all");
+            let more = reg.looked_up(petition, host, &led_to(&[address]));
+            assert!(more.is_none());
+        }
+        let card = reg.prompt_content(petition).unwrap();
+        let shown: Vec<_> = card.endpoints.iter().map(NetSelector::host_port).collect();
+        assert_eq!(shown, hosts);
+        let rungs = [PersistenceRung::Once, PersistenceRung::WhileRunning].map(Choice::Allow);
+        assert_eq!(card.choices(), [rungs[0], rungs[1], Choice::Deny]);
+        let resolution = reg.resolve_human(petition, rungs[0], t0).unwrap();
+        let Verdict::Granted { grant } = resolution.verdict else {
+            panic!("the human allowed it");
+        };
+        let granted: Vec<_> = grant
+            .resource
+            .endpoints()
+            .iter()
+            .map(NetSelector::host_port)
+            .collect();
+        assert_eq!(granted, hosts);
+        let each = pins(&[("a.test", &["192.0.2.1"]), ("b.test", &["192.0.2.2"])]);
+        assert_eq!(grant.pinned, Some(each), "each host has its own addresses");
+    }
+
+    /// Every host of a template is looked up, each once however many ports it
+    /// has and an address not at all, and one that leads nowhere is the end of
+    /// the petition.
+    #[test]
+    fn a_template_waits_for_every_name_on_its_list() {
+        let t0 = t0();
+        let mut reg = registry(ConsentPolicy::AutoApprove);
+        let conn = reg.register_connection();
+        let mut realms = realms();
+        let hosts = ["a.test:443", "a.test:80", "192.0.2.9:443", "b.test:443"];
+        crate::realm::tests::give_egress_template(&mut realms, "list", &hosts);
+        let ask = |reg: &mut PetitionRegistry, wire_id| {
+            let mut req = request(DEMO, conn, wire_id);
+            req.verbs = Verb::EGRESS;
+            req.resource = "egress_template:list".into();
+            let admission = reg.admit(req, t0, &realms, false);
+            assert!(matches!(admission, Admission::LookingUp), "{admission:?}");
+            let (petition, _, waits_for) = reg.to_look_up().remove(0);
+            assert_eq!(waits_for, ["a.test", "b.test"]);
+            petition
+        };
+        let found = led_to(&["192.0.2.1"]);
+
+        let first = ask(&mut reg, 10);
+        assert!(reg.looked_up(first, "a.test", &found).is_none());
+        assert_eq!(reg.to_look_up()[0].2, ["b.test"]);
+        assert!(reg.looked_up(first, "c.test", &found).is_none());
+        let granted = reg
+            .looked_up(first, "b.test", &found)
+            .expect("the last one");
+        let Verdict::Granted { grant } = granted.verdict else {
+            panic!("granted, got {:?}", granted.verdict);
+        };
+        let one: &[&str] = &["192.0.2.1"];
+        let nine: &[&str] = &["192.0.2.9"];
+        let all = pins(&[("a.test", one), ("b.test", one), ("192.0.2.9", nine)]);
+        assert_eq!(grant.pinned, Some(all));
+
+        let second = ask(&mut reg, 20);
+        let nowhere = Err(Failure::ResolutionFailed);
+        let ended = reg.looked_up(second, "b.test", &nowhere).expect("the end");
+        let outcome = Outcome::Unavailable;
+        assert!(matches!(ended.verdict, Verdict::Declined { outcome: o } if o == outcome));
+        assert!(reg.looked_up(second, "a.test", &found).is_none());
     }
 
     /// **P2.2.6: `node:` is served, and only as narrow as it reads.** A

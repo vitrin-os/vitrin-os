@@ -409,7 +409,7 @@ use vitrin_protocol::generated::vitrin_grant::{
 
 use crate::egress::ConnectId;
 use crate::enforcement::{EgressAsk, EgressAsker, UseKind, UseOutcome};
-use crate::grants::{GrantId, Issuer, OutOfReach, PersistenceRung, PinnedAddrs, RealmId};
+use crate::grants::{GrantId, HostPins, Issuer, NetSelector, OutOfReach, PersistenceRung, RealmId};
 use crate::identity::{PrincipalIdentity, RejectionCause};
 use crate::input::SeatInputKind;
 use crate::petitions::{ConnectionId, EffectiveAuthority, PetitionId};
@@ -902,6 +902,12 @@ pub(crate) enum Event<'a> {
         /// Empty = whole realm; any other value resolves `unsupported` in
         /// version 1. Client-controlled.
         resource: &'a str,
+        /// Every endpoint `resource` stands for, for an `egress` petition this
+        /// core serves and no other (P2.7.5). It may name a template, and what
+        /// the name stood for is in a file that can change after the run. It is
+        /// here and not on the outcome, because a human who said no, or never
+        /// answered, was shown the same list.
+        endpoints: &'a [NetSelector],
         requested: RequestedAuthority,
     },
     /// A consent-prompt lifecycle transition (`queued`/`shown`/`closed`).
@@ -927,9 +933,9 @@ pub(crate) enum Event<'a> {
         grant_id: Option<GrantId>,
         /// Which consent path decided; `Some` exactly for `granted`.
         issuer: Option<Issuer>,
-        /// The addresses an `egress` grant reaches (P2.7.4), `None` for every
-        /// other: what later connections are compared with.
-        pinned: Option<&'a PinnedAddrs>,
+        /// The addresses each host of an `egress` grant leads to (P2.7.4),
+        /// `None` for every other: what later connections are compared with.
+        pinned: Option<&'a HostPins>,
     },
     /// One enforcement-chokepoint decision -- allowed or refused, capture
     /// or actuation. The B1 fields (`frame`, `epoch`) live here.
@@ -1856,6 +1862,7 @@ impl Event<'_> {
                 grant_wire_id,
                 consent_wire_id,
                 resource,
+                endpoints,
                 requested,
             } => {
                 field_display(out, "connection", connection);
@@ -1864,6 +1871,7 @@ impl Event<'_> {
                 field_u64(out, "grant_wire_id", u64::from(grant_wire_id));
                 field_u64(out, "consent_wire_id", u64::from(consent_wire_id));
                 field_str(out, "resource", resource);
+                write_endpoints(out, endpoints);
                 open_object(out, "requested");
                 write_verbs(out, requested.verbs);
                 field_str(
@@ -1903,7 +1911,11 @@ impl Event<'_> {
                 field_u64(out, "grant_wire_id", u64::from(grant_wire_id));
                 field_str(out, "outcome", outcome_label(outcome));
                 if let Some(pinned) = pinned {
-                    field_addresses(out, "pinned_addrs", pinned.addresses());
+                    open_object(out, "pinned_addrs");
+                    for (host, addresses) in pinned.iter() {
+                        field_addresses(out, host, addresses.addresses());
+                    }
+                    close_object(out);
                 }
                 match grant_id {
                     Some(id) => field_display(out, "grant_id", id),
@@ -2566,6 +2578,23 @@ fn write_effective(out: &mut String, effective: Option<EffectiveAuthority>) {
         }
         None => field_null(out, "effective"),
     }
+}
+
+/// The endpoints an `egress` petition names, each as `host:port`, or an
+/// explicit null.
+fn write_endpoints(out: &mut String, endpoints: &[NetSelector]) {
+    if endpoints.is_empty() {
+        return field_null(out, "endpoints");
+    }
+    key(out, "endpoints");
+    out.push('[');
+    for (i, endpoint) in endpoints.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_string(out, &endpoint.host_port());
+    }
+    out.push(']');
 }
 
 /// **Who made the core fork**, as three always-present fields (WS-E.1.1).
@@ -5379,6 +5408,8 @@ pub(crate) mod tests {
             grant_wire_id: 10,
             consent_wire_id: 11,
             resource: "",
+            endpoints: &["net:a.test:443", "net:[::1]:80"]
+                .map(|selector| NetSelector::parse(selector).unwrap()),
             requested: RequestedAuthority {
                 verbs: Verb::OBSERVE | Verb::ACTUATE_TEXT,
                 persistence: WirePersistence::WhileRunning,
@@ -5425,6 +5456,7 @@ pub(crate) mod tests {
             "the wire's `0 = server default` is recorded as asked, not as resolved"
         );
         assert_eq!(requested.str("resource"), "");
+        assert_eq!(requested.strings("endpoints"), ["a.test:443", "[::1]:80"]);
         assert_eq!(requested.str("identity"), "vitrin://local/agent/demo");
 
         let granted = &entries[1];

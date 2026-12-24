@@ -480,7 +480,7 @@ name unchanged. `egress` is the first such entry.
 | `layout_arrange` | 0x10 | yes | arrange the granted realm's view, through the [`vitrin_layout_arrange`](18-vitrin_layout_arrange.md) facet; **one holder per output** — a live grant carrying it, or a petition still pending for it — so a second petition while either exists resolves `layout_held` |
 | `layout_focus` | 0x20 | yes | bind the output to the granted realm and direct the human's input there, through the [`vitrin_layout_focus`](17-vitrin_layout_focus.md) facet |
 | `designate_file` | 0x40 | yes, since P2.6.6 — a deployment with no picker root it can open answers `internal`; the consent copy naming what approving it costs landed at P2.6.8 (D-048) | designate one file to the granted realm and the asking agent, or one directory subtree to the asking agent alone, through the [`vitrin_powerbox`](13-vitrin_powerbox.md) facet; the human picks in the core-drawn picker and what crosses is a **descriptor, never a path**. **A delivered fd cannot be recalled** — see [that page](13-vitrin_powerbox.md#revocation-cannot-recall-a-delivered-descriptor) |
-| `egress` | 0x80 | yes, since P2.7.3 — petitioned **alone** and with exactly one `net:` selector; a deployment with no egress proxy answers `internal` | open one outbound connection to the single `host:port` this grant's [`net:` selector](#the-net-resource-prefix) names, through an out-of-core mediating proxy, using the [`vitrin_egress`](19-vitrin_egress.md) facet. Its connections [end with the grant](19-vitrin_egress.md#what-an-egress-grant-does-not-bound) |
+| `egress` | 0x80 | yes, since P2.7.3 — petitioned **alone** and with exactly one `net:` selector or one `egress_template:` name; a deployment with no egress proxy answers `internal` | open one outbound connection to the `host:port` this grant's [`net:` selector](#the-net-resource-prefix) names, or to one its [`egress_template:`](#the-egress_template-resource-prefix) lists, through an out-of-core mediating proxy, using the [`vitrin_egress`](19-vitrin_egress.md) facet. Its connections [end with the grant](19-vitrin_egress.md#what-an-egress-grant-does-not-bound) |
 | `realm_launch` | 0x200 | yes | launch the realm template this grant addresses into a new realm instance, through the [`vitrin_launcher`](16-vitrin_launcher.md) facet |
 
 The **served** column describes the reference core. Whether a defined verb is
@@ -556,7 +556,9 @@ net:HOST:PORT
 ```
 
 A `net:` petition names `egress` and **no other verb**, and an `egress`
-petition carries **exactly one** `net:` selector. Every other pairing resolves
+petition carries **exactly one** `net:` selector, or one
+[`egress_template:`](#the-egress_template-resource-prefix) name. Every other
+pairing resolves
 `unsupported` whole: an endpoint narrows no other verb, and `egress` over a
 whole realm would be a connection to anywhere.
 
@@ -608,10 +610,9 @@ a string the human was never shown. The reference core pins this by test
 Consequences worth stating rather than deriving:
 
 - **A blanket egress grant is not refused; it is inexpressible.** There is no
-  syntax to abuse. That is why an ergonomics answer for browser-shaped realms
-  can be an *enumerated template* rather than an allowlist language — a
-  template is a petition shortcut, never a pre-approval, and it still raises
-  exactly one prompt.
+  syntax to abuse. That is why the ergonomics answer for browser-shaped realms
+  is an [*enumerated template*](#the-egress_template-resource-prefix) rather
+  than an allowlist language.
 - **One selector covers exactly one selector: itself.** `net:example.com:443`
   does not cover `net:example.com:80` and does not cover
   `net:sub.example.com:443`. With no wildcard there is no subsumption to
@@ -628,24 +629,27 @@ Consequences worth stating rather than deriving:
 ##### A `net:` grant is pinned to addresses
 
 A `net:` grant names a host **and** the addresses that host led to when it was
-granted, and both bound every use of it.
+granted, and both bound every use of it. The same holds for each host of an
+[`egress_template:`](#the-egress_template-resource-prefix) grant, which has
+addresses of its own.
 
 **At grant time** the host is looked up once, by the egress proxy, before the
-consent prompt is drawn. The prompt shows the addresses and the grant row holds
-them, unchanged, for as long as it lives. A host that is an address is pinned to
-that address. The unspecified address (`0.0.0.0` or `::`) is never pinned: it
-names no host, and a connection to it reaches the machine that makes it. A
-server MUST NOT make an `egress` grant that has no pinned address; the reference
-core refuses to build such a row. A petition for a name with no address resolves
-[`unavailable`](#outcome).
+consent prompt is drawn, and the grant row holds the addresses, unchanged, for as
+long as it lives. The prompt MUST show them: all of them under a `net:` selector,
+and under a template as many as it has room for, with how many it leaves out. A
+host that is an address is pinned to that address. The unspecified address
+(`0.0.0.0` or `::`) is never pinned: it names no host, and a connection to it
+reaches the machine that makes it. A server MUST NOT make an `egress` grant in
+which a host has no pinned address; the reference core refuses to build such a
+row. A petition for a name with no address resolves [`unavailable`](#outcome).
 
 **At each use** the server compares where the connection would lead with that
 pin, in the enforcement chokepoint and before any socket is opened:
 
 | the use names | what it leads to | admitted when |
 |---|---|---|
-| a DNS name | the selector's own name, byte for byte, looked up again now | an address found is in the pin |
-| an address | itself | it is in the pin |
+| a DNS name | a granted host, byte for byte, looked up again now | an address found is in that host's pin |
+| an address | itself | it is in the pin of a host granted on that port |
 
 The connection is made only to the addresses that are in the pin. When none is,
 the use is refused `not_granted`. From the second column on the two rows are one
@@ -653,7 +657,8 @@ case, so there is no branch an address can take that a name cannot. Three
 consequences:
 
 - **A DNS rebind reaches nothing.** The name leads somewhere else, and somewhere
-  else is not what was approved.
+  else is not what was approved, not even where another host of the same
+  template leads.
 - **The pin outlives the proxy.** It is in the row, so a proxy that is restarted
   inherits it and cannot replace it by looking the name up again.
 - **A name whose addresses really have moved is refused too**, until a new grant
@@ -672,16 +677,17 @@ use, and for a refusal which half of the grant it fell outside of:
 
 - an **out-of-range verb bit** (256 today) stays fatal
   `invalid_argument` — the client violated the grammar;
-- an `egress` petition with any other verb, or without a `net:` selector,
-  resolves `unsupported` — a well-formed petition the deployment declines,
-  whole, never narrowed to a servable remainder;
+- an `egress` petition with any other verb, or without a `net:` selector or an
+  `egress_template:` name this realm has, resolves `unsupported` — a
+  well-formed petition the deployment declines, whole, never narrowed to a
+  servable remainder;
 - a `net:` selector that **does not parse** likewise resolves `unsupported`,
   not `invalid_argument`: the wire bound on `resource` is a byte length, and
   its *content* is a policy question. A selector is never widened to something
   that does parse;
 - a **use-time** refusal voices through [`vitrin_grant.refused`](#refused) at
   the one emission site, like every other use-time refusal in this protocol —
-  including a connection to any other endpoint than the one the selector names,
+  including a connection to any other endpoint than the ones the resource names,
   or to an address outside the pin, which are `not_granted` because they are
   authority the human did not approve;
 - a **transport** failure — the endpoint was covered, the chokepoint admitted
@@ -701,6 +707,46 @@ per interface, so the interface that declares `verb="designate_file"` cannot
 also declare `verb="egress"` (see [Growth](#growth) for the full argument, and
 [`get_layout_arrange`](#get_layout_arrange) for the same rule splitting the
 layout facet).
+
+#### The `egress_template:` resource prefix
+
+A template is a shortcut to the question and never an answer to it *(served
+since P2.7.5)*. A page that needs ten hosts would raise ten prompts, and a human
+asked ten times stops reading. So a deployment may write a list down for a realm
+under a name, and this selector petitions for the whole list at once:
+
+```
+egress_template:NAME
+```
+
+`NAME` is 1 to 32 bytes of ASCII letters, digits, `.`, `_` and `-`. A name the
+realm has no list for resolves `unsupported`. So a petitioner can learn which
+names a realm has a list under, though not what a list holds, and a name is no
+place for anything a deployment would keep from its principals.
+
+- **Every entry is one `HOST:PORT`** by [the grammar
+  above](#the-net-resource-prefix). A list has no wildcard, no CIDR and no range
+  either, so it stands for the endpoints written in it and no others.
+- **Configuring one is no authority.** Until a petition that names it is
+  granted, a connection to one of its endpoints is judged exactly as if the list
+  were not there.
+- **It raises one prompt and not one for each endpoint**, on the [persistence
+  ladder](#persistence) every petition has. The prompt MUST show every endpoint
+  in full, and a deployment that cannot show a list whole MUST NOT serve it
+  shortened. The reference core refuses to *start* on a list of more than 16
+  endpoints, or one too long for its card.
+- **The grant holds the list that was shown, not the name.** It covers each
+  endpoint in it exactly as a `net:` selector covers itself, and a list changed
+  after the prompt changes no grant.
+- **Each host is pinned to its own addresses**, [as a `net:` host
+  is](#a-net-grant-is-pinned-to-addresses). All of them are looked up before the
+  prompt, and if one has no address the petition resolves `unavailable`: a grant
+  without that host would not be the list.
+- **It is one grant:** one rate ceiling, one `once` and one end for all of its
+  endpoints. A `once` grant over ten hosts is one connection to one of them.
+
+The reference core reads the lists from `[[egress_template]]` in
+[`realm.toml`](../../examples/realm.toml).
 
 #### The `node:` resource prefix
 
@@ -949,7 +995,7 @@ inert-but-held. Every other verb (`observe`, `actuate_pointer`, `actuate_text`,
 petitionable — including the two layout verbs, which is the whole point of
 `layout_focus` being its own bit, and including `egress`: reaching one
 `host:port` is not authority over the realm's pixels, and holding every other
-verb buys no packet. `egress` is petitioned *alone*, because its `net:` selector
+verb buys no packet. `egress` is petitioned *alone*, because its resource
 narrows no other verb. A deployment that
 refuses `observe_cursor` in any combination cannot distinguish this rule from
 the blanket unserved refusal; it is stated now because the enum entry is
@@ -1033,7 +1079,7 @@ All outcomes are recoverable: a denial is an answer, not a protocol violation.
 | `granted` | 0 | authority active; the `resolved` event carries the effective verbs, rung, and expiry |
 | `denied` | 1 | the human said no, to this petition or to all of them with the dead-man switch |
 | `timed_out` | 2 | the consent prompt expired unanswered; petitioning again later is legal |
-| `unavailable` | 3 | what the petition names is not there: the realm was unknown, vacant, or closed while the petition was pending, or the DNS name an `egress` petition's [`net:` selector](#the-net-resource-prefix) carries has no address, or this deployment has no proxy to look it up |
+| `unavailable` | 3 | what the petition names is not there: the realm was unknown, vacant, or closed while the petition was pending, or a DNS name an `egress` petition's [`net:` selector](#the-net-resource-prefix) or [`egress_template:` list](#the-egress_template-resource-prefix) carries has no address, or this deployment has no proxy to look it up |
 | `unsupported` | 4 | well-formed but refused by policy: durable rung without provenance, reserved flag set, unserved resource prefix, or a defined verb this deployment does not serve (an *out-of-range* verb bit is instead fatal `invalid_argument`) |
 | `busy` | 5 | the pending-petition admission cap for this verified identity (across all of its connections) was reached, or the human refused one of its prompts a moment ago; petitioning again later is legal |
 | `layout_held` | 6 | `layout_arrange` is already spoken for on this output — by a live grant carrying it, or by another petition still pending for it |
@@ -1096,7 +1142,7 @@ NoSurface, OperationFailed, AtCapacity).
 
 | entry | value | meaning |
 |---|---|---|
-| `not_granted` | 0 | the grant is not (or not yet) active, or the verb is outside its effective set, or the use is outside its resource: use while pending, through an ungranted facet, after any non-`granted` resolution (`denied`, `timed_out`, `unavailable`, `unsupported`, `busy`), an actuation outside a [`node:` grant's subtree](#the-node-resource-prefix), or a connection to an endpoint other than the one its [`net:` selector](#the-net-resource-prefix) names or to an address it is [not pinned to](#a-net-grant-is-pinned-to-addresses) |
+| `not_granted` | 0 | the grant is not (or not yet) active, or the verb is outside its effective set, or the use is outside its resource: use while pending, through an ungranted facet, after any non-`granted` resolution (`denied`, `timed_out`, `unavailable`, `unsupported`, `busy`), an actuation outside a [`node:` grant's subtree](#the-node-resource-prefix), or a connection to an endpoint that is neither the one its [`net:` selector](#the-net-resource-prefix) names nor on its [`egress_template:` list](#the-egress_template-resource-prefix), or to an address it is [not pinned to](#a-net-grant-is-pinned-to-addresses) |
 | `expired` | 1 | the grant's expiry passed; checked on use and by a proactive timer |
 | `revoked` | 2 | revoked by hold-Esc, panel, or policy; effective on the very next request |
 | `rate_limited` | 3 | the token bucket is empty; `retry_after_ms` hints the refill |

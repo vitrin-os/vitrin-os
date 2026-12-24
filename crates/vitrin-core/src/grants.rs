@@ -13,10 +13,10 @@
 //! *type-level* null where possible: [`FocusCondition`] and
 //! [`ProvenanceRef`] are empty enums, so a row cannot even represent a
 //! value there -- present-but-null enforced by construction, not
-//! convention. [`PinnedAddrs`] is the one column added after the PRD's
+//! convention. [`HostPins`] is the one column added after the PRD's
 //! list (P2.7.2, issue #196; filled since P2.7.4, issue #198): the
-//! addresses a `net:` host resolved to at grant time, kept in the row
-//! rather than in the egress proxy so a proxy restart cannot re-resolve
+//! addresses each host of the grant resolved to at grant time, kept in the
+//! row rather than in the egress proxy so a proxy restart cannot re-resolve
 //! away from what the human approved. Every `egress` row has one and no
 //! other row does ([`GrantTable::insert`]). Rows are keyed by the verifier-canonical
 //! [`PrincipalIdentity`] the identity layer binds (P1.4.1, issue #25) --
@@ -274,6 +274,9 @@ impl fmt::Display for RealmId {
 /// carries the selector to the chokepoint, which redacts, clips and scopes
 /// every use of the grant to that node's subtree
 /// ([`crate::enforcement`], "Node-scoped grants").
+///
+/// [`ResourceRef::Template`] is the third (P2.7.5, issue #199): several
+/// endpoints in one row, because one human read all of them on one card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ResourceRef {
     /// Everything in the realm (wire selector: null or empty string).
@@ -283,6 +286,12 @@ pub(crate) enum ResourceRef {
     /// port: the grammar admits no wildcard, so this variant cannot hold
     /// a set.
     Net(NetSelector),
+    /// Every endpoint one of the realm's egress templates lists (wire
+    /// selector: `egress_template:NAME`), the other resource an `egress`
+    /// grant can name. The row holds the **list**, resolved when the petition
+    /// was admitted: the name on the wire is a way to ask, and nothing after
+    /// admission looks it up again.
+    Template(EgressTemplate),
     /// One node of the realm view's semantic tree **and its subtree**
     /// (wire selector: `node:ID`), named by the core id the view serves
     /// (P2.2.1). What a node "is" at a use is read from the view's tree at
@@ -314,7 +323,8 @@ impl ResourceRef {
     /// (`protocol/vitrin-v0.xml`, `vitrin_grant.verb`), so there is no
     /// subsumption to express and a `covers` that invented one -- port
     /// ranges, parent domains, anything -- would be authority the human
-    /// never approved.
+    /// never approved. A template is the same match over a list: it covers
+    /// what it names, and another list only when it names all of it.
     ///
     /// `WholeRealm` does **not** cover a `Net`, deliberately. A grant over
     /// "the whole realm" is authority over what the realm shows and what
@@ -332,19 +342,34 @@ impl ResourceRef {
     pub fn covers(&self, target: &ResourceRef) -> bool {
         match (self, target) {
             (ResourceRef::WholeRealm, ResourceRef::WholeRealm | ResourceRef::Node(_)) => true,
-            (ResourceRef::Net(held), ResourceRef::Net(want)) => held == want,
             (ResourceRef::Node(held), ResourceRef::Node(want)) => held == want,
-            (ResourceRef::WholeRealm, ResourceRef::Net(_))
-            | (ResourceRef::Net(_), ResourceRef::WholeRealm | ResourceRef::Node(_))
-            | (ResourceRef::Node(_), ResourceRef::WholeRealm | ResourceRef::Net(_)) => false,
+            (
+                ResourceRef::Net(_) | ResourceRef::Template(_),
+                ResourceRef::Net(_) | ResourceRef::Template(_),
+            ) => target
+                .endpoints()
+                .iter()
+                .all(|want| self.endpoints().contains(want)),
+            (ResourceRef::WholeRealm, ResourceRef::Net(_) | ResourceRef::Template(_))
+            | (
+                ResourceRef::Net(_) | ResourceRef::Template(_),
+                ResourceRef::WholeRealm | ResourceRef::Node(_),
+            )
+            | (
+                ResourceRef::Node(_),
+                ResourceRef::WholeRealm | ResourceRef::Net(_) | ResourceRef::Template(_),
+            ) => false,
         }
     }
 
-    /// The `net:` selector, when this is one.
-    pub fn net_selector(&self) -> Option<&NetSelector> {
+    /// Every outbound endpoint this names, in the order it was written: one
+    /// for a `net:`, the whole list for a template, and none for a resource
+    /// that is not an endpoint.
+    pub fn endpoints(&self) -> &[NetSelector] {
         match self {
-            ResourceRef::Net(net) => Some(net),
-            ResourceRef::WholeRealm | ResourceRef::Node(_) => None,
+            ResourceRef::Net(net) => std::slice::from_ref(net),
+            ResourceRef::Template(template) => template.hosts(),
+            ResourceRef::WholeRealm | ResourceRef::Node(_) => &[],
         }
     }
 
@@ -352,7 +377,7 @@ impl ResourceRef {
     pub fn node_selector(&self) -> Option<NodeSelector> {
         match self {
             ResourceRef::Node(node) => Some(*node),
-            ResourceRef::WholeRealm | ResourceRef::Net(_) => None,
+            ResourceRef::WholeRealm | ResourceRef::Net(_) | ResourceRef::Template(_) => None,
         }
     }
 
@@ -365,7 +390,7 @@ impl ResourceRef {
         match self {
             ResourceRef::WholeRealm => tree.nodes.contains_key(&node),
             ResourceRef::Node(held) => held.contains(node, tree),
-            ResourceRef::Net(_) => false,
+            ResourceRef::Net(_) | ResourceRef::Template(_) => false,
         }
     }
 }
@@ -696,6 +721,44 @@ impl NetSelector {
     pub fn port(&self) -> NonZeroU16 {
         self.port
     }
+
+    /// `host:port`, brackets and all: the selector less its own `net:`, which
+    /// is how `realm.toml` spells one and how a human is shown one.
+    pub fn host_port(&self) -> String {
+        self.to_wire().split_off(Self::PREFIX.len())
+    }
+}
+
+/// One `[[egress_template]]` of `realm.toml`: a name, and every endpoint it
+/// stands for (P2.7.5, issue #199; Q12's interim answer).
+///
+/// **A shorter way to ask, and never an answer.** Loading one grants nothing.
+/// A petition that names it raises one card, the card lists every endpoint,
+/// and the human's Allow is what mints the row. [`crate::realm`] is the only
+/// thing that makes one outside tests, and it refuses a list a card could not
+/// show in full.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EgressTemplate {
+    name: String,
+    hosts: Vec<NetSelector>,
+}
+
+impl EgressTemplate {
+    /// The prefix a petition's `resource` names a template with.
+    pub const PREFIX: &'static str = "egress_template:";
+
+    /// The caller has checked both (type docs).
+    pub fn new(name: String, hosts: Vec<NetSelector>) -> Self {
+        Self { name, hosts }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn hosts(&self) -> &[NetSelector] {
+        &self.hosts
+    }
 }
 
 /// The verb bits this core actually **serves** -- the exact set it
@@ -752,9 +815,9 @@ impl NetSelector {
 /// proxy that asks the chokepoint about every connection ([`crate::egress`]).
 /// It is served on the same terms: a session with no `--egress-proxy` admits
 /// the use and answers `internal`. Admission grants it only over one `net:`
-/// endpoint ([`crate::petitions`]), and the chokepoint compares every
-/// connection with that endpoint and with the addresses it was pinned to
-/// (P2.7.4, [`PinnedAddrs`]).
+/// endpoint or one `egress_template:` list of them ([`crate::petitions`]), and
+/// the chokepoint compares every connection with those and with the addresses
+/// their hosts were pinned to (P2.7.4, [`HostPins`]).
 ///
 /// **Moving `realm_launch` in is the single largest widening this
 /// constant has taken**, and it is worth naming here rather than only at
@@ -1010,24 +1073,15 @@ impl ProvenanceRef {
     }
 }
 
-/// `pinned_addrs` (P2.7.4, issue #198): the IP addresses the grant's `net:`
-/// host led to **at grant time** -- the addresses the human approved when
-/// they approved a name, and the only ones the grant reaches. A host that is
-/// itself an address is pinned to that address.
+/// The IP addresses one host of an `egress` grant led to **at grant time**
+/// (P2.7.4, issue #198) -- the addresses the human approved when they approved
+/// a name, and the only ones the grant reaches under it. A host that is itself
+/// an address is pinned to that address.
 ///
 /// At least one, each once in its canonical form (an IPv4-mapped IPv6 address
 /// is the IPv4 address), in the order the resolver gave them, which is the
 /// order they are tried in. Of a longer answer the first [`MAX_ADDRESSES`]
 /// are kept: the grant then reaches less than the name does, never more.
-///
-/// **The column is here rather than in the proxy on purpose.** A pin held
-/// in proxy memory is lost on a proxy restart, and a restarted proxy
-/// re-resolves -- so a DNS rebind would win simply by outlasting a
-/// process. In the row it survives the restart, is revoked with the row,
-/// and is auditable in the same journal as every other authority fact.
-///
-/// Nothing changes it afterwards. When a name moves for good, the grant for it
-/// stops reaching it, and what reaches the new addresses is a new grant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PinnedAddrs(Vec<IpAddr>);
 
@@ -1050,6 +1104,45 @@ impl PinnedAddrs {
 
     pub fn addresses(&self) -> &[IpAddr] {
         &self.0
+    }
+}
+
+/// `pinned_addrs`: where each host an `egress` grant names led when it was
+/// approved. One host for a `net:`, and every one its list has for a template.
+///
+/// **Each host has its own.** Two names of one template are two answers from
+/// two zones, and a grant that pooled them would let either zone's owner send
+/// its name to the other's addresses.
+///
+/// **The column is here rather than in the proxy on purpose.** A pin held
+/// in proxy memory is lost on a proxy restart, and a restarted proxy
+/// re-resolves -- so a DNS rebind would win simply by outlasting a
+/// process. In the row it survives the restart, is revoked with the row,
+/// and is auditable in the same journal as every other authority fact.
+///
+/// Nothing changes it afterwards. When a name moves for good, the grant for it
+/// stops reaching it, and what reaches the new addresses is a new grant.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct HostPins(BTreeMap<String, PinnedAddrs>);
+
+impl HostPins {
+    pub fn pin(&mut self, host: &str, addresses: PinnedAddrs) {
+        self.0.insert(host.to_owned(), addresses);
+    }
+
+    /// The addresses `host` was pinned to, spelled as the grant spells it.
+    pub fn of(&self, host: &str) -> Option<&PinnedAddrs> {
+        self.0.get(host)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &PinnedAddrs)> {
+        self.0.iter().map(|(host, pinned)| (host.as_str(), pinned))
+    }
+
+    /// Whether every host `resource` names has its addresses here.
+    pub fn cover(&self, resource: &ResourceRef) -> bool {
+        let mut nets = resource.endpoints().iter();
+        nets.all(|net| self.0.contains_key(net.host()))
     }
 }
 
@@ -1147,10 +1240,11 @@ pub(crate) struct GrantRow {
     /// [`MAX_DELEGATION_DEPTH`] deep (D-052, closing Q4), and
     /// [`GrantTable::insert_delegated`] is the only path that sets it.
     pub parent_grant_id: Option<GrantId>,
-    /// The addresses this grant's `net:` host led to at grant time (see
-    /// [`PinnedAddrs`]). `Some` on every row that carries `egress` and `None`
-    /// on every other: the insert path refuses anything else.
-    pub pinned_addrs: Option<PinnedAddrs>,
+    /// The addresses each host of this grant led to at grant time (see
+    /// [`HostPins`]). `Some`, with an entry for every host, on every row that
+    /// carries `egress`, and `None` on every other: the insert path refuses
+    /// anything else.
+    pub pinned_addrs: Option<HostPins>,
     /// When the row was created (the insert call's injected clock
     /// reading); the anchor `constraints.expiry` counts from.
     pub issued_at: Instant,
@@ -1169,30 +1263,39 @@ impl GrantRow {
     ///
     /// **An address and a name meet the same comparison.** A host written as an
     /// address leads to that address, whatever the grant's own spelling is; a
-    /// name leads to what was found, once it is the grant's own name byte for
-    /// byte. What is compared with the pin is the addresses, both times.
+    /// name leads to what was found, once it is one of the grant's own names
+    /// byte for byte. What is compared with the pin is the addresses, both
+    /// times: a name's with its own, and an address with those of every host
+    /// the grant has on that port.
     fn reach(
         &self,
         endpoint: &NetEndpoint,
         found: Option<&Lookup>,
     ) -> Result<Option<Lookup>, OutOfReach> {
-        let net = self
-            .resource_ref
-            .net_selector()
-            .filter(|net| net.port().get() == endpoint.port)
-            .ok_or(OutOfReach::Name)?;
-        let leads_to = match (address_of(&endpoint.host), found) {
+        let address = address_of(&endpoint.host);
+        let nets = self.resource_ref.endpoints().iter().filter(|net| {
+            net.port().get() == endpoint.port && (address.is_some() || net.host() == endpoint.host)
+        });
+        let nets: Vec<_> = nets.collect();
+        if nets.is_empty() {
+            return Err(OutOfReach::Name);
+        }
+        let leads_to = match (address, found) {
             (Some(address), _) => vec![address],
-            (None, _) if net.host() != endpoint.host => return Err(OutOfReach::Name),
             (None, None) => return Ok(None),
             (None, Some(Err(reason))) => return Ok(Some(Err(*reason))),
             (None, Some(Ok(addresses))) => addresses.clone(),
         };
-        let pinned = self.pinned_addrs.as_ref().map(PinnedAddrs::addresses);
+        let pins = self.pinned_addrs.as_ref();
+        let pinned: Vec<IpAddr> = nets
+            .iter()
+            .filter_map(|net| pins?.of(net.host()))
+            .flat_map(|pinned| pinned.addresses().iter().copied())
+            .collect();
         let held: Vec<IpAddr> = leads_to
             .iter()
             .map(IpAddr::to_canonical)
-            .filter(|address| pinned.is_some_and(|pinned| pinned.contains(address)))
+            .filter(|address| pinned.contains(address))
             .collect();
         if held.is_empty() {
             return Err(OutOfReach::Address);
@@ -1223,9 +1326,10 @@ pub(crate) struct GrantSpec {
     pub max_event_rate: NonZeroU32,
     pub persistence: PersistenceRung,
     pub issuer: Issuer,
-    /// What the petition's host led to: `Some` exactly when `verbs` has
-    /// `egress`, or the insert refuses the spec.
-    pub pinned_addrs: Option<PinnedAddrs>,
+    /// What each of the petition's hosts led to: `Some`, and of every host the
+    /// resource names, exactly when `verbs` has `egress`, or the insert refuses
+    /// the spec.
+    pub pinned_addrs: Option<HostPins>,
 }
 
 /// Why [`GrantTable::insert`] refused to create a row. Every case is a
@@ -1248,8 +1352,9 @@ pub(crate) enum InsertError {
     /// root, past [`MAX_DELEGATION_DEPTH`] (D-052): its parent is itself a
     /// child, and a child is never a parent.
     DelegationTooDeep { parent: GrantId, depth: u32 },
-    /// The spec carries `egress` and no addresses. Such a row would reach
-    /// wherever its name leads, which is what [`PinnedAddrs`] exists to stop.
+    /// The spec carries `egress` and no addresses, or none for one of its
+    /// hosts. Such a row would have a name that leads anywhere, which is what
+    /// [`HostPins`] exists to stop.
     UnpinnedEgress,
     /// The spec has addresses and no `egress`: a pin on authority it does not
     /// narrow.
@@ -1275,7 +1380,7 @@ impl fmt::Display for InsertError {
                  cap of {MAX_DELEGATION_DEPTH}"
             ),
             InsertError::UnpinnedEgress => {
-                f.write_str("grant spec carries egress with no pinned address")
+                f.write_str("grant spec carries egress over a host with no pinned address")
             }
             InsertError::PinWithoutEgress => {
                 f.write_str("grant spec pins addresses without carrying egress")
@@ -1647,9 +1752,10 @@ impl GrantTable {
         // Here, where every row is built, so an egress row without its
         // addresses cannot exist and nothing downstream has to ask.
         match (spec.verbs.contains(Verb::EGRESS), &spec.pinned_addrs) {
-            (true, None) => return Err(InsertError::UnpinnedEgress),
+            (true, Some(pins)) if !pins.0.is_empty() && pins.cover(&spec.resource_ref) => {}
+            (true, _) => return Err(InsertError::UnpinnedEgress),
             (false, Some(_)) => return Err(InsertError::PinWithoutEgress),
-            (true, Some(_)) | (false, None) => {}
+            (false, None) => {}
         }
         let deadline = match spec.expiry {
             Some(expiry) => Some(
@@ -1846,8 +1952,8 @@ impl GrantTable {
     /// **Which row an app's connection is presented under** (P2.7.3).
     ///
     /// A program in a realm names an endpoint and no grant, so the core looks
-    /// for one: a row over that realm and that host and port, or, for a host
-    /// written as an address, over that realm and port. This picks
+    /// for one: a row over that realm that names that host and port, or, for a
+    /// host written as an address, any on that port. This picks
     /// which row is *judged* and never whether it allows anything: the row
     /// goes to the chokepoint like any a client names, and no row at all goes
     /// there too, as the `not_granted` it is.
@@ -2252,6 +2358,12 @@ mod tests {
             NetSelector::parse("net:a.test:1").unwrap()
         )));
         assert!(!ResourceRef::Net(NetSelector::parse("net:a.test:1").unwrap()).covers(&toolbar));
+        let list = ResourceRef::Template(EgressTemplate::new(
+            "list".into(),
+            vec![NetSelector::parse("net:a.test:1").unwrap()],
+        ));
+        assert!(!list.covers(&toolbar) && !toolbar.covers(&list));
+        assert!(!list.covers_node(1, &tree));
         assert!(
             !ResourceRef::Net(NetSelector::parse("net:a.test:1").unwrap()).covers_node(1, &tree)
         );
@@ -2283,7 +2395,7 @@ mod tests {
             max_event_rate: rate(20),
             persistence: PersistenceRung::WhileRunning,
             issuer: Issuer::AutoApprovePolicy,
-            pinned_addrs: verbs.contains(Verb::EGRESS).then(|| pin(&[A])),
+            pinned_addrs: (verbs.contains(Verb::EGRESS)).then(|| pins(&[("example.com", &[A])])),
         }
     }
 
@@ -2297,6 +2409,19 @@ mod tests {
 
     fn pin(addresses: &[&str]) -> PinnedAddrs {
         PinnedAddrs::new(&ips(addresses)).unwrap()
+    }
+
+    fn pins(hosts: &[(&str, &[&str])]) -> HostPins {
+        let mut pins = HostPins::default();
+        for (host, addresses) in hosts {
+            pins.pin(host, pin(addresses));
+        }
+        pins
+    }
+
+    fn template(name: &str, hosts: &[&str]) -> ResourceRef {
+        let hosts = hosts.iter().map(|host| net(&format!("net:{host}")));
+        ResourceRef::Template(EgressTemplate::new(name.into(), hosts.collect()))
     }
 
     fn endpoint(host: &str, port: u16) -> NetEndpoint {
@@ -2558,6 +2683,22 @@ mod tests {
         // would make every observe grant an egress grant.
         assert!(!ResourceRef::WholeRealm.covers(&held));
         assert!(!held.covers(&ResourceRef::WholeRealm));
+
+        // A template is the same match over a list (P2.7.5): what it names and
+        // nothing near it, whatever it is called.
+        let list = |name: &str, hosts: &[&str]| {
+            let hosts = hosts.iter().map(|host| net(host)).collect();
+            ResourceRef::Template(EgressTemplate::new(name.into(), hosts))
+        };
+        let both = list("both", &["net:example.com:443", "net:example.com:80"]);
+        let one = list("one", &["net:example.com:443"]);
+        assert!(both.covers(&held) && both.covers(&other) && both.covers(&one));
+        assert!(!one.covers(&both) && !held.covers(&both));
+        assert!(one.covers(&held) && held.covers(&one));
+        assert!(!both.covers(&ResourceRef::Net(net("net:sub.example.com:443"))));
+        assert!(!both.covers(&ResourceRef::WholeRealm));
+        assert!(!ResourceRef::WholeRealm.covers(&both));
+        assert!(!both.covers(&list("both", &["net:example.com:443", "net:a.test:1"])));
     }
 
     #[test]
@@ -2868,7 +3009,7 @@ mod tests {
     fn a_row_has_a_pin_exactly_when_it_carries_egress() {
         let t0 = t0();
         let mut table = GrantTable::new();
-        let mut insert = |verbs, pinned_addrs: Option<PinnedAddrs>| {
+        let mut insert = |verbs, pinned_addrs: Option<HostPins>| {
             let spec = GrantSpec {
                 pinned_addrs,
                 ..spec(DEMO, verbs, None)
@@ -2876,18 +3017,39 @@ mod tests {
             let row = table.insert(spec, t0)?;
             Ok(table.get(row, t0).unwrap().0.pinned_addrs.clone())
         };
+        let one = pins(&[("example.com", &[A])]);
         for (_, bit) in Verb::ENTRIES {
             let verbs = Verb::from_bits(*bit).unwrap();
-            let (bare, pinned) = (insert(verbs, None), insert(verbs, Some(pin(&[A]))));
+            let (bare, pinned) = (insert(verbs, None), insert(verbs, Some(one.clone())));
             if verbs == Verb::EGRESS {
                 assert_eq!(bare, Err(InsertError::UnpinnedEgress));
-                assert_eq!(pinned, Ok(Some(pin(&[A]))));
+                assert_eq!(pinned, Ok(Some(one.clone())));
+                let empty = insert(verbs, Some(HostPins::default()));
+                assert_eq!(empty, Err(InsertError::UnpinnedEgress));
             } else {
                 assert_eq!(bare, Ok(None), "{verbs:?}");
                 assert_eq!(pinned, Err(InsertError::PinWithoutEgress), "{verbs:?}");
             }
         }
         assert_eq!(PinnedAddrs::new(&[]), None, "and a pin is never empty");
+        // Every host of the resource has one, or there is no row.
+        for (resource, whole) in [
+            (ResourceRef::Net(net("net:example.com:443")), true),
+            (ResourceRef::Net(net("net:a.test:443")), false),
+            (
+                template("one", &["example.com:443", "example.com:80"]),
+                true,
+            ),
+            (template("two", &["example.com:443", "a.test:443"]), false),
+        ] {
+            let spec = GrantSpec {
+                resource_ref: resource.clone(),
+                ..spec(DEMO, Verb::EGRESS, None)
+            };
+            let refused = table.insert(spec, t0).err();
+            let expected = (!whole).then_some(InsertError::UnpinnedEgress);
+            assert_eq!(refused, expected, "{resource:?}");
+        }
         // The delegated path builds its rows in the same place.
         let root = table.insert(spec(DEMO, Verb::EGRESS, None), t0).unwrap();
         let bare = GrantSpec {
@@ -2919,8 +3081,9 @@ mod tests {
         let mut table = GrantTable::new();
         let mut grant = |resource: &str, pinned: &[&str]| {
             let mut spec = spec(DEMO, Verb::EGRESS, None);
-            spec.resource_ref = ResourceRef::Net(net(resource));
-            spec.pinned_addrs = Some(pin(pinned));
+            let net = net(resource);
+            spec.pinned_addrs = Some(pins(&[(net.host(), pinned)]));
+            spec.resource_ref = ResourceRef::Net(net);
             table.insert(spec, t0).unwrap()
         };
         let name = grant("net:example.com:443", &[A, "2001:db8::1"]);
@@ -3031,6 +3194,35 @@ mod tests {
         assert_eq!(got, Err(OutOfReach::Name), "a whole realm is no endpoint");
     }
 
+    /// A template's hosts share a row and not their addresses (P2.7.5 over
+    /// P2.7.4): a name goes where that name was approved to go.
+    #[test]
+    fn each_host_of_a_template_reaches_its_own_addresses() {
+        let t0 = t0();
+        let mut table = GrantTable::new();
+        let mut spec = spec(DEMO, Verb::EGRESS, None);
+        spec.resource_ref = template("list", &["a.test:443", "b.test:443", "b.test:80"]);
+        spec.pinned_addrs = Some(pins(&[("a.test", &[A]), ("b.test", &[B])]));
+        let row = table.insert(spec, t0).unwrap();
+        let reach = |host: &str, port, found: Option<&str>| {
+            let found = found.map(|address| Ok(ips(&[address])));
+            table.connection_reach(row, &endpoint(host, port), found.as_ref())
+        };
+        let at = |address| Ok(Some(Ok(ips(&[address]))));
+        assert_eq!(reach("a.test", 443, None), Ok(None));
+        assert_eq!(reach("a.test", 443, Some(A)), at(A));
+        assert_eq!(reach("b.test", 80, Some(B)), at(B));
+        // `a.test` moved to where `b.test` is: still not `a.test`'s.
+        assert_eq!(reach("a.test", 443, Some(B)), Err(OutOfReach::Address));
+        // An address is that of any host on its port, and of no other.
+        assert_eq!(reach(A, 443, None), at(A));
+        assert_eq!(reach(B, 443, None), at(B));
+        assert_eq!(reach(B, 80, None), at(B));
+        assert_eq!(reach(A, 80, None), Err(OutOfReach::Address));
+        assert_eq!(reach("a.test", 80, Some(A)), Err(OutOfReach::Name));
+        assert_eq!(reach("c.test", 443, Some(A)), Err(OutOfReach::Name));
+    }
+
     /// Two grants for one name, made before and after it moved, stand beside
     /// each other. A connection is judged on the one that reaches where the
     /// name leads now.
@@ -3041,7 +3233,7 @@ mod tests {
         let mut grant = |pinned: &str| {
             let mut spec = spec(DEMO, Verb::EGRESS, None);
             spec.resource_ref = ResourceRef::Net(net("net:example.com:443"));
-            spec.pinned_addrs = Some(pin(&[pinned]));
+            spec.pinned_addrs = Some(pins(&[("example.com", &[pinned])]));
             table.insert(spec, t0).unwrap()
         };
         let (new, old) = (grant(B), grant(A));

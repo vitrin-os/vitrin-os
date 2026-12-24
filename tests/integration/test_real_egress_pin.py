@@ -24,6 +24,9 @@ A property gate, not a milestone gate: M2.5 is ★P2.6.9 with ★P2.7.6 (#200).
   means that no socket was opened, not that the answer was withheld.
 * **`getaddrinfo` fails inside the realm for a name the proxy looked up in the
   same run**, so it is the realm that has no resolver and not the name.
+* **A host of a template is moved to another host's address**, one the same grant
+  holds. A core that kept one set of addresses for the whole list would pass
+  everything above and connect there.
 
 It does not capture packets. That a realm without a grant sends nothing is
 ★P2.7.6's.
@@ -47,7 +50,8 @@ import sys
 import time
 import unittest
 
-from egress_realm import PROXY_BIN, REALM_ENV, EgressRealm
+from egress_realm import REALM_ENV, EgressRealm
+from harness import EGRESS_PROXY
 
 from vitrin_os.errors import RealmUnavailable
 
@@ -67,7 +71,7 @@ class Outside:
     def __init__(self, proxy_socket: pathlib.Path) -> None:
         script = pathlib.Path(__file__).parent / "egress_outside.py"
         self.process = subprocess.Popen(
-            [sys.executable, "-B", script, PROXY_BIN, proxy_socket, A, B, *MANY],
+            [sys.executable, "-B", script, EGRESS_PROXY, proxy_socket, A, B, *MANY],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
@@ -199,6 +203,41 @@ class RealEgressPin(EgressRealm):
         self.live.terminate()
         self.assert_journal()
 
+    def test_each_host_of_a_template_is_held_to_its_own_addresses(self) -> None:
+        """P2.7.5's list under P2.7.4's pin: one grant, and each name goes only
+        where that name led."""
+        self.lead(ONE, A)
+        self.lead(SEVERAL, *MANY)
+        self.outside.tell(start=True)
+        both = [f"{host}:{self.port}" for host in (ONE, SEVERAL)]
+        gap = [*both, f"{NOWHERE}:{self.port}"]
+        self.start_core(egress_templates={"both": both, "gap": gap})
+        self.await_recorded("egress_proxy_attached")
+
+        # One name with no address, and there is no grant for the others.
+        with self.assertRaises(RealmUnavailable):
+            self.grant_over("egress_template:gap")
+        self.assertEqual(self.refused(ONE), "not_granted")
+
+        self.grant_over("egress_template:both")
+        self.reaches(ONE, A)
+        for address in MANY:
+            self.lead(SEVERAL, address)
+            self.reaches(SEVERAL, address)
+            self.reaches(address, address)
+        # Moved to an address this very grant reaches, under another name.
+        self.lead(ONE, MANY[0])
+        self.assertEqual(self.refused(ONE), "not_granted")
+        self.lead(ONE, A)
+        self.reaches(ONE, A)
+
+        self.live.terminate()
+        [pin] = [e["pinned_addrs"] for e in self.live.entries()
+                 if e["kind"] == "petition_resolved" and e.get("pinned_addrs")]
+        print(f"[real-egress-pin] a template is pinned to {pin}")
+        self.assertEqual({host: sorted(led) for host, led in pin.items()},
+                         {ONE: [A], SEVERAL: MANY})
+
     def no_resolver_inside(self) -> None:
         """The three places a resolver could be, looked at by the realm's app."""
         found = self.report(self.order(resolve=ONE, send=ELSEWHERE))
@@ -222,7 +261,8 @@ class RealEgressPin(EgressRealm):
         self.assertEqual(sum(e["kind"] == "egress_proxy_attached" for e in entries), 2)
         pins = [e["pinned_addrs"] for e in entries
                 if e["kind"] == "petition_resolved" and e.get("pinned_addrs")]
-        self.assertEqual([sorted(pin) for pin in pins], [[A], sorted(MANY)])
+        self.assertEqual([{host: sorted(led) for host, led in pin.items()} for pin in pins],
+                         [{ONE: [A]}, {SEVERAL: MANY}])
 
         refusals = [e for e in entries
                     if e["kind"] == "use_decision" and e.get("refusal") == "not_granted"]

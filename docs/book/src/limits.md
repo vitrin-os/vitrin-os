@@ -1304,17 +1304,31 @@ of a confined realm, exists only when you start it and pass its socket to
   are on it, so a long name with 16 IPv6 addresses makes a card of up to about
   860 pixels, and a little more for an agent with a long name. Where its buttons
   end up off the screen you cannot answer it. It times out and grants nothing.
+- **A template's card may not show every address.** It shows every host, and then
+  as many of the addresses they lead to as there is room for, those on this
+  machine and on private networks first, ending in how many are not shown. The
+  grant is held to all of them, each host to its own, and they are in the flight
+  recorder.
 - **Asking for a name already looks it up.** The lookup is made before the card
   is drawn, so a program that may only *petition* can send a host name of its
   choosing, and whatever it hides in it, to the DNS servers that answer for it,
   with nobody's approval. It also learns whether the name has an address. What
   bounds this is a rate: for one identity, however many connections it opens,
-  eight names at once and then one every ten seconds. A session without
-  `--egress-proxy` looks nothing up.
+  eight petitions at once and then one every ten seconds. A petition for a
+  template counts as one, because its names are the ones you wrote. A session
+  without `--egress-proxy` looks nothing up.
 - **An app cannot look a name up itself, but may read which server you use.** A
   confined realm has no route to any DNS server. Its `/etc` is the host's,
   though, so where `/etc/resolv.conf` is a plain file rather than a link into
   `/run`, the app can read it.
+- **A template saves you prompts only for the hosts written in it.** An
+  `[[egress_template]]` in `realm.toml` is a list of at most 16 `host:port`
+  entries, with no wildcard, that an agent can ask for with one prompt. A page
+  that needs a host the list does not have gets a refusal for it, and nothing
+  asks you on the app's behalf: an agent has to. You answer for the whole list
+  or not at all, and one grant covers it: `Allow once` is one connection to one
+  of its hosts, and revoking ends them all. If one name on it has no address when
+  it is asked for, there is no card, and the answer is `unavailable`.
 - **It bounds where, never what.** An app or an agent may send anything it can
   read to the endpoint you approved, and the other end may pass it on. The
   journal names the endpoint and the grant of every connection, and nothing of

@@ -538,8 +538,8 @@ pub(crate) enum UseKind {
     /// set normatively, where it once stayed out to preserve a silence.
     Designate(AskedFor),
     /// `vitrin_egress.request_connect` (reply-bearing, since version 2):
-    /// open one outbound connection to the single endpoint this grant's
-    /// `net:` resource selector names.
+    /// open one outbound connection to an endpoint this grant's resource
+    /// names: a `net:` selector's one, or one of a template's.
     ///
     /// Carries what was asked for, which step 5a' compares with what the
     /// grant names and is pinned to. The *grammar* of the endpoint stays where
@@ -1613,9 +1613,10 @@ impl Chokepoint {
             if req.kind.refused_by_a_vacant_realm() && live_view(env.realm_view).is_none() {
                 break 'decide Err(Denial::Refuse(Refuse::code(Refusal::NoSurface)));
             }
-            // 5a', the endpoint (P2.7.3, P2.7.4): an `egress` grant reaches the
-            // one host and port it names, at the addresses it was pinned to,
-            // and for an app's connection only the realm that app is in.
+            // 5a', the endpoint (P2.7.3, P2.7.4): an `egress` grant reaches
+            // each host and port it names, at the addresses that host was
+            // pinned to, and for an app's connection only the realm that app
+            // is in.
             // Anything else is authority the row does not hold.
             if let UseKind::Egress(ask) = &req.kind {
                 let in_realm = match &ask.asker {

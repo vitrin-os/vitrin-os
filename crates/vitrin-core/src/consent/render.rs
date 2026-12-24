@@ -43,11 +43,12 @@
 
 use vitrin_protocol::generated::vitrin_grant::Verb;
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use super::{Choice, PanelContent, PromptContent};
 use crate::designation::{AskedFor, DesignationId};
-use crate::grants::{GrantId, PersistenceRung, PinnedAddrs, RealmId, ResourceRef};
+use crate::grants::{GrantId, NetSelector, PersistenceRung, RealmId, ResourceRef};
 use crate::grants_panel::register::RealmCopy;
 use crate::identity::PrincipalIdentity;
 use crate::paint::canvas::{Canvas, Rect};
@@ -310,19 +311,31 @@ const LABEL_REQUESTS: &str = "Requests";
 /// reading like a field of the realm's description would invite them to skim
 /// it as configuration trivia rather than as the thing being approved.
 const LABEL_LAUNCHES: &str = "Launches";
-/// The `egress` field's label: the endpoint the verb's line calls "named
+/// The `egress` field's label: the endpoints the verb's line calls "named
 /// above".
 const LABEL_CONNECTS_TO: &str = "Connects to";
-/// Lines the endpoint may take. Never cut short, unlike every other value on
-/// the card: the end of a host name is the part that says whose it is, so
-/// `bank.example.` followed by an ellipsis would be a lie. A name is at most
-/// 253 characters; `the_longest_endpoint_is_on_the_card_whole` holds that this
-/// many lines carry any of them.
-const MAX_ENDPOINT_LINES: usize = 12;
+/// Lines the endpoints may take together. Never cut short, unlike every other
+/// value on the card: the end of a host name is the part that says whose it
+/// is, so `bank.example.` followed by an ellipsis would be a lie.
+///
+/// Any single endpoint fits (a name is at most 253 characters), and
+/// [`crate::realm`] refuses a template that does not. The number is what the
+/// smallest output this core opens by itself has room for, 1280x800, with
+/// every other field of the card at its tallest:
+/// `the_tallest_template_card_fits_the_default_output` measures it.
+pub(crate) const MAX_ENDPOINT_LINES: usize = 16;
 /// The label over the addresses that endpoint's name leads to (P2.7.4), which
 /// are all the grant will reach. No such field for a host that is an address:
 /// the endpoint says it already.
 const LABEL_ONLY_AT: &str = "Only at the addresses that name points to now";
+/// The same for a template's names.
+const LABEL_ONLY_AT_THOSE: &str = "Only at the addresses those names point to now";
+/// Lines a template's card has for its principal, its realm, its endpoints and
+/// those addresses together: as many as the first three take at their longest,
+/// which `the_tallest_template_card_fits_the_default_output` holds to fit.
+const TEMPLATE_LINES: usize = 2 * MAX_VALUE_LINES + MAX_ENDPOINT_LINES;
+/// How many of them the addresses' own label and the gaps around it are worth.
+const PINNED_LABEL_LINES: usize = 2;
 const LABEL_EXPIRES: &str = "Expires";
 /// What an unbounded (`expiry_ms == 0`) petition says. Honest about where the
 /// bound then comes from: the rung the human picks below.
@@ -501,13 +514,14 @@ const VERB_CATALOGUE: [(Verb, &str, &str); 8] = [
     // connections", which D-048 left to whether live connections end with the
     // grant: they do. And the realm's app is named, because its connections
     // are judged under this same grant. The last clause is D-048's and stays:
-    // revocation does not reach bytes already exchanged. The clause D-048
-    // staged for P2.7.4, about the addresses, does not fit in the line's
+    // revocation does not reach bytes already exchanged. "Each" is P2.7.5's:
+    // the field above names one endpoint or every one of a template. The clause
+    // D-048 staged for P2.7.4, about the addresses, does not fit in the line's
     // budget beside these; [`LABEL_ONLY_AT`] says it above the addresses.
     (
         Verb::EGRESS,
         "egress",
-        "connect, and let this realm's app connect, to the host and port named above as often as \
+        "connect, and let this realm's app connect, to each host and port named above as often as \
          its rate limit allows, without asking you again - revoking this grant cuts it off but \
          cannot undo what it already sent or received",
     ),
@@ -972,25 +986,58 @@ fn draw_panel(
     slots
 }
 
-/// The addresses in as few lines as hold them, and none of them on two: `127.`
-/// at the end of one line and `0.0.1` on the next is not an address a human
-/// recognizes. Every one is there, because one left off the card is one nobody
-/// approved.
-fn address_lines(pinned: &PinnedAddrs, text: &mut Text) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for address in pinned.addresses() {
-        match lines.last_mut() {
-            Some(last) if text.width(&format!("{last}, {address},"), VALUE_PX) <= CONTENT_W => {
-                *last = format!("{last}, {address}");
+/// Where the names on a card lead (P2.7.4, issue #198), and nothing for a card
+/// with no name on it: an address is on it already. The ones on this machine
+/// and on private networks come first, so that a public name that leads to one
+/// cannot hide it behind others where a template's card has to stop.
+fn pinned_addresses(prompt: &PromptContent) -> Vec<String> {
+    let names = prompt.endpoints.iter();
+    let names = names.filter(|net| net.address().is_none());
+    let mut addresses: Vec<IpAddr> = Vec::new();
+    for pinned in names.filter_map(|net| prompt.pinned.of(net.host())) {
+        for address in pinned.addresses() {
+            if !addresses.contains(address) {
+                addresses.push(*address);
             }
-            Some(last) => {
-                last.push(',');
-                lines.push(address.to_string());
-            }
-            None => lines.push(address.to_string()),
         }
     }
-    lines
+    if prompt.endpoints.len() > 1 {
+        addresses.sort_by_key(|address| !is_nearby(address));
+    }
+    addresses.iter().map(IpAddr::to_string).collect()
+}
+
+/// How many lines of those addresses the card shows.
+///
+/// **For a `net:` every one, however many.** One left off would be one nobody
+/// approved. **A template's list may have [`MAX_ENDPOINT_LINES`] names**, and no
+/// output has room for all that many lead to. Its addresses take the lines the
+/// rest of the card leaves ([`TEMPLATE_LINES`]) and end in how many are not
+/// shown: the human approves the hosts they read, at the addresses those have
+/// now, and the flight recorder names every one.
+fn pinned_room(prompt: &PromptContent, text: &mut Text) -> usize {
+    if prompt.endpoints.len() <= 1 {
+        return usize::MAX;
+    }
+    let mut taken = PINNED_LABEL_LINES + endpoint_lines(&prompt.endpoints, text).len();
+    for value in [prompt.principal.to_string(), prompt.realm.to_string()] {
+        taken += text
+            .wrap(&value, VALUE_PX, CONTENT_W, MAX_VALUE_LINES)
+            .len();
+    }
+    TEMPLATE_LINES.saturating_sub(taken)
+}
+
+/// Whether `address` is on this machine or on a private network, by the ranges
+/// set aside for that. It chooses what a human sees first and decides nothing.
+fn is_nearby(address: &IpAddr) -> bool {
+    match address {
+        IpAddr::V4(ip) => {
+            let shared = ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
+            ip.is_loopback() || ip.is_private() || ip.is_link_local() || shared
+        }
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+    }
 }
 
 /// The card's rows, top to bottom.
@@ -1039,30 +1086,36 @@ fn rows(prompt: &PromptContent, text: &mut Text) -> Vec<Row> {
             &[command.as_path().display().to_string()],
         );
     }
-    // **The endpoint**, on an `egress` petition and nowhere else (P2.7.3,
-    // issue #197). Host and port as the grant row holds them, brackets and
-    // all, less the selector's own `net:`.
-    if let Some(endpoint) = &prompt.endpoint {
-        let selector = endpoint.to_wire();
-        let shown = selector
-            .strip_prefix(crate::grants::NetSelector::PREFIX)
-            .unwrap_or(&selector);
-        line(&mut rows, LABEL_CONNECTS_TO.to_string(), LABEL_PX, MUTED_FG);
+    // **The endpoints**, on an `egress` petition and nowhere else (P2.7.3,
+    // issue #197): the one it names, or every one its template lists (P2.7.5,
+    // issue #199).
+    if !prompt.endpoints.is_empty() {
+        let pinned = pinned_addresses(prompt);
+        let room = pinned_room(prompt, text);
+        // A full template beside the longest names has no line for them. How
+        // many there are is said all the same.
+        let label = match pinned.len() {
+            n if n > 0 && room == 0 => {
+                format!("{LABEL_CONNECTS_TO}, only at the {n} addresses those names point to now")
+            }
+            _ => LABEL_CONNECTS_TO.to_string(),
+        };
+        line(&mut rows, label, LABEL_PX, MUTED_FG);
         rows.push(Row::Space(LABEL_GAP));
-        for wrapped in text.wrap(shown, VALUE_PX, CONTENT_W, MAX_ENDPOINT_LINES) {
+        for wrapped in endpoint_lines(&prompt.endpoints, text) {
             line(&mut rows, wrapped, VALUE_PX, VALUE_FG);
         }
         rows.push(Row::Space(GROUP_GAP));
         // **Where that is** (P2.7.4, issue #198), for a name: what the grant
-        // row will be pinned to, so what is approved is what is written here.
-        let pinned = prompt
-            .pinned
-            .iter()
-            .filter(|_| endpoint.address().is_none());
-        for pinned in pinned {
-            line(&mut rows, LABEL_ONLY_AT.to_string(), LABEL_PX, MUTED_FG);
+        // row will be pinned to.
+        if !pinned.is_empty() && room > 0 {
+            let label = match prompt.endpoints.len() {
+                1 => LABEL_ONLY_AT,
+                _ => LABEL_ONLY_AT_THOSE,
+            };
+            line(&mut rows, label.to_string(), LABEL_PX, MUTED_FG);
             rows.push(Row::Space(LABEL_GAP));
-            for addresses in address_lines(pinned, text) {
+            for addresses in listed(&pinned, text, room) {
                 line(&mut rows, addresses, VALUE_PX, VALUE_FG);
             }
             rows.push(Row::Space(GROUP_GAP));
@@ -1102,6 +1155,46 @@ fn rows(prompt: &PromptContent, text: &mut Text) -> Vec<Row> {
         focused: None,
     });
     rows
+}
+
+/// The lines that name every one of `endpoints`: host and port as the grant
+/// row holds them, brackets and all.
+///
+/// **Nothing is ever cut here.** [`MAX_ENDPOINT_LINES`] is held before a card
+/// exists, by [`crate::realm`] for a template and by the grammar for a single
+/// `net:`, and a list that got past both would make a card too tall to answer
+/// rather than one that leaves a host out.
+///
+/// In a list, an entry starts with a dash and the rest of a long one is set in
+/// under it. Without that its second line would read as one more host.
+fn endpoint_lines(endpoints: &[NetSelector], text: &mut Text) -> Vec<String> {
+    let (dash, under) = if endpoints.len() > 1 {
+        ("- ", "  ")
+    } else {
+        ("", "")
+    };
+    let mut lines = Vec::new();
+    for endpoint in endpoints {
+        lines.extend(hanging(&endpoint.host_port(), dash, under, text));
+    }
+    lines
+}
+
+/// `s` in as many lines as it takes, the first behind `lead` and the rest
+/// behind `under`.
+fn hanging(s: &str, lead: &str, under: &str, text: &mut Text) -> Vec<String> {
+    let edge = text.width(lead, VALUE_PX).max(text.width(under, VALUE_PX));
+    text.wrap(s, VALUE_PX, CONTENT_W - edge, usize::MAX)
+        .into_iter()
+        .enumerate()
+        .map(|(i, part)| format!("{}{part}", if i == 0 { lead } else { under }))
+        .collect()
+}
+
+/// How many lines a card needs to name every one of `endpoints`: what
+/// [`crate::realm`] holds a template to when the file is loaded.
+pub(crate) fn endpoint_line_count(endpoints: &[NetSelector]) -> usize {
+    endpoint_lines(endpoints, &mut Text::new()).len()
 }
 
 /// Vertical extent of one row.
@@ -1541,8 +1634,9 @@ const GRANTS_HINT: &str =
 /// How many lines the detail block takes, whatever it says.
 ///
 /// A constant for [`PANEL_ROWS`]' reason: a card whose height followed the
-/// selection would move its own buttons while the human walks the list.
-const DETAIL_LINES: usize = 8;
+/// selection would move its own buttons while the human walks the list. Eight
+/// hold any other row; the rest are for the hosts of an egress template.
+const DETAIL_LINES: usize = 12;
 
 /// The panel card's rows, top to bottom.
 fn grants_rows(content: &GrantsContent, text: &mut Text) -> Vec<Row> {
@@ -1612,7 +1706,7 @@ fn detail_rows(content: &GrantsContent, text: &mut Text) -> Vec<Row> {
     // The lines are the core's own words around typed values. The one name a
     // stranger chose goes in through the other door, as a transcript.
     let mut rows = Vec::new();
-    let mut say = |rows: &mut Vec<Row>, s: &str, max: usize| {
+    let say = |rows: &mut Vec<Row>, text: &mut Text, s: &str, max: usize| {
         for wrapped in text.wrap(s, VALUE_PX, CONTENT_W, max) {
             rows.push(Row::Line {
                 text: wrapped,
@@ -1622,8 +1716,8 @@ fn detail_rows(content: &GrantsContent, text: &mut Text) -> Vec<Row> {
         }
     };
     match &content.detail {
-        None if content.panel.total == 0 => say(&mut rows, GRANTS_NONE, 1),
-        None => say(&mut rows, GRANTS_UNSELECTED, 1),
+        None if content.panel.total == 0 => say(&mut rows, text, GRANTS_NONE, 1),
+        None => say(&mut rows, text, GRANTS_UNSELECTED, 1),
         Some(GrantsDetail::Grant {
             grant,
             principal,
@@ -1635,16 +1729,33 @@ fn detail_rows(content: &GrantsContent, text: &mut Text) -> Vec<Row> {
             spent,
             handed,
         }) => {
-            say(&mut rows, &format!("{grant}, held by {principal}"), 2);
+            say(&mut rows, text, &format!("{grant}, held by {principal}"), 2);
+            let over = format!("Over {}", resource_text(realm, resource));
+            let endpoints = resource.endpoints();
             say(
                 &mut rows,
-                &format!("Over {}", resource_text(realm, resource)),
+                text,
+                &over,
+                if endpoints.is_empty() { 2 } else { 4 },
+            );
+            if !endpoints.is_empty() {
+                // The verb, the lifetime and what a revoke does come after the
+                // hosts, a line each.
+                let room = DETAIL_LINES - rows.len() - 3;
+                for line in listed_endpoints(endpoints, text, room) {
+                    say(&mut rows, text, &line, 1);
+                }
+            }
+            say(
+                &mut rows,
+                text,
+                &format!("Allows {}", verb_names(*verbs)),
                 2,
             );
-            say(&mut rows, &format!("Allows {}", verb_names(*verbs)), 2);
-            say(&mut rows, &lifetime_text(*persistence, *expiry), 1);
+            say(&mut rows, text, &lifetime_text(*persistence, *expiry), 1);
             say(
                 &mut rows,
+                text,
                 &match (spent, resource) {
                     // A single use is one request, so nothing was handed over
                     // yet.
@@ -1655,7 +1766,7 @@ fn detail_rows(content: &GrantsContent, text: &mut Text) -> Vec<Row> {
                         "Used. Its connection may still be open; revoking closes it.".to_string()
                     }
                     // Unlike a file, a connection does end with its grant.
-                    (None, ResourceRef::Net(_)) => {
+                    (None, ResourceRef::Net(_) | ResourceRef::Template(_)) => {
                         "Revoking closes its connections. What was sent stays sent.".to_string()
                     }
                     (None, _) => format!(
@@ -1683,6 +1794,7 @@ fn detail_rows(content: &GrantsContent, text: &mut Text) -> Vec<Row> {
             });
             say(
                 &mut rows,
+                text,
                 match ask {
                     AskedFor::File { write: false } => "A file, opened to read",
                     AskedFor::File { write: true } => "A file, opened to read and change",
@@ -1692,6 +1804,7 @@ fn detail_rows(content: &GrantsContent, text: &mut Text) -> Vec<Row> {
             );
             say(
                 &mut rows,
+                text,
                 // The agent's name last: it is the part a long one may cost.
                 &match realm_copy {
                     RealmCopy::Sent => format!("Given to the app in {realm}, and to {principal}"),
@@ -1704,11 +1817,13 @@ fn detail_rows(content: &GrantsContent, text: &mut Text) -> Vec<Row> {
             );
             say(
                 &mut rows,
+                text,
                 &format!("{designation}: device {dev}, inode {ino}"),
                 1,
             );
             say(
                 &mut rows,
+                text,
                 &if *live {
                     format!("Handed over under {grant}. Revoking here revokes {grant}.")
                 } else {
@@ -1723,15 +1838,69 @@ fn detail_rows(content: &GrantsContent, text: &mut Text) -> Vec<Row> {
     rows
 }
 
-/// The realm, and how much of it.
+/// `endpoints` in at most `max` lines, for the detail block. A human who wants
+/// to cut a host off has to find the grant that reaches it, so the hosts are
+/// here, in the words the consent card used.
+///
+/// The card cuts nothing and this block has one height, so a list too long for
+/// it ends in how many it leaves out. A host is shown whole or counted there,
+/// never shortened.
+fn listed_endpoints(endpoints: &[NetSelector], text: &mut Text, max: usize) -> Vec<String> {
+    let hosts: Vec<_> = endpoints.iter().map(NetSelector::host_port).collect();
+    listed(&hosts, text, max)
+}
+
+/// `all` in at most `max` lines, ending in how many it leaves out.
+fn listed(all: &[String], text: &mut Text, max: usize) -> Vec<String> {
+    let whole = packed(all, text);
+    if whole.len() <= max {
+        return whole;
+    }
+    let mut ending_after = |shown: usize| {
+        let left = all.len() - shown;
+        let mut items = all[..shown].to_vec();
+        items.push(match shown {
+            0 => format!("{left} too long to show here"),
+            _ => format!("and {left} more"),
+        });
+        packed(&items, text)
+    };
+    // One more shown is never fewer lines, so the last that fits is found by
+    // halves: a template can lead to hundreds of addresses.
+    let counts: Vec<usize> = (0..all.len()).collect();
+    let fit = counts.partition_point(|shown| ending_after(*shown).len() <= max);
+    ending_after(fit.saturating_sub(1))
+}
+
+/// `items` with commas between them, several to a line and none split across
+/// two unless it is wider than a line itself.
+fn packed(items: &[String], text: &mut Text) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let comma = if i + 1 < items.len() { "," } else { "" };
+        let item = format!("{item}{comma}");
+        if let Some(line) = lines.last_mut() {
+            let joined = format!("{line} {item}");
+            if text.width(&joined, VALUE_PX) <= CONTENT_W {
+                *line = joined;
+                continue;
+            }
+        }
+        lines.extend(hanging(&item, "", "  ", text));
+    }
+    lines
+}
+
+/// The realm, and how much of it. For an `egress` grant the hosts follow
+/// ([`listed_endpoints`]).
 fn resource_text(realm: &RealmId, resource: &ResourceRef) -> String {
     match resource {
         ResourceRef::WholeRealm => format!("the whole of {realm}"),
+        ResourceRef::Net(_) | ResourceRef::Template(_) => format!("{realm}, to connect to"),
         ResourceRef::Node(node) => format!(
             "part of {realm}: node {} and everything inside it",
             node.id()
         ),
-        ResourceRef::Net(net) => format!("{realm}, to connect to {}", net.to_wire()),
     }
 }
 
@@ -1909,8 +2078,8 @@ fn group_name(group: Group) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::consent::tests::{prompt_fixture, PROMPT_IDENTITY, PROMPT_REALM};
-    use crate::grants::PersistenceRung;
+    use crate::consent::tests::{pins, prompt_fixture, PROMPT_IDENTITY, PROMPT_REALM};
+    use crate::grants::{HostPins, PersistenceRung};
 
     /// The RGBA quadruple at `(x, y)` of a card.
     fn px(card: &Card, x: u32, y: u32) -> [u8; 4] {
@@ -2111,9 +2280,10 @@ mod tests {
             ("net:[2001:db8::1]:443".into(), "[2001:db8::1]:443".into()),
         ] {
             let mut prompt = crate::consent::tests::egress_fixture();
-            let endpoint = crate::grants::NetSelector::parse(&selector).unwrap();
+            let endpoint = NetSelector::parse(&selector).unwrap();
             let is_name = endpoint.address().is_none();
-            prompt.endpoint = Some(endpoint);
+            prompt.pinned = pins(&[(endpoint.host(), &["2001:db8::1"])]);
+            prompt.endpoints = vec![endpoint];
             let lines = line_texts(&prompt, &mut text);
             let at = lines.iter().position(|l| l == LABEL_CONNECTS_TO).unwrap();
             let after = if is_name {
@@ -2134,23 +2304,11 @@ mod tests {
     #[test]
     fn every_pinned_address_is_on_the_card() {
         let mut text = Text::new();
-        let widest = |n| {
-            std::net::Ipv6Addr::new(
-                0xdddd,
-                0xdddd,
-                0xdddd,
-                0xdddd,
-                0xdddd,
-                0xdddd,
-                0xdddd,
-                0xdd00 + n,
-            )
-        };
-        let addresses: Vec<std::net::IpAddr> = (0..vitrin_egress_proxy::MAX_ADDRESSES as u16)
-            .map(|n| widest(n).into())
+        let addresses: Vec<_> = (0..vitrin_egress_proxy::MAX_ADDRESSES as u16)
+            .map(widest)
             .collect();
         let mut prompt = crate::consent::tests::egress_fixture();
-        prompt.pinned = crate::grants::PinnedAddrs::new(&addresses);
+        prompt.pinned = pins(&[("api.example.com", &each(&addresses))]);
         let lines = line_texts(&prompt, &mut text);
         let at = lines.iter().position(|l| l == LABEL_ONLY_AT).unwrap();
         let end = lines.iter().position(|l| l == LABEL_REQUESTS).unwrap();
@@ -2159,11 +2317,168 @@ mod tests {
             .iter()
             .flat_map(|line| line.trim_end_matches(',').split(", "))
             .collect();
-        let expected: Vec<String> = addresses.iter().map(ToString::to_string).collect();
-        assert_eq!(whole, expected, "none left out, and none on two lines");
+        assert_eq!(whole, addresses, "none left out, and none on two lines");
         for line in drawn {
             assert!(text.width(line, VALUE_PX) <= CONTENT_W, "{line}");
         }
+    }
+
+    /// The `n`th of the longest addresses there are.
+    fn widest(n: u16) -> String {
+        format!("dddd:dddd:dddd:dddd:dddd:dddd:dddd:{:x}", 0xdd00 + n)
+    }
+
+    fn each(addresses: &[String]) -> Vec<&str> {
+        addresses.iter().map(String::as_str).collect()
+    }
+
+    /// A template's card says where its names lead as far as there is room, how
+    /// many addresses it does not show, and first the ones that are nearby.
+    #[test]
+    fn a_template_card_shows_nearby_addresses_first_and_counts_the_rest() {
+        let mut text = Text::new();
+        let mut prompt = crate::consent::tests::template_fixture();
+        let shown = |prompt: &PromptContent, text: &mut Text| {
+            let lines = line_texts(prompt, text);
+            let at = lines.iter().position(|l| l == LABEL_ONLY_AT_THOSE);
+            let end = lines.iter().position(|l| l == LABEL_REQUESTS).unwrap();
+            lines[at.expect("the addresses") + 1..end].join(" ")
+        };
+        // All of them, and not the two that are on the list as addresses.
+        assert_eq!(
+            shown(&prompt, &mut text),
+            "192.0.2.7, 2001:db8::7, 198.51.100.4, 198.51.100.5, 203.0.113.9, 2001:db8:f::9"
+        );
+
+        let nearby = [
+            "127.0.0.1",
+            "10.1.2.3",
+            "169.254.169.254",
+            "100.64.0.1",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+        ];
+        for near in nearby {
+            let mut many: Vec<_> = (0..15).map(widest).collect();
+            many.push(near.into());
+            prompt.endpoints = (0..MAX_ENDPOINT_LINES)
+                .map(|n| NetSelector::parse(&format!("net:h{n}.test:443")).unwrap())
+                .collect();
+            prompt.pinned = HostPins::default();
+            for net in &prompt.endpoints {
+                let pinned = pins(&[(net.host(), &each(&many))]);
+                prompt
+                    .pinned
+                    .pin(net.host(), pinned.of(net.host()).unwrap().clone());
+            }
+            let shown = shown(&prompt, &mut text);
+            assert!(shown.starts_with(near), "{shown}");
+            assert!(shown.ends_with(" more"), "{shown}");
+        }
+
+        // As tall as it gets, for any number of hosts beside a long identity.
+        prompt.principal =
+            PrincipalIdentity::parse(&format!("vitrin://local/agent/{}", "w".repeat(200)))
+                .expect("a legal identity");
+        let hosts = std::mem::take(&mut prompt.endpoints);
+        let margin = 2 * (super::super::TRUST_FRAME_THICKNESS + super::super::TRUST_BAND_HEIGHT);
+        for n in 2..=hosts.len() {
+            prompt.endpoints = hosts[..n].to_vec();
+            let height = rasterize(&prompt).height;
+            assert!(height + margin <= 800, "{n} hosts: {height} rows");
+        }
+
+        // A list with no name on it has nowhere else to lead.
+        prompt.endpoints = vec![
+            NetSelector::parse("net:192.0.2.10:443").unwrap(),
+            NetSelector::parse("net:192.0.2.11:443").unwrap(),
+        ];
+        let lines = line_texts(&prompt, &mut text);
+        assert!(!lines.iter().any(|l| l == LABEL_ONLY_AT_THOSE), "{lines:?}");
+    }
+
+    /// **A template's card is its list** (P2.7.5, issue #199): every endpoint,
+    /// whole, in order, each on a line that starts with its own dash. The card
+    /// has no field for the template's name, so it cannot stand in for them.
+    #[test]
+    fn a_template_card_names_every_endpoint() {
+        let mut text = Text::new();
+        let mut prompt = crate::consent::tests::template_fixture();
+        let shown = |prompt: &PromptContent, text: &mut Text| {
+            let lines = line_texts(prompt, text);
+            let at = lines.iter().position(|l| l == LABEL_CONNECTS_TO).unwrap();
+            let end = lines.iter().position(|l| l == LABEL_ONLY_AT_THOSE).unwrap();
+            lines[at + 1..end].to_vec()
+        };
+        assert_eq!(
+            shown(&prompt, &mut text),
+            [
+                "- www.example.com:443",
+                "- static.example.com:443",
+                "- fonts.example.net:443",
+                "- 192.0.2.10:8080",
+                "- [2001:db8::1]:443",
+            ]
+        );
+
+        // One that wraps is whole too, and its second line is not an entry.
+        let label = "w".repeat(60);
+        let long = format!("{label}.{label}.test:443");
+        prompt.endpoints[1] = NetSelector::parse(&format!("net:{long}")).unwrap();
+        let lines = shown(&prompt, &mut text);
+        assert!(lines.len() > prompt.endpoints.len());
+        assert_eq!(lines.len(), endpoint_line_count(&prompt.endpoints));
+        let entries = lines.iter().fold(String::new(), |all, line| {
+            let (lead, part) = line.split_at(2);
+            all + if lead == "- " { "|" } else { "" } + part
+        });
+        assert_eq!(entries.split('|').nth(2), Some(long.as_str()));
+        assert_eq!(entries.matches('|').count(), prompt.endpoints.len());
+        assert!(lines
+            .iter()
+            .all(|line| text.width(line, VALUE_PX) <= CONTENT_W));
+    }
+
+    /// **The number behind [`MAX_ENDPOINT_LINES`]**: a card with that many, and
+    /// everything else on it at its tallest, is inside a 1280x800 output with
+    /// its trusted frame and clear of the band. Any more and a human would be
+    /// asked about hosts that are off the screen.
+    #[test]
+    fn the_tallest_template_card_fits_the_default_output() {
+        let host = |n: usize| NetSelector::parse(&format!("net:h{n}.test:443")).unwrap();
+        let mut prompt = crate::consent::tests::template_fixture();
+        prompt.endpoints = (0..MAX_ENDPOINT_LINES).map(host).collect();
+        for net in &prompt.endpoints {
+            let addresses = pins(&[(net.host(), &["192.0.2.1", "2001:db8::1"])]);
+            let addresses = addresses.of(net.host()).unwrap().clone();
+            prompt.pinned.pin(net.host(), addresses);
+        }
+        assert_eq!(endpoint_line_count(&prompt.endpoints), MAX_ENDPOINT_LINES);
+
+        // On an output too short for the card, whatever shows a button shows
+        // the list: the two ends are cropped alike, and there is more above
+        // the list than below the buttons.
+        let card = rasterize(&prompt);
+        let mut text = Text::new();
+        let above: u32 = rows(&prompt, &mut text)
+            .iter()
+            .take_while(|row| !matches!(row, Row::Line { text, .. } if text == LABEL_CONNECTS_TO))
+            .map(|row| row_height(row, &text))
+            .sum();
+        assert!(above > card.height - card.buttons[0].rect.y as u32);
+
+        prompt.principal =
+            PrincipalIdentity::parse(&format!("vitrin://local/agent/{}", "w".repeat(200)))
+                .expect("a legal identity");
+        prompt.realm = RealmId::new("W".repeat(64));
+        let card = rasterize(&prompt);
+        let margin = 2 * (super::super::TRUST_FRAME_THICKNESS + super::super::TRUST_BAND_HEIGHT);
+        assert!(card.height + margin <= 800, "{} rows", card.height);
+        // Its addresses had no line left, so their number is with the hosts.
+        let lines = line_texts(&prompt, &mut text);
+        let said = "Connects to, only at the 2 addresses those names point to now";
+        assert!(lines.iter().any(|line| line == said), "{lines:?}");
     }
 
     /// Every text line one card renders, in order — the lines a human reads.
@@ -3357,7 +3672,7 @@ mod tests {
         }
         let live = grants_text(&content);
         for expected in [
-            "to connect to net:example.com:443",
+            "Over realm-0, to connect to example.com:443",
             "Allows egress",
             "Revoking closes its connections. What was sent stays sent.",
         ] {
@@ -3370,6 +3685,80 @@ mod tests {
         let used = grants_text(&content);
         let expected = "Used. Its connection may still be open; revoking closes it.";
         assert!(used.contains(expected), "{expected:?} is not in {used:?}");
+    }
+
+    /// A template's row on the panel, over `hosts`.
+    fn template_detail(hosts: Vec<crate::grants::NetSelector>) -> GrantsContent {
+        let mut content = grants_fixture();
+        if let Some(GrantsDetail::Grant {
+            resource, verbs, ..
+        }) = &mut content.detail
+        {
+            let template = crate::grants::EgressTemplate::new("browsing".into(), hosts);
+            *resource = ResourceRef::Template(template);
+            *verbs = Verb::EGRESS;
+        }
+        content
+    }
+
+    /// **A template's row names the hosts its card named, and never the name
+    /// that card left out** (P2.7.5): whoever wants to cut one host off finds it
+    /// here. A full list of ordinary hosts fits.
+    #[test]
+    fn a_selected_template_grant_names_its_hosts() {
+        let hosts = crate::consent::tests::template_fixture().endpoints;
+        let text = grants_text(&template_detail(hosts));
+        for expected in [
+            "Over realm-0, to connect to www.example.com:443, static.example.com:443, \
+             fonts.example.net:443, 192.0.2.10:8080, [2001:db8::1]:443 Allows egress",
+            "Revoking closes its connections. What was sent stays sent.",
+        ] {
+            assert!(text.contains(expected), "{expected:?} is not in {text:?}");
+        }
+        assert!(!text.contains("browsing"), "{text:?}");
+
+        let full: Vec<_> = (10..10 + MAX_ENDPOINT_LINES)
+            .map(|n| NetSelector::parse(&format!("net:static{n}.example.com:443")).unwrap())
+            .collect();
+        let text = grants_text(&template_detail(full.clone()));
+        for host in &full {
+            assert!(text.contains(&host.host_port()), "{text:?}");
+        }
+    }
+
+    /// A list the block has no room for says how many hosts it leaves out, and
+    /// splits none in a way that reads as two.
+    #[test]
+    fn a_long_host_list_counts_what_it_leaves_out() {
+        let mut text = Text::new();
+        let hosts: Vec<_> = (10..26)
+            .map(|n| {
+                let host = format!("net:h{n}.{}.test:443", "w".repeat(20));
+                NetSelector::parse(&host).unwrap()
+            })
+            .collect();
+        for max in 1..=16 {
+            let lines = listed_endpoints(&hosts, &mut text, max);
+            assert!(lines.len() <= max, "{lines:?}");
+            assert!(lines
+                .iter()
+                .all(|line| text.width(line, VALUE_PX) <= CONTENT_W));
+            let all = lines.join(" ");
+            let shown = all.matches(":443").count();
+            let prefix: Vec<_> = hosts[..shown].iter().map(NetSelector::host_port).collect();
+            let expected = match hosts.len() - shown {
+                0 => prefix.join(", "),
+                left => format!("{}, and {left} more", prefix.join(", ")),
+            };
+            assert_eq!(all, expected);
+        }
+        let label = "w".repeat(60);
+        let endless = format!("net:{label}.{label}.{label}.{label}.test:443");
+        let endless = [NetSelector::parse(&endless).unwrap()];
+        let one = listed_endpoints(&endless, &mut text, 1);
+        assert_eq!(one, ["1 too long to show here"]);
+        let whole = listed_endpoints(&endless, &mut text, usize::MAX);
+        assert!(whole.len() > 1 && whole[1..].iter().all(|line| line.starts_with("  ")));
     }
 
     fn handed_detail(live: bool, realm_copy: RealmCopy, ask: AskedFor) -> GrantsContent {
@@ -3457,6 +3846,18 @@ mod tests {
             *name = crate::paint::transcript::encode(&[0xff; 255]);
             *dev_ino = (u64::MAX, u64::MAX);
         }
+        let wide = |n: usize| {
+            let host = format!("net:{}{n}.{}.test:443", "w".repeat(50), "w".repeat(60));
+            NetSelector::parse(&host).unwrap()
+        };
+        let mut template = template_detail((0..8).map(wide).collect());
+        if let Some(GrantsDetail::Grant {
+            principal, realm, ..
+        }) = &mut template.detail
+        {
+            *principal = PrincipalIdentity::parse(&long_name).unwrap();
+            *realm = RealmId::new("W".repeat(64));
+        }
         let mut none = grants_fixture();
         none.detail = None;
         none.panel.highlight = None;
@@ -3467,6 +3868,7 @@ mod tests {
         for (label, content) in [
             ("a grant with everything long", every_verb),
             ("a file with everything long", long_file),
+            ("a template with everything long", template),
             (
                 "a folder",
                 handed_detail(true, RealmCopy::NotSent, AskedFor::Dir),
@@ -3480,6 +3882,8 @@ mod tests {
             );
             assert_eq!(size(&content), expected, "{label}");
         }
+        let margin = 2 * (super::super::TRUST_FRAME_THICKNESS + super::super::TRUST_BAND_HEIGHT);
+        assert!(expected.1 + margin <= 720, "{} rows", expected.1);
     }
 
     /// The two buttons are the panel's own, and neither is a petition choice.

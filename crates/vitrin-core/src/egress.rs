@@ -27,8 +27,9 @@
 //! # Names
 //!
 //! This process resolves none. The proxy does, and only when it is asked to
-//! ([`ToProxy::Lookup`]): once for a petition, whose card and row then hold what
-//! it found, and once for each connection to a name a live grant already has.
+//! ([`ToProxy::Lookup`]): once for each host of a petition, whose card and row
+//! then hold what it found, and once for each connection to a name a live grant
+//! already has.
 //! What is found is not kept here. The petition's goes into its row, and a
 //! connection's back to the chokepoint, which compares it with the row's. What
 //! the proxy is told to connect to is always addresses that comparison let
@@ -73,11 +74,12 @@ use crate::principal::PrincipalServer;
 const OPEN_DEADLINE: Duration = DIAL_TIMEOUT.saturating_add(Duration::from_secs(5));
 
 /// The most lookups for petitions the proxy has in hand at once, everybody's
-/// together. A petition that goes away does not end its lookup. The next
-/// petition waits its turn.
-const MAX_PETITION_LOOKUPS: usize = 64;
+/// together: sixteen of the longest templates, and half of what the proxy takes.
+/// A petition that goes away does not end its lookups. The next petition waits
+/// its turn.
+const MAX_PETITION_LOOKUPS: usize = 16 * crate::realm::MAX_TEMPLATE_HOSTS;
 
-/// How many petitions' hosts are looked up for one identity in a burst, and how
+/// How many petitions are looked up for one identity in a burst, and how
 /// long until each further one (P2.7.4, issue #198).
 ///
 /// Nobody has approved the petitioner when the name it chose leaves this
@@ -86,6 +88,10 @@ const MAX_PETITION_LOOKUPS: usize = 64;
 /// petitioner that leaves. This is counted for the identity, so a new
 /// connection starts with what the last one left. A petition past it is not
 /// refused; it waits, as it does for a proxy that is away.
+///
+/// A petition for a template counts once, whatever is on its list: the names
+/// are the operator's, and which list was asked for is all the petitioner can
+/// say with it.
 const PETITION_LOOKUP_BURST: u32 = 8;
 const PETITION_LOOKUP_EVERY: Duration = Duration::from_secs(10);
 
@@ -151,9 +157,9 @@ pub(crate) struct Opening {
 /// Whose name the proxy is looking up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LookingUp {
-    /// A petition's: what is found is what the human is shown and the row
-    /// holds.
-    Petition(PetitionId),
+    /// One of a petition's hosts: what is found is what the human approves and
+    /// the row holds.
+    Petition { petition: PetitionId, host: String },
     /// A connection's, which is judged again with what is found.
     Connection {
         asked: Asked,
@@ -173,7 +179,7 @@ impl LookingUp {
     /// The row it was started under.
     fn grant(&self) -> Option<GrantId> {
         match self {
-            LookingUp::Petition(_) => None,
+            LookingUp::Petition { .. } => None,
             LookingUp::Connection { grant, .. } => Some(*grant),
         }
     }
@@ -482,22 +488,26 @@ impl Egress {
         self.wake();
     }
 
-    /// Look up the host a petition of `identity` names, unless that is under
-    /// way, there is no proxy yet to ask, or it has to wait its turn
-    /// ([`MAX_PETITION_LOOKUPS`], [`PETITION_LOOKUP_BURST`]). Asked again every
-    /// turn, so whatever waits is looked up when it may be.
+    /// Look up the `hosts` a petition of `identity` waits for, all at once,
+    /// unless that is under way, there is no proxy yet to ask, or it has to wait
+    /// its turn ([`MAX_PETITION_LOOKUPS`], [`PETITION_LOOKUP_BURST`]). Asked
+    /// again every turn, so whatever waits is looked up when it may be.
     pub fn look_up_for(
         &mut self,
         petition: PetitionId,
         identity: &PrincipalIdentity,
-        host: &str,
+        hosts: &[String],
         now: Instant,
     ) {
-        let mine = LookingUp::Petition(petition);
-        let under_way = self.looking_up.values().any(|(whose, _)| *whose == mine);
-        let petitions = self.looking_up.values();
-        let petitions = petitions.filter(|(whose, _)| matches!(whose, LookingUp::Petition(_)));
-        if !self.greeted || under_way || petitions.count() >= MAX_PETITION_LOOKUPS {
+        let mut in_hand = 0;
+        for (whose, _) in self.looking_up.values() {
+            match whose {
+                LookingUp::Petition { petition: of, .. } if *of == petition => return,
+                LookingUp::Petition { .. } => in_hand += 1,
+                LookingUp::Connection { .. } => {}
+            }
+        }
+        if !self.greeted || in_hand + hosts.len() > MAX_PETITION_LOOKUPS {
             return;
         }
         let spent = self
@@ -509,7 +519,13 @@ impl Egress {
         }
         self.spent
             .insert(identity.clone(), spent + PETITION_LOOKUP_EVERY);
-        self.look_up(mine, host, now);
+        for host in hosts {
+            let whose = LookingUp::Petition {
+                petition,
+                host: host.clone(),
+            };
+            self.look_up(whose, host, now);
+        }
     }
 
     /// The proxy answered a lookup. `None` for a number none waits on: it took
@@ -728,8 +744,8 @@ mod tests {
             greeted: true,
             ..Egress::default()
         };
-        egress.look_up_for(petition, &agent(0), "example.com", now);
-        egress.look_up_for(petition, &agent(0), "example.com", now);
+        egress.look_up_for(petition, &agent(0), &hosts(1), now);
+        egress.look_up_for(petition, &agent(0), &hosts(1), now);
         assert_eq!(egress.queue.len(), 1, "one petition is one lookup");
         let ends = now + OPEN_DEADLINE;
         assert_eq!(egress.next_deadline(&grants, now), Some(ends));
@@ -738,7 +754,8 @@ mod tests {
         let [Over::Lookup(connect, whose, Some(Err(Failure::TimedOut)))] = &over[..] else {
             panic!("the lookup, and that it took too long");
         };
-        assert_eq!(*whose, LookingUp::Petition(petition));
+        let host = hosts(1).remove(0);
+        assert_eq!(*whose, LookingUp::Petition { petition, host });
         assert_eq!(
             egress.looked_up(*connect),
             None,
@@ -748,7 +765,7 @@ mod tests {
         // Petitions that come and go do not take all the proxy can do.
         for n in 0..=MAX_PETITION_LOOKUPS as u64 {
             let petition = PetitionId::from_u64_for_test(n);
-            egress.look_up_for(petition, &agent(n), "example.com", ends);
+            egress.look_up_for(petition, &agent(n), &hosts(1), ends);
         }
         assert_eq!(egress.looking_up.len(), MAX_PETITION_LOOKUPS);
         let asked = Asked::Principal(registry.register_connection());
@@ -756,6 +773,10 @@ mod tests {
             egress.room_for(asked, 0).is_some(),
             "nor count as anyone's uses"
         );
+    }
+
+    fn hosts(n: usize) -> Vec<String> {
+        (0..n).map(|n| format!("h{n}.test")).collect()
     }
 
     fn agent(n: u64) -> PrincipalIdentity {
@@ -775,7 +796,7 @@ mod tests {
         // Ten petitions of `who`, one after the other, each answered at once.
         let mut looked_up = |who: u64, now: Instant| {
             for petition in petitions.by_ref().take(10) {
-                egress.look_up_for(petition, &agent(who), "example.com", now);
+                egress.look_up_for(petition, &agent(who), &hosts(1), now);
             }
             std::mem::take(&mut egress.looking_up).len()
         };
@@ -788,5 +809,39 @@ mod tests {
         assert_eq!(looked_up(1, t0 + PETITION_LOOKUP_EVERY * 3), 2);
         let later = t0 + PETITION_LOOKUP_EVERY * 1000;
         assert_eq!(looked_up(1, later), PETITION_LOOKUP_BURST as usize);
+    }
+
+    /// A template's hosts are looked up together or not yet, and for one turn
+    /// of its petitioner's.
+    #[test]
+    fn a_petitions_hosts_are_looked_up_at_once_and_count_as_one() {
+        let now = Instant::now();
+        let mut egress = Egress {
+            greeted: true,
+            ..Egress::default()
+        };
+        let most = crate::realm::MAX_TEMPLATE_HOSTS;
+        let mut petitions = (1..).map(PetitionId::from_u64_for_test);
+        let mut ask = |egress: &mut Egress, who, n| {
+            let petition = petitions.next().unwrap();
+            egress.look_up_for(petition, &agent(who), &hosts(n), now);
+            egress.looking_up.len()
+        };
+        for n in 1..=PETITION_LOOKUP_BURST as usize {
+            assert_eq!(ask(&mut egress, 0, most), n * most);
+        }
+        let burst = PETITION_LOOKUP_BURST as usize * most;
+        assert_eq!(ask(&mut egress, 0, 1), burst, "its burst is spent");
+        // What is left is one short of a whole template: none of it is asked.
+        let short = MAX_PETITION_LOOKUPS - burst - (most - 1);
+        for who in 1..=short as u64 {
+            ask(&mut egress, who, 1);
+        }
+        let taken = egress.looking_up.len();
+        assert_eq!(taken + most - 1, MAX_PETITION_LOOKUPS);
+        let last = short as u64 + 1;
+        assert_eq!(ask(&mut egress, last, most), taken);
+        assert!(!egress.spent.contains_key(&agent(last)), "nor counted");
+        assert_eq!(ask(&mut egress, last, most - 1), MAX_PETITION_LOOKUPS);
     }
 }

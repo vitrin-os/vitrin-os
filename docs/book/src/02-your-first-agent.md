@@ -112,7 +112,10 @@ per-principal cursor delivery does not exist yet.
 `resource="net:example.com:443"`. While the grant lives, the realm's app may
 connect there through the realm's proxy address, which its environment names.
 Under the default `once` that is one connection; ask for
-`Persistence.WHILE_RUNNING` for more. The operator has to have started
+`Persistence.WHILE_RUNNING` for more. For an app that needs several hosts, the
+operator can list them in `realm.toml` as an `[[egress_template]]`, and
+`resource="egress_template:NAME"` asks for all of them with one prompt. The
+operator has to have started
 `vitrin-egress-proxy` and given its socket to `vitrind --egress-proxy`; without
 that the realm has no proxy address, and the grant reaches nothing. The wire
 also lets an agent ask for a connected socket of its own

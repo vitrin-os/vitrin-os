@@ -205,7 +205,7 @@ pub(crate) mod render;
 
 use vitrin_protocol::generated::vitrin_grant::Verb;
 
-use crate::grants::{PersistenceRung, RealmId};
+use crate::grants::{HostPins, PersistenceRung, RealmId};
 use crate::identity::PrincipalIdentity;
 use crate::paint::canvas::{Canvas, Rect};
 use crate::paint::centered;
@@ -275,16 +275,18 @@ pub(crate) struct PromptContent {
     /// prompt that did not show the program would be asking for consent to
     /// the one fact it hid.
     pub command: Option<crate::realm::AuditedCommand>,
-    /// **The one endpoint an `egress` approval lets this principal connect
-    /// to** (P2.7.3, issue #197): the petition's `net:` selector, as admission
-    /// parsed it. `Some` exactly when `verbs` is `egress`
+    /// **Every endpoint an `egress` approval lets this principal connect
+    /// to**, as admission resolved them: the one of a `net:` selector (P2.7.3,
+    /// issue #197), or the whole list of a template (P2.7.5, issue #199). A
+    /// template's *name* is not here, so no card can show it in the list's
+    /// place. Non-empty exactly when `verbs` is `egress`
     /// ([`crate::petitions`] admits the verb over nothing else), and here for
     /// [`Self::command`]'s reason: the verb's line says "named above".
-    pub endpoint: Option<crate::grants::NetSelector>,
-    /// **The addresses that endpoint's host leads to** (P2.7.4, issue #198),
-    /// which are the only ones an approval reaches: what is shown here is what
-    /// the grant row is then pinned to. `Some` exactly when `endpoint` is.
-    pub pinned: Option<crate::grants::PinnedAddrs>,
+    pub endpoints: Vec<crate::grants::NetSelector>,
+    /// **The addresses each of those endpoints' hosts leads to** (P2.7.4, issue
+    /// #198), which are the only ones an approval reaches: the grant row is then
+    /// pinned to these. Empty exactly when `endpoints` is.
+    pub pinned: HostPins,
     /// **The interactive panel this card draws**, or `None` for the ordinary
     /// one-shot prompt.
     ///
@@ -1025,8 +1027,8 @@ pub(crate) mod tests {
             // named -- the golden card stays what it was, and the launch
             // card is a separate fixture beside it.
             command: None,
-            endpoint: None,
-            pinned: None,
+            endpoints: Vec::new(),
+            pinned: HostPins::default(),
             // No panel: this fixture backs `consent_prompt_golden`, and the
             // golden is the load-bearing proof that adding the interactive
             // path changed nothing about the card this core actually draws.
@@ -1254,10 +1256,20 @@ pub(crate) mod tests {
             expiry_ms: 60_000,
             max_event_rate: std::num::NonZeroU32::new(20).unwrap(),
             command: None,
-            endpoint: None,
-            pinned: None,
+            endpoints: Vec::new(),
+            pinned: HostPins::default(),
             panel: None,
         }
+    }
+
+    pub(crate) fn pins(hosts: &[(&str, &[&str])]) -> HostPins {
+        let mut pins = HostPins::default();
+        for (host, addresses) in hosts {
+            let addresses: Vec<_> = addresses.iter().map(|ip| ip.parse().unwrap()).collect();
+            let addresses = crate::grants::PinnedAddrs::new(&addresses);
+            pins.pin(host, addresses.expect("the fixture has addresses"));
+        }
+        pins
     }
 
     /// The fixture behind [`consent_prompt_egress_golden`].
@@ -1265,16 +1277,54 @@ pub(crate) mod tests {
         PromptContent {
             verbs: Verb::EGRESS,
             persistence: PersistenceRung::WhileRunning,
-            endpoint: Some(
-                crate::grants::NetSelector::parse("net:api.example.com:443")
-                    .expect("the fixture endpoint parses"),
-            ),
-            pinned: crate::grants::PinnedAddrs::new(&[
-                std::net::Ipv4Addr::new(192, 0, 2, 7).into(),
-                "2001:db8::7".parse().expect("an address"),
-            ]),
+            endpoints: vec![crate::grants::NetSelector::parse("net:api.example.com:443")
+                .expect("the fixture endpoint parses")],
+            pinned: pins(&[("api.example.com", &["192.0.2.7", "2001:db8::7"])]),
             ..designate_fixture()
         }
+    }
+
+    /// The fixture behind [`consent_prompt_template_golden`]: what a petition
+    /// naming a five-host template puts on the card.
+    pub(crate) fn template_fixture() -> PromptContent {
+        let hosts = [
+            "www.example.com:443",
+            "static.example.com:443",
+            "fonts.example.net:443",
+            "192.0.2.10:8080",
+            "[2001:db8::1]:443",
+        ];
+        PromptContent {
+            endpoints: hosts
+                .iter()
+                .map(|host| {
+                    crate::grants::NetSelector::parse(&format!("net:{host}"))
+                        .expect("the fixture endpoint parses")
+                })
+                .collect(),
+            pinned: pins(&[
+                ("www.example.com", &["192.0.2.7", "2001:db8::7"]),
+                ("static.example.com", &["198.51.100.4", "198.51.100.5"]),
+                ("fonts.example.net", &["203.0.113.9", "2001:db8:f::9"]),
+                ("192.0.2.10", &["192.0.2.10"]),
+                ("2001:db8::1", &["2001:db8::1"]),
+            ]),
+            ..egress_fixture()
+        }
+    }
+
+    /// **The P2.7.5 visual golden: a template's card** (issue #199), with every
+    /// endpoint on it. `render::a_template_card_names_every_endpoint` holds the
+    /// text of the same card. Regenerate with `cargo xtask bless --filter
+    /// template_golden`.
+    #[test]
+    fn consent_prompt_template_golden() {
+        check_prompt_golden(
+            &template_fixture(),
+            "egress template",
+            "P2.7.5",
+            "consent_prompt_template",
+        );
     }
 
     /// **The P2.7.3 visual golden: an `egress` card** (issue #197), on

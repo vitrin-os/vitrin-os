@@ -735,7 +735,8 @@ that is a descriptor instead of a path. There it is this:
 > grant time**. Both bound every use. A server MUST look the host up before the
 > human is asked, MUST hold the addresses in the grant itself, and MUST refuse
 > `not_granted` a connection that would lead to any other address, whether the
-> use names the host or an address.
+> use names the host or an address. Each host of an `egress_template:` list is
+> held to the same.
 
 The full statement is at [the `net:`
 prefix](./04-vitrin_grant.md#a-net-grant-is-pinned-to-addresses).

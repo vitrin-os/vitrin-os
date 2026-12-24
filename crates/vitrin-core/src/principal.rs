@@ -2692,6 +2692,7 @@ impl PrincipalServer {
             grant_wire_id: petition.grant_wire_id,
             consent_wire_id: petition.consent_wire_id,
             resource: &petition.resource,
+            endpoints: &petition.endpoints(ctx.realms),
             requested: RequestedAuthority {
                 verbs: petition.verbs,
                 persistence: petition.persistence,
@@ -7257,9 +7258,9 @@ pub(crate) mod tests {
     /// Look up the host of the one petition that waits for it, as `session`
     /// does.
     fn look_up_petition(server: &mut PrincipalServer, core: &mut Connection, shared: &mut Shared) {
-        let (petition, ..) = shared.petitions.to_look_up().remove(0);
+        let (petition, _, hosts) = shared.petitions.to_look_up().remove(0);
         let found = Ok(shared.leads_to.clone());
-        if let Some(resolution) = shared.petitions.looked_up(petition, &found) {
+        if let Some(resolution) = shared.petitions.looked_up(petition, &hosts[0], &found) {
             deliver(server, core, shared, resolution);
         }
     }

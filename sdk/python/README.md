@@ -279,8 +279,9 @@ lazily, because `request_grant`'s five `new_id` arguments are frozen forever
 and every facet added after version 1 arrives as a mint on the grant. The
 fourth is the powerbox, in the next section. A fifth exists on the wire,
 `vitrin_egress`, and has no encoder here: an agent can petition for `egress`
-over `resource="net:HOST:PORT"`, which lets the realm's app connect there, and
-cannot ask this SDK for a connected socket of its own.
+over `resource="net:HOST:PORT"`, or over `resource="egress_template:NAME"` for
+a list the operator wrote in `realm.toml`, which lets the realm's app connect
+there, and cannot ask this SDK for a connected socket of its own.
 
 ```python
 grant.focus()                    # vitrin_layout_focus.focus — fire-and-forget

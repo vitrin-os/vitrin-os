@@ -41,17 +41,12 @@ unprivileged user namespace, as every confined realm does.
 from __future__ import annotations
 
 import itertools
-import json
 import os
-import pathlib
 import signal
-import subprocess
-import sys
 import time
 import unittest
 
-from egress_realm import REALM_ENV, EgressRealm
-from harness import EGRESS_PROXY
+from egress_realm import REALM_ENV, EgressRealm, Outside
 
 from vitrin_os.errors import RealmUnavailable
 
@@ -65,43 +60,10 @@ MANY = ["127.0.0.21", "127.0.0.22"]
 ELSEWHERE = ["192.0.2.53", "10.0.0.53", "169.254.0.53"]
 
 
-class Outside:
-    """`egress_outside.py`, and what it is told."""
-
-    def __init__(self, proxy_socket: pathlib.Path) -> None:
-        script = pathlib.Path(__file__).parent / "egress_outside.py"
-        self.process = subprocess.Popen(
-            [sys.executable, "-B", script, EGRESS_PROXY, proxy_socket, A, B, *MANY],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            text=True,
-        )
-        self.port = self._answer()["port"]
-
-    def _answer(self) -> dict:
-        line = self.process.stdout.readline()
-        if not line:
-            raise AssertionError(
-                f"egress_outside.py exited {self.process.wait()}; its error is above. It needs "
-                "an unprivileged user namespace that keeps its capabilities, as a realm does"
-            )
-        return json.loads(line)
-
-    def tell(self, **order: object) -> dict:
-        self.process.stdin.write(json.dumps(order) + "\n")
-        self.process.stdin.flush()
-        return self._answer()
-
-    def close(self) -> None:
-        self.process.stdin.close()
-        self.process.wait(timeout=30)
-        self.process.stdout.close()
-
-
 class RealEgressPin(EgressRealm):
     def setUp(self) -> None:
         super().setUp()
-        self.outside = Outside(self.proxy_socket)
+        self.outside = Outside(self.proxy_socket, A, B, *MANY)
         self.addCleanup(self.outside.close)
         self.port = self.outside.port
         self.pages = itertools.count(1)

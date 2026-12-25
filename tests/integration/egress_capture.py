@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run a program in another process's network namespace, able to capture there
-and nothing else (P2.7.6, issue #200).
+(P2.7.6, issue #200).
 
     egress_capture.py PID PROGRAM ARG...
 
 A realm's network namespace belongs to a user namespace this uid made, so a
-process outside may enter both without being root. What it is there loses to an
-exec, unless uid 0 is mapped; so the one capability a packet capture needs is
-made ambient first. The mount namespace stays this one: PROGRAM and the file it
-writes are the host's, and the realm sees neither.
+process outside may enter both without being root. An exec there loses every
+capability, so the one a packet capture needs is made ambient first. Where uid 0
+is mapped an exec gives them all instead. Either way they are good in those two
+namespaces and nowhere else. The mount namespace stays this one: PROGRAM and the
+file it writes are the host's, and the realm sees neither.
 """
 
 from __future__ import annotations

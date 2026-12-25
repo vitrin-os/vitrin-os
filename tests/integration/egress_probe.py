@@ -130,7 +130,8 @@ def met(attempt: Callable[[], object]) -> str | None:
 
 def resolve(order: dict) -> dict:
     def send(address: str) -> None:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        with socket.socket(family, socket.SOCK_DGRAM) as sock:
             sock.sendto(bytes(12), (address, 53))
 
     return {

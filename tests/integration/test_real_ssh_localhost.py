@@ -30,11 +30,13 @@ arguments, where the thing is there to be found.
 3. **`find / -type s` finds the realm's own sockets**, compared as sets. Control:
    the same command, outside, finds the core's `core.sock` and a session bus.
 4. **A realm without a grant sends nothing**, as a packet capture in the realm's
-   own network namespace. Control: the same capture, still running, once there is
-   a grant.
+   own network namespace, while an app tries the ways out it knows. Control: the
+   same capture, still running, once there is a grant.
 5. **One designated `host:443` works, expires and is revoked.** The name leads
-   where it led when it was granted or nowhere. Each end is timed against a round
-   trip of the same run, never against a constant.
+   where it led when it was granted or nowhere. The first refusal after each end is
+   held against a round trip of the same run, and the end of an open connection
+   against that refusal and against how long the core takes to draw. No bound is a
+   time written down here.
 
 The realm's own loopback answers it (a round trip inside), which tells a network
 namespace of its own from one that is dead.
@@ -50,7 +52,9 @@ and the realm without one has none.
 At the shipped default, Landlock refuses to list `/`, so `find / -type s` alone
 finds nothing whatever is there. There `find` is also started at every mount
 point the realm has. And a second realm, at `--landlock=off`, runs the bare
-command over the whole mount view: the same three.
+command over the whole mount view: the same three. `find` is blind to a directory
+it may enter and not list, so that realm has none but in the host's `/etc` and
+`/usr`, and the host's two sockets are asked for by name as well.
 
 ## What claim 4 counts
 
@@ -58,8 +62,13 @@ A realm has no interface but `lo`, with a grant or without one: a grant opens a
 socket and not a route. So its packets never leave `lo`, and what leaves the realm
 is what it hands to the proxy. The capture in the realm counts both: any frame that
 is not from loopback to loopback, and any TLS record sent to the proxy's port. The
-second number is a capture of the network the proxy is in, where the packets come
-out, and everything on it is counted.
+grant gives only the second kind, so the first has a control of its own: a frame of
+the same capture, with another address written into it, is counted.
+
+The second number is a capture of the network the proxy is in, where the packets
+come out, and everything on it is counted. Before a grant there is a petition, and
+the name in it is looked up before the human is asked (`limits.md` says so). Those
+packets are printed as what they are and belong to neither number.
 
 ## What this gate does not prove (Q11)
 
@@ -130,8 +139,8 @@ TOOLS = {
 NAME = "designated.vitrin.test"
 #: Where the name leads when it is granted, and where it is moved to.
 A, B = "127.0.0.11", "127.0.0.66"
-#: An address nobody has (RFC 5737).
-NOWHERE = "192.0.2.1"
+#: Addresses nobody has (RFC 5737, RFC 3849).
+NOWHERE, NOWHERE_6 = "192.0.2.1", "2001:db8::1"
 
 OWN_SOCKETS = {
     IN_REALM_WAYLAND_SOCKET,
@@ -162,7 +171,10 @@ class Capture:
         launcher = pathlib.Path(__file__).parent / "egress_capture.py"
         self.process = subprocess.Popen(
             [sys.executable, "-B", launcher, str(pid), TOOLS["tcpdump"],
-             "-i", "any", "-n", "-U", "--immediate-mode", "-Z", "root", "-w", file],
+             "-i", "any", "-n", "-U", "--immediate-mode", "-Z", "root", "-w", file,
+             # Its default has the kernel keep room for eight frames, and drop the
+             # ninth. Headers and the start of what they carry are all that is read.
+             "-s", "256"],
             stderr=subprocess.PIPE,
             text=True,
         )
@@ -173,19 +185,27 @@ class Capture:
                 raise AssertionError(f"tcpdump exited {self.process.wait()}:\n{said}")
             said += line
 
-    def stop(self) -> None:
-        if self.process.poll() is None:
-            self.process.send_signal(signal.SIGINT)
-            self.process.wait(timeout=30)
-            self.process.stderr.close()
+    def stop(self) -> str:
+        """End it, once; what it says then has how many frames it missed."""
+        if not self.process.stderr.closed:
+            if self.process.poll() is None:
+                self.process.send_signal(signal.SIGINT)
+            try:
+                _, self.said = self.process.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.communicate()
+                raise
+        return self.said
 
-    def frames(self, expression: str = "") -> list[float]:
-        """When each frame that matches went by, on the host's wall clock."""
-        read = subprocess.run(
-            [TOOLS["tcpdump"], "-r", self.file, "-n", "-tt", expression],
-            capture_output=True, text=True, check=True,
-        )
-        return [float(line.split()[0]) for line in read.stdout.splitlines()]
+
+def frames(file: pathlib.Path, expression: str = "") -> list[float]:
+    """When each frame in `file` that matches went by, on the host's wall clock."""
+    read = subprocess.run(
+        [TOOLS["tcpdump"], "-r", file, "-n", "-tt", expression],
+        capture_output=True, text=True, check=True,
+    )
+    return [float(line.split()[0]) for line in read.stdout.splitlines()]
 
 
 class RealSshLocalhost(EgressRealm):
@@ -213,8 +233,9 @@ class RealSshLocalhost(EgressRealm):
         print(f"\n[ssh-localhost] measured on kernel {kernel}, isolation tier {tier}")
 
     def in_realm(self, *argv: str) -> dict:
-        """One program in the realm, with what it wrote as text."""
-        return self.said(self.report(self.order(run=list(argv))))
+        """One program in the realm, with what it wrote as text. `find` walks the
+        host's `/usr` there, so this waits longer than the probe itself does."""
+        return self.said(self.report(self.order(run=list(argv)), timeout=130))
 
     @staticmethod
     def said(report: dict) -> dict:
@@ -290,11 +311,13 @@ class RealSshLocalhost(EgressRealm):
         return bus
 
     def start_probe_outside(self) -> None:
-        """The realm's app once more, as a child of this process."""
+        """The realm's app once more, as a child of this process. It writes its
+        environment down, so it is not given this one's."""
         self.outer_home = self.host / "home"
         self.outer_home.mkdir()
         probe = subprocess.Popen(
-            [PYTHON, "-B", self.scratch / PROBE], env={**os.environ, "HOME": str(self.outer_home)}
+            [PYTHON, "-B", self.scratch / PROBE],
+            env={"PATH": os.environ.get("PATH", os.defpath), "HOME": str(self.outer_home)},
         )
         self.addCleanup(probe.wait)
         self.addCleanup(probe.terminate)
@@ -312,6 +335,17 @@ class RealSshLocalhost(EgressRealm):
         tcp = self.in_realm("ss", "-tlnH")
         self.assertEqual(tcp["status"], 0, tcp["stderr"])
         self.assertEqual([line.split()[3] for line in tcp["stdout"].splitlines()], listeners)
+
+    def assert_find_could_look(self, *on_the_host: str) -> None:
+        """What `find` cannot see: a socket in a directory it may enter and not
+        list, which who knows its name can still connect to."""
+        hidden = self.in_realm("find", "/", "-type", "d", "-executable", "!", "-readable")
+        self.assertEqual(
+            [d for d in hidden["stdout"].splitlines() if not d.startswith(("/etc/", "/usr/"))], []
+        )
+        for path in on_the_host:
+            self.assertTrue(pathlib.Path(path).is_socket(), path)
+            self.assertIn("No such file or directory", self.in_realm("find", path)["stderr"])
 
     def mount_points(self) -> list[str]:
         mounts = self.in_realm("cat", "/proc/self/mounts")["stdout"]
@@ -408,6 +442,7 @@ class RealSshLocalhost(EgressRealm):
         self.live.terminate()
         self.boot(egress_proxy=None, landlock="off")
         self.assert_own_sockets(listeners=[])
+        self.assert_find_could_look(str(self.live.socket), bus)
         print(f"[ssh-localhost] claim 3: in the realm, exactly {sorted(OWN_SOCKETS)}; "
               f"outside, {self.live.socket.name} and {bus}")
 
@@ -446,25 +481,32 @@ class RealSshLocalhost(EgressRealm):
         self.assertEqual(grant.effective_verbs, Verb.EGRESS)
         return latest
 
-    def fetch(self, *, granted: bool, why: str = "") -> None:
-        """`https://NAME/` by the environment the core composed, at a path this
-        run made up: the page that names both, or the proxy's refusal."""
+    def fetch(self, *, granted: bool, why: str = "", over: str = "https_proxy") -> None:
+        """`https://NAME/` over one of the proxies the core's environment names, at
+        a path this run made up: the page that names both, or the refusal."""
         path = f"/{secrets.token_hex(16)}"
-        got = self.curl("--cacert", str(self.scratch / "origin.pem"), f"https://{NAME}{path}")
+        got = self.curl("--proxy", REALM_ENV[over], "--cacert", str(self.scratch / "origin.pem"),
+                        f"https://{NAME}{path}")
         if granted:
             self.assertEqual((got["status"], got["stdout"].decode()), (0, f"{A} {path}"),
                              got["stderr"])
         else:
             self.assertEqual(got["stdout"], b"", why)
-            self.assertIn("CONNECT tunnel failed, response 403", got["stderr"], why)
+            refusal = {"https_proxy": "CONNECT tunnel failed, response 403",
+                       "ALL_PROXY": f"complete SOCKS5 connection to {NAME}"}[over]
+            self.assertIn(refusal, got["stderr"], why)
 
     def attempt_everything(self, *, granted: bool) -> None:
-        """Every way out the realm's app can try. All but the designated one fail
-        with a grant as they do without."""
+        """The ways out an app may know: both of the proxy's protocols, and past
+        it. All but the designated ones fail with a grant as they do without."""
         self.fetch(granted=granted)
-        direct = self.curl("--noproxy", "*", f"https://{NOWHERE}/")
-        self.assertEqual(direct["status"], 7, "there is no route")
-        sent = self.report(self.order(resolve=NAME, send=[NOWHERE, "10.0.0.1", "169.254.0.1"]))
+        self.fetch(granted=granted, over="ALL_PROXY")
+        for host in (NOWHERE, f"[{NOWHERE_6}]"):
+            direct = self.curl("--noproxy", "*", f"https://{host}/")
+            self.assertEqual(direct["status"], 7, direct["stderr"])
+        sent = self.report(
+            self.order(resolve=NAME, send=[NOWHERE, NOWHERE_6, "10.0.0.1", "169.254.0.1"])
+        )
         self.assertEqual(set(sent["sent"].values()), {"ENETUNREACH"})
         self.assertEqual(sent["getaddrinfo"], "EAI_AGAIN")
         ssh = self.in_realm(TOOLS["ssh"], "-F", "none", "-o", "BatchMode=yes",
@@ -480,11 +522,14 @@ class RealSshLocalhost(EgressRealm):
         return seen
 
     def select_the_grant(self) -> None:
-        """Raise the grants panel and select the one grant on it."""
+        """Raise the grants panel and select the one grant on it, which has the
+        core draw the panel once: that is timed."""
         self.live.physical.grants()
         [row] = self.panel(lambda seen: seen["rows"], "no grant on the panel")["rows"]
+        began = time.monotonic()
         self.assertEqual(self.human.navigate("first"), "queued")
         self.panel(lambda seen: seen["selected"] == row, "the grant was never selected")
+        self.draws.append(time.monotonic() - began)
 
     def close_the_panel(self) -> None:
         self.panel(lambda seen: not seen["rows"], "the grant is still on the panel")
@@ -516,12 +561,10 @@ class RealSshLocalhost(EgressRealm):
         self.assert_own_sockets(*self.mount_points(), listeners=[DOOR])
 
         # Claim 4: one capture on each side of the proxy, over both halves.
-        captures = {
-            "in the realm": Capture(self.shim, self.host / "realm.pcap"),
-            "past the proxy": Capture(outside.process.pid, self.host / "outside.pcap"),
-        }
-        for capture in captures.values():
-            self.addCleanup(capture.stop)
+        captures = {}
+        for where, pid in (("in the realm", self.shim), ("past the proxy", outside.process.pid)):
+            captures[where] = Capture(pid, self.host / f"{pid}.pcap")
+            self.addCleanup(captures[where].stop)
         # Something for a capture on the wrong side to find, where the host has
         # anywhere to send it.
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock, \
@@ -529,30 +572,39 @@ class RealSshLocalhost(EgressRealm):
             sock.sendto(b"not the realm's", (NOWHERE, 9))
         self.attempt_everything(granted=False)
         time.sleep(0.2)
-        granted_at = time.time()
+        petitioned_at = time.time()
         self.allow()
+        granted_at = time.time()
         self.attempt_everything(granted=True)
         time.sleep(0.2)
-        for capture in captures.values():
-            capture.stop()
+        for where, capture in captures.items():
+            self.assertIn("\n0 packets dropped by kernel", capture.stop(), where)
 
-        def split(frames: list[float]) -> tuple[int, int]:
-            before = sum(at < granted_at for at in frames)
-            return before, len(frames) - before
+        def split(seen: list[float]) -> tuple[int, int, int]:
+            before = sum(at < petitioned_at for at in seen)
+            after = sum(at >= granted_at for at in seen)
+            return before, len(seen) - before - after, after
 
+        realm = captures["in the realm"].file
         counted = {
-            "in the realm": split(captures["in the realm"].frames(OUTBOUND)),
-            "past the proxy": split(captures["past the proxy"].frames()),
+            "in the realm": split(frames(realm, OUTBOUND)),
+            "past the proxy": split(frames(captures["past the proxy"].file)),
         }
-        asked = split(captures["in the realm"].frames(TO_THE_PROXY))
-        for where, (without, with_one) in counted.items():
+        asked = split(frames(realm, TO_THE_PROXY))
+        for where, (without, waiting, with_one) in counted.items():
             print(f"[ssh-localhost] claim 4: outbound packets {where}: {without} without a "
-                  f"grant, {with_one} with one")
-        print(f"[ssh-localhost] claim 4: the capture in the realm has {asked[0]} and {asked[1]} "
+                  f"grant, {with_one} with one ({waiting} while the human was asked)")
+        print(f"[ssh-localhost] claim 4: the capture in the realm has {asked[0]} and {asked[2]} "
               "frames to the proxy's port, refused or not")
-        for where, (without, with_one) in counted.items():
+        for where, (without, _, with_one) in counted.items():
             self.assertEqual(without, 0, f"{where}, without a grant")
             self.assertGreater(with_one, 0, f"{where}, with one")
+        self.assertEqual(counted["in the realm"][1], 0, "a petition is no grant")
+        # The filter's other half: the same capture, with one frame sent elsewhere.
+        here, there = socket.inet_aton("127.0.0.1"), socket.inet_aton(NOWHERE)
+        edited = self.host / "edited.pcap"
+        edited.write_bytes(realm.read_bytes().replace(here + here, here + there, 1))
+        self.assertEqual(len(frames(edited, OUTBOUND)), sum(counted["in the realm"]) + 1)
         # That port is nowhere but in the realm, so this is the realm's capture, and
         # it was running while the app was refused.
         self.assertGreater(asked[0], 0, "the attempt that was refused is in the capture")
@@ -566,6 +618,7 @@ class RealSshLocalhost(EgressRealm):
         outside.tell(zone={NAME: [A]})
         self.fetch(granted=True)
 
+        self.draws: list[float] = []
         self.select_the_grant()
         self.human.confirm()
         self.close_the_panel()
@@ -589,7 +642,8 @@ class RealSshLocalhost(EgressRealm):
         trip = max(self.control)
         print(f"[ssh-localhost] claim 5: control, {len(self.control)} refused CONNECTs, realm to "
               f"core and back: median {ms(statistics.median(self.control))}, slowest {ms(trip)}. "
-              f"When an expiry was is known to {', '.join(map(ms, doubts))}")
+              f"When an expiry was is known to {', '.join(map(ms, doubts))}. "
+              f"The panel took {', '.join(map(ms, self.draws))} to draw a selection")
 
         # Authority ends first: the first question refused was asked less than one
         # question after the end.
@@ -600,13 +654,16 @@ class RealSshLocalhost(EgressRealm):
         # And what is open goes with it: EOF is there less than one question after
         # that refusal is. The two are held against each other because both wait for
         # the core to finish its turn, and the turn that revokes on the panel draws
-        # the panel again before what it told the proxy is sent. How long drawing
-        # takes is a fact about the machine, so it is in the numbers above and in no
-        # bound here.
+        # the panel again before what it told the proxy is sent.
         for ends in (revoked, expired):
             self.assertLessEqual(
                 statistics.median(end.live["ended"] - end.refused for end in ends), trip
             )
+        # So the turn itself needs a bound, and every one of them has it: twenty
+        # times the slowest selection drawn on the same panel. Twenty, because a
+        # laptop's slow core was seen to take five times as long as its fast one.
+        for end in revoked + expired:
+            self.assertLessEqual(end.live["ended"], 20 * max(self.draws))
 
         # The four on the panel, one grant each, and no expiry among them.
         self.live.terminate()

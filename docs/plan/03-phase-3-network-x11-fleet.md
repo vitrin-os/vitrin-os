@@ -67,6 +67,12 @@ against **C1**–**C8** in
 > name resolves to at each connection, which E3.3's and E3.7's designs must not
 > read as pinned.
 
+> **CORRECTED 2026-12-24 BY P2.7.4
+> ([#198](https://github.com/vitrin-os/vitrin-os/issues/198)).** The pin is
+> built, and the last two sentences above no longer hold: a grant over a DNS name
+> reaches the addresses that name led to when it was approved and no others, and
+> E3.3's and E3.7's designs may read it as pinned.
+
 **Phase 3 is further away than the ladder's single arrow suggests, and the
 count is why.** Four of the eight epics above — **E3.1, E3.2, E3.4 and E3.8** —
 depend entirely on contracts (C1, C2, C3, C6, C7) produced by epics that have

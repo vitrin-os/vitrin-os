@@ -253,6 +253,13 @@ PROPERTY_GATES=(
                                 # egress template configured, a denied petition
                                 # is one prompt and leaves every host on the
                                 # list refused.
+  test_real_egress_pin.py       # P2.7.4 (#198): a DNS server the gate runs
+                                # points a granted name somewhere else, and the
+                                # realm's `curl` is refused there by name and by
+                                # address, after a proxy restart too, while the
+                                # address it was granted with still answers. No
+                                # resolver works inside the realm. Not a
+                                # milestone gate either.
   test_real_egress_prompts.py   # P2.7.5 (#199): the prompts a human is shown in
                                 # one scripted ten-minute Firefox session, with
                                 # and without an egress template: one with it.

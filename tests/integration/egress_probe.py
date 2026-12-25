@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The in-realm half of the egress gate (P2.7.3, issue #197).
+"""The in-realm half of the egress gates (P2.7.3 and P2.7.4, issues #197, #198).
 
 This file is the realm's **app**. It is copied, never bound from the checkout,
 into a directory the realm's `binds` list names, and it decides nothing: it
-runs what `test_real_egress.py` leaves in the realm's `HOME` and writes down
-what happened and when. Every instant is `time.monotonic()`, which is one clock
-for the whole machine: a realm has no time namespace, so the two halves'
-numbers subtract.
+runs what `test_real_egress.py` or `test_real_egress_pin.py` leaves in the
+realm's `HOME` and writes down what happened and when. Every instant is
+`time.monotonic()`, which is one clock for the whole machine: a realm has no
+time namespace, so the two halves' numbers subtract.
 
 An order is `order-N.json`, its report `report-N.json`, both put in place by
 rename so neither side reads half a file. Orders run side by side, each on its
-own thread. There are two kinds:
+own thread. There are three kinds:
 
 * `{"run": ARGV}`: one program, with this process's environment, which is the
   one the core composed. The report has its exit status and what it wrote.
@@ -19,11 +19,15 @@ own thread. There are two kinds:
   own. With `"at": T` they begin at the instant T; with `"flat_out": F` they are
   `GAP_S` apart until F; with `"after_refusal": M` only M more follow the first
   refusal.
+* `{"resolve": NAME, "send": [ADDRESS, ...]}`: what this process finds when it
+  goes looking for a resolver of its own. Each part's report is the name of the
+  error it met, or null where it met none.
 """
 
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import os
 import pathlib
@@ -33,6 +37,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from collections.abc import Callable
 
 
 #: Slow enough that the proxy never spaces the connections out itself.
@@ -94,10 +99,37 @@ def ask(order: dict) -> dict:
     return {"answers": answers}
 
 
+def met(attempt: Callable[[], object]) -> str | None:
+    """The name of the error `attempt` meets, or `None`."""
+    try:
+        attempt()
+    except socket.gaierror as exc:  # an `OSError` too, with numbers of its own
+        names = (name for name in dir(socket) if name.startswith("EAI_"))
+        return next((name for name in names if getattr(socket, name) == exc.errno), str(exc))
+    except OSError as exc:
+        return errno.errorcode[exc.errno]
+    return None
+
+
+def resolve(order: dict) -> dict:
+    def send(address: str) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.sendto(bytes(12), (address, 53))
+
+    return {
+        "resolv_conf": met(lambda: open("/etc/resolv.conf", "rb").close()),
+        "sent": {address: met(lambda: send(address)) for address in order["send"]},
+        "getaddrinfo": met(lambda: socket.getaddrinfo(order["resolve"], 80)),
+    }
+
+
+KINDS = {"run": run, "ask": ask, "resolve": resolve}
+
+
 def carry_out(path: pathlib.Path) -> None:
     order = json.loads(path.read_text())
     try:
-        report = run(order) if "run" in order else ask(order)
+        report = next(do for kind, do in KINDS.items() if kind in order)(order)
     except Exception as exc:  # the harness fails on it, with the reason
         report = {"error": f"{type(exc).__name__}: {exc}"}
     target = path.with_name(path.name.replace("order-", "report-"))

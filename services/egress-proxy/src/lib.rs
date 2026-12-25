@@ -1,12 +1,21 @@
 // SPDX-License-Identifier: MPL-2.0
-//! What `vitrind` and `vitrin-egress-proxy` say to each other (P2.7.3, issue
-//! #197).
+//! What `vitrind` and `vitrin-egress-proxy` say to each other (P2.7.3 and
+//! P2.7.4, issues #197 and #198).
 //!
 //! The proxy is a process of its own, started beside `vitrind` and never by
 //! it. It makes every outbound connection a grant designates, and it decides
 //! nothing: for each connection an app in a realm asks for, it sends the core
 //! an [`ToCore::Ask`] and does what the answer says. It holds no grant, so
 //! there is nothing in it to revoke.
+//!
+//! # Names
+//!
+//! The proxy is the only party that resolves one, and only when the core asks
+//! ([`ToProxy::Lookup`]): once for a petition, so that the addresses are on the
+//! consent card and in the grant row, and once for each connection a grant
+//! already names, so that the core can compare the answer with that row. What
+//! the proxy is then told to connect to is always addresses. It keeps none of
+//! them, so a restarted proxy has nothing to forget.
 //!
 //! This library is the vocabulary of that link and nothing else, because the
 //! trusted core links it. The code that parses what an app or a far end wrote
@@ -35,7 +44,7 @@
 //! core: with nobody left to say a row has ended, none can be assumed live.
 
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4};
 
 use vitrin_protocol::generated::vitrin_egress::Failure;
 use vitrin_protocol::generated::vitrin_grant::Refusal;
@@ -43,7 +52,7 @@ use vitrin_protocol::wire::{self, FrameHeader, HEADER_LEN};
 use vitrin_protocol::DecodeError;
 
 /// Sent by both sides in their first frame. Any other value ends the link.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// Where a realm finds its proxy, on the realm's own loopback. The namespace
 /// is new and the listener is bound before any program in the realm runs, so
@@ -67,9 +76,12 @@ pub const REALM_ENV: [(&str, &str); 3] = [
 /// `vitrin_egress.request_connect.host`.
 pub const HOST_MAX: u32 = 253;
 
-/// How long the proxy tries to reach a far end before it answers
-/// `timed_out`. Looking the name up counts toward it but is ended only by the
-/// C library's own limits, so that answer can come later than this.
+/// The most addresses one name leads to, on this link and in a grant row. The
+/// rest of a longer answer is left out, so a grant reaches fewer addresses than
+/// the name has and never more.
+pub const MAX_ADDRESSES: usize = 16;
+
+/// How long the proxy tries to reach a far end before it answers `timed_out`.
 pub const DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How many connections per second one realm may ask about, with a burst of
@@ -86,9 +98,14 @@ pub enum ToProxy {
     Listen { realm: u32 },
     /// The realm is gone: stop accepting for it and close its connections.
     Unlisten { realm: u32 },
-    /// Answer to [`ToCore::Ask`]: connect. `grant` is the row that admitted
-    /// it, and the connection lives no longer than that row.
-    Allow { ask: u32, grant: u64 },
+    /// Answer to [`ToCore::Ask`]: connect to one of these addresses, on the
+    /// port that was asked for. `grant` is the row that admitted it, and the
+    /// connection lives no longer than that row.
+    Allow {
+        ask: u32,
+        grant: u64,
+        addresses: Vec<IpAddr>,
+    },
     /// Answer to [`ToCore::Ask`]: do not connect. The code and the hint are
     /// the enforcement chokepoint's own.
     Refuse {
@@ -96,16 +113,23 @@ pub enum ToProxy {
         code: Refusal,
         retry_after_ms: u32,
     },
-    /// A principal's admitted `request_connect`: connect, and answer with
-    /// [`ToCore::Connected`], [`ToCore::Failed`] or [`ToCore::Faulted`].
+    /// A principal's admitted `request_connect`: connect to one of these
+    /// addresses, and answer with [`ToCore::Connected`], [`ToCore::Failed`] or
+    /// [`ToCore::Faulted`].
     Open {
         ask: u32,
         grant: u64,
-        host: String,
+        addresses: Vec<IpAddr>,
         port: u16,
     },
     /// The row is dead: close every connection it admitted.
     Ended { grant: u64 },
+    /// Look this name up, and answer with [`ToCore::Found`],
+    /// [`ToCore::Failed`] or [`ToCore::Faulted`]. `ask` is from the numbers
+    /// [`ToProxy::Open`] uses.
+    Lookup { ask: u32, host: String },
+    /// Answer to [`ToCore::Ask`]: it was allowed, and the name leads nowhere.
+    Fail { ask: u32, reason: Failure },
 }
 
 /// The proxy to `vitrind`.
@@ -124,10 +148,14 @@ pub enum ToCore {
     /// The connection an [`ToProxy::Open`] asked for is made. Carries the
     /// principal's end of it.
     Connected { ask: u32 },
-    /// The far end of an [`ToProxy::Open`] did not answer.
+    /// The far end of an [`ToProxy::Open`] did not answer, or the name of a
+    /// [`ToProxy::Lookup`] has no address.
     Failed { ask: u32, reason: Failure },
-    /// The proxy itself could not carry out an [`ToProxy::Open`].
+    /// The proxy itself could not carry out an [`ToProxy::Open`] or a
+    /// [`ToProxy::Lookup`].
     Faulted { ask: u32 },
+    /// The addresses the name of a [`ToProxy::Lookup`] leads to.
+    Found { ask: u32, addresses: Vec<IpAddr> },
 }
 
 /// Why a frame could not be read. The side that meets one closes the link.
@@ -141,6 +169,8 @@ pub enum FrameError {
     TrailingBytes(usize),
     /// A port outside 1-65535.
     BadPort(u32),
+    /// No address, or more than [`MAX_ADDRESSES`].
+    BadAddressCount(u32),
     /// A field could not be decoded.
     Malformed(DecodeError),
 }
@@ -154,6 +184,7 @@ impl fmt::Display for FrameError {
             }
             FrameError::TrailingBytes(n) => write!(f, "{n} bytes after the last field"),
             FrameError::BadPort(port) => write!(f, "port {port}"),
+            FrameError::BadAddressCount(n) => write!(f, "{n} addresses"),
             FrameError::Malformed(e) => write!(f, "{e}"),
         }
     }
@@ -175,11 +206,14 @@ mod op {
     pub const REFUSE: u8 = 4;
     pub const OPEN: u8 = 5;
     pub const ENDED: u8 = 6;
+    pub const LOOKUP: u8 = 7;
+    pub const FAIL: u8 = 8;
 
     pub const ASK: u8 = 1;
     pub const CONNECTED: u8 = 2;
     pub const FAILED: u8 = 3;
     pub const FAULTED: u8 = 4;
+    pub const FOUND: u8 = 5;
 }
 
 impl ToProxy {
@@ -188,7 +222,8 @@ impl ToProxy {
     ///
     /// # Panics
     ///
-    /// If a host is longer than [`HOST_MAX`].
+    /// If a host is longer than [`HOST_MAX`], or there are no addresses or more
+    /// than [`MAX_ADDRESSES`].
     pub fn encode(&self) -> Vec<u8> {
         match self {
             ToProxy::Hello { version } => frame(op::HELLO, false, |out| {
@@ -200,9 +235,14 @@ impl ToProxy {
             ToProxy::Unlisten { realm } => frame(op::UNLISTEN, false, |out| {
                 wire::write_uint(out, *realm);
             }),
-            ToProxy::Allow { ask, grant } => frame(op::ALLOW, false, |out| {
+            ToProxy::Allow {
+                ask,
+                grant,
+                addresses,
+            } => frame(op::ALLOW, false, |out| {
                 wire::write_uint(out, *ask);
                 write_u64(out, *grant);
+                write_addresses(out, addresses);
             }),
             ToProxy::Refuse {
                 ask,
@@ -216,16 +256,24 @@ impl ToProxy {
             ToProxy::Open {
                 ask,
                 grant,
-                host,
+                addresses,
                 port,
             } => frame(op::OPEN, false, |out| {
                 wire::write_uint(out, *ask);
                 write_u64(out, *grant);
-                wire::write_string(out, host, HOST_MAX);
+                write_addresses(out, addresses);
                 wire::write_uint(out, u32::from(*port));
             }),
             ToProxy::Ended { grant } => frame(op::ENDED, false, |out| {
                 write_u64(out, *grant);
+            }),
+            ToProxy::Lookup { ask, host } => frame(op::LOOKUP, false, |out| {
+                wire::write_uint(out, *ask);
+                wire::write_string(out, host, HOST_MAX);
+            }),
+            ToProxy::Fail { ask, reason } => frame(op::FAIL, false, |out| {
+                wire::write_uint(out, *ask);
+                wire::write_uint(out, reason.to_wire());
             }),
         }
     }
@@ -246,6 +294,7 @@ impl ToProxy {
             op::ALLOW => ToProxy::Allow {
                 ask: body.uint()?,
                 grant: body.u64()?,
+                addresses: body.addresses()?,
             },
             op::REFUSE => ToProxy::Refuse {
                 ask: body.uint()?,
@@ -255,10 +304,18 @@ impl ToProxy {
             op::OPEN => ToProxy::Open {
                 ask: body.uint()?,
                 grant: body.u64()?,
-                host: body.host()?,
+                addresses: body.addresses()?,
                 port: body.port()?,
             },
             op::ENDED => ToProxy::Ended { grant: body.u64()? },
+            op::LOOKUP => ToProxy::Lookup {
+                ask: body.uint()?,
+                host: body.host()?,
+            },
+            op::FAIL => ToProxy::Fail {
+                ask: body.uint()?,
+                reason: Failure::from_wire(body.uint()?)?,
+            },
             other => return Err(FrameError::UnknownOpcode(other)),
         };
         body.close(matches!(decoded, ToProxy::Listen { .. }))?;
@@ -272,7 +329,8 @@ impl ToCore {
     ///
     /// # Panics
     ///
-    /// If a host is longer than [`HOST_MAX`].
+    /// If a host is longer than [`HOST_MAX`], or there are no addresses or more
+    /// than [`MAX_ADDRESSES`].
     pub fn encode(&self) -> Vec<u8> {
         match self {
             ToCore::Hello { version } => frame(op::HELLO, false, |out| {
@@ -299,6 +357,10 @@ impl ToCore {
             ToCore::Faulted { ask } => frame(op::FAULTED, false, |out| {
                 wire::write_uint(out, *ask);
             }),
+            ToCore::Found { ask, addresses } => frame(op::FOUND, false, |out| {
+                wire::write_uint(out, *ask);
+                write_addresses(out, addresses);
+            }),
         }
     }
 
@@ -321,6 +383,10 @@ impl ToCore {
                 reason: Failure::from_wire(body.uint()?)?,
             },
             op::FAULTED => ToCore::Faulted { ask: body.uint()? },
+            op::FOUND => ToCore::Found {
+                ask: body.uint()?,
+                addresses: body.addresses()?,
+            },
             other => return Err(FrameError::UnknownOpcode(other)),
         };
         body.close(matches!(decoded, ToCore::Connected { .. }))?;
@@ -344,6 +410,23 @@ fn frame(opcode: u8, has_fd: bool, body: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
 
 fn write_u64(out: &mut Vec<u8>, v: u64) {
     out.extend_from_slice(&v.to_le_bytes());
+}
+
+/// How many, then sixteen bytes each, an IPv4 address in its IPv4-mapped form.
+fn write_addresses(out: &mut Vec<u8>, addresses: &[IpAddr]) {
+    assert!(
+        (1..=MAX_ADDRESSES).contains(&addresses.len()),
+        "a frame names 1 to {MAX_ADDRESSES} addresses, not {}",
+        addresses.len()
+    );
+    wire::write_uint(out, addresses.len() as u32);
+    for address in addresses {
+        let bytes = match address {
+            IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+            IpAddr::V6(v6) => v6.octets(),
+        };
+        out.extend_from_slice(&bytes);
+    }
 }
 
 /// A frame being read, field by field.
@@ -393,6 +476,22 @@ impl<'a> Body<'a> {
         }
     }
 
+    fn addresses(&mut self) -> Result<Vec<IpAddr>, FrameError> {
+        let count = self.uint()?;
+        if !(1..=MAX_ADDRESSES as u32).contains(&count) {
+            return Err(FrameError::BadAddressCount(count));
+        }
+        (0..count)
+            .map(|_| {
+                let mut octets = [0; 16];
+                for four in octets.chunks_exact_mut(4) {
+                    four.copy_from_slice(&self.uint()?.to_le_bytes());
+                }
+                Ok(IpAddr::V6(Ipv6Addr::from(octets)).to_canonical())
+            })
+            .collect()
+    }
+
     fn close(self, has_fd: bool) -> Result<(), FrameError> {
         if self.pos != self.bytes.len() {
             return Err(FrameError::TrailingBytes(self.bytes.len() - self.pos));
@@ -411,6 +510,12 @@ impl<'a> Body<'a> {
 mod tests {
     use super::*;
 
+    fn some_addresses() -> Vec<IpAddr> {
+        ["192.0.2.7", "2001:db8::1"]
+            .map(|address| address.parse().unwrap())
+            .to_vec()
+    }
+
     fn to_proxy() -> Vec<ToProxy> {
         vec![
             ToProxy::Hello { version: VERSION },
@@ -419,6 +524,7 @@ mod tests {
             ToProxy::Allow {
                 ask: 7,
                 grant: 0x0123_4567_89ab_cdef,
+                addresses: some_addresses(),
             },
             ToProxy::Refuse {
                 ask: 8,
@@ -428,10 +534,18 @@ mod tests {
             ToProxy::Open {
                 ask: 9,
                 grant: u64::MAX,
-                host: "example.com".into(),
+                addresses: some_addresses(),
                 port: 443,
             },
             ToProxy::Ended { grant: 1 << 40 },
+            ToProxy::Lookup {
+                ask: 10,
+                host: "example.com".into(),
+            },
+            ToProxy::Fail {
+                ask: 11,
+                reason: Failure::ResolutionFailed,
+            },
         ]
     }
 
@@ -450,6 +564,10 @@ mod tests {
                 reason: Failure::TimedOut,
             },
             ToCore::Faulted { ask: 5 },
+            ToCore::Found {
+                ask: 6,
+                addresses: some_addresses(),
+            },
         ]
     }
 
@@ -521,6 +639,41 @@ mod tests {
             });
             assert_eq!(ToCore::decode(&bytes), Err(FrameError::BadPort(port)));
         }
+    }
+
+    #[test]
+    fn a_frame_names_at_least_one_address_and_at_most_the_bound() {
+        let found = |count: usize| {
+            frame(op::FOUND, false, |out| {
+                wire::write_uint(out, 1);
+                wire::write_uint(out, count as u32);
+                out.resize(out.len() + 16 * count, 0);
+            })
+        };
+        assert!(ToCore::decode(&found(MAX_ADDRESSES)).is_ok());
+        for count in [0, MAX_ADDRESSES + 1] {
+            assert_eq!(
+                ToCore::decode(&found(count)),
+                Err(FrameError::BadAddressCount(count as u32))
+            );
+        }
+    }
+
+    /// One address has one spelling on both sides of the link, so that the core
+    /// compares addresses and never spellings.
+    #[test]
+    fn an_ipv4_mapped_address_arrives_as_the_ipv4_address_it_is() {
+        let found = ToCore::Found {
+            ask: 1,
+            addresses: vec!["::ffff:192.0.2.7".parse().unwrap()],
+        };
+        assert_eq!(
+            ToCore::decode(&found.encode()),
+            Ok(ToCore::Found {
+                ask: 1,
+                addresses: vec!["192.0.2.7".parse().unwrap()],
+            })
+        );
     }
 
     #[test]

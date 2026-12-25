@@ -302,6 +302,11 @@ command = "/usr/bin/foot"
 # file declares exactly one realm. A realm launched from a template has that
 # template's lists.
 #
+# EVERY NAME ON IT MUST LEAD SOMEWHERE. Before the card is drawn the names are
+# looked up, and the grant reaches each host at the addresses it had then and no
+# others. If one of them has no address, no card is shown and the agent is
+# answered "unavailable" for the whole list.
+#
 # What it does not do: guess. A page that pulls something from a host not listed
 # here has that one request refused, and only an agent's petition asks for more.
 #

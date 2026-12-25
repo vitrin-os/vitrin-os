@@ -140,10 +140,10 @@ the same line.
   the host's own loopback, the local network and the internet included. It
   parses bytes that hostile apps write (SOCKS5 and HTTP `CONNECT`), so a parser
   flaw in it is a way out of a realm. Wanted: a connection made that the core
-  did not admit; one that goes to another endpoint than the grant names, or
-  serves another realm; one that outlives its grant; a confined realm that
-  reaches the proxy's own socket or the host's network by any other route. That
-  a *name* is resolved again for every connection is the known gap below.
+  did not admit; one that goes to another endpoint than the grant names, or to
+  an address that was not on its consent card, or serves another realm; one that
+  outlives its grant; a confined realm that reaches the proxy's own socket or
+  the host's network by any other route.
 - [`crates/vitrin-protocol/`](crates/vitrin-protocol) — decoders reachable
   from untrusted input.
 - [`protocol/vitrin-v0.xml`](protocol/vitrin-v0.xml) — design-level
@@ -386,16 +386,23 @@ does not spend a weekend on something the project already says out loud:
   under a key that says nothing about buses; name the `realm.toml` `binds` list
   too, because a `default` realm carrying that bind is not the configuration
   this bullet describes as closed.
-- **An `egress` grant over a name does not pin the name's addresses.** The
-  proxy resolves the name on the host for every connection, so whoever controls
-  its DNS after the human approved decides where the next connection goes, and
-  that can be the host's own loopback. A grant over an address has no such gap.
-  The pin is P2.7.4 ([#198](https://github.com/vitrin-os/vitrin-os/issues/198)).
-  The scripted `ssh localhost` adversarial suite, with the packet capture that
-  would show a realm without a grant sending nothing, is P2.7.6
+- **An `egress` petition for a name looks the name up before anybody approves
+  it.** The addresses go on the consent card and into the grant row, which is
+  what stops a later DNS rebind
+  ([#198](https://github.com/vitrin-os/vitrin-os/issues/198)). The cost is that a
+  principal with no grant at all can have the egress proxy look up names it
+  chose, and learn which of them have an address: eight at once and then one
+  every ten seconds for each identity, on any number of connections
+  (`PETITION_LOOKUP_BURST` in `crates/vitrin-core/src/egress.rs`). A way past
+  that rate is a vulnerability; the lookup itself is published in
+  `docs/book/src/limits.md`.
+- **The egress claims are measured for a realm's own connections, not by
+  capture.** The scripted `ssh localhost` adversarial suite, with the packet
+  capture that would show a realm without a grant sending nothing, is P2.7.6
   ([#200](https://github.com/vitrin-os/vitrin-os/issues/200)) and is not
-  written; `tests/integration/test_real_egress.py` states what it covers and
-  what it does not.
+  written; `tests/integration/test_real_egress.py` and
+  `tests/integration/test_real_egress_pin.py` state what they cover and what
+  they do not.
 - **Same-uid separation is not attempted.** The `0700` runtime directory
   bounds other *users* of the machine, not other processes of this user.
 - **Realm identity is possession of a file descriptor.** The core hands

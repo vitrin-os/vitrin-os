@@ -1019,10 +1019,13 @@ class Realm(_Proxy):
         through its realm's proxy address. ``"egress_template:NAME"`` asks
         for every endpoint of a list the operator wrote in ``realm.toml``
         (P2.7.5): one prompt that shows them all, and one grant. A name the
-        realm has no list for resolves ``Unsupported``. This SDK has no call
-        that asks for a connected socket of the agent's own. ``egress`` over any other
-        resource or beside another verb, any other verb over ``net:``, and any
-        other selector resolve ``Unsupported``.
+        realm has no list for resolves ``Unsupported``. A host name is looked
+        up before the human is asked, and the grant reaches the addresses it
+        led to then and no others (P2.7.4); one with no address, alone or on
+        a list, resolves ``RealmUnavailable``. This SDK has no call that asks for a
+        connected socket of the agent's own. ``egress`` over any other
+        resource or beside another verb, any other verb over ``net:``, and
+        any other selector resolve ``Unsupported``.
 
         The five new ids follow the multi-new_id rule by construction:
         allocated contiguously from the strictly-increasing watermark

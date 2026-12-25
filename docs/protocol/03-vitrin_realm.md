@@ -195,9 +195,18 @@ death.
   is shown and approves, a path is a secret the picker chooses. A `net:`
   petition names `egress` and no other verb, and an `egress` petition carries
   one `net:` selector or one `egress_template:` name; every other pairing
-  resolves `unsupported` whole. The
-  reference core serves the prefix since P2.7.3, and a deployment with no egress
-  proxy answers each use `internal`.
+  resolves `unsupported` whole. A
+  host that is a DNS name is looked up once, by the egress proxy, **before the
+  human is asked**: the prompt shows the addresses, and the grant is
+  [pinned](./04-vitrin_grant.md#a-net-grant-is-pinned-to-addresses) to them.
+  The petition waits for that under every policy, and a name with no address
+  resolves `unavailable`. So the name leaves the machine for a petitioner nobody
+  has approved yet, and a server MUST bound how often it looks one up for a
+  verified identity, across all of that identity's connections; a petition past
+  the bound waits its turn. (This core: eight petitions at once, then one every
+  ten seconds.) The reference core serves the prefix since P2.7.3. With no
+  egress proxy it resolves a petition for a name `unavailable`, and answers
+  each use of a grant over an address `internal`.
 - **`egress_template:NAME` is a shorter way to write several `net:`
   selectors** *(version 2, served since P2.7.5)*, for `egress` alone on the same
   terms. `NAME` is a list of endpoints the deployment has written down for this
@@ -205,7 +214,10 @@ death.
   petition, one prompt and one grant, and the prompt shows the endpoints, never
   the name in their place. A name this realm has no list for resolves
   `unsupported`, so a petitioner can learn which names a realm has a list under,
-  though not what a list holds. See [the `egress_template:`
+  though not what a list holds. It waits until every name on the list has been
+  looked up, and one with no address makes the whole petition `unavailable`; its
+  names are the operator's, so it counts as one petition against the bound
+  above. See [the `egress_template:`
   prefix](./04-vitrin_grant.md#the-egress_template-resource-prefix).
 - **`node:ID` is the second normative grammar** *(served since P2.2.6)*. It
   names one node of the realm view's semantic tree, by the id the view serves,
@@ -264,7 +276,9 @@ on delivery classification and ordering.
   outcome: `denied` (the human said no, to this petition or to all of them with
   the dead-man switch), `timed_out` (the prompt expired
   unanswered — petitioning again later is legal), `unavailable` (the realm was
-  unknown, vacant, or closed while the petition was pending), `unsupported`
+  unknown, vacant, or closed while the petition was pending, or an `egress`
+  petition names a host that [has no
+  address](./04-vitrin_grant.md#a-net-grant-is-pinned-to-addresses)), `unsupported`
   (well-formed but refused by policy: a durable rung without provenance, a set
   reserved flag, an unserved resource prefix or verb), or `busy` (the
   identity's pending-petition admission cap was reached, or the human refused one

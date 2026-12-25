@@ -213,8 +213,8 @@
 //! event, which every one of them still gets; it says nothing about this
 //! file. A stale run is the *same* act judged the same way (node, expected
 //! epoch, current epoch, cause), so two different stale answers are still
-//! two lines. A refused connection is likewise told apart by where it was to
-//! and who asked (P2.7.3).
+//! two lines. A refused connection is likewise told apart by where it was to,
+//! who asked (P2.7.3), what the name led to and why it was refused (P2.7.4).
 //!
 //! **Neither can be beaten by never repeating.** Node ids, epochs, hosts and
 //! grants are the agent's to choose, so distinct runs are bounded as well:
@@ -395,6 +395,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Write as _};
+use std::net::IpAddr;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -408,7 +409,7 @@ use vitrin_protocol::generated::vitrin_grant::{
 
 use crate::egress::ConnectId;
 use crate::enforcement::{EgressAsk, EgressAsker, UseKind, UseOutcome};
-use crate::grants::{GrantId, Issuer, NetSelector, PersistenceRung, RealmId};
+use crate::grants::{GrantId, HostPins, Issuer, NetSelector, OutOfReach, PersistenceRung, RealmId};
 use crate::identity::{PrincipalIdentity, RejectionCause};
 use crate::input::SeatInputKind;
 use crate::petitions::{ConnectionId, EffectiveAuthority, PetitionId};
@@ -705,7 +706,9 @@ impl ActuationDetail {
 }
 
 /// The connection an `egress` use asked for, and nothing for any other verb.
-/// The host is text a client or an app chose: escaped, never parsed.
+/// The host is text a client or an app chose: escaped, never parsed. What it
+/// was looked up to be is there when it was (P2.7.4): the addresses, or why
+/// there were none.
 fn write_connect(out: &mut String, connect: Option<&EgressAsk>) {
     let Some(ask) = connect else {
         return;
@@ -720,7 +723,24 @@ fn write_connect(out: &mut String, connect: Option<&EgressAsk>) {
             field_display(out, "realm", realm);
         }
     }
+    match ask.found() {
+        Some(Ok(addresses)) => field_addresses(out, "resolved_addrs", addresses),
+        Some(Err(reason)) => field_str(
+            out,
+            "lookup_failed",
+            vitrin_protocol::terminals::egress_failure_label(*reason),
+        ),
+        None => {}
+    }
     close_object(out);
+}
+
+/// Why a refused connection was outside its grant, and nothing for any other
+/// refusal: `name_not_in_grant`, or `address_not_in_pin` for a rebind.
+fn write_reach(out: &mut String, reach: Option<OutOfReach>) {
+    if let Some(why) = reach {
+        field_str(out, "refusal_reason", why.label());
+    }
 }
 
 /// The `input` member of a `use_decision`: what the actuation did, or an
@@ -913,6 +933,9 @@ pub(crate) enum Event<'a> {
         grant_id: Option<GrantId>,
         /// Which consent path decided; `Some` exactly for `granted`.
         issuer: Option<Issuer>,
+        /// The addresses each host of an `egress` grant leads to (P2.7.4),
+        /// `None` for every other: what later connections are compared with.
+        pinned: Option<&'a HostPins>,
     },
     /// One enforcement-chokepoint decision -- allowed or refused, capture
     /// or actuation. The B1 fields (`frame`, `epoch`) live here.
@@ -1882,10 +1905,18 @@ impl Event<'_> {
                 effective,
                 grant_id,
                 issuer,
+                pinned,
             } => {
                 field_display(out, "connection", connection);
                 field_u64(out, "grant_wire_id", u64::from(grant_wire_id));
                 field_str(out, "outcome", outcome_label(outcome));
+                if let Some(pinned) = pinned {
+                    open_object(out, "pinned_addrs");
+                    for (host, addresses) in pinned.iter() {
+                        field_addresses(out, host, addresses.addresses());
+                    }
+                    close_object(out);
+                }
                 match grant_id {
                     Some(id) => field_display(out, "grant_id", id),
                     None => field_null(out, "grant_id"),
@@ -2006,6 +2037,9 @@ impl Event<'_> {
                         write_frame(out, None);
                         write_tree(out, None);
                     }
+                    // Never recorded: the caller journals the decision it
+                    // leads to ([`crate::principal`]).
+                    UseOutcome::Resolving { .. } => {}
                     // **`stale`** (P2.3.2): authorized, judged stale by the
                     // compare-and-swap, not performed, answered
                     // `vitrin_grant.stale` (never coalesced, so always
@@ -2035,7 +2069,11 @@ impl Event<'_> {
                         write_frame(out, None);
                         write_tree(out, None);
                     }
-                    UseOutcome::Refused { code, voiced } => {
+                    UseOutcome::Refused {
+                        code,
+                        voiced,
+                        reach,
+                    } => {
                         field_str(out, "decision", "refused");
                         // The row the use was judged against, when one
                         // exists: a rate-limited, revoked, or expired use
@@ -2051,6 +2089,7 @@ impl Event<'_> {
                         // was coalesced away under the delivery
                         // classification's MAY-bounds.
                         field_bool(out, "refusal_voiced", voiced);
+                        write_reach(out, reach);
                         write_frame(out, None);
                         write_tree(out, None);
                     }
@@ -2079,9 +2118,10 @@ impl Event<'_> {
                 }
                 field_str(out, "verb", verb_label(verb));
                 match answer {
-                    RunAnswer::Denied(code) => {
+                    RunAnswer::Denied(code, reach) => {
                         field_str(out, "decision", "refused");
                         field_str(out, "refusal", refusal_label(code));
+                        write_reach(out, reach);
                     }
                     // The same members, in the same places, as the entry
                     // that opened the run.
@@ -3200,6 +3240,19 @@ fn field_display(out: &mut String, k: &str, v: impl std::fmt::Display) {
     push_json_string(out, &v.to_string());
 }
 
+/// A list of IP addresses, each as its canonical text.
+fn field_addresses(out: &mut String, k: &str, addresses: &[IpAddr]) {
+    key(out, k);
+    out.push('[');
+    for (i, address) in addresses.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_string(out, &address.to_string());
+    }
+    out.push(']');
+}
+
 fn field_u64(out: &mut String, k: &str, v: u64) {
     key(out, k);
     let _ = write!(out, "{v}");
@@ -3297,7 +3350,8 @@ impl std::error::Error for RecorderError {
 /// What a refusal run repeats, beside its grant and verb.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunAnswer {
-    Denied(Refusal),
+    /// With why, for a connection outside its grant.
+    Denied(Refusal, Option<OutOfReach>),
     /// The same act, judged stale the same way.
     Stale {
         node: u32,
@@ -3781,10 +3835,10 @@ impl Recorder {
                 verb,
                 grant_row,
                 connect,
-                outcome: &UseOutcome::Refused { code, .. },
+                outcome: &UseOutcome::Refused { code, reach, .. },
                 ..
             } => {
-                let answer = RunAnswer::Denied(code);
+                let answer = RunAnswer::Denied(code, reach);
                 self.note_refusal(connection, grant_wire_id, grant_row, verb, connect, answer)
             }
             Event::UseDecision {
@@ -5007,6 +5061,7 @@ pub(crate) mod tests {
         let refused = UseOutcome::Refused {
             code: Refusal::RateLimited,
             voiced: true,
+            reach: None,
         };
         let owed = UseOutcome::Owed {
             grant: GrantId::from_u64_for_test(9),
@@ -5159,6 +5214,7 @@ pub(crate) mod tests {
         let refused = UseOutcome::Refused {
             code: Refusal::RateLimited,
             voiced: true,
+            reach: None,
         };
         // Three shapes: an admitted capture, a refusal judged against a
         // live row (rate limiting), and a refusal with no row at all (a
@@ -5166,6 +5222,7 @@ pub(crate) mod tests {
         let not_granted = UseOutcome::Refused {
             code: Refusal::NotGranted,
             voiced: true,
+            reach: None,
         };
         let live_row = Some(GrantId::from_u64_for_test(9));
         for (verb, grant_row, detail, outcome) in [
@@ -5373,6 +5430,7 @@ pub(crate) mod tests {
             }),
             grant_id: Some(GrantId::from_u64_for_test(1)),
             issuer: Some(Issuer::ScriptedConsent),
+            pinned: None,
         });
         rec.record(Event::PetitionResolved {
             connection: ConnectionId::from_u64_for_test(1),
@@ -5381,6 +5439,7 @@ pub(crate) mod tests {
             effective: None,
             grant_id: None,
             issuer: None,
+            pinned: None,
         });
 
         let entries = read_log(&path);
@@ -6046,6 +6105,7 @@ pub(crate) mod tests {
         let refused = UseOutcome::Refused {
             code: Refusal::NotGranted,
             voiced: false,
+            reach: None,
         };
         rec.record(Event::UseDecision {
             connection: ConnectionId::from_u64_for_test(1),
@@ -6223,6 +6283,7 @@ pub(crate) mod tests {
             outcome: &UseOutcome::Refused {
                 code: Refusal::NotGranted,
                 voiced: true,
+                reach: None,
             },
         });
         rec.finish();
@@ -6252,6 +6313,7 @@ pub(crate) mod tests {
             let ask = EgressAsk {
                 endpoint: crate::grants::NetEndpoint { host, port: 443 },
                 asker: EgressAsker::Realm(RealmId::new(realm)),
+                looked_up: None,
             };
             rec.record(Event::UseDecision {
                 connection: ConnectionId::from_u64_for_test(1),
@@ -6264,6 +6326,7 @@ pub(crate) mod tests {
                 outcome: &UseOutcome::Refused {
                     code: Refusal::NotGranted,
                     voiced: true,
+                    reach: None,
                 },
             });
         };

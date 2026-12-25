@@ -205,7 +205,7 @@ pub(crate) mod render;
 
 use vitrin_protocol::generated::vitrin_grant::Verb;
 
-use crate::grants::{PersistenceRung, RealmId};
+use crate::grants::{HostPins, PersistenceRung, RealmId};
 use crate::identity::PrincipalIdentity;
 use crate::paint::canvas::{Canvas, Rect};
 use crate::paint::centered;
@@ -283,6 +283,10 @@ pub(crate) struct PromptContent {
     /// ([`crate::petitions`] admits the verb over nothing else), and here for
     /// [`Self::command`]'s reason: the verb's line says "named above".
     pub endpoints: Vec<crate::grants::NetSelector>,
+    /// **The addresses each of those endpoints' hosts leads to** (P2.7.4, issue
+    /// #198), which are the only ones an approval reaches: the grant row is then
+    /// pinned to these. Empty exactly when `endpoints` is.
+    pub pinned: HostPins,
     /// **The interactive panel this card draws**, or `None` for the ordinary
     /// one-shot prompt.
     ///
@@ -809,8 +813,12 @@ impl ConsentSurface {
     ///
     /// Accepted deliberately, on three grounds. It **fails closed**: an
     /// unanswerable prompt hits the consent timeout and resolves `timed_out`,
-    /// so the outcome is refusal, never a silent grant. It is **not reachable
-    /// in practice**: the card is 560x381 against a 1280x800 default. And the
+    /// so the outcome is refusal, never a silent grant. It takes a **small
+    /// output**: the plain card is 560x381 against a 1280x800 default. An
+    /// `egress` card is as tall as what it names, and a petitioner picks that:
+    /// 741 rows for a short host with [`vitrin_egress_proxy::MAX_ADDRESSES`]
+    /// of the longest addresses, 860 with the widest host too (`limits.md`
+    /// publishes it). None of that may be left off the card instead. And the
     /// fix would be **responsive layout** — a card that reflows to its output
     /// — which is presentation policy PRD Doc 2 §2 keeps out of the core, and
     /// would mean the golden could only ever pin one of infinitely many
@@ -1020,6 +1028,7 @@ pub(crate) mod tests {
             // card is a separate fixture beside it.
             command: None,
             endpoints: Vec::new(),
+            pinned: HostPins::default(),
             // No panel: this fixture backs `consent_prompt_golden`, and the
             // golden is the load-bearing proof that adding the interactive
             // path changed nothing about the card this core actually draws.
@@ -1248,8 +1257,19 @@ pub(crate) mod tests {
             max_event_rate: std::num::NonZeroU32::new(20).unwrap(),
             command: None,
             endpoints: Vec::new(),
+            pinned: HostPins::default(),
             panel: None,
         }
+    }
+
+    pub(crate) fn pins(hosts: &[(&str, &[&str])]) -> HostPins {
+        let mut pins = HostPins::default();
+        for (host, addresses) in hosts {
+            let addresses: Vec<_> = addresses.iter().map(|ip| ip.parse().unwrap()).collect();
+            let addresses = crate::grants::PinnedAddrs::new(&addresses);
+            pins.pin(host, addresses.expect("the fixture has addresses"));
+        }
+        pins
     }
 
     /// The fixture behind [`consent_prompt_egress_golden`].
@@ -1259,6 +1279,7 @@ pub(crate) mod tests {
             persistence: PersistenceRung::WhileRunning,
             endpoints: vec![crate::grants::NetSelector::parse("net:api.example.com:443")
                 .expect("the fixture endpoint parses")],
+            pinned: pins(&[("api.example.com", &["192.0.2.7", "2001:db8::7"])]),
             ..designate_fixture()
         }
     }
@@ -1281,6 +1302,13 @@ pub(crate) mod tests {
                         .expect("the fixture endpoint parses")
                 })
                 .collect(),
+            pinned: pins(&[
+                ("www.example.com", &["192.0.2.7", "2001:db8::7"]),
+                ("static.example.com", &["198.51.100.4", "198.51.100.5"]),
+                ("fonts.example.net", &["203.0.113.9", "2001:db8:f::9"]),
+                ("192.0.2.10", &["192.0.2.10"]),
+                ("2001:db8::1", &["2001:db8::1"]),
+            ]),
             ..egress_fixture()
         }
     }

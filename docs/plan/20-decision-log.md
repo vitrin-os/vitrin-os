@@ -1956,6 +1956,13 @@ The card renders it as `- designate_file: ` followed by that text. Four facts it
 
 > **AMENDED AGAIN 2026-12-24 BY P2.7.5 ([#199](https://github.com/vitrin-os/vitrin-os/issues/199)): "the host and port named above" IS NOW "each host and port named above".** A petition can name an egress template, and the card then lists several endpoints under `Connects to`. One line of copy serves both cases, and "the host and port" would be false of a list. Nothing else in the line moved, and the pending sign-off covers this word too.
 
+> **AMENDED 2026-12-24 BY P2.7.4 ([#198](https://github.com/vitrin-os/vitrin-os/issues/198)): WHAT THE STAGED CLAUSE SAYS IS ON THE CARD, AS A LABEL AND NOT AT THE END OF THE LINE.**
+> The pin exists, so the clause ` - it reaches only the addresses that name pointed to when you approved` is due. Appended, it takes the `egress` line past the three lines a catalogue line may have, and `every_catalogue_line_fits_untruncated` refuses it. The card has a field for the addresses themselves, which this entry did not foresee, and its label carries the clause:
+>
+> > Only at the addresses that name points to now
+>
+> Under it stand all of them, never cut short. The tense moved with the place: the human reads it before approving, and *now* is when the addresses were looked up. A petition for a literal address has no such field, because the endpoint above is the address (an IPv4 address written as an IPv6 one has it, because it does not look like what it is). A template's card has it once for all of its names, in the plural (`Only at the addresses those names point to now`), and that list alone may be cut: it takes the lines a full template leaves, shows the addresses on this machine first and those on private networks next, and ends in how many it does not show. The `egress` line is unchanged. **The owner's sign-off is still pending**, and this label is part of what it covers.
+
 **`publish_tree` — DEFERRED to P2.4.1, with the fail-closed path named.** There is no bit to review. When P2.4.1 allocates 256, `UNSERVED_VERB_BITS` (derived as `Verb::VALID_MASK & !SERVED_VERB_BITS`) picks it up as unserved without anyone's help, and `the_verb_catalogue_covers_every_servable_verb` goes red until a human classifies the new bit as served-with-copy or unserved — which is the tripwire [02-phase-2-semantic-epochs.md](02-phase-2-semantic-epochs.md) §5 already names as P2.4.1's acceptance criterion. Its copy is reviewed then, against the row that serves it (P2.4.2), and not now against a design.
 
 ---

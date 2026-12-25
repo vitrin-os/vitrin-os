@@ -1853,7 +1853,7 @@ jobs:
         if: hashFiles('tests/integration/run.sh') != ''
         run: |
           missing=0
-          for gate in test_real_app.py test_real_capture_fidelity.py test_real_actuation.py test_real_deadman.py test_real_consent.py test_demo.py test_real_ransomware.py test_real_semantic_firefox.py test_real_a11y_isolation.py test_real_semantic_delta_size.py test_real_node_stability.py test_real_epoch_cas.py test_real_native_tree.py; do
+          for gate in test_real_app.py test_real_capture_fidelity.py test_real_actuation.py test_real_deadman.py test_real_consent.py test_demo.py test_real_ransomware.py test_real_ssh_localhost.py test_real_semantic_firefox.py test_real_a11y_isolation.py test_real_semantic_delta_size.py test_real_node_stability.py test_real_epoch_cas.py test_real_native_tree.py; do
             if [ ! -f "tests/integration/$gate" ]; then
               echo "::error::named milestone gate tests/integration/$gate is missing -- unittest discover would not collect it and this job would stay green with that milestone's evidence contributing nothing. Restore it, or retire it from run.sh's MILESTONE_GATES, this list, and tests/integration/README.md's gate table together."
               missing=1
@@ -1994,6 +1994,14 @@ jobs:
         run: |
           sudo apt-get install -y -qq xvfb libxtst6 libegl1 libgl1-mesa-dri \
             libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxi6 libxrandr2
+
+      - name: Install sshd and tcpdump for the ssh-localhost gate
+        # `test_real_ssh_localhost.py` (P2.7.6, #200) runs an `sshd` of its own
+        # on a loopback port and captures packets in a realm's network
+        # namespace, both as the runner's user. The other programs it needs are
+        # on the image or in install-deps.sh.
+        if: hashFiles('tests/integration/run.sh') != ''
+        run: sudo apt-get install -y -qq openssh-server tcpdump
 
       - name: Warm build (workspace)
         # Separates compile time from the suite's 10-minute budget: vitrind

@@ -41,7 +41,6 @@ from __future__ import annotations
 
 import base64
 import http.server
-import itertools
 import os
 import pathlib
 import signal
@@ -53,17 +52,11 @@ import time
 import unittest
 
 from harness import await_shims, exe_identity, file_identity
-from egress_realm import CURL, REALM_ENV, EgressRealm
+from egress_realm import CURL, REALM_ENV, REST_S, EgressRealm, ms
 
 from vitrin_os import errors
 from vitrin_os.protocol import Persistence
 from vitrin_os.wire import MessageDecoder, MessageEncoder
-
-#: Connections a realm may ask for at once before the proxy spaces them out
-#: (`ASKS_PER_SEC`), less a margin for the `curl` beside them.
-BURST = 40
-#: How long the proxy takes to forgive a whole burst.
-REST_S = 1.2
 
 #: `vitrin_grant.get_egress` and `vitrin_egress.request_connect`. The SDK has no
 #: call for them, so this file writes the two frames.
@@ -121,10 +114,6 @@ def network_of(pid: int | str) -> str:
     return os.readlink(f"/proc/{pid}/ns/net")
 
 
-def ms(seconds: float) -> str:
-    return f"{seconds * 1000:.2f} ms"
-
-
 class RealEgress(EgressRealm):
     def setUp(self) -> None:
         super().setUp()
@@ -164,48 +153,27 @@ class RealEgress(EgressRealm):
         """Watch a grant end at `end_at`, by calling `end` if it needs it.
 
         Returns how long after that instant the first `CONNECT` refused was
-        asked. The refusals after it join the control.
+        asked.
         """
         port = self.origin.port
-        live = self.order(run=[CURL, "-q", "-sSN", "--max-time", "60", f"http://127.0.0.1:{port}/drip"])
-        # Asking is under way well before the end, and goes flat out about ten
-        # questions before it, with most of the proxy's burst still to come.
-        asking = self.order(
-            ask=["127.0.0.1", port],
-            at=end_at - 0.5,
-            flat_out=end_at - self.lead,
-            count=400,
-            after_refusal=10,
+        drip = f"http://127.0.0.1:{port}/drip"
+        seen = self.watch_a_grant_end(
+            name, end_at, end, host="127.0.0.1", port=port,
+            live={"run": [CURL, "-q", "-sSN", "--max-time", "60", drip]},
         )
-        if end is not None:
-            time.sleep(max(0.0, end_at - time.monotonic()))
-            end_at = time.monotonic()
-            end()
-        answers = self.report(asking)["answers"]
-        self.connects += len(answers)
-        cut = self.report(live)
-
-        admitted = list(itertools.takewhile(lambda a: not a["refused"], answers))
-        refused = answers[len(admitted):]
-        self.assertTrue(refused, f"{name}: still admitted after {len(answers)}")
-        self.assertTrue(all(a["refused"] for a in refused), f"{name}: admitted again")
-        self.control += [a["answered"] - a["asked"] for a in refused[1:]]
-        self.assertGreater(len(admitted), 1, f"{name}: too few were admitted before the end")
-        # The last one may have been cut between its admission and its 200.
-        self.assertEqual({a["status"] for a in admitted[:-1]}, {200})
+        self.connects += seen.asked
+        cut = seen.live
         # 18: the transfer closed early. 56: the connection was reset.
         self.assertIn(cut["status"], (18, 56), cut["stderr"])
         dripped = len(base64.b64decode(cut["stdout"]))
         self.assertTrue(0 < dripped < 6000, f"{name}: the live transfer had {dripped} bytes")
-        self.assertGreater(cut["ended"], end_at, f"{name}: the live transfer ended first")
 
-        outlived = max(0.0, refused[0]["asked"] - end_at)
         print(
-            f"[real-egress] {name}: {len(admitted)} admitted; the first refused CONNECT was asked "
-            f"{ms(outlived)} after the end and answered {ms(refused[0]['answered'] - end_at)} "
-            f"after it; the live curl stopped {ms(cut['ended'] - end_at)} after it"
+            f"[real-egress] {name}: {seen.admitted} admitted; the first refused CONNECT was asked "
+            f"{ms(seen.outlived)} after the end and answered {ms(seen.refused)} "
+            f"after it; the live curl stopped {ms(cut['ended'])} after it"
         )
-        return outlived
+        return seen.outlived
 
     # -- the gate -----------------------------------------------------------
 
@@ -275,9 +243,8 @@ class RealEgress(EgressRealm):
         slow.close()
 
         # The control: a whole question and its answer.
-        time.sleep(REST_S)
-        self.control = [a["answered"] - a["asked"] for a in self.ask(other.port, BURST)]
-        self.lead = max(0.005, 10 * statistics.median(self.control))
+        self.measure_control("127.0.0.1", other.port)
+        self.connects += len(self.control)
         print()
 
         # The holder leaves.

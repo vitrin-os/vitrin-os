@@ -396,11 +396,14 @@ does not spend a weekend on something the project already says out loud:
   (`PETITION_LOOKUP_BURST` in `crates/vitrin-core/src/egress.rs`). A way past
   that rate is a vulnerability; the lookup itself is published in
   `docs/book/src/limits.md`.
-- **The egress claims are measured for a realm's own connections, not by
-  capture.** The scripted `ssh localhost` adversarial suite, with the packet
-  capture that would show a realm without a grant sending nothing, is P2.7.6
-  ([#200](https://github.com/vitrin-os/vitrin-os/issues/200)) and is not
-  written; `tests/integration/test_real_egress.py` and
+- **The egress claims are about a realm, and about the attempts a script
+  makes.** `tests/integration/test_real_ssh_localhost.py` (P2.7.6,
+  [#200](https://github.com/vitrin-os/vitrin-os/issues/200)) captures packets in
+  a realm's own network namespace while an app without a grant tries the ways
+  out it knows, and counts none leaving. That is not a proof that there is no
+  other way, and it says nothing about the egress proxy, which runs outside
+  every realm with your whole network. That file,
+  `tests/integration/test_real_egress.py` and
   `tests/integration/test_real_egress_pin.py` state what they cover and what
   they do not.
 - **Same-uid separation is not attempted.** The `0700` runtime directory

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The network outside the realm, for the address-pin gate (P2.7.4, issue #198).
+"""The network outside the realm, for the address-pin gate (P2.7.4, issue #198)
+and the ssh-localhost gate (P2.7.6, issue #200).
 
 A process of its own, because it moves itself into namespaces the rest of the
 gate has no business in. In a network namespace of its own it may listen on port
@@ -12,10 +13,13 @@ of its socket, which no network namespace separates.
 It is no part of the product and nothing here is a stand-in for one: a DNS
 server, web servers and a namespace are what surrounds the proxy on any host.
 
-    egress_outside.py PROXY SOCKET ADDRESS...
+    egress_outside.py PROXY SOCKET [--tls=PEM] ADDRESS...
 
 One web server listens on each ADDRESS, all on one port, and answers a request
-for `/x` with `ADDRESS /x`, so a page says who served it. Orders come one JSON
+for `/x` with `ADDRESS /x`, so a page says who served it. The port is one the
+kernel chose, or 443 and spoken to over TLS with `--tls`, whose file holds the
+key and the certificate: this network namespace is the process's own, so it may
+listen there without being root on the host. Orders come one JSON
 object a line on stdin, and each has a one-line answer on stdout. The first line
 out is `{"port": N}`, unasked.
 
@@ -35,6 +39,7 @@ import os
 import pathlib
 import socket
 import socketserver
+import ssl
 import struct
 import subprocess
 import sys
@@ -128,6 +133,21 @@ class Web(socketserver.StreamRequestHandler):
 
 class WebServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
+    tls: ssl.SSLContext | None = None
+
+    def finish_request(self, request: socket.socket, client_address: object) -> None:
+        """On the connection's own thread, so a handshake nobody makes holds up
+        no one else."""
+        if self.tls is not None:
+            request = self.tls.wrap_socket(
+                request, server_side=True, do_handshake_on_connect=False
+            )
+        super().finish_request(request, client_address)
+
+    def handle_error(self, request: object, client_address: object) -> None:
+        # A tunnel that was opened and closed again has no handshake.
+        if not isinstance(sys.exception(), (ssl.SSLError, ConnectionError)):
+            super().handle_error(request, client_address)
 
 
 def serve(server: socketserver.BaseServer) -> None:
@@ -144,11 +164,15 @@ def start(proxy: str, listen: str) -> subprocess.Popen:
 
 
 def main(proxy: str, listen: str, addresses: list[str]) -> None:
+    port = 0
+    if addresses[0].startswith("--tls="):
+        WebServer.tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        WebServer.tls.load_cert_chain(addresses.pop(0).removeprefix("--tls="))
+        port = 443
     with tempfile.TemporaryDirectory() as files:
         # Before there is a second thread: a process with one cannot do it.
         move_outside(pathlib.Path(files))
         serve(socketserver.UDPServer(("127.0.0.1", 53), Dns))
-        port = 0
         for address in addresses:
             server = WebServer((address, port), Web)
             port = server.server_address[1]

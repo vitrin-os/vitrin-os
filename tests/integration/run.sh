@@ -54,6 +54,10 @@ MILESTONE_GATES=(
   test_real_consent.py          # M1.4, consent half (#138)
   test_demo.py                  # M1.5 exit gate (#110)
   test_real_ransomware.py       # M2.5, ransomware half (#193, ★P2.6.9; with ★P2.7.6 #200)
+  test_real_ssh_localhost.py    # M2.5, network half (#200, ★P2.7.6; with ★P2.6.9 #193):
+                                # nothing on the host can be reached from a realm,
+                                # a realm without a grant sends no packet, and one
+                                # designated host:443 works, expires and is revoked
   test_real_semantic_firefox.py # M2.2, semantic half (#331, ★P2.1.9; with ★P2.1.10 #332)
   test_real_a11y_isolation.py   # M2.2, isolation half (#332, ★P2.1.10; with ★P2.1.9 #331):
                                 # no route from a realm reaches the host session's
@@ -249,7 +253,7 @@ PROPERTY_GATES=(
                                 # transfer is measured, against a round trip
                                 # measured in the same run. Deliberately NOT a
                                 # milestone gate: M2.5's egress half is ★P2.7.6
-                                # (#200), unwritten. And P2.7.5 (#199): with an
+                                # (#200) above. And P2.7.5 (#199): with an
                                 # egress template configured, a denied petition
                                 # is one prompt and leaves every host on the
                                 # list refused.

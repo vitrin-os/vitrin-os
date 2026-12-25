@@ -867,11 +867,14 @@ the bullet below states in full.
   loopback included**: the claim is about realms, not about the system. A name
   is looked up before you are asked, the card shows its addresses, and the grant
   is pinned to them, so pointing the name elsewhere later reaches nothing
-  ([#198](https://github.com/vitrin-os/vitrin-os/issues/198)). One piece of this
-  is still missing. The adversarial `ssh localhost` suite, which captures packets to show that a realm
-  with no grant sends none, is not written (P2.7.6,
-  [#200](https://github.com/vitrin-os/vitrin-os/issues/200)), so milestone M2.5
-  is not met. The [limits page](docs/book/src/limits.md) has the rest.
+  ([#198](https://github.com/vitrin-os/vitrin-os/issues/198)). The adversarial
+  `ssh localhost` suite (P2.7.6,
+  [#200](https://github.com/vitrin-os/vitrin-os/issues/200)) tries the ways out
+  it knows from inside a realm and counts packets: none leave a realm with no
+  grant. Milestone M2.5 is still not met. Its other half, the ransomware gate
+  ([#193](https://github.com/vitrin-os/vitrin-os/issues/193)), has a step about a
+  forged file picker that is not written yet and will need real hardware to run.
+  The [limits page](docs/book/src/limits.md) has the rest.
 - **On bare metal at `--isolation=off`, a realm's app can plausibly open
   `/dev/input/event*` and keylog the human — including into other realms.**
   This is the sandbox hole above pointed at the one device the architecture

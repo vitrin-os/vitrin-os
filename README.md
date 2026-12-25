@@ -870,11 +870,11 @@ the bullet below states in full.
   ([#198](https://github.com/vitrin-os/vitrin-os/issues/198)). The adversarial
   `ssh localhost` suite (P2.7.6,
   [#200](https://github.com/vitrin-os/vitrin-os/issues/200)) tries the ways out
-  from inside a realm, each with a control, and counts packets: none leave a
-  realm with no grant. Milestone M2.5 is still not met. Its other half, the
-  ransomware gate, has a step that needs a run on real hardware
-  ([#193](https://github.com/vitrin-os/vitrin-os/issues/193)). The
-  [limits page](docs/book/src/limits.md) has the rest.
+  it knows from inside a realm and counts packets: none leave a realm with no
+  grant. Milestone M2.5 is still not met. Its other half, the ransomware gate
+  ([#193](https://github.com/vitrin-os/vitrin-os/issues/193)), has a step about a
+  forged file picker that is not written yet and will need real hardware to run.
+  The [limits page](docs/book/src/limits.md) has the rest.
 - **On bare metal at `--isolation=off`, a realm's app can plausibly open
   `/dev/input/event*` and keylog the human — including into other realms.**
   This is the sandbox hole above pointed at the one device the architecture

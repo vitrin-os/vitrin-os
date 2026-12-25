@@ -1132,8 +1132,8 @@ and `vitrin-egress-proxy`. Registered in `run.sh`'s `MILESTONE_GATES`, the READM
 gate table and `ci.yml`'s drift guard in the same commit. Watched failing on the
 six breakages the issue lists, each red on a different assertion (PR body).
 
-**M2.5 stays open.** Its other gate, ★P2.6.9, has a picker-spoofing rung that
-waits for a run on hardware.
+**M2.5 stays open.** Its other gate, ★P2.6.9, has a picker-spoofing rung whose
+assertions are not written yet and which then needs a run on hardware.
 
 **Deviation 1: the expected set of claim 3 has other members.** The issue lists
 `wayland-0`, the designation socket and *"the egress proxy's injected socket"*.
@@ -1153,12 +1153,25 @@ with a grant either, because a grant opens a socket and not a route, so that
 number would be zero both times. What the capture in the realm counts is any frame
 that is not from loopback to loopback, and any TLS record sent to the proxy's
 port. A second capture, in the network the proxy is in, counts the packets that
-come out.
+come out. What leaves there while the human is being asked is the lookup of the
+petition's name (P2.7.4), and it is counted apart.
 
-**What the measurement showed.** After a revoke on the grants panel the next
-connection is refused at once, but one that is open is closed only when the core
-has drawn the panel again: it queues its word to the proxy in the turn that
-revokes, and sends it after that turn's redraw. `limits.md` publishes the numbers.
+**Deviation 4: what a revoke's EOF is held against.** The issue compares both
+deltas with a round trip. The first refused connection is held against one. The
+EOF of the open connection is later than that by a redraw, so it is held against
+the answer to that first refusal, to within a round trip, and against twenty
+times what the core takes to draw a selection on the same panel. Every time is
+printed.
+
+**Deviation 5: whose session bus the control finds.** The issue has the `find`
+outside see `/run/user/<uid>/bus`. Where the machine has none, the gate starts a
+`dbus-daemon` of its own and finds that.
+
+**What the measurement showed.** When a grant ends the next connection is refused
+at once, but one that is open is closed only when the core has finished its turn:
+it queues its word to the proxy in the turn that ends the grant, and sends it
+after whatever that turn has to draw. A revoke on the grants panel always draws.
+`limits.md` publishes the numbers.
 
 ### E2.8 — IME workstream (begins)
 

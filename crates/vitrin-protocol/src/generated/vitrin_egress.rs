@@ -22,9 +22,9 @@ pub mod requests {
     /// open one outbound connection to a granted endpoint
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct RequestConnect {
-        /// the host half of the grant's net: selector, byte-exact, IPv6 literals WITHOUT brackets (max 253 bytes)
+        /// the host half of the granted host:port, byte-exact, IPv6 literals WITHOUT brackets (max 253 bytes)
         pub host: String,
-        /// the port half of the grant's net: selector; outside 1-65535 is fatal invalid_argument
+        /// the port half of the granted host:port; outside 1-65535 is fatal invalid_argument
         pub port: u32,
     }
 

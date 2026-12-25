@@ -2,7 +2,8 @@
 """A realm running the pinned Firefox on a page, for the E2.2 gates.
 
 Shared by ★P2.2.7 (`test_real_semantic_delta_size.py`) and ★P2.2.8
-(`test_real_node_stability.py`). Both drive shipped `vitrind` + the real C
+(`test_real_node_stability.py`), and booted by P2.7.5's prompt count
+(`test_real_egress_prompts.py`). Both drive shipped `vitrind` + the real C
 shim + the pinned Firefox ESR through a page under
 `shim/tests/firefox/pages/`, and both need the same boot, the same spine
 check and the same way of turning a node into a point an agent can click.
@@ -201,8 +202,19 @@ class FirefoxRealm(IntegrationTest):
         firefox = str(pathlib.Path(self.firefox_bin).resolve())
         return firefox, ["--profile", IN_REALM_HOME, "--no-remote", url], ()
 
-    def boot(self, page: pathlib.Path, suffix: str = "", landlock: str | None = None):
-        """A core whose realm runs Firefox on `page` (a file under PAGES)."""
+    def boot(
+        self,
+        page: pathlib.Path,
+        suffix: str = "",
+        landlock: str | None = None,
+        prefs: tuple[str, ...] = (),
+        **options: object,
+    ):
+        """A core whose realm runs Firefox on `page` (a file under PAGES).
+
+        `prefs` are lines after the template's, where the last one to name a
+        preference wins; `options` go to the core as they are.
+        """
         self._boots += 1
         rt = self.work / f"rt{self._boots}"
         rt.mkdir()
@@ -210,7 +222,7 @@ class FirefoxRealm(IntegrationTest):
         profile.mkdir(parents=True)
         for part in (rt / "data", rt / "data" / "vitrin", profile.parent, profile):
             part.chmod(0o700)
-        (profile / "user.js").write_text(PROFILE_TEMPLATE.read_text() + "".join(GATE_PREFS))
+        (profile / "user.js").write_text(PROFILE_TEMPLATE.read_text() + "".join(GATE_PREFS + prefs))
         env = dict(BASE_ENV)
         command, args, binds = self.launch(page.resolve().as_uri() + suffix)
         for attempt in range(1, BOOTS + 1):
@@ -226,6 +238,7 @@ class FirefoxRealm(IntegrationTest):
                     landlock=landlock,
                     runtime_dir=str(rt),
                     log_file=str(self.work / f"core{self._boots}.log"),
+                    **options,
                 )
             except CoreFailed as e:
                 if "helper_timeout" not in str(e) or attempt == BOOTS:

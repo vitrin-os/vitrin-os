@@ -2630,6 +2630,7 @@ impl PrincipalServer {
             grant_wire_id: petition.grant_wire_id,
             consent_wire_id: petition.consent_wire_id,
             resource: &petition.resource,
+            endpoints: &petition.endpoints(ctx.realms),
             requested: RequestedAuthority {
                 verbs: petition.verbs,
                 persistence: petition.persistence,

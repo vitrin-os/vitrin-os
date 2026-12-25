@@ -159,8 +159,8 @@ VERB_MASK = int(
 # `egress` (128, P2.7.2 / issue #196) is out for the version reason alone too:
 # `get_egress`, which mints its facet `vitrin_egress`, is `since="2"`. At
 # version 2 the reference core has served it since P2.7.3 (issue #197), for a
-# petition that names it alone over one `net:HOST:PORT`, and any other
-# deployment may decline it. This SDK can petition for it and has no codec for
+# petition that names it alone over one `net:HOST:PORT` or, since P2.7.5, one
+# `egress_template:NAME`, and any other deployment may decline it. This SDK can petition for it and has no codec for
 # the facet (see `messages.py`).
 # Those are refused "unsupported", and a petition mixing served and unserved
 # verbs is refused whole — the core never silently narrows a verb set.

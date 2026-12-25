@@ -1018,10 +1018,9 @@ how soon a grant's end refuses the next connection and cuts a live one. It is
 **Still open in E2.7** when this landed: the templates (P2.7.5,
 [#199](https://github.com/vitrin-os/vitrin-os/issues/199)) and the address pin
 (P2.7.4, [#198](https://github.com/vitrin-os/vitrin-os/issues/198)), which the
-two subsections below record. Open after them too: ★P2.7.6
+two subsections below record; and ★P2.7.6
 ([#200](https://github.com/vitrin-os/vitrin-os/issues/200)), which owns the
-packet capture, so *"a realm with no grant emits zero outbound packets"* is not
-measured yet. **M2.5 stays open**: that gate is not written.
+packet capture and has the subsection after them.
 
 #### P2.7.5, as landed
 
@@ -1121,6 +1120,45 @@ every ten seconds. A petition past it waits.
 **Evidence.** `tests/integration/test_real_egress_pin.py`, a mock-free property
 gate: a DNS server the harness controls, the shipped proxy and `vitrind`, and an
 app in a confined realm. It is **not** a milestone gate.
+
+#### P2.7.6, as landed
+
+**Landed 2026-12-25 ([#200](https://github.com/vitrin-os/vitrin-os/issues/200)).**
+The row above stands as the plan it was.
+
+**What landed.** `tests/integration/test_real_ssh_localhost.py`, the five claims
+with their controls, on the shipped `vitrind`, `vitrin-realm-init`, `vitrin-shim`
+and `vitrin-egress-proxy`. Registered in `run.sh`'s `MILESTONE_GATES`, the README
+gate table and `ci.yml`'s drift guard in the same commit. Watched failing on the
+six breakages the issue lists, each red on a different assertion (PR body).
+
+**M2.5 stays open.** Its other gate, ★P2.6.9, has a picker-spoofing rung that
+waits for a run on hardware.
+
+**Deviation 1: the expected set of claim 3 has other members.** The issue lists
+`wayland-0`, the designation socket and *"the egress proxy's injected socket"*.
+The last is a TCP listener on the realm's own loopback (P2.7.3), so `find -type s`
+cannot see it; the gate lists it with `ss`. And a realm has a third path socket
+the issue does not name, its private accessibility bus (P2.1.3).
+
+**Deviation 2: claim 3 is taken twice.** At the shipped default, Landlock refuses
+to list `/`, so `find / -type s` alone finds nothing, whatever is there. There the
+gate starts `find` at every mount point of the realm as well. A second realm, at
+`--landlock=off`, runs the bare command over the whole mount view. The set is the
+same.
+
+**Deviation 3: what claim 4 counts.** The issue has the capture record *"packets
+leaving `lo`"*, non-zero once there is a grant. A realm has no other interface
+with a grant either, because a grant opens a socket and not a route, so that
+number would be zero both times. What the capture in the realm counts is any frame
+that is not from loopback to loopback, and any TLS record sent to the proxy's
+port. A second capture, in the network the proxy is in, counts the packets that
+come out.
+
+**What the measurement showed.** After a revoke on the grants panel the next
+connection is refused at once, but one that is open is closed only when the core
+has drawn the panel again: it queues its word to the proxy in the turn that
+revokes, and sends it after that turn's redraw. `limits.md` publishes the numbers.
 
 ### E2.8 — IME workstream (begins)
 

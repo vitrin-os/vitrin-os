@@ -675,8 +675,11 @@ inferred from the word "Landlock":
   payload *reached*, not the per-rung write *denial* against a capped domain,
   which stays the component test named above. Nor does it close M2.5: the
   gate's picker-spoofing rung runs on the DRM backend on an isolated VT and is
-  executed in a hardware run, so the milestone stays open until it and ★P2.7.6
-  ([#200](https://github.com/vitrin-os/vitrin-os/issues/200)) pass.
+  executed in a hardware run, so the milestone stays open until that has
+  passed. The other gate M2.5 names, ★P2.7.6
+  ([#200](https://github.com/vitrin-os/vitrin-os/issues/200)), is
+  `tests/integration/test_real_ssh_localhost.py`, and what it does not show is
+  under the host-level helpers below.
   `test_real_confinement.py`'s own probe was deliberately left read-only rather
   than given a write verb.
 - **There is a ladder table now, and it is a table about this build — not
@@ -1280,6 +1283,17 @@ reach the network its realms cannot.
 > on the consent card. It is **not** a claim about the system: a hole in the
 > proxy is a hole into your network, and nothing here would contain it.
 
+The gate for this is about the realm too, and only about the realm.
+`tests/integration/test_real_ssh_localhost.py` (P2.7.6,
+[#200](https://github.com/vitrin-os/vitrin-os/issues/200)) shows that a **realm**
+has no ambient reachability: `ssh localhost`, an abstract socket on the host and
+the host's path sockets are all out of its reach, and a packet capture in its own
+network namespace counts nothing leaving without a grant. It does **not** show
+that the **system** has none. The proxy it starts is a sidecar outside every
+realm, with all of the host's network. And it is a script of attempts on one
+kernel at one isolation tier, which the run prints, so it does not prove that no
+other way out exists.
+
 The proxy decides nothing. It asks the core about every connection, and the
 core judges the realm's own grant at the same chokepoint as every capture and
 click. But it is trusted to do what it is told, and it parses bytes that
@@ -1341,6 +1355,11 @@ of a confined realm, exists only when you start it and pass its socket to
 - **Revoking or expiring a grant closes its connections, and recalls nothing.**
   Both sides are closed for the app and for a socket an agent was handed. What
   they had already sent or received is out.
+- **A connection that is open outlives a revoke on the grants panel by one drawing
+  of the screen.** A new one is refused from that moment. But the core draws the
+  panel again before its word reaches the proxy. On one laptop, at the 320x200
+  output of the gate that prints it, that was 7 ms in a release build and 20 to
+  120 ms in a debug one. A larger screen takes longer.
 - **An app has to use the proxy it is told about.** The three variables
   `http_proxy`, `https_proxy` and `ALL_PROXY` are all a program gets. One that
   ignores them reaches nothing, and so does one that needs UDP, or its own DNS

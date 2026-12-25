@@ -1320,7 +1320,8 @@ of a confined realm, exists only when you start it and pass its socket to
 - **An app cannot look a name up itself, but may read which server you use.** A
   confined realm has no route to any DNS server. Its `/etc` is the host's,
   though, so where `/etc/resolv.conf` is a plain file rather than a link into
-  `/run`, the app can read it.
+  `/run`, the app can read it
+  ([#434](https://github.com/vitrin-os/vitrin-os/issues/434)).
 - **A template saves you prompts only for the hosts written in it.** An
   `[[egress_template]]` in `realm.toml` is a list of at most 16 `host:port`
   entries, with no wildcard, that an agent can ask for with one prompt. A page

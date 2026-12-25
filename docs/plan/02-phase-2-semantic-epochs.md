@@ -1094,10 +1094,10 @@ over the link (its version is now 2), and reads no resolver configuration itself
 **Deviation: `/etc/resolv.conf` is not always missing from a realm.** The row says
 the mount namespace has none. The realm's `/etc` is a read-only bind of the
 host's (P2.6.2), so the file is missing where the host links it into `/run`, as
-systemd-resolved does, and readable where it is a plain file, as on GitHub's
-runners. What makes the
-proxy the only resolver is the other half, the network namespace with no route
-to any server. `limits.md` publishes this.
+systemd-resolved does, and readable where it is a plain file. GitHub's runners
+come both ways. What makes the proxy the only resolver is the other half, the
+network namespace with no route to any server. `limits.md` publishes this, and
+[#434](https://github.com/vitrin-os/vitrin-os/issues/434) is where it closes.
 
 **`unavailable` answers a name with no address.** The issue does not say what a
 petition for one resolves to. The entry's meaning is widened from the realm to

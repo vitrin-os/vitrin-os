@@ -246,9 +246,9 @@ class RealEgressPin(EgressRealm):
         self.assertIsNotNone(found["getaddrinfo"])
         # A realm's `/etc` is the host's. Where the host links the file into
         # `/run`, as systemd-resolved has it, a realm has no such file. Where it
-        # is a file in `/etc` itself, as on GitHub's runners, the realm reads
-        # which server the host asks and still has no way to it: the two answers
-        # above are what holds on every host. `docs/book/src/limits.md` has it.
+        # is a file in `/etc` itself, the realm reads which server the host asks
+        # and still has no way to it (#434). GitHub's runners come both ways.
+        # The two answers above are what holds on every host.
         linked = not os.path.realpath("/etc/resolv.conf").startswith("/etc/")
         self.assertEqual(found["resolv_conf"], "ENOENT" if linked else None)
 

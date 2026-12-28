@@ -1846,6 +1846,10 @@ this one carries the same rows.
 
 ### The residue, ten issues
 
+**In the tracker since 2026-12-28:** these ten are the sub-issues of
+[#438](https://github.com/vitrin-os/vitrin-os/issues/438), the epic for this
+stage. The table stays the record of what each one is.
+
 Every one of these was produced by WS-E and outlived it. They are listed here
 because a closed epic cannot hold them and no other document does.
 
@@ -1855,7 +1859,7 @@ because a closed epic cannot hold them and no other document does.
 | [#252](https://github.com/vitrin-os/vitrin-os/issues/252) | The capture cache recomposes every live realm on every dirty round, whether or not anything will read it | Partly answered by **[D-035](20-decision-log.md)** (skip a realm whose scene has not changed); **gating on consumers stays refused**, because a capture's freshness must not depend on whether a grant happened to exist. Open on the remainder |
 | [#253](https://github.com/vitrin-os/vitrin-os/issues/253) | The shipped shim only ever attaches `kind=shm`, so no real app can reach the core's zero-copy dmabuf path | **D-047(6)** records M1.5's [#171](https://github.com/vitrin-os/vitrin-os/issues/171) as **code-blocked by this, not hardware-blocked** — the shim sets `.kind = SHM` as a literal at its single attach site, so the zero-copy path is unreachable by construction. Not an off-machine item, and it must stop being framed as one |
 | [#275](https://github.com/vitrin-os/vitrin-os/issues/275) | A gesture interrupted by a VT switch is delivered `completed`, not `cancelled`: libinput flushes before the core's drain | The one failure of step 13a's six rungs, found on the target laptop 2026-08-13. A shipped defect in an artifact §9 exports (E5) |
-| [#277](https://github.com/vitrin-os/vitrin-os/issues/277) | Route 2's `kill -TERM` cannot recover the wedge `L6` itself produces: a stopped process queues SIGTERM and does nothing | A published recovery command that cannot rescue the case the runbook creates. §7's escape route is the surface it touches |
+| [#277](https://github.com/vitrin-os/vitrin-os/issues/277) | Route 2's `kill -TERM` cannot recover the wedge `L6` itself produces: a stopped process queues SIGTERM and does nothing | A published recovery command that cannot rescue the case the runbook creates. §7's escape route is the surface it touches. **Closed 2026-12-28:** #278 had already fixed the published command on 2026-08-13, and the issue stayed open by oversight |
 | [#303](https://github.com/vitrin-os/vitrin-os/issues/303) | Backlight actuation (**[D-041](20-decision-log.md)**) | **Landed; off-machine.** Counted in §4.6's lane and not against Stage 5's engineering |
 | [#304](https://github.com/vitrin-os/vitrin-os/issues/304) | The shell realm (**D-038**) | Its `ViewGeometry` half landed; the shell did not |
 | [#305](https://github.com/vitrin-os/vitrin-os/issues/305) | Hotkeys as named actions (**D-039**) | The paired IDL + prose edit above |

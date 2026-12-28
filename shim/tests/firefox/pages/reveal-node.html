@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+<!--
+  The page of the reveal gate, P2.3.9 (issue #409):
+  tests/integration/test_real_reveal_node.py.
+
+  A page several screens long with one button on every row, so whatever row a
+  click lands on is named. "Pay now" is one of them, far below the fold.
+  Nothing on the page moves by itself, and no script here scrolls it.
+
+  The receipt line, at the top, names every button that was clicked, in order,
+  and counts the presses that hit no button:
+  `receipt:clicked=NAME,NAME miss=N`. It answers the `click` event, which a
+  browser fires only for a press and a release on the same element.
+
+  No network, fonts or images: opened as file://, everything it needs is in
+  it.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Vitrin reveal gate</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #444444; color: #ffffff; font: 16px sans-serif; }
+  #receipt { margin: 0; padding: 20px; }
+  button { display: block; width: 300px; height: 40px; margin: 10px 40px; padding: 0; }
+</style>
+</head>
+<body>
+<p id="receipt">receipt:clicked= miss=0</p>
+<div id="rows"></div>
+<script>
+  "use strict";
+  const rows = document.getElementById("rows");
+  for (let n = 1; n <= 80; n++) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = n === 60 ? "Pay now" : `Row ${n}`;
+    rows.append(button);
+  }
+  const clicked = [];
+  let miss = 0;
+  function write() {
+    document.getElementById("receipt").textContent =
+      `receipt:clicked=${clicked.join(",")} miss=${miss}`;
+  }
+  document.addEventListener("click", (e) => {
+    if (e.target.localName === "button") clicked.push(e.target.textContent);
+    write();
+  }, true);
+  document.addEventListener("pointerdown", (e) => {
+    if (e.target.localName !== "button") { miss++; write(); }
+  }, true);
+</script>
+</body>
+</html>

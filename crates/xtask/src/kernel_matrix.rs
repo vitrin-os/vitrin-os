@@ -1275,10 +1275,11 @@ fn render(
     p.push_str(
         "A row is only worth as much as its ability to be re-taken. Each block below carries\n\
          the bytes that were booted, where they came from, and the command that booted them.\n\
-         The **sha256 is the identity and the URL is only where those bytes were found on the\n\
-         collection date**: distribution pools prune superseded kernels, so a dead URL is\n\
-         expected eventually and the remedy is another mirror serving the same checksum — never\n\
-         a re-measurement against whatever the pool holds now.\n\n",
+         The **sha256 is the identity and the URL is only where those bytes were found**. The\n\
+         URLs name archives that keep superseded packages (snapshot.debian.org, Launchpad)\n\
+         because distribution pools prune them. If one dies anyway, the remedy is another\n\
+         mirror serving the same checksum — never\n\
+         a re-measurement against whatever a pool holds now.\n\n",
     );
     for row in rows {
         let note = note_for(&row.id);

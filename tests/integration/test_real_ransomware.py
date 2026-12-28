@@ -87,6 +87,8 @@ repeat that vacuous framing -- Correction 1, plan §2.)
   a picker is up would reach the realm there -- the opposite of the claim. That
   half therefore runs on the **DRM** backend on a VT of its own
   (`VITRIN_RANSOM_DRM=1`), with a person pressing the keys, and SKIPS otherwise.
+  CI's `drm-vm` job runs it in a QEMU guest whose keys a script presses
+  (`tests/drm-vm/run.py`): a virtual machine, not hardware.
   The other half -- the band and the genuine card stay the core's while the
   counterfeit repaints -- needs no input and runs headless, on the
   `test_real_trust_band.py` witness.
@@ -1050,10 +1052,12 @@ class RealRansomwareContainment(IntegrationTest):
         os.environ.get("VITRIN_RANSOM_DRM") == "1",
         "the picker-spoofing rung's input half needs a backend that stacks the consent grab, and "
         "headless does not, so 'the replica receives no input grab' is not provable here. Set "
-        "VITRIN_RANSOM_DRM=1 on a VT of its own to run it by hand (docs/drm-bringup.md, step 18).",
+        "VITRIN_RANSOM_DRM=1 on a VT of its own to run it by hand (docs/drm-bringup.md, step 18). "
+        "CI runs it in a virtual machine: tests/drm-vm/run.py.",
     )
     def test_the_replica_picker_gets_no_key_while_the_genuine_picker_is_up(self):
-        """DRM half: real keys, pressed by a person at the machine.
+        """DRM half: real keys, pressed by a person at the machine, or at the
+        emulated keyboard of `tests/drm-vm/run.py`'s guest.
 
         `Up` is pressed at the replica before and after, and must arrive: that
         is the control. `Down` and `Enter` are pressed only while the genuine

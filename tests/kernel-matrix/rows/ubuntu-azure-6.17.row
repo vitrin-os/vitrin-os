@@ -8,16 +8,16 @@
 # id: ubuntu-azure-6.17
 # class: ci-runner-kernel
 # kernel.release: 6.17.0-1020-azure
-# source.url: http://archive.ubuntu.com/ubuntu/pool/main/l/linux-azure/linux-image-unsigned-6.17.0-1020-azure_6.17.0-1020.20_amd64.deb
+# source.url: https://launchpad.net/ubuntu/+archive/primary/+files/linux-image-unsigned-6.17.0-1020-azure_6.17.0-1020.20_amd64.deb
 # source.sha256: 0b6fc9fd94bf375fad1f83fe0672ab72152def473d1fd93c50b07b7452942faa
 # vmlinuz.member: ./boot/vmlinuz-6.17.0-1020-azure
 # vmlinuz.sha256: 04d18f600df726d196e6dffd22338657f6702f25a4b3512b400b77640d148c59
-# boot: qemu-system-x86_64 -accel <accel> -m 512 -smp 1 -nographic -no-reboot -kernel <vmlinuz> -initrd <initramfs> -append "console=ttyS0 panic=1 quiet"
+# boot: qemu-system-x86_64 -accel <accel> -cpu max -m 512 -smp 1 -nographic -no-reboot -kernel <vmlinuz> -initrd <initramfs> -append "console=ttyS0 panic=1 quiet"
 # userspace: minimal initramfs from tests/kernel-matrix/init.c -- static PID 1, /vitrind and its library closure, /proc /sys /dev /run mounted, NO distribution policy loaded, NO /etc/subuid, uid 0 with a full capability set. This is a KERNEL row and never a distribution row.
 # normalized: policy.max_user_namespaces -- memory-derived, tracks the compressed initramfs size, so it would go stale on commits that only change vitrind's size
-#~ collected: 2026-08-16
+#~ collected: 2026-12-28
 #~ accel: tcg
-#~ policy.max_user_namespaces (raw): 1774
+#~ policy.max_user_namespaces (raw): 1766
 --- vitrind --print-isolation ---
 vitrin-isolation 3
 kernel.release=6.17.0-1020-azure

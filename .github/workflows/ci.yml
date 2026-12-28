@@ -93,6 +93,11 @@ name: CI
 #                 `rust`, so the other jobs keep installing only
 #                 libxkbcommon-dev + libpixman-1-dev and a feature leak
 #                 into `default` still fails them loudly.
+#   drm-vm        RUNS that backend, in a QEMU guest with an emulated GPU,
+#                 keyboard and mouse: the picker-spoofing half of the
+#                 ransomware gate that `integration` has to skip. A virtual
+#                 machine, not hardware -- it holds the key grab and says
+#                 nothing about a real panel.
 #   shim          the C side, in a container with NO Rust toolchain -- the
 #                 checked-in generated header must suffice on its own. The
 #                 Meson build activates automatically once shim/meson.build
@@ -1048,6 +1053,88 @@ jobs:
             a_raised_consent_prompt_does_not_swallow_the_vt_escape \
             the_backlight_flag_resolves_on_bare_metal \
             vt::tests::
+
+  drm-vm:
+    name: drm-vm (vitrind --drm in a QEMU guest, a virtual machine and not hardware)
+    runs-on: ubuntu-latest
+    # The one job that RUNS `vitrind --drm`: test_real_ransomware.py's
+    # picker-spoofing input half, which needs a display controller, a seat and
+    # somebody at the keyboard. `integration` skips it for want of all three.
+    # Here a QEMU guest supplies emulated ones and tests/drm-vm/run.py presses
+    # the keys, so a change that lets a key past the consent grab is red on the
+    # pull request that makes it.
+    #
+    # What it does NOT say: anything about a real GPU, panel or keyboard. The
+    # GPU is virtio-gpu, the renderer is Mesa's software one. Evidence about
+    # hardware is still docs/drm-bringup.md, by hand and dated.
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (pinned toolchain + components from rust-toolchain.toml)
+        run: rustup toolchain install && rustup show active-toolchain
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install the shim's build dependencies (the bare-metal set is among them)
+        run: sudo bash shim/ci/install-deps.sh
+
+      - name: Install the virtual machine and what a session needs inside it
+        # The guest boots this runner's own root, so what vitrind, seatd and
+        # libinput need at run time is installed here and nowhere else.
+        run: |
+          sudo apt-get install -y -qq --no-install-recommends \
+            qemu-system-x86 busybox-static cpio zstd kmod seatd udev \
+            libegl1 libgles2 libgl1-mesa-dri
+
+      - name: Unpack a generic kernel (the runner's own has no virtio-gpu)
+        # Unpacked rather than installed: the guest is the only thing that
+        # boots it, and an install would rebuild this runner's boot files.
+        run: |
+          set -euo pipefail
+          image=$(apt-cache depends linux-image-generic \
+            | sed -n 's/^ *Depends: \(linux-image-[0-9].*\)/\1/p' | head -n 1)
+          release=${image#linux-image-}
+          mkdir -p "${RUNNER_TEMP}/kernel" && cd "${RUNNER_TEMP}/kernel"
+          apt-get download "$image" "linux-modules-$release"
+          for deb in ./*.deb; do dpkg -x "$deb" root; done
+          depmod -b root/usr "$release" || depmod -b root "$release"
+          echo "KERNEL_ROOT=$PWD/root" >>"$GITHUB_ENV"
+          echo "KERNEL_RELEASE=$release" >>"$GITHUB_ENV"
+
+      - name: Build the C shim
+        run: |
+          meson setup "${RUNNER_TEMP}/shim-build" shim
+          meson compile -C "${RUNNER_TEMP}/shim-build"
+
+      - name: Build vitrind with the bare-metal backend
+        # Release, like step 18 of the runbook: a debug core takes most of a
+        # CPU to draw this scene.
+        run: >-
+          cargo build --release -p vitrin-core -p vitrin-realm-init
+          --features vitrin-core/drm-backend
+
+      - name: The counterfeit picker hears no key while the genuine one is up
+        timeout-minutes: 8
+        run: |
+          [ ! -e /dev/kvm ] || sudo chmod 666 /dev/kvm
+          python3 tests/drm-vm/run.py \
+            --core-bin target/release/vitrind \
+            --shim-bin "${RUNNER_TEMP}/shim-build/vitrin-shim" \
+            --kernel "$KERNEL_ROOT/boot/vmlinuz-$KERNEL_RELEASE" \
+            --modules "$(ls -d "$KERNEL_ROOT"/{usr/,}lib/modules/"$KERNEL_RELEASE" 2>/dev/null | head -n 1)"
+
+      - name: Upload the screens and the guest's console
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: drm-vm
+          path: |
+            target/drm-vm/screens/
+            target/drm-vm/serial.log
+          if-no-files-found: warn
 
   shim:
     name: shim (C header, golden frames, Meson; no Rust)

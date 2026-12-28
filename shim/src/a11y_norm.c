@@ -563,21 +563,31 @@ static void normalize(const struct vitrin_atspi_node *nodes, size_t i, size_t ke
 	t->source_key = t->source_key_len > 0 ? sc->key : NULL;
 }
 
-/* Give nodes[i]'s runs the room `*total` bytes and `*count` nodes leave. The
- * mark is in both already, so a text always has room to say it goes on. */
+/* The runs that hold the first bytes of a text, as many as a `value` holds. */
+static uint32_t first_runs(const struct vitrin_text_runs *r) {
+	uint32_t n = 0;
+	for (size_t held = 0; n < r->n && held < VITRIN_TREE_MAX_STRING; n++) {
+		held += r->runs[n].len;
+	}
+	return n;
+}
+
+/* Give the rest of a text's runs the room `*total` bytes and `*count` nodes
+ * leave. Its first runs and the mark are in both already, so a text always has
+ * room to say it goes on. */
 static void plan_runs(const struct vitrin_atspi_node *a, struct plan *p, size_t *total,
 		size_t *count, struct scratch *sc) {
 	const struct vitrin_text_runs *r = a->runs;
-	size_t mark = run_size(a, 0, NULL, 0, sc), all = 0;
-	for (size_t k = 0; k < r->n; k++) {
-		all += run_size(a, r->runs[k].id, r->text, r->runs[k].len, sc);
+	size_t mark = run_size(a, 0, NULL, 0, sc), rest = 0, n_rest = r->n - p->runs;
+	for (size_t k = p->runs; k < r->n; k++) {
+		rest += run_size(a, r->runs[k].id, r->text, r->runs[k].len, sc);
 	}
-	if (!r->cut && *total - mark + all <= VITRIN_TREE_MAX_BYTES &&
-			*count - 1 + r->n <= VITRIN_TREE_MAX_NODES) {
+	if (!r->cut && *total - mark + rest <= VITRIN_TREE_MAX_BYTES &&
+			*count - 1 + n_rest <= VITRIN_TREE_MAX_NODES) {
 		p->mark = false;
 		p->runs = (uint32_t)r->n;
-		*total += all - mark;
-		*count += r->n - 1;
+		*total += rest - mark;
+		*count += n_rest - 1;
 		return;
 	}
 	for (p->mark = true; p->runs < r->n && *count < VITRIN_TREE_MAX_NODES; p->runs++) {
@@ -613,7 +623,7 @@ bool vitrin_a11y_serialize(const struct vitrin_atspi_node *nodes, size_t n, uint
 	/* Pass 1: the longest preorder prefix within the bounds. Each record is
 	 * sized with its FULL child list, which filtering can only shorten, so
 	 * the kept prefix fits whatever the filter removes. A text in runs is
-	 * counted as the mark alone. */
+	 * counted as its first runs and the mark. */
 	size_t kept = 0, total = VITRIN_TREE_HEADER_LEN, count = 0;
 	struct vitrin_tree_node t;
 	while (kept < n) {
@@ -621,8 +631,13 @@ bool vitrin_a11y_serialize(const struct vitrin_atspi_node *nodes, size_t n, uint
 		normalize(nodes, kept, n, plans, sc, kids, &t);
 		size_t size = vitrin_tree_record_size(&t), records = 1;
 		if (in_runs(a)) {
+			const struct vitrin_text_runs *r = a->runs;
+			plans[kept].runs = first_runs(r);
+			for (uint32_t k = 0; k < plans[kept].runs; k++) {
+				size += run_size(a, r->runs[k].id, r->text, r->runs[k].len, sc);
+			}
 			size += run_size(a, 0, NULL, 0, sc);
-			records++;
+			records += plans[kept].runs + 1;
 		}
 		if (total + size > VITRIN_TREE_MAX_BYTES || count + records > VITRIN_TREE_MAX_NODES) {
 			break;
@@ -632,7 +647,8 @@ bool vitrin_a11y_serialize(const struct vitrin_atspi_node *nodes, size_t n, uint
 		kept++;
 	}
 
-	/* Pass 2: the texts' runs, in what room that leaves, and every id. */
+	/* Pass 2: the rest of the texts' runs, in what room that leaves, and every
+	 * id. */
 	uint32_t next = 1;
 	for (size_t i = 0; i < kept; i++) {
 		if (in_runs(&nodes[i])) {

@@ -26,11 +26,15 @@
  *
  *   - the runs, joined, are the text; each is 1 to 4096 bytes, whole
  *     characters;
- *   - a run whose bytes are found again keeps its id and is not cut again,
- *     and an edit within one line changes at most two runs;
+ *   - a run whose bytes are found again keeps its id and is not cut again, and
+ *     a small edit within one line changes at most two runs (now and then
+ *     three, where a line is so long that a cut is inside it);
  *   - a new cut is after a line break (`\n`) where one is in reach, and a cut
  *     that was after one is not kept where it no longer is;
- *   - a small piece is joined to the run before it, never to the one after.
+ *   - a small piece is joined to the run before it, or cut again with it when
+ *     the two do not fit in one, and never joined to the run after it. Only
+ *     text put in before the first run is that run's. So text typed at an end
+ *     of a document fills runs, and does not get a run a push.
  *
  * PURE, as a11y_norm.h is, and for the same reason: the fixture tool runs
  * this code.

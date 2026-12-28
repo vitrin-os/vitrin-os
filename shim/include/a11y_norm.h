@@ -158,11 +158,14 @@ size_t vitrin_a11y_clean_string(const char *in, char out[VITRIN_TREE_MAX_STRING 
  * The payload is held within the schema's bounds by keeping a PREORDER
  * PREFIX of the nodes: a prefix of a preorder is always a tree containing
  * the root, so cutting it costs the tail of the document and never its
- * shape. The cut is reported in `*kept`. The texts' runs get what room the
- * kept nodes leave, in document order, so a long text costs the tree the room
- * of one record and never a page of elements. A text whose runs do not all
- * fit, like one the app's own goes on after (`runs->cut`), ends in a run with
- * no `value`, which says so.
+ * shape. The cut is reported in `*kept`. A node whose text is in runs is there
+ * with the runs that hold its first 4096 bytes, what a `value` holds, or not at
+ * all: the core compares what it is sent, and an edit it is sent nothing of
+ * would leave an act aimed at the old text good. The runs after those get what
+ * room the kept nodes leave, in document order, so a long text takes less room
+ * from the elements after it than two full `value`s would. A text whose runs do
+ * not all fit, like one the app's own goes on after (`runs->cut`), ends in a
+ * run with no `value`, which says so.
  *
  * Returns a malloc'd payload in `*out` and its length in `*len`, or false
  * when memory ran out (nothing is returned then). */

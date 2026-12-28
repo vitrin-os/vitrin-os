@@ -13,8 +13,9 @@
 
 #define MAX_RUN VITRIN_TREE_MAX_STRING
 
-/* A changed piece shorter than this joins the run before it when the two fit
- * in one: without it, runs an app deletes from would only ever get shorter. */
+/* A changed piece shorter than this gets no run of its own beside another:
+ * without that, runs an app deletes from would only ever get shorter, and an
+ * app that adds a line at a time would get a run for each. */
 #define SMALL_PIECE 1024u
 
 /* How far past the place an unchanged run is expected at it is looked for,
@@ -41,14 +42,18 @@ static size_t first_piece(const char *p, size_t n) {
 	size_t goal = MAX_RUN, least = 1;
 	if (n <= 2 * MAX_RUN) {
 		/* The last two pieces share what is left, so that neither is full:
-		 * the next letter typed into a full run cuts it again. And they are
-		 * two: the first is long enough for the rest to be one run. */
+		 * the next letter typed into a full run cuts it again. The first is
+		 * long enough for the rest to be one run, unless it has to end a
+		 * little sooner to end a line or a character. */
 		goal = (n + 1) / 2;
 		least = n - MAX_RUN;
 	}
 	const char *nl = memrchr(p + least - 1, '\n', goal - (least - 1));
 	if (nl == NULL) {
 		nl = memchr(p + goal, '\n', MAX_RUN - goal);
+	}
+	if (nl == NULL && least > MAX_RUN / 2) {
+		nl = memrchr(p + MAX_RUN / 2, '\n', least - MAX_RUN / 2);
 	}
 	if (nl != NULL) {
 		return (size_t)(nl - p) + 1;
@@ -66,22 +71,40 @@ struct build {
 	uint32_t last_id;
 };
 
-/* Cut `n` bytes at `p`, which no run kept from the old text holds. The pieces
- * take the ids of `old`, the runs that were there, and new ids after them. */
+/* Cut `n` bytes at `p`, which no run kept from the old text holds and which
+ * follow the last run of `b`. The pieces take the ids of `old`, the runs that
+ * were there, and new ids after them. */
 static void cut_piece(struct build *b, const char *p, size_t n, const struct vitrin_text_run *old,
 		size_t n_old) {
 	if (n == 0) {
 		return;
 	}
-	if (n < SMALL_PIECE && b->n > 0 && b->runs[b->n - 1].len + n <= MAX_RUN) {
-		b->runs[b->n - 1].len += (uint32_t)n;
-		return;
+	uint32_t again = 0; /* the id of the run before, when it is cut again too */
+	if (b->n > 0) {
+		struct vitrin_text_run *before = &b->runs[b->n - 1];
+		bool small = n < SMALL_PIECE;
+		if (small && before->len + n <= MAX_RUN) {
+			before->len += (uint32_t)n;
+			return;
+		}
+		/* Text put in where a run ends, when that run is full or ends inside
+		 * a line, is cut together with it: the line breaks in reach are in
+		 * the run. So is what is left of one run. */
+		if (n_old == 0 ? small || p[-1] != '\n' : small && n_old == 1) {
+			again = before->id;
+			p -= before->len;
+			n += before->len;
+			b->n--;
+		}
 	}
 	while (n > 0) {
 		size_t len = n > MAX_RUN ? first_piece(p, n) : n;
 		struct vitrin_text_run *r = &b->runs[b->n++];
 		r->len = (uint32_t)len;
-		if (n_old > 0) {
+		if (again != 0) {
+			r->id = again;
+			again = 0;
+		} else if (n_old > 0) {
 			r->id = (old++)->id;
 			n_old--;
 		} else {
@@ -144,6 +167,10 @@ static void find_runs(const struct vitrin_text_runs *t, const char *s, size_t n,
 			at[i] = GONE;
 		}
 	}
+	/* A little text put in before the first run is an edit of that run. */
+	if (t->n > 0 && at[0] != GONE && at[0] < SMALL_PIECE && at[0] > 0) {
+		at[0] = GONE;
+	}
 }
 
 bool vitrin_text_runs_update(struct vitrin_text_runs *t, const char *text, bool cut) {
@@ -165,7 +192,8 @@ bool vitrin_text_runs_update(struct vitrin_text_runs *t, const char *text, bool 
 	}
 	/* Two new pieces in a row are longer than half a run together, or the
 	 * first would have been cut further on. So a gap between kept runs holds
-	 * at most one piece, and one for each quarter of a run of its bytes. */
+	 * at most one piece, and one for each quarter of a run of its bytes; the
+	 * run before it, when it is cut again too, is no longer a kept one. */
 	size_t cap = 2 * t->n + n / (MAX_RUN / 4) + 2;
 	size_t *at = malloc((t->n + 1) * sizeof(*at));
 	struct build b = {.runs = malloc(cap * sizeof(*b.runs)), .last_id = t->last_id};

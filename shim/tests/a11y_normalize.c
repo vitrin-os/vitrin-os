@@ -657,8 +657,9 @@ static struct vitrin_text_runs copy_runs(const struct vitrin_text_runs *t) {
 }
 
 /* What every update must leave: the text whole, in runs of whole characters
- * and legal sizes, each with an id of its own. */
-static const char *runs_wrong(const struct vitrin_text_runs *t, const char *text) {
+ * and legal sizes, each with an id of its own, not many more than it needs,
+ * and in a text of short `lines` each beginning one. */
+static const char *runs_wrong(const struct vitrin_text_runs *t, const char *text, bool lines) {
 	size_t len = strlen(text), at = 0;
 	if (len <= VITRIN_TREE_MAX_STRING) {
 		return t->n == 0 ? NULL : "a text a `value` holds has runs";
@@ -671,11 +672,17 @@ static const char *runs_wrong(const struct vitrin_text_runs *t, const char *text
 				((unsigned char)text[at] & 0xC0) == 0x80) {
 			return "a run is empty, over 4096 bytes, or begins inside a character";
 		}
+		if (lines && at > 0 && text[at - 1] != '\n') {
+			return "a run begins inside a short line";
+		}
 		for (size_t k = 0; k < i; k++) {
 			if (t->runs[k].id == t->runs[i].id) {
 				return "two runs have one id";
 			}
 		}
+	}
+	if (t->n > len / 512 + 2) {
+		return "the text is in far more runs than it needs";
 	}
 	return at == len ? NULL : "the runs are not the whole text";
 }
@@ -720,8 +727,9 @@ static void splice(char *s, size_t at, size_t del, const char *ins) {
 
 /* Random edits of random texts, each pushed. What a11y_runs.h promises must
  * hold after each: the text whole; for a change within one line, two runs at
- * most; and for one edit of any kind, every run that begins on a later line
- * than the edit ends on is the run it was. */
+ * most, or three in a text that is one long line; and for one edit of any
+ * kind, every run that begins on a later line than the edit ends on is the run
+ * it was. */
 static int check_run_edits(void) {
 	char *s = malloc(EDIT_CAP), *ins = malloc(64 * 1024);
 	size_t updates = 0, one_line = 0, most = 0, many = 0;
@@ -729,12 +737,12 @@ static int check_run_edits(void) {
 	uint32_t seed = 1;
 	for (int round = 0; round < 40 && wrong == NULL; round++) {
 		struct vitrin_text_runs t = {0};
-		/* Every fourth text is one long line. */
-		put_words(s, 3000 + rnd(&seed, 60000), round % 4 != 3, &seed);
+		bool lines = round % 4 != 3; /* every fourth text is one long line */
+		put_words(s, 3000 + rnd(&seed, 60000), lines, &seed);
 		if (!vitrin_text_runs_update(&t, s, false)) {
 			die("out of memory", "check_run_edits");
 		}
-		wrong = runs_wrong(&t, s);
+		wrong = runs_wrong(&t, s, lines);
 		for (int step = 0; step < 150 && wrong == NULL; step++) {
 			struct vitrin_text_runs was = copy_runs(&t);
 			size_t len = strlen(s), at = whole(s, rnd(&seed, (uint32_t)len + 1));
@@ -764,13 +772,13 @@ static int check_run_edits(void) {
 				die("out of memory", "check_run_edits");
 			}
 			updates++;
-			wrong = runs_wrong(&t, s);
+			wrong = runs_wrong(&t, s, lines);
 			if (was.n > 0 && t.n > 0 && wrong == NULL) {
 				size_t changed = runs_changed(&was, &t);
 				if (in_line) {
 					one_line++;
 					most = changed > most ? changed : most;
-					many += changed > 2;
+					many += changed > (lines ? 2 : 3);
 				}
 				const char *eol = strchr(was.text + at + del, '\n');
 				size_t from = eol != NULL ? (size_t)(eol - was.text) + 1 : was.len, off = 0;
@@ -789,7 +797,7 @@ static int check_run_edits(void) {
 	free(s);
 	free(ins);
 	if (wrong == NULL && many > 0) {
-		wrong = "a change within one line changed more than two runs";
+		wrong = "a change within one line changed more runs than it may";
 	}
 	if (wrong != NULL) {
 		fprintf(stderr, "FAIL: %s (update %zu; %zu runs changed at most)\n", wrong, updates, most);
@@ -797,6 +805,32 @@ static int check_run_edits(void) {
 	}
 	printf("ok: %zu random edits keep the runs whole and in place; %zu within one line change "
 	       "at most %zu runs\n", updates, one_line, most);
+	return 0;
+}
+
+/* A document typed at its end, a letter a push, and a log that grows at its
+ * top, a line a push. */
+static int check_growing(void) {
+	char *s = calloc(1, EDIT_CAP);
+	const char *wrong = NULL;
+	for (int top = 0; top < 2 && wrong == NULL; top++) {
+		struct vitrin_text_runs t = {0};
+		s[0] = '\0';
+		for (int i = 0; i < 12000 && wrong == NULL; i++) {
+			char add[2] = {i % 60 == 59 ? '\n' : (char)('a' + i % 26), '\0'};
+			splice(s, top ? 0 : strlen(s), 0, top ? (i % 2 ? "b\n" : "a\n") : add);
+			if (!vitrin_text_runs_update(&t, s, false)) {
+				die("out of memory", "check_growing");
+			}
+			wrong = runs_wrong(&t, s, true);
+		}
+		vitrin_text_runs_clear(&t);
+	}
+	free(s);
+	if (wrong != NULL) {
+		return fail(wrong);
+	}
+	printf("ok: text typed at an end of a document fills runs that begin at lines\n");
 	return 0;
 }
 
@@ -926,6 +960,34 @@ static int check_text_cut(void) {
 		bad++;
 	}
 	free(p);
+
+	/* A field after 17 MiB of other text, and an edit in its first 4096
+	 * bytes: the core has to see it, or it would let through an act aimed at
+	 * the text before. */
+	char *note = malloc(5001);
+	memset(note, 'n', 5000);
+	note[5000] = '\0';
+	struct vitrin_text_runs nt = {0};
+	size_t seen = 0, at[] = {0, 2600, 4095};
+	uint8_t *before = NULL;
+	size_t before_len = 0;
+	for (size_t k = 0; k < 4; k++) {
+		if (k > 0) {
+			note[at[k - 1]] = 'N';
+		}
+		nodes[18] = text_node(note, &nt, false);
+		uint8_t *q = encode(nodes, 19, &len, &kept);
+		seen += k > 0 && kept == 19 && (len != before_len || memcmp(q, before, len) != 0);
+		free(before);
+		before = q;
+		before_len = len;
+	}
+	free(before);
+	free(note);
+	vitrin_text_runs_clear(&nt);
+	if (seen != 3) {
+		bad += fail("an edit in the first 4096 bytes of a text is not in a full payload");
+	}
 	free(nodes);
 	free(kids);
 	free(big);
@@ -945,7 +1007,7 @@ static int check_dir(const char *dir) {
 	bool regen = getenv("VITRIN_REGEN_GOLDEN") != NULL &&
 		     strcmp(getenv("VITRIN_REGEN_GOLDEN"), "1") == 0;
 	int bad = check_worked_examples() + check_edges() + check_bounds() + check_two_runs() +
-		  check_run_edits() + check_document() + check_text_cut();
+		  check_run_edits() + check_growing() + check_document() + check_text_cut();
 	DIR *d = opendir(dir);
 	if (d == NULL) {
 		die("cannot open the fixture directory", dir);

@@ -82,6 +82,21 @@ def text_of(tree, node) -> tuple[str, bool]:
     return "".join(r.value or "" for r in runs), not runs or runs[-1].value is not None
 
 
+def type_at(grant, node_id: int, epoch: int) -> None:
+    """Type into the node as it was at `epoch`. Observing and acting share one
+    rate ceiling, and the observations before this one may have reached it: a
+    use refused for that delivered nothing, so it is sent again."""
+    deadline = time.monotonic() + WAIT_S
+    while True:
+        try:
+            grant.actuate(type_into(node_id, "typed"), expected_epoch=epoch)
+            return
+        except errors.RateLimited as e:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(max(e.retry_after_ms, 1) / 1000)
+
+
 class LongText(coverage.Columns):
     def until(self, grant, ready, what: str) -> list:
         """Observe until `ready(tree, notes)`; every observation on the way."""
@@ -156,13 +171,13 @@ class LongText(coverage.Columns):
 
         # 3. The epoch the agent held before the edit.
         with self.assertRaises(StaleEpoch):
-            grant.actuate(type_into(notes.id, "typed"), expected_epoch=old.epoch)
+            type_at(grant, notes.id, old.epoch)
         stale = [e for e in core.entries() if e.get("decision") == "stale"]
         self.assertEqual(len(stale), 1)
         self.assertIn("text", stale[0]["cause"])
         kept = self.until(grant, lambda *_: True, "no tree")[-1]
         self.assertEqual(text_of(kept.tree, kept.tree[notes.id]), (second, True))
-        grant.actuate(type_into(notes.id, "typed"), expected_epoch=kept.epoch)
+        type_at(grant, notes.id, kept.epoch)
         if echoes:
             self.until(grant, lambda tree, n: len(text_of(tree, n)[0]) == len(second) + 5
                        and "typed" in text_of(tree, n)[0], f"{key}: the typed text did not arrive")

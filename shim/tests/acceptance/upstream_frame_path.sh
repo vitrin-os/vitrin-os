@@ -214,7 +214,7 @@ socket="vitrin-bp-$$"
 CORE_LOG="$RUNTIME_DIR/bp.core.log"
 SHIM_LOG="$RUNTIME_DIR/bp.shim.log"
 APP_LOG="$RUNTIME_DIR/bp.app.log"
-"$MOCK_CORE" --size "${VIEW_W}x${VIEW_H}" --run-ms 7000 --frame-delay "$SLOW_MS" \
+"$MOCK_CORE" --size "${VIEW_W}x${VIEW_H}" --run-ms 12000 --frame-delay "$SLOW_MS" \
 	-- "$SHIM_BIN" --socket "$socket" >"$CORE_LOG" 2>"$SHIM_LOG" &
 CORE_PID=$!
 sock="$XDG_RUNTIME_DIR/$socket"
@@ -225,22 +225,37 @@ until [[ -S "$sock" ]]; do
 done
 SHIM_PID="$(sed -n 's/^EV spawned shim_pid=\([0-9]*\).*/\1/p' "$CORE_LOG")"
 
-WAYLAND_DISPLAY="$socket" timeout 8 "$DAMAGE_CLIENT" --run-ms 5000 --free-run >"$APP_LOG" 2>&1 &
+WAYLAND_DISPLAY="$socket" timeout 12 "$DAMAGE_CLIENT" --run-ms 8000 --free-run >"$APP_LOG" 2>&1 &
 APP_PID=$!
 # Sample the shim's resource footprint while the app floods it. Unbounded
 # buffering would show up as either growth: a pooled memfd is a descriptor
-# AND a mapping. Sampling starts after a warm-up, because the swapchain, the
-# buffer pool and the client's own buffers are all allocated on first use --
-# that one-time ramp is not the growth this check is looking for.
+# AND a mapping.
+#
+# Only while the app is there. Its connection costs the shim three descriptors
+# (two sockets and the app's buffer pool), so a sample from before it connected
+# or after it left differs by three from the rest with nothing leaking. Hence
+# sampling starts once the shim holds the app's pool, plus a warm-up for what
+# the shim allocates on first use, and a sample counts only if the app is still
+# running at the next one.
 SAMPLES="$RUNTIME_DIR/bp.samples"
+FDS="$RUNTIME_DIR/bp.fds"
 : >"$SAMPLES"
-sleep 1.5
-for _ in $(seq 1 12); do
-	if [[ -d "/proc/$SHIM_PID" ]]; then
-		echo "$(ls "/proc/$SHIM_PID/fd" 2>/dev/null | wc -l) $(awk '/VmRSS/{print $2}' "/proc/$SHIM_PID/status" 2>/dev/null)" >>"$SAMPLES"
-	fi
-	sleep 0.3
+shim_fds() { find "/proc/$SHIM_PID/fd" -mindepth 1 -printf '%l\n' 2>/dev/null || true; }
+deadline=$(( $(date +%s) + 5 ))
+until grep -q '^/memfd:damage-client' <<<"$(shim_fds)"; do
+	(( $(date +%s) >= deadline )) && fail "[bp] the app never gave the shim its buffers"
+	sleep 0.05
 done
+sleep 0.5
+for i in $(seq 1 12); do
+	shim_fds | sort >"$FDS.$i"
+	sample="$(wc -l <"$FDS.$i") $(awk '/VmRSS/{print $2}' "/proc/$SHIM_PID/status" 2>/dev/null) $i"
+	sleep 0.3
+	kill -0 "$APP_PID" 2>/dev/null || break
+	echo "$sample" >>"$SAMPLES"
+done
+(( $(wc -l <"$SAMPLES") >= 3 )) \
+	|| fail "[bp] only $(wc -l <"$SAMPLES") samples while the app ran; too few to show a leak"
 wait "$APP_PID" || true
 wait "$CORE_PID" || fail "[bp] the mock core reported protocol violations:
 $(grep '^FAIL' "$CORE_LOG" || true)"
@@ -261,7 +276,9 @@ fd_max="$(awk 'NR==1{m=$1} $1>m{m=$1} END{print m}' "$SAMPLES")"
 rss_min="$(awk 'NR==1{m=$2} $2<m{m=$2} END{print m}' "$SAMPLES")"
 rss_max="$(awk 'NR==1{m=$2} $2>m{m=$2} END{print m}' "$SAMPLES")"
 (( fd_max - fd_min <= 2 )) \
-	|| fail "the shim's descriptor count grew from $fd_min to $fd_max under load (leaking buffers?)"
+	|| fail "the shim's descriptor count moved between $fd_min and $fd_max under load (leaking buffers?);
+gone (<) and new (>) from the fewest to the most:
+$(diff "$FDS.$(sort -n "$SAMPLES" | awk 'NR==1{print $3}')" "$FDS.$(sort -n "$SAMPLES" | awk 'END{print $3}')" | grep '^[<>]' | sort | uniq -c || true)"
 # The pool is two buffers; a shim that queued frames would grow by a whole
 # buffer at a time (VIEW_W*VIEW_H*4 bytes each). 2 MiB of slack is far below
 # one buffer at any realistic view size and far above allocator noise.

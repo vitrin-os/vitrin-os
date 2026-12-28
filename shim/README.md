@@ -340,7 +340,7 @@ meson test -C build          # header-compiles, loader-independence, idle-inhibi
                              # xdg-conformance, focus-succession, wire-designation,
                              # designation-receive, designation-relay, inventories,
                              # a11y-private-bus, a11y-mirror-convergence,
-                             # a11y-silent-removals, a11y-normalize-golden,
+                             # a11y-silent-removals, a11y-held-frame, a11y-normalize-golden,
                              # a11y-mirror-gtk4, a11y-toolkits
 
 # Build the vendored wlroots from source (e.g. CI, or no system wlroots-0.19),
@@ -535,6 +535,12 @@ not the GTK 3 fixture because GTK's newly added children signal before their
 add, which starts a climb that re-reads the list anyway: a collector without
 the re-reads passes that, and fails this. Also a component test; it reports
 SKIP without `python3-gi`.
+
+`a11y-held-frame` is [`tests/a11y_held.py`](tests/a11y_held.py): the same
+replayed app under a mock core that answers every frame late. It fails if the
+bridge says its tree describes the frame (`mark_described`) while the shim
+still holds the frame callback the app waits for to draw what it has laid out,
+and if it never says so to an app that keeps asking for callbacks.
 
 `a11y-mirror-gtk4` (P2.1.4) is
 [`tests/a11y_gtk4_converge.py`](tests/a11y_gtk4_converge.py): the same

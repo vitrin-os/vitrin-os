@@ -2091,17 +2091,18 @@ that recycles its rows covers whichever row is drawn there next.
 **An agent that may see one element does not see what was just drawn on it.**
 Most apps do not say when an element moves, so after every frame the sandbox
 reads each element's place again before it shows a `node:` grant what that
-frame drew. That takes at least a tenth of a second after the last frame, and
-longer after a scroll. Until then whatever was drawn since is black in the
+frame drew. That takes at least a tenth of a second after the last frame,
+longer after a scroll, and longer while the sandbox itself is late to let the
+app draw. Until then whatever was drawn since is black in the
 capture: a blinking text cursor blacks out itself, a scroll everything that
 scrolled. If any element of the window has moved, appeared or gone, the
 capture is black throughout until the readings are done, and they are not done
 while the app keeps drawing. And some small changes are reported as the whole
 window redrawn, which blacks out all of it: Firefox does that for an animated
 element. So a page with a spinner anywhere in it is black for such a grant
-nearly all the time. An app that lays a move out and draws it late,
-later than those readings take, can still show the neighbouring element for
-that moment.
+nearly all the time. An app that lays a move out, is let
+draw it, and still draws it later than those readings take can show the
+neighbouring element for that moment.
 
 <!-- limit: agent-cursor-visible-realm-only -->
 **The agent cursor is drawn only for the visible realm.** The core paints a

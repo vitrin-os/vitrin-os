@@ -219,21 +219,23 @@ class App:
             self.nodes[k]["ext"][0] += 40
 
 
-def app(solid, cmd_path, acks_path):
+def app(client, cmd_path, acks_path, *client_args):
     conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
     replay = App(conn)
     conn.call_sync("org.a11y.atspi.Registry", ROOT, "org.a11y.atspi.Socket", "Embed",
                    GLib.Variant("((so))", ((replay.me, ROOT),)), GLib.VariantType("((so))"),
                    Gio.DBusCallFlags.NONE, 5000, None)
-    surface = subprocess.Popen([solid, "--run-ms", "600000"])
+    surface = subprocess.Popen([client, "--run-ms", "600000", *client_args])
     loop = GLib.MainLoop()
 
     def run(line, n):
         verb = line.strip()
-        ok = verb in ("swap", "embed", "move")
+        ok = verb in ("swap", "embed", "move", "move draw")
         if ok:
-            getattr(replay, verb)()
+            getattr(replay, verb.split()[0])()
             conn.flush_sync(None)
+        if verb == "move draw":  # a11y_held.py: drawn at the next callback
+            surface.send_signal(signal.SIGUSR1)
         with open(acks_path, "a") as f:
             f.write("%s %d\n" % ("ack" if ok else "nak", n))
         if verb == "quit":
@@ -287,7 +289,7 @@ def settle(ctx, pre, want, what, timeout=5.0):
 
 
 def main():
-    if len(sys.argv) == 5 and sys.argv[1] == "--app":
+    if len(sys.argv) >= 5 and sys.argv[1] == "--app":
         return app(*sys.argv[2:])
     if len(sys.argv) != 4:
         sys.exit(__doc__.rsplit("usage: ", 1)[1])

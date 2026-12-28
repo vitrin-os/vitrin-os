@@ -1233,6 +1233,23 @@ test(
   timeout: 120,
 )
 
+# When the bridge may say its tree describes the frame (a11y.h, DESCRIBED):
+# not while the shim holds the frame callback the app waits for to draw what it
+# has laid out. The same replayed app under a mock core that answers late. A
+# COMPONENT test, never gate evidence; SKIP (exit 77) as above.
+test(
+  'a11y-held-frame',
+  find_program('python3'),
+  args: [
+    files('tests/a11y_held.py'),
+    shim_exe,
+    mock_core,
+    damage_client,
+  ],
+  depends: [shim_exe, mock_core, damage_client],
+  timeout: 120,
+)
+
 # The same collector against GTK 4, which speaks AT-SPI itself with no ATK
 # bridge (a11y.h says what that changes). Also a COMPONENT test, of a
 # repo-authored app under mock_core.c. Nothing here is compiled: the app is

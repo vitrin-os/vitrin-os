@@ -764,13 +764,34 @@ static void sweep_ended(struct vitrin_shim *s) {
 		}
 	}
 	/* DESCRIBED: nothing is moving. If this sweep began long enough after the
-	 * last frame and found nothing, the tree describes that frame; the round's
-	 * end says so. If not, one more, unless something has started its clock. */
-	if (a->sweep_clean && a->swept_at >= a->drawn_at + VITRIN_A11Y_RELAYOUT_MS) {
+	 * app was free to draw and found nothing, the tree describes the last
+	 * frame; the round's end says so. If not, one more, unless something has
+	 * started its clock: once the app has been free that long, or, while it is
+	 * still held, after another VITRIN_A11Y_RELAYOUT_MS. */
+	if (a->sweep_clean && a->free_at != 0 &&
+			a->swept_at >= a->free_at + VITRIN_A11Y_RELAYOUT_MS) {
 		a->described = true;
 	} else if (!a->described && a->relayout_first == 0) {
-		a->relayout_first = now_ms();
-		wl_event_source_timer_update(a->relayout_timer, VITRIN_A11Y_RELAYOUT_MS);
+		uint64_t now = now_ms();
+		uint64_t due = (a->free_at != 0 ? a->free_at : now) + VITRIN_A11Y_RELAYOUT_MS;
+		a->relayout_first = now;
+		wl_event_source_timer_update(a->relayout_timer, due > now ? (int)(due - now) : 1);
+	}
+}
+
+/* DESCRIBED: something was drawn or found moved. The sweep under way proves
+ * nothing, and what the app may still have to draw is counted from the next
+ * moment it is free to. */
+static void unsettle(struct vitrin_a11y *a) {
+	a->sweep_clean = false;
+	a->free_at = 0;
+}
+
+/* DESCRIBED: if the shim holds no frame callback of the app's, it is free to
+ * draw now. If it holds one, vitrin_a11y_frame_relayed says when. */
+static void note_free(struct vitrin_shim *s) {
+	if (s->a11y.free_at == 0 && !vitrin_upstream_app_held(s)) {
+		s->a11y.free_at = now_ms();
 	}
 }
 
@@ -778,7 +799,7 @@ static void sweep_ended(struct vitrin_shim *s) {
 static void undescribe(struct vitrin_shim *s) {
 	s->a11y.described = false;
 	s->a11y.described_said = false;
-	s->a11y.sweep_clean = false;
+	unsettle(&s->a11y);
 	vitrin_upstream_set_described(s, false);
 }
 
@@ -825,7 +846,7 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 			if (n->extents_ok) {
 				n->extents_ok = false;
 				a->gen++;
-				a->sweep_clean = false;
+				unsettle(a);
 			}
 			n->have |= HAVE_EXTENTS;
 			break;
@@ -935,7 +956,7 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 			memcpy(n->ext, e, sizeof(e));
 			n->extents_ok = true;
 			a->gen++;
-			a->sweep_clean = false;
+			unsettle(a);
 			if (c->sweep) {
 				a->moved++;
 			}
@@ -1796,6 +1817,7 @@ static void push_tree(struct vitrin_shim *s) {
 
 void vitrin_a11y_round_end(struct vitrin_shim *s) {
 	struct vitrin_a11y *a = &s->a11y;
+	note_free(s); /* a read of this round may have found a node moved */
 	if (a->pending > 0) {
 		return;
 	}
@@ -1813,6 +1835,7 @@ void vitrin_a11y_round_end(struct vitrin_shim *s) {
 		a->described_said = true;
 		vitrin_upstream_set_described(s, true);
 	}
+	note_free(s); /* ... and the push may have started the count again */
 }
 
 void vitrin_a11y_finish(struct vitrin_shim *s) {
@@ -1854,12 +1877,18 @@ void vitrin_a11y_finish(struct vitrin_shim *s) {
 void vitrin_a11y_frame_drawn(struct vitrin_shim *s, bool changed) {
 	if (changed) {
 		undescribe(s);
-		s->a11y.drawn_at = now_ms();
+		note_free(s);
 	} else if (s->a11y.described) {
 		/* A new buffer all the same, so the core needs the mark with it. */
 		vitrin_upstream_set_described(s, true);
 	}
 	relayout_arm(s);
+}
+
+void vitrin_a11y_frame_relayed(struct vitrin_shim *s) {
+	if (s->a11y.free_at == 0) {
+		s->a11y.free_at = now_ms();
+	}
 }
 
 void vitrin_a11y_frame_committed(struct vitrin_shim *s) {

@@ -270,6 +270,10 @@ bool vitrin_upstream_forward(struct vitrin_shim *s, struct wlr_buffer *buf,
  * and why it cannot reintroduce free-running. */
 void vitrin_upstream_pace_locally(struct vitrin_shim *s);
 
+/* Whether the app has a `wl_surface.frame` callback the shim has not answered
+ * yet, on a surface on screen: it may have laid out what it has not drawn. */
+bool vitrin_upstream_app_held(struct vitrin_shim *s);
+
 /* Stage a semantic tree for the next commit (P2.1.5). Takes ownership of
  * `fd`, a memfd holding `size` bytes of `canonical_v1`, already sealed.
  * Replaces any tree staged before it, and asks the output for a frame so

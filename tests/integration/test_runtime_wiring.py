@@ -87,6 +87,28 @@ class EndToEnd(IntegrationTest):
         )
 
 
+class Shutdown(IntegrationTest):
+    """`SIGTERM` ends a session in order at either isolation setting.
+
+    `--isolation=off` starts a thread that repeats a warning. It used to start
+    before the core blocked its signals, so `SIGTERM` was delivered to it and
+    killed the process: exit status -15, no `run_ended`, realms left as they
+    were.
+    """
+
+    def _ends_in_order(self, isolation: str) -> None:
+        core = self.core(isolation=isolation)
+        await_shims(core.pid)
+        self.assertEqual(core.terminate(), 0, core.output())
+        self.assertEqual(core.kinds()[-1], "run_ended")
+
+    def test_sigterm_with_isolation_on(self):
+        self._ends_in_order("default")
+
+    def test_sigterm_with_isolation_off(self):
+        self._ends_in_order("off")
+
+
 class ProcessTree(IntegrationTest):
     """**AC2** — the process tree shows core → supervisor → shim.
 

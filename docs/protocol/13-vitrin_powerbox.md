@@ -106,6 +106,8 @@ out long before any particular file is safe to hand over — and it is the reaso
 `file:` and `dir:` are useful as
 [`request_grant`](./03-vitrin_realm.md#request_grant) resource prefixes at all:
 the selector says what **kind** of thing this grant may cover, not which one.
+(The reference core does not serve the two prefixes: a petition that names one
+resolves `unsupported`, and one that leaves `resource` null is served.)
 
 The consequence a client must accept is stated rather than left to be
 discovered: **an agent cannot script a designation.** There is no request by
@@ -419,7 +421,11 @@ an agent raising pickers faster than a human can dismiss them; the
 per-principal single-card rule ([`busy`](#refusal)) is the other half of the
 same protection. An ask that ended before any card was up is paced too: the
 server MAY answer `busy` for a moment after it (one second in the reference
-core).
+core). And so are pickers the human turns down: a server MAY answer `busy` for a
+while after several in a row were dismissed, left until they expired, or taken
+away by a disconnect. The reference core does so from the second on, for 5
+seconds and then twice as long each time, up to 10 minutes; a chosen file, or an
+hour without a refused picker, starts it over.
 
 **Request-order pairing is normative, and it is a named open gap here.** The
 rule above binds every implementation, and **the reference core's designation
@@ -578,7 +584,7 @@ that designated nothing says why.
 |---|---|---|
 | `cancelled` | 0 | the human dismissed the picker without choosing — the ordinary answer; asking again later is legal |
 | `timed_out` | 1 | the picker was raised and expired unanswered, on the deployment's own deadline; distinct from `cancelled` because **nobody decided anything** |
-| `busy` | 2 | **no card could be raised for this principal right now**, so nothing reached the human and asking again later is legal — either one is already up for it (at most one at a time, the consent-fatigue shape [`busy`](./04-vitrin_grant.md#outcome) already names at petition time), or its previous ask ended a moment ago without any card, or the deployment's designation ledger is at its own resource bound |
+| `busy` | 2 | **no card could be raised for this principal right now**, so nothing reached the human and asking again later is legal — either one is already up for it (at most one at a time, the consent-fatigue shape [`busy`](./04-vitrin_grant.md#outcome) already names at petition time), or its previous ask ended a moment ago without any card, or the human turned down its last pickers one after another, or the deployment's designation ledger is at its own resource bound |
 | `unresolvable` | 3 | the core **would not** designate anything: its picker folder could not be listed, so no card went up, or the human chose and the entry could not be resolved without following a symlink, the path lost a race between the confirmation and the open, or what a `file` ask named is not a regular file (a FIFO, a socket, a device, a directory). The core refuses rather than delivering a descriptor that may not name what the human saw. It says **nothing** about whether the entry exists |
 
 The set is deliberately small, and each entry is distinguished only because it
@@ -594,7 +600,7 @@ belongs here rather than in
 and because that enum's `capacity` means the deployment is at its **realm**
 limit, an answer about a different mechanism.
 
-**`busy`'s three conditions are deliberately not distinguished.** The retry advice
+**`busy`'s four conditions are deliberately not distinguished.** The retry advice
 is identical, and merging them refuses to widen a cross-principal observation.
 It does not *remove* one, and saying so is the honest version: an agent with no
 ask of its own outstanding that hears `busy` learns that the deployment's
@@ -653,7 +659,7 @@ chokepoint can perfectly well learn that a card of this principal's is up — it
 learns exactly that from the mechanism it consults, and it acts on that
 knowledge to mute the same principal's actuation, one paragraph down. What it
 may not do is answer the ask's *own* terminal for a condition found **after** it
-admitted the ask; and `busy`'s second condition, a ledger at its resource bound,
+admitted the ask; and `busy`'s last condition, a ledger at its resource bound,
 is deployment-wide state rather than anything about this principal's screen.
 
 `consent_held` **does** reach this facet in the other direction, and reading the

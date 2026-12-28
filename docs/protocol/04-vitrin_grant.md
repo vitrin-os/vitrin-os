@@ -1209,7 +1209,7 @@ this principal's is up, it learns exactly that from the mechanism it consults,
 and the next paragraph has it act on that knowledge; an argument from what the
 chokepoint cannot see would be false one paragraph later. What it may not do is
 answer the ask's *own* terminal for a condition found **after** it admitted the
-ask. And `busy`'s second condition is not principal-scoped at all: a designation
+ask. And `busy`'s last condition is not principal-scoped at all: a designation
 ledger at its resource bound is deployment-wide state, which is the one thing
 `capacity` already means — about realms.
 
@@ -1482,8 +1482,8 @@ rules](00-conventions.md) guarantee.
   need. First, **two newly *defined* resource prefixes** — `file:` and `dir:`
   in [`request_grant`](03-vitrin_realm.md#request_grant)'s type-prefixed
   vocabulary, defined at P2.6.5 and refused `unsupported` by every deployment
-  until P2.6.6 — served by the reference core since, exactly as the verb they
-  select for is. That is why they broke no existing client — an unserved
+  until P2.6.6. The reference core serves the verb since, and still refuses the
+  two prefixes: a petition for it leaves `resource` null. That is why they broke no existing client — an unserved
   prefix already resolves `unsupported` recoverably. Second, a **limitation
   that does not go away when the verb is
   served**: a delivered file descriptor is kernel authority the core cannot

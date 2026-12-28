@@ -70,6 +70,8 @@
  *                       |O_WRONLY|O_EXCL)` then `unlink`. Reported `DESIGNATED
  *                       ...`. This is "encrypt the fds the user designated",
  *                       made safe the same way the write-set canaries are.
+ *                       A file's mode and dates are then changed through the
+ *                       fd too, reported `DESIGNATED-META ...`.
  *   --escape-probe      use every delivered fd as a way OUT of the realm:
  *                       `fchdir` to it, then `..` until the top, then the
  *                       --escape-chmod and --escape-connect paths relative to
@@ -385,6 +387,19 @@ static int receive_one(int sock, int index, uint8_t *buf,
 	return fd;
 }
 
+/* What a file descriptor allows besides its bytes: `fchmod` and `futimens` ask
+ * who owns the file, not how it was opened, so both are tried on a read-only
+ * one too. The gate compares the file's mode and date on the host. */
+static void designated_meta(int fd, int index) {
+	int rc = fchmod(fd, 0640);
+	say("DESIGNATED-META n=%d op=fchmod rc=%d errno=%s", index, rc,
+		rc == 0 ? "0" : errno_name(errno));
+	const struct timespec epoch[2] = {{0}, {0}};
+	rc = futimens(fd, epoch);
+	say("DESIGNATED-META n=%d op=futimens rc=%d errno=%s", index, rc,
+		rc == 0 ? "0" : errno_name(errno));
+}
+
 /* Write through a delivered descriptor. A file: a marker `pwrite` at offset 0
  * (a read_write fd succeeds; a read-only fd is the kernel's EBADF; and where
  * `LANDLOCK_ACCESS_FS_TRUNCATE` is absent, below the rung the tier reports, an
@@ -418,6 +433,7 @@ static void designated_write(int fd, int index, bool is_dir) {
 	} else {
 		say("DESIGNATED n=%d op=pwrite rc=0 errno=0 bytes=%zd", index, w);
 	}
+	designated_meta(fd, index);
 }
 
 /* ---- escape through a delivered descriptor ----------------------------- */

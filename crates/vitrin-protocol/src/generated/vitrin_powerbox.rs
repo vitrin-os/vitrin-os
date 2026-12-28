@@ -452,7 +452,7 @@ pub mod events {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum Mode {
-    /// the descriptor is opened for reading
+    /// the descriptor is opened for reading, so the holder cannot change the contents; its mode and dates it may, where it runs as the file's owner
     Read = 0,
     /// the descriptor is opened for reading and writing, so the holder may change or truncate what it names
     ReadWrite = 1,
@@ -534,7 +534,7 @@ pub enum Refusal {
     Cancelled = 0,
     /// the picker was raised and expired unanswered, on the deployment's own deadline; distinct from cancelled because nobody decided anything
     TimedOut = 1,
-    /// no card could be raised for this principal right now, so nothing was put in front of the human and asking again later is legal. THREE conditions produce it and they are deliberately not distinguished: a card for this principal is already up (at most one at a time, because two stacked in front of one human is the consent-fatigue shape the busy petition outcome already names), its previous ask ended a moment ago without any card, or the deployment's designation ledger is at its own resource bound. Merging them keeps the retry advice identical - which it is - and refuses to widen a cross-principal observation, though it does not remove one: an agent with no ask of its own outstanding that hears busy learns that the deployment's designation capacity is exhausted by somebody else, one bit, at whatever rate its max_event_rate allows. That is named here rather than left to be discovered, on vitrin_grant.refusal.capacity's terms; a deployment that cannot afford it bounds its ledger per principal, which the one-card rule already very nearly does
+    /// no card could be raised for this principal right now, so nothing was put in front of the human and asking again later is legal. FOUR conditions produce it and they are deliberately not distinguished: a card for this principal is already up (at most one at a time, because two stacked in front of one human is the consent-fatigue shape the busy petition outcome already names), its previous ask ended a moment ago without any card, the human turned down its last pickers one after another (dismissed, or left until they expired), or the deployment's designation ledger is at its own resource bound. Merging them keeps the retry advice identical - which it is - and refuses to widen a cross-principal observation, though it does not remove one: an agent with no ask of its own outstanding that hears busy learns that the deployment's designation capacity is exhausted by somebody else, one bit, at whatever rate its max_event_rate allows. That is named here rather than left to be discovered, on vitrin_grant.refusal.capacity's terms; a deployment that cannot afford it bounds its ledger per principal, which the one-card rule already very nearly does
     Busy = 2,
     /// the core would not designate anything: its picker folder could not be listed, so no card went up, or the human chose and the entry could not be resolved without following a symlink or losing a race between the confirmation and the open, or what a file ask named is not a regular file (a FIFO, a socket, a device, a directory), so the core refuses rather than delivering a descriptor that may not name what the human saw; says nothing about whether the entry exists
     Unresolvable = 3,

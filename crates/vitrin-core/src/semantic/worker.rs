@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 
 use vitrin_ipc::Waker;
 
+use super::delta::BYTES_PER_NODE;
 use super::{InvalidTree, LatchBase, Prepared, StagedTree};
 
 /// Nodes a connection may have latched per second, sustained.
@@ -45,11 +46,6 @@ pub(crate) const NODES_PER_SECOND: u32 = 131_072;
 /// at the node bound does not wait.
 const BURST_NODES: u32 = vitrin_protocol::tree::MAX_NODES as u32;
 
-/// Payload bytes that count as one node, so that a tree of few nodes and long
-/// strings is charged for its strings. The two payload bounds divided: a tree
-/// at either one costs the same.
-const BYTES_PER_NODE: u32 = super::MAX_TREE_BYTES / BURST_NODES;
-
 /// When the next tree of a connection may be read.
 #[derive(Debug, Default)]
 pub(crate) struct NodeBudget {
@@ -60,7 +56,7 @@ pub(crate) struct NodeBudget {
 impl NodeBudget {
     /// Charge `tree` at `now`; when its reading may start.
     fn charge(&mut self, tree: &StagedTree, now: Instant) -> Instant {
-        self.charge_nodes(tree.nodes.max(tree.size / BYTES_PER_NODE), now)
+        self.charge_nodes(tree.nodes.max(tree.size / BYTES_PER_NODE as u32), now)
     }
 
     fn charge_nodes(&mut self, nodes: u32, now: Instant) -> Instant {

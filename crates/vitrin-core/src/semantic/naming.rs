@@ -48,7 +48,7 @@ use vitrin_protocol::generated::vitrin_view::{NodeProperty, NodeRole};
 use vitrin_protocol::tree::{Node, Tree};
 
 use super::epoch::is_text_target;
-use super::runs::is_run;
+use super::runs::{in_runs, is_run};
 
 /// Roles of a node that is one of several alike, or a unit of its own.
 fn is_item(role: u32) -> bool {
@@ -166,8 +166,10 @@ impl<'a> Namings<'a> {
         // Containers that repeat: more than one child of a parent with this
         // role and these children's roles.
         let elements = |id: &u32| {
-            let kids = tree.nodes[id].children.iter().map(|c| &tree.nodes[c]);
-            kids.filter(|n| !is_run(n))
+            let node = &tree.nodes[id];
+            let in_runs = in_runs(tree, node);
+            let kids = node.children.iter().map(|c| &tree.nodes[c]);
+            kids.filter(move |n| !(in_runs && is_run(n)))
         };
         let shape = |id: u32| {
             let kids: Vec<u32> = elements(&id).map(|n| n.role).collect();
@@ -393,26 +395,44 @@ mod tests {
     #[test]
     fn a_long_text_makes_no_container_of_its_node() {
         // Two long paragraphs side by side are no list of alike containers...
+        let long: &str = "x".repeat(4096).leak();
         let page: Spec = vec![
             (0, Section, "", ""),
             (1, Paragraph, "", ""),
+            (2, TextRun, "", long),
             (2, TextRun, "", "one"),
             (1, Paragraph, "", ""),
+            (2, TextRun, "", long),
             (2, TextRun, "", "two"),
         ];
-        assert!(!renamed(&page, &with(&page, 2, "", "three"), 1));
+        assert!(!renamed(&page, &with(&page, 3, "", "three"), 1));
         // ...and a list whose rows' texts differ in length is still one.
         let list: Spec = vec![
             (0, Window, "w", ""),
             (1, Group, "", ""),
+            (2, TextRun, "", long),
             (2, TextRun, "", "one"),
             (2, TextRun, "", "more"),
             (2, Button, "Delete", ""),
             (1, Group, "", ""),
+            (2, TextRun, "", long),
             (2, TextRun, "", "two"),
             (2, Button, "Delete", ""),
         ];
-        assert!(renamed(&list, &with(&list, 6, "", "three"), 7));
+        assert!(renamed(&list, &with(&list, 8, "", "three"), 9));
+    }
+
+    #[test]
+    fn a_row_that_is_one_plain_text_run_is_a_row() {
+        let list: Spec = vec![
+            (0, List, "", ""),
+            (1, Group, "", ""),
+            (2, TextRun, "", "Alice"),
+            (1, Group, "", ""),
+            (2, TextRun, "", "Carol"),
+        ];
+        assert!(renamed(&list, &with(&list, 2, "", "Bob"), 1));
+        assert!(!renamed(&list, &with(&list, 2, "", "Bob"), 3));
     }
 
     #[test]

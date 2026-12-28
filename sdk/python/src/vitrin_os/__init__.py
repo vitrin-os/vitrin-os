@@ -6,7 +6,7 @@ A deliberately independent second implementation of the wire format
 no async runtime, no C extension. See sdk/python/README.md.
 """
 
-from .actions import Click, TypeInto, click, type_into
+from .actions import Click, Reveal, TypeInto, click, reveal, type_into
 from .client import Connection, Frame, Grant, Realm, TreeObservation, connect
 from .errors import (
     AmbiguousMatch,
@@ -40,6 +40,7 @@ from .errors import (
     RateLimited,
     RealmUnavailable,
     ResourceExhausted,
+    RevealFailed,
     Revoked,
     ServerContractViolation,
     StaleEpoch,
@@ -95,12 +96,16 @@ __all__ = [
     "decode_tree",
     "NodeRole",
     "NodeState",
-    # node-addressed acts under compare-and-swap (Grant.actuate, P2.3.6)
+    # node-addressed acts under compare-and-swap (Grant.actuate, P2.3.6;
+    # Grant.reveal and Grant.click, P2.3.9)
     "click",
     "type_into",
+    "reveal",
     "Click",
     "TypeInto",
+    "Reveal",
     "StaleEpoch",
+    "RevealFailed",
     # errors
     "VitrinError",
     "ConnectionClosed",

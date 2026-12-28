@@ -951,6 +951,21 @@ impl TreeSlot {
         self.current.as_ref().map(|c| &c.index)
     }
 
+    /// The source key that names `node` to the shim that pushed the tree
+    /// (P2.3.9): its record's own, `None` when it carries none or another
+    /// record of the tree carries the same one.
+    pub fn source_key(&self, node: u32) -> Option<&[u8]> {
+        let current = self.current.as_ref()?;
+        if current.index.shares_its_key(node) {
+            return None;
+        }
+        let record = current.tree.tree.nodes.get(&node)?;
+        record
+            .properties
+            .get(&NodeProperty::SourceKey.to_wire())
+            .map(Vec::as_slice)
+    }
+
     /// The trees the view showed before this one.
     pub(super) fn history(&self) -> &TreeHistory {
         &self.history

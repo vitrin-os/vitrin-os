@@ -15347,9 +15347,17 @@ mod tests {
         // message is `vitrin_shim_surface.mark_described`, on the shim
         // connection class too. It says whether a tree describes a commit's
         // pixels and arranges nothing, so invariant 2 is not at stake.
+        //
+        // Re-pinned 66 -> 68 by P2.3.9, decision taken: the two messages are
+        // `vitrin_actuator_pointer.reveal_node` and the
+        // `vitrin_shim_seat.reveal_node` event that delivers it. Neither is
+        // on a layout interface. The request is served, as an actuation
+        // through the same chokepoint as `click_node`, and what it asks for
+        // is a scroll inside the app's own surface: it places, stacks and
+        // routes nothing, so invariant 2 is not at stake.
         assert_eq!(
             vitrin_protocol::generated::MESSAGE_COUNT,
-            66,
+            68,
             "a message was added to the IDL. If it is a request on \
              vitrin_layout_arrange or vitrin_layout_focus, D-018(2) invariant 2 is at \
              stake: this scene shows one realm, unstacked and unoverlapped, so it cannot \
@@ -17058,6 +17066,27 @@ mod tests {
             .expect("the view's clock is not spent");
     }
 
+    /// [`latch_button_tree`], the button carrying a source key, as a shim
+    /// that reads an accessible app gives every node one.
+    fn latch_keyed_button_tree(rig: &mut Rig, realm: &RealmId) {
+        use vitrin_protocol::generated::vitrin_view::NodeProperty;
+        let mut tree = vitrin_protocol::tree::Tree::decode(&vitrin_mock_shim::button_tree("ok"))
+            .expect("the mock shim's button tree decodes");
+        let root = tree.root;
+        tree.nodes
+            .get_mut(&root)
+            .expect("the button")
+            .properties
+            .insert(NodeProperty::SourceKey.to_wire(), b":1.7\0/button".to_vec());
+        let tree = crate::semantic::ReadTree::read(tree.encode().into_boxed_slice())
+            .expect("the keyed tree reads");
+        let scene = rig.host.view.scenes.scene_mut(realm);
+        let prepared = scene.tree_slot().latch_base().prepare(tree);
+        scene
+            .commit_tree(prepared)
+            .expect("the view's clock is not spent");
+    }
+
     /// A second principal holding `observe` + `actuate_pointer` over
     /// realm-a: the agent whose cached reference a layout act invalidates.
     fn pointer_agent(rig: &mut Rig) -> Connection {
@@ -17205,6 +17234,61 @@ mod tests {
             ["button", "button"],
             "the control's press and release, and nothing from the stale click"
         );
+    }
+
+    /// **`reveal_node` over the wire, end to end** (P2.3.9): a real client's
+    /// request reaches realm-a's shim as one `reveal_node` event tagged
+    /// `emulated`, and both the decision and the delivery are journaled under
+    /// that name, with the node and the epoch the agent named. A second one,
+    /// at an epoch a layout change made stale, is answered `stale`, journaled
+    /// as that, and never reaches the shim.
+    #[test]
+    fn a_reveal_is_delivered_and_recorded_under_its_own_name() {
+        use vitrin_protocol::generated::vitrin_actuator_pointer::requests::RevealNode;
+        let _fd = crate::capture::tests::fd_lock();
+        let (mut rig, a, _b) = two_realm_rig("reveal-node");
+        commit_into(&mut rig, &a, VIEW.0, VIEW.1, 0x11);
+        latch_keyed_button_tree(&mut rig, &a);
+        let mut agent = pointer_agent(&mut rig);
+        let (button, observed) = observe_button(&mut rig, &mut agent);
+        let send = |client: &mut Connection| {
+            let request = RevealNode {
+                node_id: button,
+                expected_epoch: observed,
+            };
+            client
+                .send_message(&request.encode(POINTER_FACET), None)
+                .expect("reveal_node");
+        };
+        send(&mut agent);
+        rig.pump(Duration::from_millis(200));
+        rig.host
+            .view
+            .scenes
+            .scene_mut(&a)
+            .bump_epoch(crate::semantic::EpochCause::Geometry);
+        send(&mut agent);
+        rig.pump(Duration::from_millis(200));
+        assert_eq!(next_stale(&mut agent).node_id, button);
+
+        let entries = rig.entries();
+        let decisions = crate::recorder::tests::of_kind(&entries, "use_decision");
+        let reveals: Vec<_> = decisions
+            .iter()
+            .filter(|e| e.str("verb") == "actuate_pointer")
+            .collect();
+        assert_eq!(reveals.len(), 2);
+        for (entry, decision) in reveals.iter().zip(["allowed", "stale"]) {
+            assert_eq!(entry.str("input.action"), "reveal_node");
+            assert_eq!(entry.str("decision"), decision);
+            assert_eq!(entry.u64("epoch.target"), u64::from(button));
+            assert_eq!(entry.u64("epoch.expected"), u64::from(observed));
+        }
+        let delivered: Vec<_> = crate::recorder::tests::of_kind(&entries, "seat_delivered")
+            .into_iter()
+            .map(|e| (e.str("event"), e.str("origin"), e.str("realm")))
+            .collect();
+        assert_eq!(delivered, [("reveal_node", "emulated", "realm-a")]);
     }
 
     /// **Focus is under the epoch too**, through the binding: moving the

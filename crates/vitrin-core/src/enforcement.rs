@@ -155,8 +155,8 @@
 //!       no token (it counts against the refused-use ceiling, below). A
 //!       capture and a tree read are never refused for scope.
 //!    a''. **the compare-and-swap** (P2.3.2, C3; "Compare-and-swap" below):
-//!       a node-addressed actuation (`click_node`, `type_into`) is performed
-//!       only if its target is as the agent observed it at
+//!       a node-addressed actuation (`click_node`, `reveal_node`,
+//!       `type_into`) is performed only if its target is as the agent observed it at
 //!       `expected_epoch`. Otherwise it is answered `vitrin_grant.stale`, a
 //!       different event from `refused`, and nothing is delivered. After
 //!       the grant and its scope, so a stale act from a revoked grant is
@@ -251,7 +251,8 @@
 //! clock), the view's epoch, and the tree. The act is performed iff the
 //! tree holds the node, its epoch is at most `expected_epoch`, and it offers
 //! the act what it needs: a point in the view for a click, the one focus for
-//! text. Everything else is `stale`, carrying the view's epoch now; an
+//! text, nothing more for a `reveal_node` (P2.3.9), whose usual target is a
+//! node with no point in the view. Everything else is `stale`, carrying the view's epoch now; an
 //! `expected_epoch` above that is fatal `invalid_argument`
 //! ([`UseViolation::EpochAhead`]). `stale` is voiced at one site,
 //! [`Chokepoint::voice_stale`], and is never coalesced.
@@ -487,6 +488,13 @@ pub(crate) enum UseKind {
     /// P2.3.2): `type`'s text, delivered only if the node is as observed and
     /// is the tree's one focused node. Classified as [`Self::Text`] is.
     TypeInto(NodeAct, String),
+    /// `vitrin_actuator_pointer.reveal_node` (fire-and-forget, since version
+    /// 2; P2.3.9): ask the app to scroll the node into view, if it is as the
+    /// agent observed it. Classified as [`Self::ClickNode`] is: it is the
+    /// pointer verb's, it changes what the human sees, and it is delivered
+    /// through the seat. The one difference is what [`compare_and_swap`] asks
+    /// of the node ([`NodeNeed::Nothing`]).
+    RevealNode(NodeAct),
     /// `vitrin_launcher.launch` (reply-bearing, since version 2): fork a
     /// new realm instance from the template **the grant names**. Carries
     /// no payload, and that emptiness is the security property -- the
@@ -649,7 +657,9 @@ impl UseKind {
     pub fn verb(&self) -> Verb {
         match self {
             UseKind::Capture | UseKind::ObserveTree { .. } => Verb::OBSERVE,
-            UseKind::Pointer(_) | UseKind::ClickNode(_) => Verb::ACTUATE_POINTER,
+            UseKind::Pointer(_) | UseKind::ClickNode(_) | UseKind::RevealNode(_) => {
+                Verb::ACTUATE_POINTER
+            }
             UseKind::Text(_) | UseKind::TypeInto(..) => Verb::ACTUATE_TEXT,
             UseKind::Launch => Verb::REALM_LAUNCH,
             UseKind::LayoutFocus => Verb::LAYOUT_FOCUS,
@@ -747,6 +757,7 @@ impl UseKind {
             UseKind::Pointer(_)
                 | UseKind::Text(_)
                 | UseKind::ClickNode(_)
+                | UseKind::RevealNode(_)
                 | UseKind::TypeInto(..)
                 | UseKind::LayoutFocus
                 | UseKind::LayoutArrange(_)
@@ -812,7 +823,11 @@ impl UseKind {
     fn delivered_through_the_seat(&self) -> bool {
         matches!(
             self,
-            UseKind::Pointer(_) | UseKind::Text(_) | UseKind::ClickNode(_) | UseKind::TypeInto(..)
+            UseKind::Pointer(_)
+                | UseKind::Text(_)
+                | UseKind::ClickNode(_)
+                | UseKind::RevealNode(_)
+                | UseKind::TypeInto(..)
         )
     }
 
@@ -822,6 +837,7 @@ impl UseKind {
         match self {
             UseKind::ClickNode(act) => Some((*act, NodeNeed::Point)),
             UseKind::TypeInto(act, _) => Some((*act, NodeNeed::Focus)),
+            UseKind::RevealNode(act) => Some((*act, NodeNeed::Nothing)),
             _ => None,
         }
     }
@@ -1377,6 +1393,9 @@ enum NodeNeed {
     Point,
     /// `type_into`: the node is the tree's one focused node.
     Focus,
+    /// `reveal_node`: nothing. A node with no point in the view is what the
+    /// request is for.
+    Nothing,
 }
 
 /// [`compare_and_swap`]'s verdict.
@@ -1668,7 +1687,7 @@ impl Chokepoint {
                     // exist. Its cost is named in the IDL: under a `node:`
                     // grant a removed target is answered `not_granted`
                     // where a whole-realm grant hears `stale`.
-                    UseKind::ClickNode(act) => reach.holds(act.node),
+                    UseKind::ClickNode(act) | UseKind::RevealNode(act) => reach.holds(act.node),
                     UseKind::TypeInto(act, text) => reach.holds(act.node) && text_stays_put(text),
                     // Admission serves `node:` only for the three verbs
                     // above, so nothing else reaches here; if it did, a
@@ -2075,6 +2094,7 @@ impl Chokepoint {
             UseKind::Pointer(_)
             | UseKind::Text(_)
             | UseKind::ClickNode(_)
+            | UseKind::RevealNode(_)
             | UseKind::TypeInto(..) => {
                 // **The realm comes from the grant row**, exactly as it does
                 // for the layout arms below and never from the wire (no
@@ -2160,7 +2180,20 @@ impl Chokepoint {
                     // P2.3.2: 5a'' found the node focused; the text goes where
                     // focus is, which is the node.
                     UseKind::TypeInto(_, text) => deliver.push(SeatInputKind::Text { text }),
-                    // The arm admits only the four actuation kinds above.
+                    // P2.3.9: the shim is handed back its own name for the
+                    // node. A node that has none, or shares it, cannot be
+                    // named, so nothing is delivered: the use is admitted
+                    // all the same, because the grant covered it and the
+                    // node was as observed.
+                    UseKind::RevealNode(act) => {
+                        if let Some(key) = env.realm_tree.and_then(|slot| slot.source_key(act.node))
+                        {
+                            deliver.push(SeatInputKind::RevealNode {
+                                source_key: key.to_vec(),
+                            });
+                        }
+                    }
+                    // The arm admits only the five actuation kinds above.
                     _ => {}
                 }
                 // B2: the origin tag is bound here, at the single
@@ -2651,7 +2684,7 @@ const BTN_LEFT: u32 = 0x110;
 /// The act is performed iff the view's tree holds the node now **and** the
 /// node's epoch is at most `expected_epoch` **and** the node offers the act
 /// what it needs: a point in the view to click, or the tree's one focus to
-/// type into. A node's epoch ([`semantic::TreeSlot::node_epoch`], P2.3.1) is
+/// type into (a `reveal_node` needs neither). A node's epoch ([`semantic::TreeSlot::node_epoch`], P2.3.1) is
 /// the view epoch at which it last changed in a way PRD Doc 2 §7 lists, and
 /// never below the view's last geometry or stacking change; it is `None` for
 /// a node the tree does not hold, which no expected epoch matches.
@@ -2727,6 +2760,7 @@ fn compare_and_swap(act: NodeAct, need: NodeNeed, env: &UseEnv<'_>) -> Cas {
             Some(only) if only == act.node => Cas::Current { point: None },
             _ => stale(Moved::unfocused),
         },
+        NodeNeed::Nothing => Cas::Current { point: None },
     }
 }
 
@@ -2792,7 +2826,7 @@ mod tests {
     /// for the name. A hand-written list alone would let a new variant slip
     /// in unclassified -- which is the shape of the defect these tests
     /// exist to catch.
-    const USE_KIND_NAMES: [&str; 11] = [
+    const USE_KIND_NAMES: [&str; 12] = [
         "Capture",
         "ObserveTree",
         "Pointer",
@@ -2804,6 +2838,7 @@ mod tests {
         "Egress",
         "ClickNode",
         "TypeInto",
+        "RevealNode",
     ];
 
     /// Name one variant. **No wildcard arm, deliberately.**
@@ -2820,6 +2855,7 @@ mod tests {
             UseKind::Egress(_) => USE_KIND_NAMES[8],
             UseKind::ClickNode(_) => USE_KIND_NAMES[9],
             UseKind::TypeInto(..) => USE_KIND_NAMES[10],
+            UseKind::RevealNode(_) => USE_KIND_NAMES[11],
         }
     }
 
@@ -2920,6 +2956,16 @@ mod tests {
                     },
                     "a".to_string(),
                 ),
+                actuation.to_vec(),
+            ),
+            // P2.3.9: a reveal is a pointer actuation like the click, and
+            // contends for the human's attention for a reason of its own:
+            // it moves what they are looking at.
+            (
+                UseKind::RevealNode(NodeAct {
+                    node: 1,
+                    expected_epoch: 1,
+                }),
                 actuation.to_vec(),
             ),
             // A launch: reply-bearing, NEVER refused by a vacant realm ("a
@@ -4773,6 +4819,207 @@ mod tests {
         refused_not_granted(&fx.use_(click(field, observed)));
         fx.push(None, false);
         refused_not_granted(&fx.use_(click(button, observed)));
+    }
+
+    // -- reveal_node (P2.3.9) -------------------------------------------------
+
+    fn reveal(node: u32, expected_epoch: u32) -> UseKind {
+        UseKind::RevealNode(NodeAct {
+            node,
+            expected_epoch,
+        })
+    }
+
+    /// [`app_tree`] scrolled: the toolbar's button is far below the surface's
+    /// lower edge, so no part of it is in the view.
+    fn below_the_fold() -> Tree {
+        let mut tree = app_tree(None, true);
+        tree.nodes.get_mut(&3).unwrap().bounds = Some(Bounds {
+            x: 2,
+            y: 4_000,
+            width: 10,
+            height: 6,
+        });
+        tree
+    }
+
+    /// The one way a reveal is judged unlike a click: a node with no point in
+    /// the view is what it is for. The same node at the same epoch is `stale`
+    /// for `click_node`, and for `reveal_node` the shim is handed the node's
+    /// own source key, once, and nothing is said on the wire. The grant's
+    /// pointer does not move: a later button lands where it last was.
+    #[test]
+    fn a_reveal_reaches_a_node_the_click_cannot_and_moves_no_pointer() {
+        let mut fx = NodeFixture::new(None, NodeFixture::toolbar);
+        admitted(&fx.use_(motion(16.0, 14.0)));
+        fx.push_tree(below_the_fold());
+        let now = fx.slot.epoch();
+        let button = core_id(&fx.slot, "button");
+        stale_at(&fx.use_(click(button, now)), button, now);
+        let used = fx.use_(reveal(button, now));
+        admitted(&used);
+        assert_eq!(
+            used.delivered,
+            vec![SeatInputKind::RevealNode {
+                source_key: b"button".to_vec()
+            }]
+        );
+        assert!(used.sent.is_empty(), "an admitted reveal answers nothing");
+        assert_eq!(
+            fx.use_(press()).delivered.first(),
+            Some(&SeatInputKind::Motion { x: 16.0, y: 14.0 }),
+            "the reveal left the grant's pointer alone"
+        );
+        // A node in view is a legal target too.
+        let toolbar = core_id(&fx.slot, "toolbar");
+        assert_eq!(fx.use_(reveal(toolbar, now)).delivered.len(), 1);
+    }
+
+    /// At a stale epoch a reveal is answered `stale` as a click is, and the
+    /// app is not asked: the target moved, is gone, or is in transition (and
+    /// then the answer names when it is expected to settle).
+    #[test]
+    fn a_stale_reveal_is_answered_stale_and_asks_the_app_nothing() {
+        let mut fx = NodeFixture::new(None, whole_realm);
+        let observed = fx.slot.epoch();
+        let button = core_id(&fx.slot, "button");
+        fx.push_tree(below_the_fold());
+        let now = fx.slot.epoch();
+        stale_at(&fx.use_(reveal(button, observed)), button, now);
+
+        let mut moving = below_the_fold();
+        let states = &mut moving.nodes.get_mut(&3).unwrap().states;
+        states.push(NodeState::InTransition as u32);
+        fx.push_tree(moving);
+        let began = fx.slot.epoch();
+        stale_retry(&fx.use_(reveal(button, began)), button, began, began + 1);
+
+        fx.push(None, false);
+        let gone = fx.slot.epoch();
+        stale_at(&fx.use_(reveal(button, gone)), button, gone);
+    }
+
+    /// A reveal without the verb is refused `not_granted`, and so is one
+    /// through a handle that never resolved `granted`.
+    #[test]
+    fn a_reveal_without_the_verb_is_refused() {
+        let mut fx = NodeFixture::with_verbs(
+            None,
+            whole_realm,
+            Verb::OBSERVE | Verb::ACTUATE_TEXT | Verb::LAYOUT_ARRANGE,
+        );
+        let button = core_id(&fx.slot, "button");
+        let now = fx.slot.epoch();
+        refused_not_granted(&fx.use_(reveal(button, now)));
+        let mut fx = NodeFixture::new(None, whole_realm);
+        refused_not_granted(&fx.use_as(reveal(button, now), None));
+    }
+
+    /// After a revocation a reveal is refused `revoked`, and a stale one is
+    /// too: authority is judged first, so it learns nothing of the node.
+    #[test]
+    fn a_reveal_after_a_revocation_is_refused_revoked() {
+        let mut fx = NodeFixture::new(None, whole_realm);
+        let button = core_id(&fx.slot, "button");
+        let observed = fx.slot.epoch();
+        fx.push_tree(below_the_fold());
+        assert!(fx.grants.revoke(fx.row));
+        for epoch in [fx.slot.epoch(), observed] {
+            let used = fx.use_(reveal(button, epoch));
+            assert!(
+                matches!(
+                    used.outcome,
+                    UseOutcome::Refused {
+                        code: Refusal::Revoked,
+                        ..
+                    }
+                ),
+                "{:?}",
+                used.outcome
+            );
+            assert!(used.delivered.is_empty());
+        }
+    }
+
+    /// Under a `node:` grant only a node of the granted subtree can be
+    /// revealed. One outside it is refused `not_granted`, whether the epoch
+    /// is current or stale, and so is one the tree no longer holds.
+    #[test]
+    fn a_node_grant_reveals_only_nodes_of_its_subtree() {
+        let mut fx = NodeFixture::new(None, NodeFixture::toolbar);
+        let button = core_id(&fx.slot, "button");
+        let field = core_id(&fx.slot, "field");
+        let window = core_id(&fx.slot, "window");
+        let observed = fx.slot.epoch();
+        admitted(&fx.use_(reveal(button, observed)));
+        refused_not_granted(&fx.use_(reveal(field, observed)));
+        refused_not_granted(&fx.use_(reveal(window, observed)));
+        fx.slot.bump(EpochCause::Geometry);
+        refused_not_granted(&fx.use_(reveal(field, observed)));
+        fx.push(None, false);
+        refused_not_granted(&fx.use_(reveal(button, observed)));
+    }
+
+    /// A node the core cannot name to the shim -- its record has no source
+    /// key, or shares it with another record -- is admitted and nothing is
+    /// delivered: the shim is never asked about a node it may not mean.
+    #[test]
+    fn a_node_without_a_key_of_its_own_is_admitted_and_nothing_is_asked() {
+        let key = NodeProperty::SourceKey as u32;
+        let mut fx = NodeFixture::new(None, whole_realm);
+        let field = core_id(&fx.slot, "field");
+        for (what, rekey) in [
+            ("no key", None),
+            ("the button's key", Some(b"button".to_vec())),
+        ] {
+            let mut tree = app_tree(None, true);
+            let props = &mut tree.nodes.get_mut(&4).unwrap().properties;
+            match rekey {
+                Some(k) => props.insert(key, k),
+                None => props.remove(&key),
+            };
+            fx.push_tree(tree);
+            // The two nodes there is no doubt about, and whichever id the
+            // field has now: the one that is neither, nor the root.
+            let tree = fx.slot.tree().unwrap();
+            let named: Vec<u32> = ["window", "toolbar"]
+                .iter()
+                .map(|k| core_id(&fx.slot, k))
+                .collect();
+            let leaves: Vec<u32> = tree
+                .nodes
+                .keys()
+                .copied()
+                .filter(|id| !named.contains(id))
+                .filter(|id| fx.slot.source_key(*id).is_none())
+                .collect();
+            let expected = if what == "no key" { 1 } else { 2 };
+            assert_eq!(leaves.len(), expected, "{what}: {leaves:?} (was {field})");
+            let now = fx.slot.epoch();
+            for id in leaves {
+                let used = fx.use_(reveal(id, now));
+                admitted(&used);
+                assert!(used.delivered.is_empty(), "{what}: {:?}", used.delivered);
+                assert!(used.sent.is_empty());
+            }
+        }
+    }
+
+    /// An `expected_epoch` the view never had is fatal, on `click_node`'s
+    /// terms.
+    #[test]
+    fn a_reveal_ahead_of_the_view_is_fatal() {
+        let mut fx = NodeFixture::new(None, whole_realm);
+        let button = core_id(&fx.slot, "button");
+        let used = fx.use_(reveal(button, fx.slot.epoch() + 1));
+        assert!(matches!(
+            used.outcome,
+            UseOutcome::Fatal {
+                violation: UseViolation::EpochAhead { .. },
+                ..
+            }
+        ));
+        assert!(used.delivered.is_empty() && used.sent.is_empty());
     }
 
     /// GHSA-27vv-7chx-fj7h: the refused-use ceiling counts what was judged

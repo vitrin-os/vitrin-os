@@ -60,10 +60,10 @@
 //!   since its last push, the text lands where focus is now. The window is
 //!   one tree push, and an app that keeps its tree current keeps it shut.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use vitrin_protocol::generated::vitrin_view::NodeState;
+use vitrin_protocol::generated::vitrin_view::{NodeProperty, NodeState};
 use vitrin_protocol::tree::{Bounds, Tree};
 
 use crate::capture::ViewRect;
@@ -82,7 +82,7 @@ pub(crate) struct PlacedSurface {
 
 /// What judging a use needs of one tree, worked out once for that tree: every
 /// node's subtree as one range of a preorder, the bounds in the same order,
-/// and the tree's one focused node.
+/// the tree's one focused node, and which nodes share a source key.
 ///
 /// It is built where the tree is prepared, off the event loop, and lives and
 /// goes with that tree ([`crate::semantic::TreeSlot::index`]), so it is never
@@ -98,6 +98,8 @@ pub(crate) struct TreeIndex {
     /// node itself.
     subtrees: HashMap<u32, Range<usize>>,
     focus: Option<u32>,
+    /// The nodes whose source key another node of the tree carries too.
+    shared_keys: HashSet<u32>,
 }
 
 impl TreeIndex {
@@ -136,10 +138,21 @@ impl TreeIndex {
             (Some(only), None) => Some(only),
             _ => None,
         };
+        let mut keys: HashMap<&[u8], u32> = HashMap::new();
+        let mut shared_keys = HashSet::new();
+        for (&id, node) in &tree.nodes {
+            let Some(key) = node.properties.get(&(NodeProperty::SourceKey as u32)) else {
+                continue;
+            };
+            if let Some(first) = keys.insert(key, id) {
+                shared_keys.extend([first, id]);
+            }
+        }
         Self {
             bounds,
             subtrees,
             focus,
+            shared_keys,
         }
     }
 
@@ -154,6 +167,12 @@ impl TreeIndex {
     /// `None`.
     pub fn focus(&self) -> Option<u32> {
         self.focus
+    }
+
+    /// Whether another node of the tree carries `node`'s source key: a key on
+    /// two records names neither (`docs/protocol/12-semantic-nodes.md`).
+    pub fn shares_its_key(&self, node: u32) -> bool {
+        self.shared_keys.contains(&node)
     }
 }
 

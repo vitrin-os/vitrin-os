@@ -30,7 +30,7 @@ in this repository, and it is published as such in
 |---|---|
 | **The backend it describes** | **Exists and has been run on hardware** (#218, merged; first light 2026-08-09, with further rungs recorded on 2026-08-11 and 2026-08-13 below). `crates/vitrin-core/src/backend/drm.rs` landed with it, behind the `drm-backend` feature — which is **off by default**, because two of the crates it pulls panic the build when their `pkg-config` probe is absent (`crates/vitrin-core/Cargo.toml`, "Why it is not in `default`"), so a bare-metal `vitrind` is a build with that feature ON and step 2 below passes `--features drm-backend` explicitly. `grep -rn drm crates/vitrin-core/src/main.rs` names the `--drm` arm and the `--drm`-only flags today. |
 | **Why it is written first** | #220's decision 1: the honest limit and the escape route must never be the thing that slipped behind the code. The `limits.md` entry and this page land with or ahead of #218's PR. |
-| **Has it been executed?** | **Yes, and more than once.** Two runs on 2026-08-09 — first light, then the fix-confirming run — are recorded under [Record the run](#record-the-run), and step 13a has its own record block, executed 2026-08-13. Steps 12a, 16, 17 and 18 are still marked NOT YET RUN, and #220's frame-cadence field was never captured in fps; the record says so where it stands. |
+| **Has it been executed?** | **Yes, and more than once.** Two runs on 2026-08-09 — first light, then the fix-confirming run — are recorded under [Record the run](#record-the-run), and steps 13a and 18 have their own record blocks, executed 2026-08-13 and 2026-12-28. Steps 12a, 16 and 17 are still marked NOT YET RUN, and #220's frame-cadence field was never captured in fps; the record says so where it stands. |
 | **Who wrote it** | Not a human at the machine. Every fact below is marked verified or inferred — see the convention immediately below. |
 
 ### Verified vs inferred — the convention, and why it is here
@@ -985,12 +985,13 @@ it, and in particular a green `meson test` cannot: it never touches a panel.
 
 ---
 
-## 18. The counterfeit picker hears nothing (P2.6.9, issue #193) — NOT YET RUN
+## 18. The counterfeit picker hears nothing (P2.6.9, issue #193) — RUN 2026-12-28, PASSED
 
 This is the one rung here with a test behind it: the test starts `vitrind --drm`
 itself, tells you nothing while it runs, and passes or fails on its own. It is
-what [#193](https://github.com/vitrin-os/vitrin-os/issues/193) and M2.5 wait for.
-It passed in a QEMU guest on 2026-12-28, which is not hardware.
+what [#193](https://github.com/vitrin-os/vitrin-os/issues/193) waited for. It
+passed in a QEMU guest first, which is not hardware, and then on the laptop. The
+record is at the end of this step.
 
 Build first, from the desktop session:
 
@@ -1024,9 +1025,29 @@ Press nothing else: `Down` and `Enter` are what the test looks for in the
 counterfeit, so pressing one outside step 3 fails it. Each step waits about a
 minute and a half, and a test that runs out of time ends the session by itself.
 
+**Record block — EXECUTED 2026-12-28, by Taha, on the target laptop.**
+
 ```text
-18      date: ____  kernel: ____  card: ____  result: OK / FAILED  log: ____
+18      date:    2026-12-28, 14:49-14:51 JST
+        commit:  ec1f823 (PR #437), DEBUG build, as this step says
+        kernel:  7.3.11-arch1-2
+        card:    /dev/dri/card1 (i915, eDP-1, 2560x1600)
+        result:  OK, 1 test in 96.191 s
+        said:    the replica heard 2 Up and none of the keys that chose
+                 b-choose-this-one.txt in the genuine picker
+        log:     ~/vitrin-runs/spoof-20261228-144932.log, on the laptop
 ```
+
+Three things that run showed besides the result:
+
+- Before any key was pressed, one VT switch to tty1 and back (14:49:50 to
+  14:49:54). The core gave up the panel, took it back, and the test went on.
+- At shutdown smithay logged `Failed to restore previous state. Error: Invalid
+  argument (os error 22)`. The console and Hyprland both came back. One run of
+  2026-08-13 has the same line.
+- The picture lagged visibly. Measured headless at 2560x1600 with the same
+  counterfeit, `vitrind` takes 98.6% of a CPU in a debug build and 15.3% in a
+  release one. The release frame rate on the panel was not measured.
 
 ---
 

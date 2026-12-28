@@ -517,8 +517,8 @@ D-047 reads as the enumeration it was, not as a claim of completeness.
 > assertion body is not yet implemented); **M2.5 stays open until it
 > and ★P2.7.6 ([#200](https://github.com/vitrin-os/vitrin-os/issues/200)) pass.**
 
-> **AMENDED 2026-12-28 — the picker-spoofing rung has its assertions, and M2.5
-> still waits for a run on hardware.** Appended rather than rewritten.
+> **AMENDED 2026-12-28 — the picker-spoofing rung has its assertions and has
+> passed on hardware.** Appended rather than rewritten.
 >
 > The rung is two tests now. The half that needs no input runs headless in CI:
 > while the counterfeit repaints under the genuine picker, the trusted band does
@@ -530,10 +530,11 @@ D-047 reads as the enumeration it was, not as a claim of completeness.
 > hearing a key before and after.
 >
 > The input half passed in a QEMU guest (virtio-gpu, emulated USB keyboard and
-> tablet), and failed there on a core whose picker let keys through. **A virtual
-> machine is not the hardware run this rung owes.** That is step 18 of
-> [`docs/drm-bringup.md`](../drm-bringup.md), and [#193](https://github.com/vitrin-os/vitrin-os/issues/193)
-> and M2.5 stay open until it is recorded there.
+> tablet), and failed there on a core whose picker let keys through. It then
+> passed on the target laptop the same day, by hand: step 18 of
+> [`docs/drm-bringup.md`](../drm-bringup.md) has the record. With ★P2.7.6
+> ([#200](https://github.com/vitrin-os/vitrin-os/issues/200)) landed, both of
+> M2.5's named gates have now passed.
 
 > **EXECUTED 2026-12-24 BY P2.6.10
 > ([#194](https://github.com/vitrin-os/vitrin-os/issues/194), recorded as
@@ -1152,6 +1153,7 @@ six breakages the issue lists, each red on a different assertion (PR body).
 
 **M2.5 stays open.** Its other gate, ★P2.6.9, has a picker-spoofing rung whose
 assertions are not written yet and which then needs a run on hardware.
+*(2026-12-28: both are done; see the amendment under P2.6.9.)*
 
 **Deviation 1: the expected set of claim 3 has other members.** The issue lists
 `wayland-0`, the designation socket and *"the egress proxy's injected socket"*.

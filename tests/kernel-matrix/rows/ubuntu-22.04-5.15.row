@@ -8,16 +8,16 @@
 # id: ubuntu-22.04-5.15
 # class: 5.15-lts
 # kernel.release: 5.15.0-191-generic
-# source.url: http://archive.ubuntu.com/ubuntu/pool/main/l/linux/linux-image-unsigned-5.15.0-191-generic_5.15.0-191.201_amd64.deb
+# source.url: https://launchpad.net/ubuntu/+archive/primary/+files/linux-image-unsigned-5.15.0-191-generic_5.15.0-191.201_amd64.deb
 # source.sha256: 240e407cd863d86dc2eefcf3a085b232849afae7a8c911461369e8c0a02e3f67
 # vmlinuz.member: ./boot/vmlinuz-5.15.0-191-generic
 # vmlinuz.sha256: e14e87b3c53124b655207647f695908cafc942cd28871c913ffa4aab712eba93
-# boot: qemu-system-x86_64 -accel <accel> -m 512 -smp 1 -nographic -no-reboot -kernel <vmlinuz> -initrd <initramfs> -append "console=ttyS0 panic=1 quiet"
+# boot: qemu-system-x86_64 -accel <accel> -cpu max -m 512 -smp 1 -nographic -no-reboot -kernel <vmlinuz> -initrd <initramfs> -append "console=ttyS0 panic=1 quiet"
 # userspace: minimal initramfs from tests/kernel-matrix/init.c -- static PID 1, /vitrind and its library closure, /proc /sys /dev /run mounted, NO distribution policy loaded, NO /etc/subuid, uid 0 with a full capability set. This is a KERNEL row and never a distribution row.
 # normalized: policy.max_user_namespaces -- memory-derived, tracks the compressed initramfs size, so it would go stale on commits that only change vitrind's size
-#~ collected: 2026-08-16
+#~ collected: 2026-12-28
 #~ accel: tcg
-#~ policy.max_user_namespaces (raw): 1760
+#~ policy.max_user_namespaces (raw): 1753
 --- vitrind --print-isolation ---
 vitrin-isolation 3
 kernel.release=5.15.0-191-generic

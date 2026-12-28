@@ -8,16 +8,16 @@
 # id: debian-13-6.12
 # class: 6.12-stable
 # kernel.release: 6.12.101+deb13-amd64
-# source.url: https://deb.debian.org/debian/pool/main/l/linux/linux-image-6.12.101+deb13-amd64-unsigned_6.12.101-1_amd64.deb
+# source.url: https://snapshot.debian.org/archive/debian/20260812T085050Z/pool/main/l/linux/linux-image-6.12.101+deb13-amd64-unsigned_6.12.101-1_amd64.deb
 # source.sha256: 56ae4e2dbf5f07214ef5d07f515698f36c62fb63eee97831333f32b659afab66
 # vmlinuz.member: ./boot/vmlinuz-6.12.101+deb13-amd64
 # vmlinuz.sha256: 8f6144580ef6e34459ea0c0819919c292dc605acbd6eac074d8bfef84505a055
-# boot: qemu-system-x86_64 -accel <accel> -m 512 -smp 1 -nographic -no-reboot -kernel <vmlinuz> -initrd <initramfs> -append "console=ttyS0 panic=1 quiet"
+# boot: qemu-system-x86_64 -accel <accel> -cpu max -m 512 -smp 1 -nographic -no-reboot -kernel <vmlinuz> -initrd <initramfs> -append "console=ttyS0 panic=1 quiet"
 # userspace: minimal initramfs from tests/kernel-matrix/init.c -- static PID 1, /vitrind and its library closure, /proc /sys /dev /run mounted, NO distribution policy loaded, NO /etc/subuid, uid 0 with a full capability set. This is a KERNEL row and never a distribution row.
 # normalized: policy.max_user_namespaces -- memory-derived, tracks the compressed initramfs size, so it would go stale on commits that only change vitrind's size
-#~ collected: 2026-08-16
+#~ collected: 2026-12-28
 #~ accel: tcg
-#~ policy.max_user_namespaces (raw): 1806
+#~ policy.max_user_namespaces (raw): 1795
 --- vitrind --print-isolation ---
 vitrin-isolation 3
 kernel.release=6.12.101+deb13-amd64

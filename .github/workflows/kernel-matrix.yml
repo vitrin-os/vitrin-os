@@ -41,11 +41,15 @@
 #     the same version -- but the sha256 pin would have caught that first, so
 #     more likely the shipped binary's behaviour changed);
 #   * a row is older than this repository's staleness limit and wants re-taking;
-#   * a pinned URL died. Distribution pools prune superseded kernels, so this is
-#     EXPECTED eventually. The remedy is another mirror serving the same
-#     sha256 -- the checksum is the identity, the URL is only where those bytes
-#     were found. It is NOT to re-measure against whatever the pool holds now
-#     and quietly republish that as the same row.
+#   * /init died of an illegal instruction: the runner image's userspace was
+#     built for a newer CPU than the guest is given. `ubuntu-latest` moving to
+#     26.04 did this on 2026-12-01, and collect.sh now names it;
+#   * a pinned URL died. The manifest names archives that keep superseded
+#     packages (snapshot.debian.org, Launchpad) because distribution pools
+#     prune them, so this should be rare. The remedy is another mirror serving
+#     the same sha256 -- the checksum is the identity, the URL is only where
+#     those bytes were found. It is NOT to re-measure against whatever a pool
+#     holds now and quietly republish that as the same row.
 name: kernel-matrix
 
 on:

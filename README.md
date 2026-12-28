@@ -130,9 +130,10 @@ What exists today, on `main`:
   a GBM swapchain, libinput and libseat — compiled only under the non-default
   `drm-backend` feature, because two of the crates it pulls `.unwrap()` a
   pkg-config probe in their build script and panic a build without the
-  graphics dev packages. CI compiles that backend and runs its device-free
-  unit tests; it sets no mode, commits no frame and delivers no key, because a
-  runner has no display controller, no seat and no GPU — see [what session mode
+  graphics dev packages. CI compiles that backend, runs its device-free
+  unit tests, and runs it once in a QEMU guest to hold the consent grab; it
+  never runs it on hardware, because a runner has no display controller, no
+  seat and no GPU — see [what session mode
   does not give you](#running-it-as-a-desktop-what-session-mode-does-not-give-you));
   the capability kernel and in-memory grant table
   (request → pending → consent → resolved, sender-constrained, rate-limited,
@@ -238,8 +239,8 @@ convinces you of more than it should.
   ([plan §5](docs/plan/12-workstream-community.md)); bus factor is tracked
   as a first-class project risk, not waved away.
 - **v0 protocol, and it will break.** The IDL is frozen for Phase 1, not
-  forever — Phase 2 adds semantic trees and epoch/CAS action semantics, and
-  v0 clients should expect to move.
+  forever — Phase 2 is adding semantic trees and epoch/CAS action semantics as
+  version-2 requests, and v0 clients should expect to move.
 
 Nothing above is discovered-by-a-reader; each is a decision with a recorded
 rationale in [docs/plan/20-decision-log.md](docs/plan/20-decision-log.md).
@@ -304,14 +305,15 @@ is a different promise from one that is scheduled.
   and that phase's M4 entry gate is unmet on every threshold. **No issue tracks
   it, deliberately**: an issue would imply somebody intends to close it, and
   nobody has said so.
-- **CI structurally cannot test the daily-driver backend.** A GitHub runner has
-  no DRM device, no seat and no GPU. The one job that touches this code is named
-  `drm-compile-check (COMPILE ONLY - no display controller is touched)` and that
-  is the whole of what it proves: the code type-checks. It sets no mode, commits
-  no frame and delivers no key. **Where this README or the limits page cites
+- **CI structurally cannot test the daily-driver backend on hardware.** A GitHub
+  runner has no DRM device, no seat and no GPU. Two jobs touch this code.
+  `drm-compile-check (COMPILE ONLY - no display controller is touched)` proves
+  that it type-checks. `drm-vm` runs it in a QEMU guest and holds one property,
+  that keys pressed at the core's file picker do not reach the app under it, on
+  an emulated GPU and keyboard: a virtual machine, not hardware. **Where this README or the limits page cites
   hardware, it cites a dated run by one person on one laptop**, never a green
-  tick. The compile rung came with [#218](https://github.com/vitrin-os/vitrin-os/issues/218); **the functional gate has no
-  issue, because no change to CI could ever produce one.**
+  tick. The compile rung came with [#218](https://github.com/vitrin-os/vitrin-os/issues/218); **a gate on
+  hardware has no issue, because no change to CI could ever produce one.**
 - **No X11.** Wayland only. There is **no X server anywhere in this stack** — not
   in the core, not among the globals a shim advertises, not as a process anything
   here starts — and a realm's app is handed no `DISPLAY` at all, so `xterm` in a
@@ -1033,10 +1035,12 @@ Condensed from [docs/PRD.md](docs/PRD.md) §8:
   wlroots Wayland shim, Firefox in a realm, and an agent that captures the
   realm and injects scoped input — gated by a single grant with consent
   rendered by the core.
-- **Phase 2 — Semantic + epochs** *(next)*. [AccessKit](https://accesskit.dev/)/AT-SPI2 bridge, versioned and
+- **Phase 2 — Semantic + epochs** *(in progress)*. [AccessKit](https://accesskit.dev/)/AT-SPI2 bridge, versioned and
   diffable semantic trees, epoch/CAS action semantics, VLM fallback for
   treeless surfaces, native semantic demo app, filesystem powerbox v0,
   network authority v0 (per-realm loopback-only netns, egress as a grant).
+  The VLM fallback ([#178](https://github.com/vitrin-os/vitrin-os/issues/178))
+  is not built: an app with no tree of its own is still pixels to an agent.
 - **Phase 3 — Network + X11 + fleet.** [QUIC](https://www.rfc-editor.org/rfc/rfc9000) network sessions, per-app X11
   shim with embedded WM, multi-realm headless fleet mode, journal replay
   tooling, synthetic-path FUSE layer, credential wallet v0, mission-control

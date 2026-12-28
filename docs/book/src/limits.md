@@ -676,9 +676,9 @@ inferred from the word "Landlock":
   which stays the component test named above. The
   gate's picker-spoofing rung has two halves. That a counterfeit picker reaches
   neither the trusted band nor the genuine card is measured headless, in CI.
-  That it hears no key while the genuine picker is up needs the DRM backend, so
-  CI skips it, and no green check says it still holds. It passed once on
-  hardware, on 2026-12-28, by hand
+  That it hears no key while the genuine picker is up needs the DRM backend. CI
+  measures that in a QEMU guest, with an emulated GPU and keyboard: a virtual
+  machine, not hardware. On hardware it passed once, on 2026-12-28, by hand
   ([`docs/drm-bringup.md`](https://github.com/vitrin-os/vitrin-os/blob/main/docs/drm-bringup.md), step 18). The other gate M2.5 names, ★P2.7.6
   ([#200](https://github.com/vitrin-os/vitrin-os/issues/200)), is
   `tests/integration/test_real_ssh_localhost.py`, and what it does not show is
@@ -1510,16 +1510,20 @@ check holds that claim to the source, so a rename that broke the chain would
 be red rather than quiet.
 
 <!-- limit: drm-has-no-ci-gate -->
-**The DRM/KMS backend will never have a green gate behind it, and that is the
-weakest evidence in this repository.** Every other claim on this page closes on
+**The DRM/KMS backend will never have a green gate on hardware behind it, and
+that is the weakest evidence in this repository.** One CI job does run it, in a
+virtual machine: `drm-vm` boots a QEMU guest with an emulated GPU, keyboard and
+mouse, and holds one property there, that keys pressed at the core's file picker
+do not reach the app under it. It renders in software to a display that does not
+exist, so none of what follows is answered by it. Every other claim on this page closes on
 a named, mock-free test. This one cannot, and the reasons are structural rather
 than budgetary. Eight of them, named rather than summarised:
 
-- **No DRM device in CI.** A GitHub runner has no display controller. Nothing
-  there can set a mode, commit a frame or receive a page flip.
-- **No seat in CI.** No `logind` session, no `seatd`, nothing for `libseat` to
-  open a card through. The backend cannot even reach the point of failing
-  usefully.
+- **No real DRM device in CI.** A GitHub runner has no display controller. The
+  only modes set and frames flipped there are `drm-vm`'s, on virtio-gpu, which
+  shares no driver with any GPU a person would plug a monitor into.
+- **No real seat in CI.** No `logind` session and nobody at a keyboard.
+  `drm-vm` starts a `seatd` of its own, inside its guest.
 - **A compile check, and its own name in CI says `COMPILE ONLY`.** This bullet
   has now been wrong in **both** directions and the page keeps both corrections,
   because a limits page that quietly acquires the right words teaches nothing
@@ -2859,11 +2863,21 @@ Four more things belong with it:
 **Identities are static tokens.** Listed in `principals.toml`. The IDL is
 shaped for SPIFFE/OIDC credentials; the machinery is not here yet.
 
-**No semantic layer.** Agents work on pixels. The AccessKit/AT-SPI2 bridge,
-versioned and diffable semantic trees, and epoch/CAS action semantics are
-all Phase 2 — which is to say the token-hungry screenshot loop this project
-criticises is still what an agent does against it today. The difference so
-far is authorization, not efficiency.
+**A surface with no accessibility tree is still pixels.** An agent can read an
+app's interface as a tree (`observe_tree`), hold a grant for one element's
+subtree (`node:`), and click or type into an element by its id. An act aimed at
+an element that changed after it was observed is refused, as far as the core can
+see the change (what it cannot see is under "An agent can be sure of a button
+only by what names it", above). All of that rests on the tree the app itself gives, through its
+accessibility support or through `vitrin-semantic-v1`. A game, a canvas or a
+custom-drawn interface gives none, and there an agent is back to the
+token-hungry screenshot loop this project criticises: building a tree from the
+picture (E2.4, [#178](https://github.com/vitrin-os/vitrin-os/issues/178)) is
+planned and not built. Where there is a tree, how much of it is named differs a
+lot by toolkit; the [semantic coverage matrix](semantic-coverage.md) has the
+measured counts. And a long list usually gives only the rows it has drawn, with
+nothing in the tree to say how many more there are
+([#414](https://github.com/vitrin-os/vitrin-os/issues/414)).
 
 **No portals, because the only session bus a realm is advertised is its own
 shim's, and no portal runs on it — and that absence is a missing service, not a

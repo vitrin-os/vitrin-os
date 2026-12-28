@@ -21,7 +21,7 @@ does, is [the isolation matrix](isolation-matrix.md) — a **build**-static page
 probes no machine. Do not read the two as one document: that page says what this
 build requires, this one says what these 5 kernels answered.
 
-**The rows' build half is held to this build, and that is the durable part.** `cargo xtask kernel-matrix --check` reads every row's own `floor.mechanism=` and `applies.*` lines and holds them to the sets declared in `crates/vitrin-core/src/spawn/isolation.rs`, so **the day this build's floor moves out from under these rows, this page goes RED** and names the mechanism that moved. It cannot quietly go on describing an older binary, which is the failure it was built after: the floor grew by two mechanisms and every gate stayed green because the page and the rows were stale together. As rendered, that delta is empty — each row below was collected (2026-08-16) against a build whose startup floor was the same set this tree declares, `namespaces`, `landlock`, `seccomp`, `no-new-privs`.
+**The rows' build half is held to this build, and that is the durable part.** `cargo xtask kernel-matrix --check` reads every row's own `floor.mechanism=` and `applies.*` lines and holds them to the sets declared in `crates/vitrin-core/src/spawn/isolation.rs`, so **the day this build's floor moves out from under these rows, this page goes RED** and names the mechanism that moved. It cannot quietly go on describing an older binary, which is the failure it was built after: the floor grew by two mechanisms and every gate stayed green because the page and the rows were stale together. As rendered, that delta is empty — each row below was collected (2026-12-28) against a build whose startup floor was the same set this tree declares, `namespaces`, `landlock`, `seccomp`, `no-new-privs`.
 
 Read the scope of that narrowly. This check is cheap and **re-boots nothing**, so it says the rows describe THIS build and says nothing whatever about whether these kernels still answer this way; only `tests/kernel-matrix/collect.sh --check` re-takes that half, and every row carries the date it was last taken on.
 
@@ -147,24 +147,25 @@ it in the `host-must-have-landlock` entry.
 
 A row is only worth as much as its ability to be re-taken. Each block below carries
 the bytes that were booted, where they came from, and the command that booted them.
-The **sha256 is the identity and the URL is only where those bytes were found on the
-collection date**: distribution pools prune superseded kernels, so a dead URL is
-expected eventually and the remedy is another mirror serving the same checksum — never
-a re-measurement against whatever the pool holds now.
+The **sha256 is the identity and the URL is only where those bytes were found**. The
+URLs name archives that keep superseded packages (snapshot.debian.org, Launchpad)
+because distribution pools prune them. If one dies anyway, the remedy is another
+mirror serving the same checksum — never
+a re-measurement against whatever a pool holds now.
 
 ### `5.15.0-191-generic` — Ubuntu 22.04 LTS
 
 | | |
 |---|---|
 | row | [`tests/kernel-matrix/rows/ubuntu-22.04-5.15.row`](https://github.com/vitrin-os/vitrin-os/blob/main/tests/kernel-matrix/rows/ubuntu-22.04-5.15.row) |
-| collected | 2026-08-16 (UTC) |
+| collected | 2026-12-28 (UTC) |
 | `vitrind` version | 0.1.0 |
 | `--print-isolation` schema | `vitrin-isolation 3` |
-| package | `http://archive.ubuntu.com/ubuntu/pool/main/l/linux/linux-image-unsigned-5.15.0-191-generic_5.15.0-191.201_amd64.deb` |
+| package | `https://launchpad.net/ubuntu/+archive/primary/+files/linux-image-unsigned-5.15.0-191-generic_5.15.0-191.201_amd64.deb` |
 | package sha256 | `240e407cd863d86dc2eefcf3a085b232849afae7a8c911461369e8c0a02e3f67` |
 | vmlinuz | `./boot/vmlinuz-5.15.0-191-generic` |
 | vmlinuz sha256 | `e14e87b3c53124b655207647f695908cafc942cd28871c913ffa4aab712eba93` |
-| boot | `qemu-system-x86_64 -accel <accel> -m 512 -smp 1 -nographic -no-reboot -kernel <vmlinuz> -initrd <initramfs> -append "console=ttyS0 panic=1 quiet"` (`<accel>` was `tcg`) |
+| boot | `qemu-system-x86_64 -accel <accel> -cpu max -m 512 -smp 1 -nographic -no-reboot -kernel <vmlinuz> -initrd <initramfs> -append "console=ttyS0 panic=1 quiet"` (`<accel>` was `tcg`) |
 | userspace | minimal initramfs from tests/kernel-matrix/init.c -- static PID 1, /vitrind and its library closure, /proc /sys /dev /run mounted, NO distribution policy loaded, NO /etc/subuid, uid 0 with a full capability set. This is a KERNEL row and never a distribution row. |
 
 The startup line this kernel produced, verbatim:
@@ -178,14 +179,14 @@ ERROR vitrind: fatal: this build's isolation floor requires `landlock` and this 
 | | |
 |---|---|
 | row | [`tests/kernel-matrix/rows/debian-12-6.1.row`](https://github.com/vitrin-os/vitrin-os/blob/main/tests/kernel-matrix/rows/debian-12-6.1.row) |
-| collected | 2026-08-16 (UTC) |
+| collected | 2026-12-28 (UTC) |
 | `vitrind` version | 0.1.0 |
 | `--print-isolation` schema | `vitrin-isolation 3` |
-| package | `https://deb.debian.org/debian/pool/main/l/linux/linux-image-6.1.0-50-amd64-unsigned_6.1.176-1_amd64.deb` |
+| package | `https://snapshot.debian.org/archive/debian/20260704T211317Z/pool/main/l/linux/linux-image-6.1.0-50-amd64-unsigned_6.1.176-1_amd64.deb` |
 | package sha256 | `439422e41d2dbb840b60b81e3bf5e5955bfa56b7a8c268aec83c9ff882d421e6` |
 | vmlinuz | `./boot/vmlinuz-6.1.0-50-amd64` |
 | vmlinuz sha256 | `653421d9774c0de27502ca010d572323b52a5d7141d067b9b04214bd24baca3a` |
-| boot | `qemu-system-x86_64 -accel <accel> -m 512 -smp 1 -nographic -no-reboot -kernel <vmlinuz> -initrd <initramfs> -append "console=ttyS0 panic=1 quiet"` (`<accel>` was `tcg`) |
+| boot | `qemu-system-x86_64 -accel <accel> -cpu max -m 512 -smp 1 -nographic -no-reboot -kernel <vmlinuz> -initrd <initramfs> -append "console=ttyS0 panic=1 quiet"` (`<accel>` was `tcg`) |
 | userspace | minimal initramfs from tests/kernel-matrix/init.c -- static PID 1, /vitrind and its library closure, /proc /sys /dev /run mounted, NO distribution policy loaded, NO /etc/subuid, uid 0 with a full capability set. This is a KERNEL row and never a distribution row. |
 
 The startup line this kernel produced, verbatim:
@@ -199,14 +200,14 @@ ERROR vitrind: fatal: this build's isolation floor requires `landlock` and this 
 | | |
 |---|---|
 | row | [`tests/kernel-matrix/rows/ubuntu-24.04-6.8.row`](https://github.com/vitrin-os/vitrin-os/blob/main/tests/kernel-matrix/rows/ubuntu-24.04-6.8.row) |
-| collected | 2026-08-16 (UTC) |
+| collected | 2026-12-28 (UTC) |
 | `vitrind` version | 0.1.0 |
 | `--print-isolation` schema | `vitrin-isolation 3` |
-| package | `http://archive.ubuntu.com/ubuntu/pool/main/l/linux/linux-image-unsigned-6.8.0-139-generic_6.8.0-139.139_amd64.deb` |
+| package | `https://launchpad.net/ubuntu/+archive/primary/+files/linux-image-unsigned-6.8.0-139-generic_6.8.0-139.139_amd64.deb` |
 | package sha256 | `6c5e6049c195ac7f8b4cbd2dd96dca4f8cfdd2c0627250c5688fe1ba9caf930f` |
 | vmlinuz | `./boot/vmlinuz-6.8.0-139-generic` |
 | vmlinuz sha256 | `b500ae87509c77cde64aa9867804e901b410efa3eea41f62d3c766f8c0ee9ab6` |
-| boot | `qemu-system-x86_64 -accel <accel> -m 512 -smp 1 -nographic -no-reboot -kernel <vmlinuz> -initrd <initramfs> -append "console=ttyS0 panic=1 quiet"` (`<accel>` was `tcg`) |
+| boot | `qemu-system-x86_64 -accel <accel> -cpu max -m 512 -smp 1 -nographic -no-reboot -kernel <vmlinuz> -initrd <initramfs> -append "console=ttyS0 panic=1 quiet"` (`<accel>` was `tcg`) |
 | userspace | minimal initramfs from tests/kernel-matrix/init.c -- static PID 1, /vitrind and its library closure, /proc /sys /dev /run mounted, NO distribution policy loaded, NO /etc/subuid, uid 0 with a full capability set. This is a KERNEL row and never a distribution row. |
 
 The startup line this kernel produced, verbatim:
@@ -220,14 +221,14 @@ ERROR vitrind: fatal: this build's isolation floor requires `landlock` and this 
 | | |
 |---|---|
 | row | [`tests/kernel-matrix/rows/debian-13-6.12.row`](https://github.com/vitrin-os/vitrin-os/blob/main/tests/kernel-matrix/rows/debian-13-6.12.row) |
-| collected | 2026-08-16 (UTC) |
+| collected | 2026-12-28 (UTC) |
 | `vitrind` version | 0.1.0 |
 | `--print-isolation` schema | `vitrin-isolation 3` |
-| package | `https://deb.debian.org/debian/pool/main/l/linux/linux-image-6.12.101+deb13-amd64-unsigned_6.12.101-1_amd64.deb` |
+| package | `https://snapshot.debian.org/archive/debian/20260812T085050Z/pool/main/l/linux/linux-image-6.12.101+deb13-amd64-unsigned_6.12.101-1_amd64.deb` |
 | package sha256 | `56ae4e2dbf5f07214ef5d07f515698f36c62fb63eee97831333f32b659afab66` |
 | vmlinuz | `./boot/vmlinuz-6.12.101+deb13-amd64` |
 | vmlinuz sha256 | `8f6144580ef6e34459ea0c0819919c292dc605acbd6eac074d8bfef84505a055` |
-| boot | `qemu-system-x86_64 -accel <accel> -m 512 -smp 1 -nographic -no-reboot -kernel <vmlinuz> -initrd <initramfs> -append "console=ttyS0 panic=1 quiet"` (`<accel>` was `tcg`) |
+| boot | `qemu-system-x86_64 -accel <accel> -cpu max -m 512 -smp 1 -nographic -no-reboot -kernel <vmlinuz> -initrd <initramfs> -append "console=ttyS0 panic=1 quiet"` (`<accel>` was `tcg`) |
 | userspace | minimal initramfs from tests/kernel-matrix/init.c -- static PID 1, /vitrind and its library closure, /proc /sys /dev /run mounted, NO distribution policy loaded, NO /etc/subuid, uid 0 with a full capability set. This is a KERNEL row and never a distribution row. |
 
 The startup line this kernel produced, verbatim:
@@ -241,14 +242,14 @@ INFO vitrind: realms will be confined: each gets its own user, mount, PID, IPC, 
 | | |
 |---|---|
 | row | [`tests/kernel-matrix/rows/ubuntu-azure-6.17.row`](https://github.com/vitrin-os/vitrin-os/blob/main/tests/kernel-matrix/rows/ubuntu-azure-6.17.row) |
-| collected | 2026-08-16 (UTC) |
+| collected | 2026-12-28 (UTC) |
 | `vitrind` version | 0.1.0 |
 | `--print-isolation` schema | `vitrin-isolation 3` |
-| package | `http://archive.ubuntu.com/ubuntu/pool/main/l/linux-azure/linux-image-unsigned-6.17.0-1020-azure_6.17.0-1020.20_amd64.deb` |
+| package | `https://launchpad.net/ubuntu/+archive/primary/+files/linux-image-unsigned-6.17.0-1020-azure_6.17.0-1020.20_amd64.deb` |
 | package sha256 | `0b6fc9fd94bf375fad1f83fe0672ab72152def473d1fd93c50b07b7452942faa` |
 | vmlinuz | `./boot/vmlinuz-6.17.0-1020-azure` |
 | vmlinuz sha256 | `04d18f600df726d196e6dffd22338657f6702f25a4b3512b400b77640d148c59` |
-| boot | `qemu-system-x86_64 -accel <accel> -m 512 -smp 1 -nographic -no-reboot -kernel <vmlinuz> -initrd <initramfs> -append "console=ttyS0 panic=1 quiet"` (`<accel>` was `tcg`) |
+| boot | `qemu-system-x86_64 -accel <accel> -cpu max -m 512 -smp 1 -nographic -no-reboot -kernel <vmlinuz> -initrd <initramfs> -append "console=ttyS0 panic=1 quiet"` (`<accel>` was `tcg`) |
 | userspace | minimal initramfs from tests/kernel-matrix/init.c -- static PID 1, /vitrind and its library closure, /proc /sys /dev /run mounted, NO distribution policy loaded, NO /etc/subuid, uid 0 with a full capability set. This is a KERNEL row and never a distribution row. |
 
 The startup line this kernel produced, verbatim:

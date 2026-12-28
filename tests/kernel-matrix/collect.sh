@@ -82,6 +82,15 @@ read -r -a QEMU_EXTRA_ARGS <<<"${QEMU_EXTRA:-}"
 APPEND_BASE="console=ttyS0 panic=1 quiet"
 MEMORY_MIB=512
 VCPUS=1
+# The guest CPU. QEMU's default (`qemu64`) has no AVX, and the userspace in the
+# image is the BUILD HOST's: the libc linked into /init and vitrind's library
+# closure. Ubuntu 26.04 installs its amd64v3 packages on a host that can run
+# them, so when `ubuntu-latest` moved there the static /init held AVX and died
+# of SIGILL before printing a line -- on every kernel, while looking like a
+# kernel that would not boot (run 46761352913). `max` is everything the
+# accelerator can offer: under tcg that covers x86-64-v3, under kvm it is the
+# host itself.
+CPU_MODEL=max
 BOOT_TIMEOUT_SECONDS=300
 
 check=0
@@ -228,7 +237,8 @@ build_initramfs() {
 
 # ---------------------------------------------------------------------------
 # 4. Kernels: fetch by URL, but pin by sha256. The checksum is the identity;
-#    the URL is only where these bytes were found on the collection date.
+#    the URL is only where these bytes were found. The manifest names archives
+#    that keep superseded packages, not distribution pools, which prune them.
 # ---------------------------------------------------------------------------
 fetch_deb() {
   local url="$1" want="$2" out="$CACHE/deb/$2.deb" got
@@ -236,7 +246,7 @@ fetch_deb() {
     note "downloading $url"
     curl --fail --location --silent --show-error --retry 3 --retry-delay 2 \
       --output "$out.part" "$url" \
-      || fail "downloading $url. Distribution pools prune superseded kernels, so this URL dying is expected eventually -- the remedy is another mirror serving sha256 $want, NOT a re-measurement against whatever the pool holds now."
+      || fail "downloading $url. If the archive no longer has it, the remedy is another mirror serving sha256 $want, NOT a re-measurement against whatever the pool holds now."
     mv "$out.part" "$out"
   fi
   got="$(sha256sum "$out" | cut -d' ' -f1)"
@@ -318,7 +328,7 @@ boot() {
   # checks in this file exist to forbid, arriving through the one channel none
   # of them watches.
   timeout "$BOOT_TIMEOUT_SECONDS" "$QEMU" "${QEMU_EXTRA_ARGS[@]}" \
-    -accel "$ACCEL" -m "$MEMORY_MIB" -smp "$VCPUS" -nographic -no-reboot \
+    -accel "$ACCEL" -cpu "$CPU_MODEL" -m "$MEMORY_MIB" -smp "$VCPUS" -nographic -no-reboot \
     -kernel "$vmlinuz" -initrd "$initramfs" -append "$append" \
     </dev/null >"$log" 2>&1
   local rc=$?
@@ -338,6 +348,11 @@ $(tail -n 20 "$log")"
 render_row() {
   local id="$1" class="$2" release="$3" url="$4" deb_sha="$5" member="$6" vmlinuz_sha="$7" append_extra="$8" log="$9"
 
+  if ! grep -q '^VITRIN-INIT-BEGIN' <(declutter <"$log") \
+    && grep -q 'exc_invalid_op' "$log"; then
+    fail "[$id] /init died of an illegal instruction before its first line. The kernel booted; the image's userspace was built for a CPU that \`-cpu $CPU_MODEL\` does not provide. Look at the build host's libc and compiler, not at this kernel. Last 20 lines:
+$(tail -n 20 "$log")"
+  fi
   grep -q '^VITRIN-INIT-BEGIN' <(declutter <"$log") \
     || fail "[$id] the guest never reached our init -- no VITRIN-INIT-BEGIN. This is a dead boot, not a kernel that answered. Last 20 lines:
 $(tail -n 20 "$log")"
@@ -397,7 +412,7 @@ $startup"
   raw_mun="$(grep -m1 '^policy.max_user_namespaces=' <<<"$isolation" | cut -d= -f2)"
   isolation="$(sed -E 's/^policy\.max_user_namespaces=.*/policy.max_user_namespaces=<normalized; raw reading in this row'"'"'s header>/' <<<"$isolation")"
 
-  local qemu_line="qemu-system-x86_64 -accel <accel> -m $MEMORY_MIB -smp $VCPUS -nographic -no-reboot -kernel <vmlinuz> -initrd <initramfs> -append \"$APPEND_BASE"
+  local qemu_line="qemu-system-x86_64 -accel <accel> -cpu $CPU_MODEL -m $MEMORY_MIB -smp $VCPUS -nographic -no-reboot -kernel <vmlinuz> -initrd <initramfs> -append \"$APPEND_BASE"
   [ "$append_extra" = "-" ] || qemu_line="$qemu_line $append_extra"
   qemu_line="$qemu_line\""
 

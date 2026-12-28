@@ -11834,7 +11834,13 @@ mod tests {
                 dir,
                 "{id}'s lifecycle must own the tree its id names"
             );
-            let env = environ_of(rig.realm(id).life.pid());
+            // Before its exec the shim still shows this process's environment,
+            // and for a moment after it an empty one.
+            let pid = rig.realm(id).life.pid();
+            crate::spawn::tests::wait_for_exec(pid, &crate::spawn::tests::mock_shim_bin());
+            let env = crate::spawn::tests::wait_for("the shim's environment", || {
+                Some(environ_of(pid)).filter(|env| !env.is_empty())
+            });
             let display = env
                 .iter()
                 .find_map(|kv| kv.strip_prefix("WAYLAND_DISPLAY="))
@@ -12016,8 +12022,15 @@ mod tests {
                 .expect("browser is registered")
                 .admits_petitions()
         });
-        // The SIGCHLD source's own entry point, over every live realm.
-        reap_realm(&mut rig.host);
+        // The SIGCHLD source's own entry point, over every live realm. A dying
+        // process closes its descriptors before it can be reaped, so the EOF
+        // seen above may be early; in a session the SIGCHLD that follows it
+        // brings the reaper back, and here the loop does.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while process_is_alive(victim) && Instant::now() < deadline {
+            reap_realm(&mut rig.host);
+            std::thread::sleep(Duration::from_millis(5));
+        }
 
         // Exactly one realm died, and it is the one that was killed.
         assert!(
@@ -12328,6 +12341,7 @@ mod tests {
 
         // The counterpart of `spawn`'s no-inherit test, against the wired
         // path: the app must not hold a descriptor onto the core.
+        crate::spawn::tests::wait_for_app_exec(app);
         let core_inode = socket_inodes_of(shim);
         let app_inode = socket_inodes_of(app);
         assert!(
@@ -16116,6 +16130,12 @@ mod tests {
             (found, attention)
         };
 
+        // When the human's gestures happen: ahead of the clock, so the hold
+        // and attention windows measured from them (500 ms and 1 s) are still
+        // open however slowly this test runs. Neither window's length is under
+        // test here.
+        let gestures_at = Instant::now() + Duration::from_secs(60);
+
         // The human types. A real key, through the production intake and the
         // production turn -- the same function the nested backend tails into.
         const EVDEV_A: u32 = 30;
@@ -16128,7 +16148,7 @@ mod tests {
                     None,
                     crate::input::physical_key(EVDEV_A, Some(KEYSYM_A), state),
                     view_geom(),
-                    Instant::now(),
+                    gestures_at,
                 );
             }
         };
@@ -16158,7 +16178,7 @@ mod tests {
                     None,
                     crate::input::physical_key(chord.evdev(), None, state),
                     view_geom(),
-                    Instant::now(),
+                    gestures_at,
                 );
             }
         };

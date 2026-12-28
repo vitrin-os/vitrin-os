@@ -35,8 +35,8 @@ What a cell is, row by row (also rendered under the table, from DEFINITIONS):
 
 * tree-present: the node count of the app's settled tree as `observe_tree`
   serves it. Settled: the same shape (node count, multiset of roles, count of
-  named nodes) in two observations SETTLE_S apart. 0 means the agent got no
-  tree within LIMIT_S.
+  named nodes) in SETTLED_LOOKS observations in a row, SETTLE_S apart. 0 means
+  the agent got no tree within LIMIT_S.
 * roles-mapped: nodes whose role is not `unknown`, over all nodes.
 * names-present: nodes with a non-empty name, over all nodes.
 * actionable nodes: nodes whose role is one of ACTIONABLE_ROLES.
@@ -87,7 +87,11 @@ FF_DIR = SHIM_TESTS / "firefox"
 TOOLKITS_PIN = SHIM_TESTS / "toolkits" / "toolkits.pin"
 
 REALM_SIZE = "1024x768"
-SETTLE_S = 3.0
+#: Not a multiple of the tick: an app may drop the heading from its tree for a
+#: moment while it rewrites it (Chromium does), and looks a whole number of
+#: ticks apart could all land in that moment and settle one node short.
+SETTLE_S = 3.2
+SETTLED_LOOKS = 3
 LIMIT_S = 150.0
 POLL_S = 0.02
 TICK_MS = 500
@@ -95,7 +99,9 @@ TICKS = 9
 TICK_WINDOW_S = 30.0
 #: Coarse on purpose: the page is diffed byte for byte, and a median that
 #: moves by tens of milliseconds between runs must land on the same rung.
-LATENCY_LADDER_MS = (250, 1000, 5000)
+#: The first rung is far above CI's medians (at most 87 ms over 28 runs) and
+#: above Firefox's on a machine loaded several times over (76 to 448 ms).
+LATENCY_LADDER_MS = (500, 1000, 5000)
 #: Boot attempts per app. Only a `helper_timeout` refusal is retried: the
 #: core refuses a realm whose confinement helper takes over 250 ms, which a
 #: loaded machine can cause, and the matrix measures trees, not spawn time.
@@ -142,8 +148,8 @@ CELL_FORMS = (
 DEFINITIONS = (
     ("tree-present (nodes)",
      "the node count of the app's settled tree as `observe_tree` serves it to an agent. "
-     "Settled: the same node count, multiset of roles and count of named nodes in two "
-     f"observations {SETTLE_S:g} s apart. 0: no tree within {LIMIT_S:g} s."),
+     "Settled: the same node count, multiset of roles and count of named nodes in "
+     f"{SETTLED_LOOKS} observations in a row, {SETTLE_S:g} s apart. 0: no tree within {LIMIT_S:g} s."),
     ("roles-mapped", "nodes whose role is not `unknown`, over all nodes."),
     ("names-present", "nodes with a non-empty name, over all nodes."),
     ("actionable nodes",
@@ -447,11 +453,15 @@ def observe(grant):
 
 
 def measure(grant) -> dict:
-    start, prev, settled = time.monotonic(), None, None
+    start, prev, looks, settled = time.monotonic(), None, 0, None
     while time.monotonic() - start < LIMIT_S:
         obs = observe(grant)
         cur = shape(obs.tree) if obs is not None else None
-        if cur is not None and cur[0] > 0 and cur == prev:
+        if cur is None or cur[0] == 0:
+            looks = 0
+        else:
+            looks = looks + 1 if cur == prev else 1
+        if looks == SETTLED_LOOKS:
             settled = obs.tree
             break
         prev = cur

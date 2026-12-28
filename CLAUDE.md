@@ -69,6 +69,16 @@ rule, so the tracker never becomes a second roadmap:
   a hard `blocked_by` for edges that are genuinely gating; record softer
   couplings as a `## Depends on` section so GitHub cannot block a close for a
   dependency that turned out to be optional.
+- **Every open issue has a parent epic**, as a native sub-issue. A task numbered
+  `P<phase>.<epic>.<task>` belongs to the epic its number names. Work that no
+  phase schedules belongs to a tracking epic (`gh issue list --label epic`).
+- **A hard dependency is written twice**: in the issue's `## Depends on` section
+  and as a `blocked by` link. A link without the sentence hides the reason, and a
+  sentence without the link hides the order.
+- **Epics share one shape**: Summary (with a **Today** line), Scope, Out of scope,
+  Children, Exit criteria, References. An epic that has not started lists the
+  plan's rows as its children; its issues are cut when it starts (D-047
+  decision 2). The `github-conventions` skill has the template.
 
 ## Conventions observed in this repo (follow them, don't reinvent)
 

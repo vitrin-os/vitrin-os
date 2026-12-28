@@ -241,6 +241,15 @@
  * apps, and the fixture sidesteps them on purpose (tests/a11y_fixture.c
  * and tests/a11y_converge.py say how).
  *
+ * TEXT PAST THE MIRROR (P2.2.9). A text over 4096 bytes is pushed whole, as
+ * runs whose cuts each node keeps from push to push (a11y_runs.h). The mirror
+ * holds at most VITRIN_A11Y_MAX_STRING bytes of it. Of a longer one it holds
+ * the start and knows that it does, so the pushed text ends by saying that it
+ * goes on, and an edit of it is never applied from its payload: what a
+ * deletion brings within the bound is text the mirror never had. It is
+ * re-read. An edit wholly past the bound changes nothing the mirror holds,
+ * and so nothing the core sees.
+ *
  * COALESCING (D-019's argument, applied to the bus). Every change marks the
  * mirror dirty; the mirror is pushed at most ONCE per dispatch round of the
  * bus -- the point at which vitrin_a11y_bus_pump has drained everything the
@@ -274,7 +283,7 @@ struct a11y_read;        /* a11y.c */
  * nodes past this many are not walked (and the refusal is logged once). */
 #define VITRIN_A11Y_MAX_NODES 65536
 /* A name, description or text longer than this is cut at a character
- * boundary (logged once). */
+ * boundary (logged once; TEXT PAST THE MIRROR). */
 #define VITRIN_A11Y_MAX_STRING (1u << 20)
 /* At most this many reads are on the bus at once; the rest wait in a FIFO.
  * The private daemon (a11y_bus.c) sets no <limit>, so it keeps dbus's

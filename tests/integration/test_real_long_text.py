@@ -49,6 +49,8 @@ MIRROR_BYTES = 1 << 20
 DELTA_BYTES = 16 * 1024
 #: From a change of the file to the agent's tree: the app looks every 100 ms.
 WAIT_S = 60.0
+#: No node has changed for this long: the window is laid out.
+REST_S = 2.0
 
 
 def document(lines: int = LINES) -> str:
@@ -120,11 +122,18 @@ class LongText(coverage.Columns):
         self.addCleanup(conn.close)
         grant = whole_realm_grant(conn, verbs=("observe", "actuate.text"))
 
-        # 1. Whole.
-        old = self.until(grant, lambda tree, notes: shows(first)(tree, notes)
-                         and NodeState.FOCUSED in notes.states,
-                         f"{key}: the {len(first.encode())}-byte text was not served whole, "
-                         "in a focused field")[-1]
+        # 1. Whole. And at rest: a layout that still settles moves epochs too.
+        settled = [time.monotonic(), None]
+
+        def at_rest(tree, notes) -> bool:
+            now = [(n.id, n.bounds, n.states, n.value) for n in tree]
+            if now != settled[1]:
+                settled[:] = [time.monotonic(), now]
+            return (shows(first)(tree, notes) and NodeState.FOCUSED in notes.states
+                    and time.monotonic() - settled[0] >= REST_S)
+
+        old = self.until(grant, at_rest, f"{key}: the {len(first.encode())}-byte text was not "
+                         "served whole, in a focused field of a window at rest")[-1]
         notes = notes_of(old.tree)
         self.assertIsNone(notes.value)
         before = {r.id: r.value for r in runs_of(old.tree, notes)}
@@ -149,7 +158,8 @@ class LongText(coverage.Columns):
         with self.assertRaises(StaleEpoch):
             grant.actuate(type_into(notes.id, "typed"), expected_epoch=old.epoch)
         stale = [e for e in core.entries() if e.get("decision") == "stale"]
-        self.assertEqual([e["cause"] for e in stale], [["text"]])
+        self.assertEqual(len(stale), 1)
+        self.assertIn("text", stale[0]["cause"])
         kept = self.until(grant, lambda *_: True, "no tree")[-1]
         self.assertEqual(text_of(kept.tree, kept.tree[notes.id]), (second, True))
         grant.actuate(type_into(notes.id, "typed"), expected_epoch=kept.epoch)

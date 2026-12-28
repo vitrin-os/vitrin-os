@@ -148,7 +148,15 @@ fn dropping_a_connection_with_an_fd_nobody_read() {
     drop(fd);
     promptly("dropping the connection", || drop(core));
     let end = promptly("the peer seeing the end", || peer.recv_message());
-    assert!(matches!(end, Ok(None)), "expected a clean end, got {end:?}");
+    // Linux resets a unix stream closed with data still unread, and another
+    // thread does the close, so the peer reads either a clean end or a reset.
+    // Both say the connection is over; how soon is what this test is about.
+    let ended = match &end {
+        Ok(None) => true,
+        Err(TransportError::Io(err)) => err.kind() == io::ErrorKind::ConnectionReset,
+        _ => false,
+    };
+    assert!(ended, "expected the end of the connection, got {end:?}");
 }
 
 #[test]

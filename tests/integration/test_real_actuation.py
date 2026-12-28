@@ -651,6 +651,12 @@ class RealActuationText(IntegrationTest):
     #: threshold clears the text and rejects caret-blink / incidental noise.
     MIN_CHANGED_PIXELS = 200
 
+    #: The screen is still once this long passes with no more than a caret's
+    #: worth of pixels changing. Text can arrive a character at a time, so the
+    #: first changed frame may hold only part of it.
+    STILL_S = 1.0
+    CARET_PIXELS = 40
+
     def setUp(self) -> None:
         super().setUp()
         self.shim_bin = _require_shim(self)
@@ -731,6 +737,40 @@ class RealActuationText(IntegrationTest):
         self.assertIsNotNone(app_pid, "the C shim never fork/exec'd gtk-entry-probe")
         return shim_pid, app_pid
 
+    def _await_mapped(self, core, timeout=25.0):
+        """Wait for the probe to say its window is up.
+
+        Its SIGUSR1 handler is installed by then; before that, the signal
+        would kill it.
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for log in (core.realm_log_path(), self.work / "core.log"):
+                if log.exists() and "PROBE mapped" in log.read_text(errors="replace"):
+                    return
+            time.sleep(0.05)
+        self.fail(f"gtk-entry-probe never reported its window mapped within {timeout:.0f}s")
+
+    def _capture_still(self, grant, frame, timeout=20.0):
+        """Observe until the screen has stopped changing, but for the caret."""
+        deadline = time.monotonic() + timeout
+        since = time.monotonic()
+        while time.monotonic() < deadline:
+            time.sleep(0.1)
+            try:
+                now = grant.observe()
+            except errors.NoSurface:
+                since = time.monotonic()
+                continue
+            except errors.RateLimited as rl:
+                time.sleep(max(rl.retry_after_ms / 1000.0, 0.05))
+                continue
+            if count_changed_pixels(frame, now) > self.CARET_PIXELS:
+                frame, since = now, time.monotonic()
+            elif time.monotonic() - since >= self.STILL_S:
+                return now
+        self.fail(f"the screen was still changing {timeout:.0f}s later")
+
     def _capture_content(self, grant, timeout=25.0):
         """Observe until the GTK window has painted real (non-uniform) content."""
         deadline = time.monotonic() + timeout
@@ -780,14 +820,17 @@ class RealActuationText(IntegrationTest):
 
         # The empty-entry baseline, then type the Unicode string through the
         # real chokepoint, then observe the change the glyphs make.
-        before = self._capture_content(grant)
+        self._await_mapped(core)
+        before = self._capture_still(grant, self._capture_content(grant))
         grant.text.type(self.SECRET)
-        _after, changed = self._capture_after_typing(grant, before)
+        after, _ = self._capture_after_typing(grant, before)
+        after = self._capture_still(grant, after)
+        changed = count_changed_pixels(before, after)
 
         # Intact: the probe reports the exact UTF-8 bytes its entry holds. Ask
         # for the dump NOW, only after the observed pixel change has confirmed
-        # the text landed — so the report reflects the typed string, with no
-        # race against a fixed timer. This is the "the real app demonstrably
+        # the text landed and the screen has gone still, so the report reflects
+        # the whole typed string, with no race against a fixed timer. This is the "the real app demonstrably
         # received them" half (criterion 5) and the D7 "arrives intact" proof:
         # a rendered field cannot be read back pixel-exact, so the app's own
         # byte report is what proves intactness.

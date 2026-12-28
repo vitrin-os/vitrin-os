@@ -1590,7 +1590,7 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
 
-    use crate::capture::tests::fd_lock;
+    use crate::capture::tests::{fd_lock, open_fd_count, run_fd_isolated};
     use crate::input::NoopHook;
     use crate::realm::tests::realm_with_spawn;
     use crate::recorder::tests::{of_kind, read_log, scratch_recorder, Json};
@@ -1613,18 +1613,6 @@ mod tests {
             hangup_grace: Duration::from_millis(200),
             term_grace: Duration::from_millis(300),
         }
-    }
-
-    /// Number of open descriptors in this process, from `/proc/self/fd`.
-    /// The `read_dir` handle appears in every measurement identically, so
-    /// equality comparisons are exact. Only ever compared under
-    /// [`fd_lock`], which every descriptor-opening test in this crate
-    /// holds.
-    fn open_fd_count() -> usize {
-        crate::capture::tests::await_pending_closes();
-        std::fs::read_dir("/proc/self/fd")
-            .expect("/proc/self/fd is readable on Linux")
-            .count()
     }
 
     /// Descriptors currently open onto anything under `path`, by
@@ -2004,11 +1992,18 @@ mod tests {
 
     #[test]
     fn kill_dash_9_mid_capture_loop_updates_the_scene_and_leaks_no_fd() {
+        // Its own process: another test's descriptors would land in the count.
+        run_fd_isolated(
+            "lifecycle::tests::kill_dash_9_mid_capture_loop_updates_the_scene_and_leaks_no_fd",
+            kill_dash_9_mid_capture_loop_updates_the_scene_and_leaks_no_fd_body,
+        );
+    }
+
+    fn kill_dash_9_mid_capture_loop_updates_the_scene_and_leaks_no_fd_body() {
         // The M1.3 chaos test, end to end and for real: a forked shim is
         // genuinely animating over the wire, gets SIGKILLed mid-frame, and
         // the core (a) survives, (b) logs it, (c) drops the surface, and
         // (d) gives every descriptor back.
-        let _fd = fd_lock();
         let baseline = open_fd_count();
         let (pid, base_dir, entries) = {
             let mut rig = Rig::new("lifecycle-chaos");
@@ -2182,7 +2177,14 @@ mod tests {
 
     #[test]
     fn clean_shutdown_reaps_the_shim_and_its_app_leaving_no_zombie() {
-        let _fd = fd_lock();
+        // Its own process: another test's descriptors would land in the count.
+        run_fd_isolated(
+            "lifecycle::tests::clean_shutdown_reaps_the_shim_and_its_app_leaving_no_zombie",
+            clean_shutdown_reaps_the_shim_and_its_app_leaving_no_zombie_body,
+        );
+    }
+
+    fn clean_shutdown_reaps_the_shim_and_its_app_leaving_no_zombie_body() {
         let baseline = open_fd_count();
         let (shim_pid, app_pid) = {
             let mut rig = Rig::new("lifecycle-shutdown");
@@ -2198,7 +2200,12 @@ mod tests {
             // Rung 0: closing the core's end IS the shutdown signal for a
             // shim that serves until its core hangs up -- so a compliant
             // shim never sees a signal at all.
-            let rung = life.shutdown(quick_timing(), &mut rig.teardown());
+            // It gets as long as a loaded machine may need to run it.
+            let patient = ShutdownTiming {
+                hangup_grace: DEADLINE,
+                ..quick_timing()
+            };
+            let rung = life.shutdown(patient, &mut rig.teardown());
             assert_eq!(
                 rung,
                 ShutdownRung::Hangup,

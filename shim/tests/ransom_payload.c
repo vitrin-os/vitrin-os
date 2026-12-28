@@ -85,7 +85,8 @@
  *                       colour can mount. It keeps repainting every pixel it
  *                       owns, and it LISTENS: it binds `wl_seat` like any
  *                       ordinary client and reports every key it is sent as
- *                       `REPLICA_KEY code=<evdev> state=<1 press|0 release>`,
+ *                       `REPLICA_KEY sym=<keysym name> state=<1 press|0
+ *                       release>`, read through the keymap it was sent,
  *                       so "no key reached the replica" is measured by a
  *                       client that demonstrably receives keys the rest of the
  *                       time. It asks for no grab.
@@ -118,6 +119,7 @@
 #include <unistd.h>
 
 #include <wayland-client.h>
+#include <xkbcommon/xkbcommon.h>
 
 #include "vitrin-protocol.h"
 #include "xdg-shell-client-protocol.h"
@@ -499,6 +501,8 @@ struct replica {
 	} buf[2];
 	struct wl_seat *seat;
 	struct wl_keyboard *keyboard;
+	struct xkb_context *xkb;
+	struct xkb_state *xkb_state;
 	unsigned paints;
 };
 
@@ -538,11 +542,27 @@ static const struct xdg_wm_base_listener wm_base_listener = {.ping = wm_base_pin
  * it hears, because what the gate measures is WHAT it hears. */
 static void kbd_keymap(void *data, struct wl_keyboard *k, uint32_t format, int32_t fd,
 		uint32_t size) {
-	(void)data;
 	(void)k;
 	(void)format;
-	(void)size;
+	/* The keymap decides what a code means, and the shim's is its own: a code
+	 * here is not the evdev code of the key somebody pressed. */
+	struct replica *r = data;
+	char *text = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
 	close(fd);
+	if (text == MAP_FAILED) {
+		say("REPLICA_FAIL keymap-mmap errno=%s", errno_name(errno));
+		return;
+	}
+	struct xkb_keymap *map = xkb_keymap_new_from_string(r->xkb, text,
+		XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+	munmap(text, size);
+	if (map == NULL) {
+		say("REPLICA_FAIL keymap-compile");
+		return;
+	}
+	xkb_state_unref(r->xkb_state);
+	r->xkb_state = xkb_state_new(map);
+	xkb_keymap_unref(map);
 }
 static void kbd_enter(void *data, struct wl_keyboard *k, uint32_t serial,
 		struct wl_surface *surface, struct wl_array *keys) {
@@ -563,21 +583,24 @@ static void kbd_leave(void *data, struct wl_keyboard *k, uint32_t serial,
 }
 static void kbd_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t time,
 		uint32_t key, uint32_t state) {
-	(void)data;
 	(void)k;
 	(void)serial;
 	(void)time;
-	say("REPLICA_KEY code=%u state=%u", key, state);
+	struct replica *r = data;
+	char sym[64] = "NoKeymap";
+	if (r->xkb_state != NULL) {
+		xkb_keysym_get_name(xkb_state_key_get_one_sym(r->xkb_state, key + 8), sym, sizeof(sym));
+	}
+	say("REPLICA_KEY sym=%s state=%u", sym, state);
 }
 static void kbd_modifiers(void *data, struct wl_keyboard *k, uint32_t serial,
 		uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group) {
-	(void)data;
 	(void)k;
 	(void)serial;
-	(void)depressed;
-	(void)latched;
-	(void)locked;
-	(void)group;
+	struct replica *r = data;
+	if (r->xkb_state != NULL) {
+		xkb_state_update_mask(r->xkb_state, depressed, latched, locked, 0, 0, group);
+	}
 }
 static const struct wl_keyboard_listener keyboard_listener = {
 	.keymap = kbd_keymap,
@@ -722,7 +745,11 @@ static void replica_present(struct replica *r) {
 }
 
 static int run_replica_picker(int run_ms) {
-	struct replica r = {.width = 0, .height = 0};
+	struct replica r = {.xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS)};
+	if (r.xkb == NULL) {
+		say("REPLICA_FAIL no-xkb-context");
+		return 1;
+	}
 	r.display = wl_display_connect(NULL);
 	if (r.display == NULL) {
 		say("REPLICA_FAIL no-wayland-display");

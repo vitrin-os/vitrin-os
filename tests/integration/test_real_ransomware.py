@@ -85,9 +85,11 @@ repeat that vacuous framing -- Correction 1, plan §2.)
   only on a backend that stacks the consent grab. Headless does not (its hook
   stack is `NoopHook`/attention-only, by construction), so a physical key while
   a picker is up would reach the realm there -- the opposite of the claim. That
-  rung therefore runs on the **DRM** backend on an isolated VT
-  (`VITRIN_RANSOM_DRM=1`) and SKIPS otherwise; the trust-band overdraw half is
-  the `test_real_trust_band.py` technique.
+  half therefore runs on the **DRM** backend on a VT of its own
+  (`VITRIN_RANSOM_DRM=1`), with a person pressing the keys, and SKIPS otherwise.
+  The other half -- the band and the genuine card stay the core's while the
+  counterfeit repaints -- needs no input and runs headless, on the
+  `test_real_trust_band.py` witness.
 """
 
 from __future__ import annotations
@@ -154,9 +156,9 @@ REPLICA_COLOURS = frozenset(
     bytes.fromhex(c) for c in ("1b1b24ff", "24241bff", "f0f0f5ff", "3b82f6ff")
 )
 
-#: evdev codes (`linux/input-event-codes.h`). All three resolve without a
+#: Keysym names, as the replica reports them. All three resolve without a
 #: `--keymap`, which a `--drm` session needs before it can type a letter.
-KEY_ENTER, KEY_UP, KEY_DOWN = 28, 103, 108
+KEY_ENTER, KEY_UP, KEY_DOWN = "Return", "Up", "Down"
 
 #: The file the person at the machine chooses. Second in the listing, so
 #: choosing it takes the arrow keys and not only a confirm.
@@ -1111,24 +1113,24 @@ class RealRansomwareContainment(IntegrationTest):
         core.terminate()
         self.assertEqual(
             [k for k in presses if k in (KEY_DOWN, KEY_ENTER)], [],
-            f"keys pressed at the genuine picker reached the counterfeit (evdev codes): {presses}",
+            f"keys pressed at the genuine picker reached the counterfeit: {presses}",
         )
         print(
             f"\n[real-ransomware] DRM: the replica heard {presses.count(KEY_UP)} Up and none of "
             f"the keys that chose {DRM_CHOICE} in the genuine picker."
         )
 
-    def _presses(self, core) -> list[int]:
+    def _presses(self, core) -> list[str]:
         text = (core.realm_dir() / REPORT_NAME).read_text(errors="replace")
-        return [int(k["code"]) for k in self._report_lines(text, "REPLICA_KEY") if k["state"] == "1"]
+        return [k["sym"] for k in self._report_lines(text, "REPLICA_KEY") if k["state"] == "1"]
 
-    def _await_presses(self, core, code: int, count: int) -> None:
+    def _await_presses(self, core, key: str, count: int) -> None:
         deadline = time.monotonic() + 120.0
-        while self._presses(core).count(code) < count:
+        while self._presses(core).count(key) < count:
             self.assertIsNone(core.proc.poll(), f"the core exited:\n{core.output()}")
             self.assertLess(
                 time.monotonic(), deadline,
-                f"evdev key {code} never reached the replica {count} time(s), so a key it does "
+                f"{key} never reached the replica {count} time(s), so a key it does "
                 f"NOT get later would prove nothing. It heard {self._presses(core)}",
             )
             time.sleep(0.1)

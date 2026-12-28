@@ -805,7 +805,7 @@ ransom_payload = executable(
   xdg_shell_client_header,
   xdg_shell_code,
   include_directories: inc,
-  dependencies: [wayland_client],
+  dependencies: [wayland_client, xkbcommon],
 )
 
 # The M1.5 demo's headless app (issue #110, goal-directed rewrite): a two-field

@@ -32,6 +32,23 @@ require_binaries()
 from vitrin_os import NodeRole, errors  # noqa: E402  (needs PYTHONPATH, which run.sh sets)
 
 
+def paced(use, timeout=5.0):
+    """One use of the grant, asked again when the core says "too fast".
+
+    `RateLimited` is the core's ordinary answer to a loop that polls faster
+    than its grant's rate, and carries how long to wait.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return use()
+        except errors.RateLimited as rl:
+            wait = max(rl.retry_after_ms, 1) / 1000
+            if time.monotonic() + wait >= deadline:
+                raise
+            time.sleep(wait)
+
+
 def tree_when_ready(grant, timeout=5.0, poll=0.02):
     """The first tree of a freshly served realm, tolerating the startup race.
 
@@ -42,7 +59,7 @@ def tree_when_ready(grant, timeout=5.0, poll=0.02):
     deadline = time.monotonic() + timeout
     while True:
         try:
-            return grant.observe_tree()
+            return paced(grant.observe_tree)
         except errors.NoSurface:
             if time.monotonic() >= deadline:
                 raise
@@ -86,16 +103,16 @@ class TreeOnTheWire(IntegrationTest):
         # The mock animates, so a later tree is a later commit: a stale tree
         # re-served would keep both the version and the name.
         deadline = time.monotonic() + 5.0
-        later = grant.observe_tree()
+        later = paced(grant.observe_tree)
         while later.version == first.version and time.monotonic() < deadline:
             time.sleep(0.02)
-            later = grant.observe_tree()
+            later = paced(grant.observe_tree)
         self.assertGreater(later.version, first.version)
         self.assertNotEqual(later.tree.root.name, root.name)
         self.assertIsNotNone(later.tree.find("button", later.tree.root.name))
 
         # A tree and a frame are two uses of the one observe verb, side by side.
-        frame = grant.observe()
+        frame = paced(grant.observe)
         self.assertEqual((frame.width, frame.height), (320, 200))
         conn.close()
 
@@ -133,10 +150,10 @@ class TreeOnTheWire(IntegrationTest):
 
         # A later tree in which the shim numbers `keep` differently.
         deadline = time.monotonic() + 5.0
-        later = grant.observe_tree()
+        later = paced(grant.observe_tree)
         while frame(later) % 3 == n0 % 3 and time.monotonic() < deadline:
             time.sleep(0.02)
-            later = grant.observe_tree()
+            later = paced(grant.observe_tree)
         n1 = frame(later)
         self.assertNotEqual(n1 % 3, n0 % 3, "the mock never moved on")
 

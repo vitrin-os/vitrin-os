@@ -4911,6 +4911,21 @@ pub(crate) mod tests {
         });
     }
 
+    /// Block until the mock shim's `--spawn-app` child has `execve`d.
+    ///
+    /// Until then the app is a copy of the shim, core connection included.
+    /// [`wait_for_exec`] cannot tell the two apart, because the app is the
+    /// same binary; its command line can.
+    pub(crate) fn wait_for_app_exec(app_pid: u32) {
+        wait_for("the app to exec", || {
+            let cmdline = fs::read(format!("/proc/{app_pid}/cmdline")).ok()?;
+            cmdline
+                .split(|b| *b == 0)
+                .any(|arg| arg == b"--app")
+                .then_some(())
+        });
+    }
+
     /// A child's environment, read from `/proc/<pid>/environ` -- the
     /// kernel's copy of the `envp` the child was `execve`d with.
     ///
@@ -5830,13 +5845,21 @@ pub(crate) mod tests {
         let app_pid = wait_for("the shim to spawn its app", || {
             children_of(spawned.pid()).into_iter().next()
         });
-        let fds = wait_for("the app's descriptor table", || {
-            let fds = child_fds_of(app_pid);
-            (!fds.is_empty()).then_some(fds)
-        });
+        wait_for_app_exec(app_pid);
+        // By identity, not by number: the loader opens libraries on the lowest
+        // free descriptor, which is 3 exactly when the connection is not there.
+        let core_connection = child_fds_of(spawned.pid())
+            .remove(&SHIM_CORE_FD)
+            .expect("the shim holds its core connection");
         assert!(
-            !fds.contains_key(&SHIM_CORE_FD),
-            "the app must not inherit the shim's core connection: {fds:?}"
+            core_connection.starts_with("socket:"),
+            "the shim's core connection must be a socket: {core_connection}"
+        );
+        let fds = child_fds_of(app_pid);
+        assert!(!fds.is_empty(), "the app must still be running");
+        assert!(
+            !fds.values().any(|target| *target == core_connection),
+            "the app must not inherit the shim's core connection {core_connection}: {fds:?}"
         );
         h.reap(spawned);
     }

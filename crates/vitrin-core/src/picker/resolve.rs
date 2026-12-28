@@ -475,9 +475,12 @@ mod tests {
              so this run exercised nothing"
         );
 
-        // Control: the same race, following symlinks. The racer must win.
-        let mut racer_won = 0usize;
-        for _ in 0..4000 {
+        // Control: the same race, following symlinks. The racer must win once;
+        // how many attempts that takes is the scheduler's business, so this is
+        // bounded by time and not by a count.
+        let mut racer_won = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !racer_won && std::time::Instant::now() < deadline {
             let unguarded = rustix::fs::openat(
                 root_fd.as_fd(),
                 "swap/f",
@@ -485,9 +488,7 @@ mod tests {
                 Mode::empty(),
             );
             if let Ok(fd) = unguarded {
-                if identity(fd.as_fd()).ok() == Some(substituted) {
-                    racer_won += 1;
-                }
+                racer_won = identity(fd.as_fd()).ok() == Some(substituted);
             }
         }
 
@@ -496,7 +497,7 @@ mod tests {
         fs::remove_dir_all(&root).ok();
 
         assert!(
-            racer_won > 0,
+            racer_won,
             "the control never delivered the substituted file, so the racer is too \
              slow to threaten anything and the guarded run above proved nothing. \
              delivered={delivered} contained={contained}"

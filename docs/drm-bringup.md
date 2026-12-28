@@ -155,8 +155,13 @@ ninety seconds.
 >
 > ```
 > pgrep -x -a vitrind   # -x matches the process NAME, not the command line
-> kill -TERM <PID>      # the one number you just read
+> ps -o pid,stat,args -p <PID>
+> kill -CONT <PID>      # STAT contains T: stopped. TERM is inert here (#277)
+> kill -TERM <PID>      # STAT is S or R: running but unresponsive
 > ```
+>
+> Only one of the two `kill` lines applies, and the state decides which.
+> [`docs/book/src/recovery.md`](book/src/recovery.md) says why.
 >
 > **Do not shorten that to `pkill -TERM -f "vitrind --drm"`**, which this page
 > published until 2026-08-11 and which is broken three ways at once (#260).

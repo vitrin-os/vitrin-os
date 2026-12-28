@@ -1250,6 +1250,22 @@ test(
   timeout: 120,
 )
 
+# `vitrin_shim_seat.reveal_node` (P2.3.9): the shim asks the app to scroll the
+# node its key names, and nothing else. The same replayed app under mock_core.c.
+# A COMPONENT test, never gate evidence; SKIP (exit 77) as above.
+test(
+  'a11y-reveal-node',
+  find_program('python3'),
+  args: [
+    files('tests/a11y_reveal.py'),
+    shim_exe,
+    mock_core,
+    solid_client,
+  ],
+  depends: [shim_exe, mock_core, solid_client],
+  timeout: 120,
+)
+
 # The same collector against GTK 4, which speaks AT-SPI itself with no ATK
 # bridge (a11y.h says what that changes). Also a COMPONENT test, of a
 # repo-authored app under mock_core.c. Nothing here is compiled: the app is

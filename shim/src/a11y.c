@@ -4,7 +4,7 @@
  *
  * See a11y.h for what this is, why it is push rather than poll, and why a
  * signal can be applied while a walk is still in flight. This file is the
- * mechanism, in five parts:
+ * mechanism, in six parts:
  *
  *   1. the mirror: an open-addressed hash of nodes keyed by (bus, path),
  *      and a mark-and-sweep from the embedded roots that drops whatever a
@@ -15,7 +15,8 @@
  *      when the payload fits the mirror and turned into a single-field
  *      refetch when it does not;
  *   4. the push: at most one per dispatch round, never mid-walk;
- *   5. the dump: the diagnostic the convergence test compares.
+ *   5. the dump: the diagnostic the convergence test compares;
+ *   6. the reveal: the one call that asks the app to do something.
  */
 #define _GNU_SOURCE
 
@@ -51,6 +52,10 @@
 /* AtspiCoordType: relative to the toplevel window (a11y_norm.h says why
  * that is the surface's buffer space here). */
 #define ATSPI_COORD_TYPE_WINDOW 1u
+/* AtspiScrollType ANYWHERE: "scroll the object so that it is visible", by as
+ * little as that takes, which side it comes in from being the app's choice.
+ * The other six pin an edge, and scroll a node that is in view already. */
+#define ATSPI_SCROLL_ANYWHERE 6u
 
 /* A tree deeper than this is cut there, in the sweep and in the dump: an
  * app can hand back a cycle, and nothing here may recurse without end. */
@@ -1838,6 +1843,84 @@ void vitrin_a11y_round_end(struct vitrin_shim *s) {
 	note_free(s); /* ... and the push may have started the count again */
 }
 
+/* ---- part 6: the reveal --------------------------------------------------- */
+
+static int hex_digit(char c) {
+	return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+}
+
+static int on_scroll_to_reply(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
+	(void)ret_error;
+	struct vitrin_shim *s = userdata;
+	if (s->a11y.reveals > 0) {
+		s->a11y.reveals--;
+	}
+	const sd_bus_error *err = sd_bus_message_get_error(m);
+	int scrolled = 0;
+	if (err == NULL) {
+		(void)sd_bus_message_read(m, "b", &scrolled);
+	}
+	wlr_log(WLR_DEBUG, "a11y: the app answered ScrollTo with %s",
+		err != NULL ? err->name : scrolled ? "true" : "false");
+	return 0;
+}
+
+const char *vitrin_a11y_reveal(struct vitrin_shim *s, const char *hex, size_t len) {
+	/* The key is the bus name, a NUL and the path (a11y_norm.c), so with one
+	 * more NUL it is two C strings. */
+	char key[VITRIN_TREE_MAX_SOURCE_KEY + 1];
+	size_t n = len / 2;
+	if (len % 2 != 0 || n > VITRIN_TREE_MAX_SOURCE_KEY) {
+		return "malformed_key";
+	}
+	for (size_t i = 0; i < n; i++) {
+		int hi = hex_digit(hex[2 * i]), lo = hex_digit(hex[2 * i + 1]);
+		if (hi < 0 || lo < 0) {
+			return "malformed_key";
+		}
+		key[i] = (char)(hi << 4 | lo);
+	}
+	key[n] = '\0';
+	size_t bus_len = strlen(key);
+	if (bus_len + 1 >= n) {
+		return "no_such_node"; /* not a key of this collector's (a native tree's) */
+	}
+	const char *bus = key, *path = key + bus_len + 1;
+	const struct vitrin_a11y_node *node =
+		bus_len + 1 + strlen(path) == n ? lookup(&s->a11y, bus, path) : NULL;
+	if (node == NULL) {
+		return "no_such_node";
+	}
+	if (!node->component) {
+		return "no_component";
+	}
+	sd_bus *conn = s->a11y_bus.bus;
+	if (conn == NULL) {
+		return "no_bus";
+	}
+	if (s->a11y.reveals >= VITRIN_A11Y_MAX_REVEALS) {
+		return "app_not_answering";
+	}
+	sd_bus_message *m = NULL;
+	int r = sd_bus_message_new_method_call(conn, &m, bus, path, ATSPI_IFACE_COMPONENT,
+		"ScrollTo");
+	if (r >= 0) {
+		r = sd_bus_message_append(m, "u", ATSPI_SCROLL_ANYWHERE);
+	}
+	if (r >= 0) {
+		/* No timeout, or the bound above would not hold at the daemon (a11y.h). */
+		r = sd_bus_call_async(conn, NULL, m, on_scroll_to_reply, s, UINT64_MAX);
+	}
+	sd_bus_message_unref(m);
+	if (r < 0) {
+		wlr_log(WLR_ERROR, "a11y: could not ask %s %s to scroll into view (%s)", bus, path,
+			strerror(-r));
+		return "bus_error";
+	}
+	s->a11y.reveals++;
+	return NULL;
+}
+
 void vitrin_a11y_finish(struct vitrin_shim *s) {
 	struct vitrin_a11y *a = &s->a11y;
 	for (size_t i = 0; i < a->cap; i++) {
@@ -1871,6 +1954,7 @@ void vitrin_a11y_finish(struct vitrin_shim *s) {
 	a->pending = 0;
 	a->inflight = 0;
 	a->climbs = 0;
+	a->reveals = 0;
 	a->settling = 0;
 }
 

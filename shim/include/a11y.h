@@ -287,6 +287,15 @@ struct a11y_read;        /* a11y.c */
  * partial in 11 of 12 runs without this bound (and 0 of 24 with it). 64 is
  * half the bound, so the pacing does not hang on its edge. */
 #define VITRIN_A11Y_MAX_INFLIGHT 64
+/* At most this many ScrollTo calls (vitrin_a11y_reveal) wait for the app's
+ * answer at once; a reveal past it is dropped. An agent paces those calls, so
+ * without a bound of their own an app that never answers them would use up the
+ * 128 replies above and starve the reads. They wait without a timeout: one that
+ * gave up on its own side would free a place here and none at the daemon, which
+ * holds a call until it is answered or the app is gone. Not sent NO_REPLY_EXPECTED instead:
+ * at-spi2-atk answers such a call all the same (measured 2026-12-28 on GTK 3),
+ * and the daemon then rejects, and logs, every answer. */
+#define VITRIN_A11Y_MAX_REVEALS 8
 /* A read the daemon refused (LimitsExceeded) is the bus's answer, not the
  * app's, so it is queued again rather than recorded as an empty field; at
  * most this many times, after which it counts as an error like any other. */
@@ -360,6 +369,7 @@ struct vitrin_a11y {
 	uint64_t refreshes; /* nodes a climb re-read whole */
 	uint64_t rechecks;  /* quiet re-reads for SILENT REMOVALS */
 	uint64_t silent_drops; /* children a re-read found gone, never announced */
+	unsigned reveals;   /* ScrollTo calls not yet answered: at most VITRIN_A11Y_MAX_REVEALS */
 };
 
 /* Install the five signal matches on the private bus. Runs right after the
@@ -394,6 +404,19 @@ void vitrin_a11y_frame_drawn(struct vitrin_shim *s, bool changed);
 /* The shim has just answered the frame callbacks it held (upstream.c): the app
  * is free to draw what it has laid out (DESCRIBED). */
 void vitrin_a11y_frame_relayed(struct vitrin_shim *s);
+
+/* Ask the app to scroll one node of the mirror into view (P2.3.9): `hex` is
+ * the node's `source_key` as `vitrin_shim_seat.reveal_node` carries it, two
+ * lowercase hex digits a byte, naming the (bus, path) that a11y_norm.c put on
+ * the node's record. Only a node the mirror holds now is asked about, so a key
+ * can never address an object this app did not put in its own tree.
+ *
+ * NULL when Component.ScrollTo was sent; otherwise a word for the delivery
+ * trace that says why nothing was. The app's answer is logged and goes no
+ * further, because it proves nothing: AccessKit's adapter answers success with
+ * no handler behind it, and the node's bounds in a later tree are what the
+ * agent goes by. */
+const char *vitrin_a11y_reveal(struct vitrin_shim *s, const char *hex, size_t len);
 
 /* The end of one dispatch round of the bus (vitrin_a11y_bus_pump): the
  * coalescing point. */

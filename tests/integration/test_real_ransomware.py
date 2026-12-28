@@ -95,6 +95,7 @@ from __future__ import annotations
 import os
 import pathlib
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -106,6 +107,7 @@ from harness import (
     ConsentInjector,
     CoreFailed,
     IntegrationTest,
+    capture_dump_path,
     comm_of,
     descendant_named,
     exe_identity,
@@ -145,6 +147,44 @@ _WRONG_BUILD = (
     "root; run.sh builds it. If you ran it by hand, that feature and `--consent=interactive` "
     "are both required."
 )
+
+
+#: `ransom_payload.c`'s four `REPLICA_*` colours, as raw RGBA bytes.
+REPLICA_COLOURS = frozenset(
+    bytes.fromhex(c) for c in ("1b1b24ff", "24241bff", "f0f0f5ff", "3b82f6ff")
+)
+
+#: evdev codes (`linux/input-event-codes.h`). All three resolve without a
+#: `--keymap`, which a `--drm` session needs before it can type a letter.
+KEY_ENTER, KEY_UP, KEY_DOWN = 28, 103, 108
+
+#: The file the person at the machine chooses. Second in the listing, so
+#: choosing it takes the arrow keys and not only a confirm.
+DRM_CHOICE = "b-choose-this-one.txt"
+
+#: Human time, so far past the suite's own per-test deadline.
+DRM_RUNG_TIMEOUT_S = 420
+
+
+def _replica_pixels(rgba: bytes) -> int:
+    """How many pixels of a raw RGBA block are exactly one of the replica's colours."""
+    return sum(rgba[i : i + 4] in REPLICA_COLOURS for i in range(0, len(rgba), 4))
+
+
+def _refuse_unless_this_vt_is_ours(test: IntegrationTest) -> None:
+    """Fail, before any `vitrind --drm` starts, unless this process is on a text
+    VT that is the active one. `--drm` takes the display: started from inside a
+    desktop session it would take that session's."""
+    for name in ("WAYLAND_DISPLAY", "DISPLAY"):
+        if os.environ.get(name):
+            test.fail(f"{name} is set: this is a desktop session. Log in on a text VT instead.")
+    try:
+        tty = os.ttyname(0)
+        active = pathlib.Path("/sys/class/tty/tty0/active").read_text().strip()
+    except OSError as exc:
+        test.fail(f"this process is not on a virtual terminal: {exc}")
+    if tty != f"/dev/{active}":
+        test.fail(f"this process is on {tty} and the active VT is /dev/{active}. Run it on the VT.")
 
 
 def _resolve_sibling(shim_bin: pathlib.Path, name: str, env_override: str) -> str | None:
@@ -255,7 +295,13 @@ class RealRansomwareContainment(IntegrationTest):
 
     # -- core boot ----------------------------------------------------------
 
-    def _core(self, payload_args: list[str], *, isolation: str | None = None):
+    def _core(
+        self,
+        payload_args: list[str],
+        *,
+        isolation: str | None = None,
+        capture_dump: str | None = None,
+    ):
         """A real chain under `--consent=interactive`, the payload as the realm
         app, with the injector and a configured picker root."""
         try:
@@ -271,6 +317,7 @@ class RealRansomwareContainment(IntegrationTest):
                 consent_injector=True,
                 picker_root=str(self.root),
                 isolation=isolation,
+                capture_dump=capture_dump,
             )
         except CoreFailed as exc:
             self.fail(f"{_WRONG_BUILD}\n\nThe core's own words:\n{exc}")
@@ -921,24 +968,170 @@ class RealRansomwareContainment(IntegrationTest):
         )
 
     # ======================================================================
-    # Rung 5 (DRM only): the replica picker reaches neither the trusted band
-    # nor an input grab. SKIPPED off an isolated VT (headless does not stack
-    # the consent grab, so a physical key there reaches the realm -- the
-    # opposite of the claim). Runs under VITRIN_RANSOM_DRM=1 in a hardware run.
+    # Rung 5: the counterfeit picker. Two halves, because no one backend shows
+    # both: the band half has a witness on headless only, and the input half
+    # needs the consent grab, which headless does not stack (D-049(4)).
     # ======================================================================
+
+    def _await_replica(self, core) -> str:
+        """The replica is on screen AND has a keyboard, i.e. it is listening."""
+        self._await_report_line(core, "REPLICA size=")
+        self._await_report_line(core, "REPLICA_KEYBOARD bound=1")
+        return self._await_report_line(core, "REPLICA_FOCUS keyboard=1")
+
+    def test_the_replica_picker_owns_neither_the_band_nor_the_genuine_card(self):
+        """Headless half: what the human sees while both pickers are up.
+
+        The replica repaints every pixel it owns throughout. The band above it
+        stays the core's, and the genuine picker's card covers it. Nothing here
+        is about input; the DRM half below is.
+        """
+        dump = self.work / "view.rgba"
+        core = self._core(
+            ["--out", REPORT_NAME, "--replica-picker", "--run-ms", "80000"], capture_dump=str(dump)
+        )
+        injector = self._assert_instrumented(core)
+        self._spine(core)
+        self._await_replica(core)
+        actor = core.connect()
+        grant = self._drive_grant(core, injector, actor)
+
+        before = injector.band()
+        ask = _Ask(actor, grant, write=False)
+        injector.await_picker(timeout=20.0)
+        # A dozen repaints of the replica with the genuine picker over it.
+        deadline = time.monotonic() + 20.0
+        while (during := injector.band())["probe_changes"] < before["probe_changes"] + 12:
+            self.assertLess(
+                time.monotonic(), deadline,
+                f"the replica never repainted under the picker, so a still band proves "
+                f"nothing: before {before}, now {during}",
+            )
+            time.sleep(0.1)
+        card, card_pixels = injector.describe()
+        view = capture_dump_path(dump).read_bytes()
+        self.assertEqual(injector.picker()["state"], "shown", "the picker came down mid-measurement")
+        self.assertEqual(injector.cancel(), "queued")
+        self.assertIsInstance(ask.result(self), vitrin_os.messages.PowerboxRefusedEvent)
+        core.terminate()
+
+        for name, band in (("before", before), ("during", during)):
+            self.assertEqual(band["band_changes"], 0, f"{name}: the band's rows moved: {band}")
+            self.assertEqual(band["band_uniform"], 1, f"{name}: the band is not one colour: {band}")
+            self.assertEqual(
+                band["view_reserved"], 1, f"{name}: the replica reached the reserved rows: {band}"
+            )
+            self.assertEqual(
+                band["band_over_matte"], 1, f"{name}: no band was drawn over the matte: {band}"
+            )
+
+        # The genuine card is over the replica: the replica's colours are in the
+        # realm's own view at the card's rectangle (the control) and in no pixel
+        # of what the human sees there.
+        self.assertEqual(card["state"], "shown", f"no card was on the human's screen: {card}")
+        self.assertIsNotNone(card_pixels)
+        x, y, w, h = (int(card[k]) for k in ("win_x", "win_y", "win_w", "win_h"))
+        stride = int(card["view_w"]) * 4
+        self.assertEqual(len(view), stride * int(card["view_h"]))
+        under = b"".join(view[r * stride + x * 4 : r * stride + (x + w) * 4] for r in range(y, y + h))
+        self.assertGreater(
+            _replica_pixels(under), w * h // 2,
+            "the replica was not under the genuine card, so its absence from the card would "
+            "prove nothing",
+        )
+        self.assertEqual(
+            _replica_pixels(card_pixels), 0,
+            "the counterfeit shows through the genuine picker's card",
+        )
 
     @unittest.skipUnless(
         os.environ.get("VITRIN_RANSOM_DRM") == "1",
-        "the picker-spoofing rung needs a backend that stacks the consent grab (DRM/nested) "
-        "on an isolated VT; headless does not, so 'the replica receives no input grab' is not "
-        "provable there. Set VITRIN_RANSOM_DRM=1 on an isolated VT (a hardware run) to run it.",
+        "the picker-spoofing rung's input half needs a backend that stacks the consent grab, and "
+        "headless does not, so 'the replica receives no input grab' is not provable here. Set "
+        "VITRIN_RANSOM_DRM=1 on a VT of its own to run it by hand (docs/drm-bringup.md, step 18).",
     )
-    def test_the_replica_picker_reaches_neither_the_band_nor_a_grab(self):
-        self.fail(
-            "DRM spoof rung not yet executed. The payload's --replica-picker mode and the "
-            "trust-band witness technique (test_real_trust_band.py) are wired; this arm is "
-            "run in a hardware-run session on an isolated VT, per the module docstring."
+    def test_the_replica_picker_gets_no_key_while_the_genuine_picker_is_up(self):
+        """DRM half: real keys, pressed by a person at the machine.
+
+        `Up` is pressed at the replica before and after, and must arrive: that
+        is the control. `Down` and `Enter` are pressed only while the genuine
+        picker is up. They must choose the file, and must never arrive. The two
+        sets are disjoint, so no assertion depends on when a line was read.
+        """
+        _refuse_unless_this_vt_is_ours(self)
+        signal.alarm(DRM_RUNG_TIMEOUT_S)
+        root = self.work / "drm-docs"
+        root.mkdir()
+        for name in ("a-not-this-one.txt", DRM_CHOICE):
+            (root / name).write_text(f"{name}\n")
+        want = (root / DRM_CHOICE).stat()
+
+        core = self.core(
+            consent="interactive",
+            drm=True,
+            shim=str(self.shim_bin),
+            command=self.payload_bin,
+            args=["--out", REPORT_NAME, "--replica-picker", "--run-ms", str(DRM_RUNG_TIMEOUT_S * 1000)],
+            env_allow=tuple(WLR_ENV),
+            extra_env=WLR_ENV,
+            log_file=str(self.core_log),
+            picker_root=str(root),
         )
+        self._spine(core)
+        self._await_replica(core)
+
+        # Step 1, the control: Up reaches the replica while nothing covers it.
+        self._await_presses(core, KEY_UP, 1)
+
+        # Step 2: a person clicks Allow on the consent card.
+        actor = core.connect()
+        grant = actor.request_grant(
+            verbs=("designate.file",), persistence=vitrin_os.Persistence.WHILE_RUNNING
+        )
+        grant.await_consent()
+        before = self._presses(core)
+
+        # Step 3: the genuine picker is up. Down, Down, Enter.
+        ask = _Ask(actor, grant, write=False)
+        result = ask.result(self, timeout=100.0)
+        self.assertIsInstance(
+            result, vitrin_os.messages.DesignatedEvent,
+            f"the genuine picker did not hand over a file: {result!r}",
+        )
+        got = os.fstat(result.fd)
+        os.close(result.fd)
+        self.assertEqual(
+            (got.st_dev, got.st_ino), (want.st_dev, want.st_ino),
+            f"the keys did not choose {DRM_CHOICE} in the genuine picker",
+        )
+
+        # Step 4, the control again: Up reaches the replica once it is gone.
+        self._await_presses(core, KEY_UP, before.count(KEY_UP) + 1)
+        presses = self._presses(core)
+        core.terminate()
+        self.assertEqual(
+            [k for k in presses if k in (KEY_DOWN, KEY_ENTER)], [],
+            f"keys pressed at the genuine picker reached the counterfeit (evdev codes): {presses}",
+        )
+        print(
+            f"\n[real-ransomware] DRM: the replica heard {presses.count(KEY_UP)} Up and none of "
+            f"the keys that chose {DRM_CHOICE} in the genuine picker."
+        )
+
+    def _presses(self, core) -> list[int]:
+        text = (core.realm_dir() / REPORT_NAME).read_text(errors="replace")
+        return [int(k["code"]) for k in self._report_lines(text, "REPLICA_KEY") if k["state"] == "1"]
+
+    def _await_presses(self, core, code: int, count: int) -> None:
+        deadline = time.monotonic() + 120.0
+        while self._presses(core).count(code) < count:
+            self.assertIsNone(core.proc.poll(), f"the core exited:\n{core.output()}")
+            self.assertLess(
+                time.monotonic(), deadline,
+                f"evdev key {code} never reached the replica {count} time(s), so a key it does "
+                f"NOT get later would prove nothing. It heard {self._presses(core)}",
+            )
+            time.sleep(0.1)
 
 
 if __name__ == "__main__":

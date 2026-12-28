@@ -130,9 +130,10 @@ What exists today, on `main`:
   a GBM swapchain, libinput and libseat — compiled only under the non-default
   `drm-backend` feature, because two of the crates it pulls `.unwrap()` a
   pkg-config probe in their build script and panic a build without the
-  graphics dev packages. CI compiles that backend and runs its device-free
-  unit tests; it sets no mode, commits no frame and delivers no key, because a
-  runner has no display controller, no seat and no GPU — see [what session mode
+  graphics dev packages. CI compiles that backend, runs its device-free
+  unit tests, and runs it once in a QEMU guest to hold the consent grab; it
+  never runs it on hardware, because a runner has no display controller, no
+  seat and no GPU — see [what session mode
   does not give you](#running-it-as-a-desktop-what-session-mode-does-not-give-you));
   the capability kernel and in-memory grant table
   (request → pending → consent → resolved, sender-constrained, rate-limited,
@@ -304,14 +305,15 @@ is a different promise from one that is scheduled.
   and that phase's M4 entry gate is unmet on every threshold. **No issue tracks
   it, deliberately**: an issue would imply somebody intends to close it, and
   nobody has said so.
-- **CI structurally cannot test the daily-driver backend.** A GitHub runner has
-  no DRM device, no seat and no GPU. The one job that touches this code is named
-  `drm-compile-check (COMPILE ONLY - no display controller is touched)` and that
-  is the whole of what it proves: the code type-checks. It sets no mode, commits
-  no frame and delivers no key. **Where this README or the limits page cites
+- **CI structurally cannot test the daily-driver backend on hardware.** A GitHub
+  runner has no DRM device, no seat and no GPU. Two jobs touch this code.
+  `drm-compile-check (COMPILE ONLY - no display controller is touched)` proves
+  that it type-checks. `drm-vm` runs it in a QEMU guest and holds one property,
+  that keys pressed at the core's file picker do not reach the app under it, on
+  an emulated GPU and keyboard: a virtual machine, not hardware. **Where this README or the limits page cites
   hardware, it cites a dated run by one person on one laptop**, never a green
-  tick. The compile rung came with [#218](https://github.com/vitrin-os/vitrin-os/issues/218); **the functional gate has no
-  issue, because no change to CI could ever produce one.**
+  tick. The compile rung came with [#218](https://github.com/vitrin-os/vitrin-os/issues/218); **a gate on
+  hardware has no issue, because no change to CI could ever produce one.**
 - **No X11.** Wayland only. There is **no X server anywhere in this stack** — not
   in the core, not among the globals a shim advertises, not as a process anything
   here starts — and a realm's app is handed no `DISPLAY` at all, so `xterm` in a

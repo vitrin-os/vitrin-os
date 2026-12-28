@@ -993,14 +993,23 @@ what [#193](https://github.com/vitrin-os/vitrin-os/issues/193) waited for. It
 passed in a QEMU guest first, which is not hardware, and then on the laptop. The
 record is at the end of this step.
 
+CI runs the same test in a QEMU guest on every pull request (the `drm-vm` job,
+`tests/drm-vm/run.py`), with a script pressing the keys of an emulated USB
+keyboard. **A virtual machine is not hardware:** that job catches a change that
+breaks the key grab, and says nothing about a real GPU, panel or keyboard. This
+step is still the only evidence for those.
+
 Build first, from the desktop session:
 
 ```bash
 cd ~/projects/vitrin
 meson setup shim/build shim    # once
 meson compile -C shim/build
-cargo build -p vitrin-core -p vitrin-realm-init --features vitrin-core/drm-backend
+cargo build --release -p vitrin-core -p vitrin-realm-init --features vitrin-core/drm-backend
 ```
+
+`--release` matters here. A debug `vitrind` takes almost a whole CPU to draw this
+scene and the picture lags, so it is easy to press a key at the wrong step.
 
 Then on the VT from step 4. **Read the five steps below before you press Enter**,
 because the panel is `vitrind`'s until the test ends:
@@ -1008,6 +1017,7 @@ because the panel is `vitrind`'s until the test ends:
 ```bash
 cd ~/projects/vitrin
 VITRIN_RANSOM_DRM=1 VITRIN_C_SHIM_BIN=$PWD/shim/build/vitrin-shim \
+  VITRIN_CORE_BIN=$PWD/target/release/vitrind \
   PYTHONPATH=sdk/python/src:tests/integration \
   python3 -m unittest -v test_real_ransomware.RealRansomwareContainment.test_the_replica_picker_gets_no_key_while_the_genuine_picker_is_up \
   2>&1 | tee ~/vitrin-runs/spoof-$(date +%Y%m%d-%H%M%S).log
@@ -1029,7 +1039,7 @@ minute and a half, and a test that runs out of time ends the session by itself.
 
 ```text
 18      date:    2026-12-28, 14:49-14:51 JST
-        commit:  ec1f823 (PR #437), DEBUG build, as this step says
+        commit:  ec1f823 (PR #437), DEBUG build, as this step said then
         kernel:  7.3.11-arch1-2
         card:    /dev/dri/card1 (i915, eDP-1, 2560x1600)
         result:  OK, 1 test in 96.191 s

@@ -558,12 +558,14 @@ grant.pointer.click(640, 84)</pre>
           exclusion, not a deferral: there is no schedule.</td>
         </tr>
         <tr>
-          <td>CI cannot test the DRM backend</td>
-          <td>A runner has no DRM device, no seat and no GPU. The only job that
-          touches this code is named
+          <td>CI cannot test the DRM backend on hardware</td>
+          <td>A runner has no DRM device, no seat and no GPU. One job,
           <code>drm-compile-check (COMPILE ONLY - no display controller is
-          touched)</code> and proves the code type-checks — no mode set, no frame
-          committed, no key delivered. Every hardware claim on this site is a
+          touched)</code>, proves the code type-checks. Another,
+          <code>drm-vm</code>, runs it in a QEMU guest and holds one property:
+          keys pressed at the core's file picker do not reach the app under it.
+          That guest's GPU and keyboard are emulated — a virtual machine, not
+          hardware. Every hardware claim on this site is a
           dated run by one person, never a green tick.</td>
         </tr>
         <tr>

@@ -201,8 +201,8 @@ order, are the text byte for byte.
 **A run** is a `text_run` node with no bounds, no states, no children and no
 `name`. It has a `value` of 1 to 4096 bytes and, where its parent has a
 `source_key`, one of its own. A node's runs come before its other children. A
-toolkit's own `text_run` child, which has a name or bounds, is an ordinary node
-and no part of its parent's text.
+`text_run` child with a name or bounds is an ordinary node, one the app
+described, and a reader does not join it to its parent's text.
 
 **Reading a text.** A node's text is its `value` if it has one. Otherwise it is
 the `value`s of its children, joined, from the first child on and as far as they
@@ -215,8 +215,9 @@ the start of the text and not all of it, and one that finds none holds all of
 it. The reference shim's mirror holds at most 1 MiB (1 048 576 bytes) of a text,
 cut at a character boundary, and marks every longer one. It marks a text the
 payload has no room for too: under the 16 MiB and 65 536 nodes a payload may
-have, the other nodes come first and the runs get what is left, in document
-order.
+have, the other nodes and the first 4096 bytes of each text come first, and the
+runs after those get what is left, in document order. A shim MUST NOT send a node
+and leave out the start of its text: a node it has no room for goes whole.
 
 `name` and `description` have no runs. One over 4096 bytes is cut there, at a
 character boundary, and nothing marks it.
@@ -235,10 +236,11 @@ agent acts on the node the runs belong to: a run has no bounds, so
 click on it, and it never holds focus, so
 [`type_into`](08-vitrin_actuator_text.md#type_into-since-2) has no target in it.
 Both are answered `stale`. The core compares a text target's **whole** text from
-tree to tree. An edit in any run moves the epoch of the node, exactly as an edit
-of its `value` does, and other cuts of the same text move nothing. What the core
-is not sent it cannot compare: an edit wholly past the cut of a marked text
-moves no epoch.
+tree to tree: its `value`, and the `value`s of all its `text_run` children, the
+app's own among them. An edit in any of them moves the epoch of the node,
+exactly as an edit of its `value` does, and other cuts of the same text move
+nothing. What the core is not sent it cannot compare: an edit wholly past the
+cut of a marked text moves no epoch.
 
 ### The source key
 

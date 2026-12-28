@@ -2093,11 +2093,12 @@ that recycles its rows covers whichever row is drawn there next.
 
 **An agent sees at most the first mebibyte of one text.** An app's text is
 served whole up to 1 MiB (1,048,576 bytes), less when an interface as a whole
-is over the format's 16 MiB. A longer one says that it goes on, so an agent can
-tell that it holds the start and not all of it. The core compares what it was
-sent: an edit past that point leaves the text field as it was, and an agent
-that types into it is not refused for that edit. The name and the description
-of an element are cut at 4096 bytes, and nothing says so.
+is over the format's 16 MiB, and never less than its first 4096 bytes. A longer
+one says that it goes on, so an agent can tell that it holds the start and not
+all of it. The core compares what it was sent: an edit past that point leaves
+the text field as it was, and an agent that types into it is not refused for
+that edit. The name and the description of an element are cut at 4096 bytes,
+and nothing says so.
 
 **An agent that may see one element does not see what was just drawn on it.**
 Most apps do not say when an element moves, so after every frame the sandbox

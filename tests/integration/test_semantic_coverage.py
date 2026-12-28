@@ -488,8 +488,8 @@ def measure(grant) -> dict:
     return rec
 
 
-class Regenerate(IntegrationTest):
-    """Boot the five apps in realms, measure, and write the page."""
+class Columns(IntegrationTest):
+    """Boots a column's app in a realm. `test_real_long_text.py` does too."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -503,7 +503,10 @@ class Regenerate(IntegrationTest):
                       "measures the real shim and refuses to run without it")
         self.shim_bin = pathlib.Path(shim)
 
-    def measure_app(self, key: str, pin: dict) -> dict:
+    def boot(self, key: str, pin: dict, env: dict[str, str] | None = None,
+             files: dict[str, str] | None = None):
+        """The core whose realm runs `key`'s app, with `env` added to the app's
+        environment and `files` written to its home; that home; the version."""
         # The suite's per-test deadline (IntegrationTest) covers one app, not
         # five in a row: each app gets its own, as long as its worst case.
         signal.alarm(int(LIMIT_S + TICK_WINDOW_S + 120))
@@ -516,11 +519,13 @@ class Regenerate(IntegrationTest):
         # realm's storage it did not create itself.
         for part in (rt, rt / "data", rt / "data" / "vitrin", profile.parent, profile):
             part.chmod(0o700)
+        for name, text in (files or {}).items():
+            (profile / name).write_text(text, encoding="utf-8", newline="")
         version, spec = APPS[key](pin, rt)
-        env = spec["env"]
+        env = {**spec["env"], **(env or {})}
         for attempt in range(1, BOOTS + 1):
             try:
-                core = self.core(
+                return self.core(
                     size=REALM_SIZE,
                     shim=str(self.shim_bin),
                     command=spec["command"],
@@ -530,14 +535,21 @@ class Regenerate(IntegrationTest):
                     binds=spec["binds"],
                     runtime_dir=str(rt),
                     log_file=str(work / "core.log"),
-                )
-                break
+                ), profile, version
             except CoreFailed as e:
                 if "helper_timeout" not in str(e) or attempt == BOOTS:
                     raise
                 print(f"semantic-coverage: {key}: helper_timeout, boot {attempt} of {BOOTS}",
                       file=sys.stderr, flush=True)
                 time.sleep(2.0 * attempt)
+        raise AssertionError("unreachable: the last boot returns or raises")
+
+
+class Regenerate(Columns):
+    """Boot the five apps in realms, measure, and write the page."""
+
+    def measure_app(self, key: str, pin: dict) -> dict:
+        core, _, version = self.boot(key, pin)
         conn = core.connect()
         try:
             grant = whole_realm_grant(conn, verbs=("observe",))

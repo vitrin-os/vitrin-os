@@ -347,6 +347,9 @@ SUPPORTING_MODULES=(
                                 # lint runs here; the five-app regeneration
                                 # runs in CI's semantic-coverage job, which
                                 # has the pinned fixtures, and skips here
+  test_real_long_text.py        # P2.2.9 (#408): a 438,000-byte text is served
+                                # whole and a type_into aimed at it before an
+                                # edit is stale; the same job, and skips here
   test_denials.py               # the parser and the rulings behind
                                 # `landlock-denials.sh --check` (#336); starts
                                 # no core

@@ -3350,7 +3350,9 @@
         Served status: served since 2026-12-22 (GHSA-mfwp-6fhv-hw52). The
         reference shim sends it with every commit while the app sets its own
         tree, and for a tree of its accessibility bridge once a re-read of
-        every node's place, begun after the last frame, finds none moved.
+        every node's place, begun after the last frame and after the app was
+        free to draw what it had laid out, finds none moved. An app is not
+        free to while the shim holds a frame callback of its.
       </description>
     </request>
 

@@ -130,8 +130,15 @@
  * and by MOVED WITHOUT A WORD they do not between a frame that moved a node
  * and the sweep that finds it. The tree is taken to describe the last frame
  * only once a relayout sweep has said so: one that began at least
- * VITRIN_A11Y_RELAYOUT_MS after that frame, was not overtaken by another, and
- * found every node where the mirror has it, with none in transition. The shim
+ * VITRIN_A11Y_RELAYOUT_MS after the app was free to draw, was not overtaken by
+ * another frame, and found every node where the mirror has it, with none in
+ * transition. FREE TO DRAW is counted from the last frame or the last move
+ * found, whichever is later: at once if the shim holds no wl_surface.frame
+ * callback of the app's, else when it next answers one. While the shim holds
+ * one, stillness is the shim's own doing: an app may lay a move out and answer
+ * GetExtents for it, and draws it only at its callback, which comes with the
+ * core's frame_done. Measured 2026-12-28 on Firefox with a busy core, that is
+ * over 400 ms, longer than the still sweeps take. The shim
  * then sends `mark_described` (upstream.h), on a commit of its own if the app
  * draws nothing. Every frame that changes a pixel ends it, and so does a
  * pushed tree whose nodes are not the same ones in the same places; such a
@@ -143,7 +150,7 @@
  * pixel no frame has drawn on since, until a pushed tree moves a node, so
  * between marks it is the damage upstream.c sends that a node: grant is cut
  * by. What this cannot see: an app that has laid a move out, answers for it,
- * and draws it later than those still sweeps take.
+ * is free to draw it, and does so later than those still sweeps take.
  *
  * LATE RE-READ. Every adopted node also owes one more re-read of its states,
  * extents and text VITRIN_A11Y_LATE_MS after the app first answered for it,
@@ -334,7 +341,8 @@ struct vitrin_a11y {
 	unsigned sweeping;   /* the sweep's reads not yet freed: one sweep at a time */
 	uint64_t settle_at;  /* CLOCK_MONOTONIC ms a node in transition is re-read by; 0: none */
 	/* DESCRIBED, above. */
-	uint64_t drawn_at;   /* CLOCK_MONOTONIC ms of the last frame drawn; 0: none */
+	uint64_t free_at;    /* CLOCK_MONOTONIC ms the app was first free to draw since the
+	                      * last frame, move or changed layout; 0: not yet */
 	uint64_t swept_at;   /* ... of the last sweep's start */
 	bool sweep_clean;    /* nothing moved, or was drawn, since then */
 	uint64_t layout;     /* digest of the last pushed tree's nodes and places */
@@ -382,6 +390,10 @@ void vitrin_a11y_frame_committed(struct vitrin_shim *s);
  * that only asked for a frame callback): what described the last frame
  * describes it too (DESCRIBED). */
 void vitrin_a11y_frame_drawn(struct vitrin_shim *s, bool changed);
+
+/* The shim has just answered the frame callbacks it held (upstream.c): the app
+ * is free to draw what it has laid out (DESCRIBED). */
+void vitrin_a11y_frame_relayed(struct vitrin_shim *s);
 
 /* The end of one dispatch round of the bus (vitrin_a11y_bus_pump): the
  * coalescing point. */

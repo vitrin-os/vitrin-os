@@ -25,10 +25,12 @@
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/render/wlr_texture.h>
 #include <wlr/types/wlr_buffer.h>
+#include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_scene.h>
 #include <wlr/util/log.h>
 
+#include "a11y.h"
 #include "seat.h"
 #include "clipboard.h"
 #include "constraint.h"
@@ -626,6 +628,26 @@ bool vitrin_upstream_forward(struct vitrin_shim *s, struct wlr_buffer *buf,
 	return true;
 }
 
+/* A surface wlr_scene_output_send_frame_done would answer, with a callback. */
+static void find_held(struct wlr_scene_buffer *buffer, int sx, int sy, void *data) {
+	(void)sx;
+	(void)sy;
+	struct wlr_scene_surface *surface = wlr_scene_surface_try_from_buffer(buffer);
+	bool *held = data;
+	if (surface != NULL && buffer->primary_output != NULL &&
+			!wl_list_empty(&surface->surface->current.frame_callback_list)) {
+		*held = true;
+	}
+}
+
+bool vitrin_upstream_app_held(struct vitrin_shim *s) {
+	bool held = false;
+	if (s->scene_output != NULL) {
+		wlr_scene_output_for_each_buffer(s->scene_output, find_held, &held);
+	}
+	return held;
+}
+
 void vitrin_upstream_pace_locally(struct vitrin_shim *s) {
 	if (s->scene_output == NULL) {
 		return;
@@ -633,6 +655,7 @@ void vitrin_upstream_pace_locally(struct vitrin_shim *s) {
 	struct timespec now;
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	wlr_scene_output_send_frame_done(s->scene_output, &now);
+	vitrin_a11y_frame_relayed(s);
 	if (s->up.active) {
 		s->up.unpaced_frame_dones++;
 	}
@@ -680,6 +703,7 @@ static void handle_frame_done(struct vitrin_shim *s, const uint8_t *frame, size_
 			.tv_nsec = (long)(ev.time_ms % 1000u) * 1000000L,
 		};
 		wlr_scene_output_send_frame_done(s->scene_output, &when);
+		vitrin_a11y_frame_relayed(s);
 	}
 	upstream_resume(s);
 }

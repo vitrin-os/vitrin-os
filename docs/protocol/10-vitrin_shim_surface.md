@@ -159,7 +159,7 @@ A tree that changes only words or states leaves the description as it was.
 
 **Failure modes.** None of its own.
 
-**Served status.** Served since 2026-12-22. The reference shim sends it with every `commit` while the app sets its own tree ([15 — vitrin-semantic-v1](15-vitrin-semantic-v1.md)), because the app sets that tree with the `commit` it describes. For a tree of its accessibility bridge it sends it once a re-read of every node's place, begun at least 100 ms after the last frame, finds none moved and none in transition (`shim/include/a11y.h`, DESCRIBED).
+**Served status.** Served since 2026-12-22. The reference shim sends it with every `commit` while the app sets its own tree ([15 — vitrin-semantic-v1](15-vitrin-semantic-v1.md)), because the app sets that tree with the `commit` it describes. For a tree of its accessibility bridge it sends it once a re-read of every node's place finds none moved and none in transition, if it began at least 100 ms after the app was free to draw what it had laid out: after the last frame or move, and not while the shim still holds a `wl_surface.frame` callback of the app's (`shim/include/a11y.h`, DESCRIBED).
 
 ## Events
 

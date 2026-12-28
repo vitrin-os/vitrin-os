@@ -238,8 +238,8 @@ convinces you of more than it should.
   ([plan §5](docs/plan/12-workstream-community.md)); bus factor is tracked
   as a first-class project risk, not waved away.
 - **v0 protocol, and it will break.** The IDL is frozen for Phase 1, not
-  forever — Phase 2 adds semantic trees and epoch/CAS action semantics, and
-  v0 clients should expect to move.
+  forever — Phase 2 is adding semantic trees and epoch/CAS action semantics as
+  version-2 requests, and v0 clients should expect to move.
 
 Nothing above is discovered-by-a-reader; each is a decision with a recorded
 rationale in [docs/plan/20-decision-log.md](docs/plan/20-decision-log.md).
@@ -1033,10 +1033,12 @@ Condensed from [docs/PRD.md](docs/PRD.md) §8:
   wlroots Wayland shim, Firefox in a realm, and an agent that captures the
   realm and injects scoped input — gated by a single grant with consent
   rendered by the core.
-- **Phase 2 — Semantic + epochs** *(next)*. [AccessKit](https://accesskit.dev/)/AT-SPI2 bridge, versioned and
+- **Phase 2 — Semantic + epochs** *(in progress)*. [AccessKit](https://accesskit.dev/)/AT-SPI2 bridge, versioned and
   diffable semantic trees, epoch/CAS action semantics, VLM fallback for
   treeless surfaces, native semantic demo app, filesystem powerbox v0,
   network authority v0 (per-realm loopback-only netns, egress as a grant).
+  The VLM fallback ([#178](https://github.com/vitrin-os/vitrin-os/issues/178))
+  is not built: an app with no tree of its own is still pixels to an agent.
 - **Phase 3 — Network + X11 + fleet.** [QUIC](https://www.rfc-editor.org/rfc/rfc9000) network sessions, per-app X11
   shim with embedded WM, multi-realm headless fleet mode, journal replay
   tooling, synthetic-path FUSE layer, credential wallet v0, mission-control

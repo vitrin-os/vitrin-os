@@ -2859,11 +2859,21 @@ Four more things belong with it:
 **Identities are static tokens.** Listed in `principals.toml`. The IDL is
 shaped for SPIFFE/OIDC credentials; the machinery is not here yet.
 
-**No semantic layer.** Agents work on pixels. The AccessKit/AT-SPI2 bridge,
-versioned and diffable semantic trees, and epoch/CAS action semantics are
-all Phase 2 — which is to say the token-hungry screenshot loop this project
-criticises is still what an agent does against it today. The difference so
-far is authorization, not efficiency.
+**A surface with no accessibility tree is still pixels.** An agent can read an
+app's interface as a tree (`observe_tree`), hold a grant for one element's
+subtree (`node:`), and click or type into an element by its id. An act aimed at
+an element that changed after it was observed is refused, as far as the core can
+see the change (what it cannot see is under "An agent can be sure of a button
+only by what names it", above). All of that rests on the tree the app itself gives, through its
+accessibility support or through `vitrin-semantic-v1`. A game, a canvas or a
+custom-drawn interface gives none, and there an agent is back to the
+token-hungry screenshot loop this project criticises: building a tree from the
+picture (E2.4, [#178](https://github.com/vitrin-os/vitrin-os/issues/178)) is
+planned and not built. Where there is a tree, how much of it is named differs a
+lot by toolkit; the [semantic coverage matrix](semantic-coverage.md) has the
+measured counts. And a long list usually gives only the rows it has drawn, with
+nothing in the tree to say how many more there are
+([#414](https://github.com/vitrin-os/vitrin-os/issues/414)).
 
 **No portals, because the only session bus a realm is advertised is its own
 shim's, and no portal runs on it — and that absence is a missing service, not a

@@ -214,16 +214,16 @@ Version 0 is frozen for Phase 1 — **not forever**. The wire integer is now
 - on `vitrin_shim_session`, the cross-realm clipboard, the pointer
   constraints and the idle inhibit (`request_selection`, `offer_selection`,
   `pointer_constraint_state`, `selection`, `pointer_constraint`,
-  `idle_inhibit`), and on `vitrin_shim_seat`, `relative_motion` and the four
-  gesture events — plus the enums their arguments carry;
+  `idle_inhibit`), and on `vitrin_shim_seat`, `relative_motion`, the four
+  gesture events and `reveal_node` — plus the enums their arguments carry;
 - the semantic tree: `vitrin_view.observe_tree`/`tree_ready` and
   `vitrin_shim_surface.push_tree`, with the enums the messages and the tree
   payload carry;
 - node-addressed compare-and-swap actuation:
-  `vitrin_actuator_pointer.click_node` and `vitrin_actuator_text.type_into`,
-  each carrying the tree version the agent observed, and the
-  `vitrin_grant.stale` event that answers either when its target is no longer
-  as observed — a separate event, not a refusal code.
+  `vitrin_actuator_pointer.click_node` and `reveal_node`, and
+  `vitrin_actuator_text.type_into`, each carrying the tree version the agent
+  observed, and the `vitrin_grant.stale` event that answers any of them when
+  its target is no longer as observed — a separate event, not a refusal code.
 
 It changes nothing else: every version-1 signature is byte-identical at
 version 2. The complete, normative enumeration — every message, and every

@@ -47,7 +47,8 @@ co-minted facet does not exist and never will.
 
 Version 2 also defines one event beside `resolved` and `refused`:
 [`stale`](#stale), the epoch-staleness answer to a node-addressed actuation
-([`vitrin_actuator_pointer.click_node`](07-vitrin_actuator_pointer.md#click_node-since-2),
+([`vitrin_actuator_pointer.click_node`](07-vitrin_actuator_pointer.md#click_node-since-2)
+and [`reveal_node`](07-vitrin_actuator_pointer.md#reveal_node-since-2),
 [`vitrin_actuator_text.type_into`](08-vitrin_actuator_text.md#type_into-since-2)).
 It was the last of the growth seams this interface's IDL description named,
 and it has landed as a new event rather than a `refused` code, because
@@ -348,8 +349,8 @@ failed capture cannot be a `frame_ready` with an absent fd; it must be a
 distinct event.
 
 For the fire-and-forget actuation requests (`move`, `button`, `scroll`,
-`type`, and since version 2 `click_node` and `type_into`), refusals **MAY be
-coalesced** per the [delivery
+`type`, and since version 2 `click_node`, `reveal_node` and `type_into`),
+refusals **MAY be coalesced** per the [delivery
 classification](00-conventions.md): at most one `refused(rate_limited)` per
 grant per bucket-refill window, and at most one `refused` per grant per
 (verb, code) pair until a subsequent request on that grant succeeds. A
@@ -392,7 +393,8 @@ it never escalates to a fatal error.
 
 The compare-and-swap answer. Sent for one node-addressed actuation under this
 grant — [`vitrin_actuator_pointer.click_node`](07-vitrin_actuator_pointer.md#click_node-since-2)
-or [`vitrin_actuator_text.type_into`](08-vitrin_actuator_text.md#type_into-since-2)
+or [`reveal_node`](07-vitrin_actuator_pointer.md#reveal_node-since-2), or
+[`vitrin_actuator_text.type_into`](08-vitrin_actuator_text.md#type_into-since-2)
 — that the grant **authorized** but the core did not perform, because the
 target is not as an act at the request's `expected_epoch` requires:
 
@@ -402,10 +404,12 @@ target is not as an act at the request's `expected_epoch` requires:
   [`node_state`](12-semantic-nodes.md) `in_transition`, so its bounds are a
   reading of a move, not where it will be — whatever its epoch (P2.3.4); or
 - the node offers the act nothing — for `click_node`, no point of it in the
-  view; for `type_into`, it is not the tree's one focused node.
+  view; for `type_into`, it is not the tree's one focused node. `reveal_node`
+  asks nothing more of the node, so it is never answered `stale` for this: a
+  node with no point in the view is what it is for.
 
 Nothing of the actuation was delivered: never part of a click, never part of
-the text. The core never holds an actuation until a node settles: it refuses,
+the text, and the app was not asked to scroll. The core never holds an actuation until a node settles: it refuses,
 and says when to come back (`retry_after_epoch`, below).
 
 **Recoverable, and not a refusal.** The connection stays alive. `stale` is
@@ -796,7 +800,7 @@ realm's surface.
 | pointer `move` | delivered if the point (after clamping) is in those rectangles; otherwise refused `not_granted` and nothing is delivered |
 | pointer `button`, `scroll` | delivered at **this grant's own last admitted move**, re-asserted first, if that point is in those rectangles now; otherwise (or before any move) refused `not_granted` and nothing is delivered |
 | text `type` | delivered if the tree has exactly one focused node and it is in the subtree, and the text cannot move focus and go on (below); otherwise refused `not_granted` and nothing is delivered |
-| pointer `click_node`, text `type_into` *(since 2)* | compared only if the target is in the subtree now; a target outside it, or no longer in the tree, is refused `not_granted` and never compared, so never answered [`stale`](#stale). A target in the subtree is then judged as under any grant: `stale` if it is not as observed (for `type_into`, including not being the tree's one focused node). A `type_into` whose text could move focus and go on is refused `not_granted` as a `type` is |
+| pointer `click_node` and `reveal_node`, text `type_into` *(since 2)* | compared only if the target is in the subtree now; a target outside it, or no longer in the tree, is refused `not_granted` and never compared, so never answered [`stale`](#stale). A target in the subtree is then judged as under any grant: `stale` if it is not as observed (for `type_into`, including not being the tree's one focused node). A `type_into` whose text could move focus and go on is refused `not_granted` as a `type` is |
 
 The scope check sits right after `no_surface` in the chokepoint's chain, so a
 vacant realm still answers `no_surface`, and before the compare-and-swap
@@ -1447,7 +1451,10 @@ rules](00-conventions.md) guarantee.
   deliberately not a refusal: `refused` answers whether the grant authorizes a
   use, `stale` answers a use it did authorize. The clamping primitives
   (`move`, `button`, `scroll`, `type`) are unchanged and still detect no stale
-  observation. `retry_after_epoch` was reserved in the landed signature for
+  observation. P2.3.9 appended a third node-addressed request,
+  [`vitrin_actuator_pointer.reveal_node`](07-vitrin_actuator_pointer.md#reveal_node-since-2),
+  answered by the same event with no change to it.
+  `retry_after_epoch` was reserved in the landed signature for
   P2.3.4's nodes in transition, and that half arrived with no further message:
   it is nonzero exactly for a node in transition.
 - **New verbs.** Appended [`verb`](#verb) bits (for example key actuation,
@@ -1542,6 +1549,6 @@ rules](00-conventions.md) guarantee.
 | Version | Change |
 |---|---|
 | 1 | `resolved`, `refused`; no requests |
-| 2 | `get_launcher` (structural mint, request opcode 0), `get_layout_focus` (opcode 1), `get_layout_arrange` (opcode 2), `get_powerbox` (opcode 3) and `get_egress` (opcode 4); `verb` gains `realm_launch` = 512, `designate_file` = 64 and, at P2.7.2, `egress` = 128 (see [the `net:` prefix](#the-net-resource-prefix)); `outcome` gains `layout_held` = 6; `refusal` gains `capacity` = 8; the `stale` event (event opcode 2, P2.3.2), answering `vitrin_actuator_pointer.click_node` and `vitrin_actuator_text.type_into`; the [delegation-depth cap](#delegation-depth) of 1 is stated normatively (P2.3.5, [D-052](../plan/20-decision-log.md)), changing no message |
+| 2 | `get_launcher` (structural mint, request opcode 0), `get_layout_focus` (opcode 1), `get_layout_arrange` (opcode 2), `get_powerbox` (opcode 3) and `get_egress` (opcode 4); `verb` gains `realm_launch` = 512, `designate_file` = 64 and, at P2.7.2, `egress` = 128 (see [the `net:` prefix](#the-net-resource-prefix)); `outcome` gains `layout_held` = 6; `refusal` gains `capacity` = 8; the `stale` event (event opcode 2, P2.3.2), answering `vitrin_actuator_pointer.click_node` and `vitrin_actuator_text.type_into`, and `vitrin_actuator_pointer.reveal_node` since P2.3.9; the [delegation-depth cap](#delegation-depth) of 1 is stated normatively (P2.3.5, [D-052](../plan/20-decision-log.md)), changing no message |
 
 Neither version-1 event's signature changed, and no existing enum value moved.

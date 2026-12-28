@@ -194,12 +194,15 @@ which is what lets the set grow inside `canonical_v1`.
 ### The source key
 
 `source_key` is the shim's own name for the **source node** a record was
-made from: the object in the app's accessibility stack, not the record. Its
-only job is to let the core tell, from one tree to the next, that two
-records came from the same source node (P2.2.1). Node identity across trees
-is the core's: the core assigns the ids it serves and decides what carries
-an id forward. The source key is one piece of evidence for that decision.
-It is not an id, and nothing on the wire names a node by it.
+made from: the object in the app's accessibility stack, not the record. It
+lets the core tell, from one tree to the next, that two records came from
+the same source node (P2.2.1). Node identity across trees is the core's: the
+core assigns the ids it serves and decides what carries an id forward. The
+source key is one piece of evidence for that decision. It is not an id, and no
+principal names a node by it: an agent uses the core's id. The core hands the
+key back, unread, to the shim that sent it, when an agent asks for the node to
+be brought into view
+([`vitrin_shim_seat.reveal_node`](11-vitrin_shim_seat.md#reveal_node), P2.3.9).
 
 - **Opaque, compared only for equality.** A reader MUST NOT parse it. Two
   records carry the same source node exactly when their keys are equal byte
@@ -215,7 +218,8 @@ It is not an id, and nothing on the wire names a node by it.
   shim that has none for any node sends none. A shim MUST NOT send the same
   key on two records of one payload. A core that receives a duplicate treats
   every record carrying it as keyless. It does not reject the payload,
-  because a keyless record is still a valid record.
+  because a keyless record is still a valid record. A node without a usable
+  key cannot be named to the shim, so a `reveal_node` of it reaches no app.
 - **What it promises, and what it does not.** An equal key says the toolkit
   still holds the same object. It does not say the object still shows the
   same element: a toolkit that reuses an object for another element, or an

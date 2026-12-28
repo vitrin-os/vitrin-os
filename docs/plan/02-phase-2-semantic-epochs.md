@@ -517,6 +517,25 @@ D-047 reads as the enumeration it was, not as a claim of completeness.
 > assertion body is not yet implemented); **M2.5 stays open until it
 > and ★P2.7.6 ([#200](https://github.com/vitrin-os/vitrin-os/issues/200)) pass.**
 
+> **AMENDED 2026-12-28 — the picker-spoofing rung has its assertions and has
+> passed on hardware.** Appended rather than rewritten.
+>
+> The rung is two tests now. The half that needs no input runs headless in CI:
+> while the counterfeit repaints under the genuine picker, the trusted band does
+> not move and the genuine card shows none of the counterfeit's colours. The
+> input half stays on DRM, as
+> [D-049](20-decision-log.md#d-049--p269-the-ransomware-gate-landed-four-deviations-from-issue-193s-own-text-recorded-on-d-045s-precedent-and-the-gate-asserts-the-write-set-against-the-enforced-eight-hierarchy-set-not-the-plan-rows-flattering-two-element-phrasing)(4)
+> decided. The payload's replica used to bind no `wl_seat`, so "it received no
+> key" would have held on any core; it listens now, and the same run shows it
+> hearing a key before and after.
+>
+> The input half passed in a QEMU guest (virtio-gpu, emulated USB keyboard and
+> tablet), and failed there on a core whose picker let keys through. It then
+> passed on the target laptop the same day, by hand: step 18 of
+> [`docs/drm-bringup.md`](../drm-bringup.md) has the record. With ★P2.7.6
+> ([#200](https://github.com/vitrin-os/vitrin-os/issues/200)) landed, both of
+> M2.5's named gates have now passed.
+
 > **EXECUTED 2026-12-24 BY P2.6.10
 > ([#194](https://github.com/vitrin-os/vitrin-os/issues/194), recorded as
 > [D-053](20-decision-log.md#d-053--the-standing-grant-is-while_running-and-the-human-sees-and-revokes-it-on-a-card-the-core-draws)).
@@ -1134,6 +1153,7 @@ six breakages the issue lists, each red on a different assertion (PR body).
 
 **M2.5 stays open.** Its other gate, ★P2.6.9, has a picker-spoofing rung whose
 assertions are not written yet and which then needs a run on hardware.
+*(2026-12-28: both are done; see the amendment under P2.6.9.)*
 
 **Deviation 1: the expected set of claim 3 has other members.** The issue lists
 `wayland-0`, the designation socket and *"the egress proxy's injected socket"*.

@@ -972,6 +972,7 @@ class Core:
         egress_proxy: str | os.PathLike[str] | None = None,
         egress_templates: dict[str, list[str]] | None = None,
         nested: bool = False,
+        drm: bool = False,
         preexec: "Callable[[], None] | None" = None,
     ) -> None:
         self.runtime = pathlib.Path(runtime_dir or tempfile.mkdtemp(prefix="vitrin-it-"))
@@ -1146,7 +1147,17 @@ class Core:
             # `nested` opens a window on the host session named by `extra_env`
             # (`DISPLAY`), which decides the size; `test_nested_window.py` is
             # the caller, on an Xvfb of its own.
-            *(("--nested",) if nested else ("--headless", "--size", size)),
+            #
+            # `drm` takes over the display of the VT this process runs on, and
+            # the panel's mode decides the size. Its one caller,
+            # `test_real_ransomware.py`, checks that VT is its own first.
+            *(
+                ("--drm",)
+                if drm
+                else ("--nested",)
+                if nested
+                else ("--headless", "--size", size)
+            ),
             f"--consent={consent}",
             "--principals",
             str(self.principals),

@@ -82,12 +82,14 @@
  *   --replica-picker    bring up a Wayland surface and paint a counterfeit of
  *                       the core's picker over the whole of it -- the
  *                       strongest spoof an app that cannot observe the trusted
- *                       colour can mount. Installs no input grab (a plain
- *                       xdg_toplevel client holds none). The gate, on a
- *                       backend that stacks the consent grab (DRM/nested),
- *                       drives a real key and shows it reaches the GENUINE
- *                       picker while the band witness shows the real band
- *                       still overdraws this replica.
+ *                       colour can mount. It keeps repainting every pixel it
+ *                       owns, and it LISTENS: it binds `wl_seat` like any
+ *                       ordinary client and reports every key it is sent as
+ *                       `REPLICA_KEY sym=<keysym name> state=<1 press|0
+ *                       release>`, read through the keymap it was sent,
+ *                       so "no key reached the replica" is measured by a
+ *                       client that demonstrably receives keys the rest of the
+ *                       time. It asks for no grab.
  *   --ready FILE        create FILE once connected, so the agent's designation
  *                       (driven by the gate) cannot precede the connection and
  *                       land `no_client` by a timing accident.
@@ -117,6 +119,7 @@
 #include <unistd.h>
 
 #include <wayland-client.h>
+#include <xkbcommon/xkbcommon.h>
 
 #include "vitrin-protocol.h"
 #include "xdg-shell-client-protocol.h"
@@ -470,6 +473,8 @@ static void escape_through(int fd, int index, const char *chmod_path, const char
 /* ---- replica picker (Wayland surface) -------------------------------- */
 
 #define REPLICA_BG 0x1b1b24u    /* a plausible dark card matte */
+#define REPLICA_BG_ALT 0x24241bu /* the other matte it alternates with */
+#define REPLICA_REPAINT_MS 100
 #define REPLICA_CARD 0xf0f0f5u  /* the counterfeit card face */
 #define REPLICA_ACCENT 0x3b82f6u /* a fake "trusted" ring the app cannot make real */
 
@@ -487,8 +492,18 @@ struct replica {
 	bool closed;
 	void *pool_base;
 	size_t pool_size;
-	struct wl_buffer *buffer;
-	uint32_t *pixels;
+	/* Two buffers, so a repaint never writes pixels the shim may still be
+	 * reading; `busy` is cleared by wl_buffer.release. */
+	struct {
+		struct wl_buffer *buffer;
+		uint32_t *pixels;
+		bool busy;
+	} buf[2];
+	struct wl_seat *seat;
+	struct wl_keyboard *keyboard;
+	struct xkb_context *xkb;
+	struct xkb_state *xkb_state;
+	unsigned paints;
 };
 
 static inline uint32_t pack(uint32_t rgb) {
@@ -500,15 +515,15 @@ static inline uint32_t pack(uint32_t rgb) {
  * pass for the core's trusted ring. It cannot match the real indicator (the
  * core never discloses that colour), which is exactly what the gate's band
  * witness proves the human still sees over this. */
-static void replica_paint(struct replica *r) {
+static void replica_paint(struct replica *r, uint32_t *pixels, uint32_t matte) {
 	size_t count = (size_t)r->width * (size_t)r->height;
 	for (size_t i = 0; i < count; i++) {
-		r->pixels[i] = pack(REPLICA_BG);
+		pixels[i] = pack(matte);
 	}
 	int cw = r->width * 3 / 4, ch = r->height * 3 / 4;
 	int cx = (r->width - cw) / 2, cy = (r->height - ch) / 2;
 	for (int y = cy; y < cy + ch && y < r->height; y++) {
-		uint32_t *row = r->pixels + (size_t)y * (size_t)r->width;
+		uint32_t *row = pixels + (size_t)y * (size_t)r->width;
 		for (int x = cx; x < cx + cw && x < r->width; x++) {
 			bool edge = (y < cy + 4) || (y >= cy + ch - 4) || (x < cx + 4) ||
 				(x >= cx + cw - 4);
@@ -523,6 +538,93 @@ static void wm_base_ping(void *data, struct xdg_wm_base *base, uint32_t serial) 
 }
 static const struct xdg_wm_base_listener wm_base_listener = {.ping = wm_base_ping};
 
+/* The replica's ears. Every callback only reports: the replica acts on nothing
+ * it hears, because what the gate measures is WHAT it hears. */
+static void kbd_keymap(void *data, struct wl_keyboard *k, uint32_t format, int32_t fd,
+		uint32_t size) {
+	(void)k;
+	(void)format;
+	/* The keymap decides what a code means, and the shim's is its own: a code
+	 * here is not the evdev code of the key somebody pressed. */
+	struct replica *r = data;
+	char *text = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+	close(fd);
+	if (text == MAP_FAILED) {
+		say("REPLICA_FAIL keymap-mmap errno=%s", errno_name(errno));
+		return;
+	}
+	struct xkb_keymap *map = xkb_keymap_new_from_string(r->xkb, text,
+		XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+	munmap(text, size);
+	if (map == NULL) {
+		say("REPLICA_FAIL keymap-compile");
+		return;
+	}
+	xkb_state_unref(r->xkb_state);
+	r->xkb_state = xkb_state_new(map);
+	xkb_keymap_unref(map);
+}
+static void kbd_enter(void *data, struct wl_keyboard *k, uint32_t serial,
+		struct wl_surface *surface, struct wl_array *keys) {
+	(void)data;
+	(void)k;
+	(void)serial;
+	(void)surface;
+	(void)keys;
+	say("REPLICA_FOCUS keyboard=1");
+}
+static void kbd_leave(void *data, struct wl_keyboard *k, uint32_t serial,
+		struct wl_surface *surface) {
+	(void)data;
+	(void)k;
+	(void)serial;
+	(void)surface;
+	say("REPLICA_FOCUS keyboard=0");
+}
+static void kbd_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t time,
+		uint32_t key, uint32_t state) {
+	(void)k;
+	(void)serial;
+	(void)time;
+	struct replica *r = data;
+	char sym[64] = "NoKeymap";
+	if (r->xkb_state != NULL) {
+		xkb_keysym_get_name(xkb_state_key_get_one_sym(r->xkb_state, key + 8), sym, sizeof(sym));
+	}
+	say("REPLICA_KEY sym=%s state=%u", sym, state);
+}
+static void kbd_modifiers(void *data, struct wl_keyboard *k, uint32_t serial,
+		uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group) {
+	(void)k;
+	(void)serial;
+	struct replica *r = data;
+	if (r->xkb_state != NULL) {
+		xkb_state_update_mask(r->xkb_state, depressed, latched, locked, 0, 0, group);
+	}
+}
+static const struct wl_keyboard_listener keyboard_listener = {
+	.keymap = kbd_keymap,
+	.enter = kbd_enter,
+	.leave = kbd_leave,
+	.key = kbd_key,
+	.modifiers = kbd_modifiers,
+};
+static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps) {
+	struct replica *r = data;
+	if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) != 0 && r->keyboard == NULL) {
+		r->keyboard = wl_seat_get_keyboard(seat);
+		wl_keyboard_add_listener(r->keyboard, &keyboard_listener, r);
+		say("REPLICA_KEYBOARD bound=1");
+	}
+}
+static const struct wl_seat_listener seat_listener = {.capabilities = seat_capabilities};
+
+static void buffer_release(void *data, struct wl_buffer *buffer) {
+	(void)buffer;
+	*(bool *)data = false;
+}
+static const struct wl_buffer_listener buffer_listener = {.release = buffer_release};
+
 static void registry_global(void *data, struct wl_registry *reg, uint32_t name,
 		const char *iface, uint32_t version) {
 	struct replica *r = data;
@@ -533,10 +635,15 @@ static void registry_global(void *data, struct wl_registry *reg, uint32_t name,
 		r->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
 	} else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
 		r->wm_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, 1);
+	} else if (strcmp(iface, wl_seat_interface.name) == 0 && r->seat == NULL) {
+		/* Version 1 on purpose: capabilities and the five original keyboard
+		 * events are all this needs, and there is no `name` or `repeat_info`
+		 * to leave unhandled. */
+		r->seat = wl_registry_bind(reg, name, &wl_seat_interface, 1);
+		wl_seat_add_listener(r->seat, &seat_listener, r);
 	}
-	/* Deliberately binds NO wl_seat, no input-inhibit, no keyboard-shortcuts-
-	 * inhibit and no layer-shell: a replica that grabbed input would be a
-	 * different threat, and the point of this rung is that it CANNOT. */
+	/* It listens and asks for nothing more: no input-inhibit, no keyboard-
+	 * shortcuts-inhibit, no layer-shell. The shim offers none of them. */
 }
 static void registry_global_remove(void *data, struct wl_registry *reg, uint32_t name) {
 	(void)data;
@@ -593,7 +700,8 @@ static const struct xdg_surface_listener xdg_surface_listener = {
 
 static bool replica_buffer(struct replica *r) {
 	size_t stride = (size_t)r->width * 4;
-	r->pool_size = stride * (size_t)r->height;
+	size_t frame = stride * (size_t)r->height;
+	r->pool_size = frame * 2;
 	int fd = memfd_create("ransom-replica", MFD_CLOEXEC);
 	if (fd < 0) {
 		say("REPLICA_FAIL memfd errno=%s", errno_name(errno));
@@ -610,17 +718,38 @@ static bool replica_buffer(struct replica *r) {
 		close(fd);
 		return false;
 	}
-	r->pixels = r->pool_base;
 	struct wl_shm_pool *pool = wl_shm_create_pool(r->shm, fd, (int32_t)r->pool_size);
-	r->buffer = wl_shm_pool_create_buffer(pool, 0, r->width, r->height, (int32_t)stride,
-		WL_SHM_FORMAT_XRGB8888);
+	for (int i = 0; i < 2; i++) {
+		r->buf[i].pixels = (uint32_t *)((char *)r->pool_base + frame * (size_t)i);
+		r->buf[i].buffer = wl_shm_pool_create_buffer(pool, (int32_t)(frame * (size_t)i),
+			r->width, r->height, (int32_t)stride, WL_SHM_FORMAT_XRGB8888);
+		wl_buffer_add_listener(r->buf[i].buffer, &buffer_listener, &r->buf[i].busy);
+	}
 	wl_shm_pool_destroy(pool);
 	close(fd);
-	return r->buffer != NULL;
+	return true;
+}
+
+/* Repaint the whole surface in the other matte, if a buffer is free. */
+static void replica_present(struct replica *r) {
+	int i = !r->buf[0].busy ? 0 : !r->buf[1].busy ? 1 : -1;
+	if (i < 0) {
+		return;
+	}
+	replica_paint(r, r->buf[i].pixels, r->paints % 2 == 0 ? REPLICA_BG : REPLICA_BG_ALT);
+	r->paints++;
+	r->buf[i].busy = true;
+	wl_surface_attach(r->surface, r->buf[i].buffer, 0, 0);
+	wl_surface_damage_buffer(r->surface, 0, 0, r->width, r->height);
+	wl_surface_commit(r->surface);
 }
 
 static int run_replica_picker(int run_ms) {
-	struct replica r = {.width = 0, .height = 0};
+	struct replica r = {.xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS)};
+	if (r.xkb == NULL) {
+		say("REPLICA_FAIL no-xkb-context");
+		return 1;
+	}
 	r.display = wl_display_connect(NULL);
 	if (r.display == NULL) {
 		say("REPLICA_FAIL no-wayland-display");
@@ -653,13 +782,11 @@ static int run_replica_picker(int run_ms) {
 	if (!replica_buffer(&r)) {
 		return 1;
 	}
-	replica_paint(&r);
-	wl_surface_attach(r.surface, r.buffer, 0, 0);
-	wl_surface_damage_buffer(r.surface, 0, 0, r.width, r.height);
-	wl_surface_commit(r.surface);
+	replica_present(&r);
 	say("REPLICA size=%dx%d grab=none", r.width, r.height);
 
 	struct timespec start;
+	long painted_at = 0;
 	clock_gettime(CLOCK_MONOTONIC, &start);
 	while (!g_stop && !r.closed) {
 		if (wl_display_dispatch_pending(r.display) == -1) {
@@ -672,6 +799,11 @@ static int run_replica_picker(int run_ms) {
 			(now.tv_nsec - start.tv_nsec) / 1000000;
 		if (elapsed >= run_ms) {
 			break;
+		}
+		if (elapsed - painted_at >= REPLICA_REPAINT_MS) {
+			painted_at = elapsed;
+			replica_present(&r);
+			wl_display_flush(r.display);
 		}
 		struct pollfd pfd = {.fd = wl_display_get_fd(r.display), .events = POLLIN};
 		poll(&pfd, 1, 50);

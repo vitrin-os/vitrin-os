@@ -673,10 +673,13 @@ inferred from the word "Landlock":
   reachable at `--isolation=off`, and by the journal as an independent witness,
   not eliminated — and it is a measurement of what the
   payload *reached*, not the per-rung write *denial* against a capped domain,
-  which stays the component test named above. Nor does it close M2.5: the
-  gate's picker-spoofing rung needs the DRM backend on an isolated VT, and its
-  assertions are not written yet, so the milestone stays open until they are and
-  have passed in a run on hardware. The other gate M2.5 names, ★P2.7.6
+  which stays the component test named above. The
+  gate's picker-spoofing rung has two halves. That a counterfeit picker reaches
+  neither the trusted band nor the genuine card is measured headless, in CI.
+  That it hears no key while the genuine picker is up needs the DRM backend, so
+  CI skips it, and no green check says it still holds. It passed once on
+  hardware, on 2026-12-28, by hand
+  ([`docs/drm-bringup.md`](https://github.com/vitrin-os/vitrin-os/blob/main/docs/drm-bringup.md), step 18). The other gate M2.5 names, ★P2.7.6
   ([#200](https://github.com/vitrin-os/vitrin-os/issues/200)), is
   `tests/integration/test_real_ssh_localhost.py`, and what it does not show is
   under the host-level helpers below.

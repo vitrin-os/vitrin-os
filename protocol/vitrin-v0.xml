@@ -2188,7 +2188,11 @@
         are node_role's: 0 to 0x7fff for properties AccessKit carries,
         named by the AccessKit property on docs/protocol/12-semantic-nodes.md;
         0x8000 to 0xffff the Vitrin extension namespace; above 0xffff
-        reserved. Version 2 carries three text properties, confidence
+        reserved. A value is the node's whole text or absent: a text over
+        4096 bytes is the values of the node's leading text_run children,
+        joined, and ends in a run with no value where the producer does not
+        send all of it (P2.2.9; the page's "A text over 4096 bytes").
+        Version 2 carries three text properties, confidence
         (0x8000), reserved for E2.4 as P2.1.1 required, and source_key
         (0x8001), the shim's own name for the source node, which the core
         uses to keep node identity across trees (P2.2.1). Value 0 is
@@ -2197,7 +2201,7 @@
       </description>
       <entry name="name" value="1" summary="the node's accessible name (AccessKit label), UTF-8"/>
       <entry name="description" value="2" summary="the node's accessible description, UTF-8"/>
-      <entry name="value" value="3" summary="the node's text value, UTF-8"/>
+      <entry name="value" value="3" summary="the node's text value, UTF-8; a text over 4096 bytes is in text_run children instead"/>
       <entry name="confidence" value="0x8000" summary="reserved for E2.4: inference confidence of a synthetic node, one byte"/>
       <entry name="source_key" value="0x8001" summary="opaque bytes naming the source node within one shim connection, compared only for equality"/>
     </enum>
@@ -2353,15 +2357,16 @@
         node now and the node's epoch is at most expected_epoch. A node's
         epoch is the view epoch at which it last changed in a way that
         makes an act aimed at it stale - its bounds, its role, its
-        disabled or hidden state, the value of a text target, its removal
-        or reparenting, or what names it - and never earlier than the
-        view's last geometry or stacking change, which moves every node at
-        once (PRD Doc 2 §7; D-018(5)). What names a node is its own name,
-        its ancestors' names and headings, and the text of the row, list
-        item or dialog it is in: an app may draw another row into the same
-        toolkit objects, and the node is then another element's although
-        its own record is as it was. Any other change, to it or to another
-        node, leaves it where it was. Otherwise nothing is delivered and the click is
+        disabled or hidden state, the text of a text target (its value and
+        its text_run children's), its removal or reparenting, or what names
+        it - and never earlier than the view's last geometry or stacking
+        change, which moves every node at once (PRD Doc 2 §7; D-018(5)).
+        What names a node is its own name, its ancestors' names and
+        headings, and the text of the row, list item or dialog it is in:
+        an app may draw another row into the same toolkit objects, and
+        the node is then another element's although its own record is as
+        it was. Any other change, to it or to another node, leaves it
+        where it was. Otherwise nothing is delivered and the click is
         answered by vitrin_grant.stale. An expected_epoch above the view's
         current epoch names an epoch the view never had, which a correct
         client could not hold: fatal invalid_argument, decided after the

@@ -102,8 +102,10 @@
 //! 1. the node's **geometry** (its bounds);
 //! 2. its **role**;
 //! 3. its **enabled or visible state**: the `disabled` and `hidden` states;
-//! 4. its **text content, when it is a text target**: the `value` of a node
-//!    whose role takes typed text ([`is_text_target`]);
+//! 4. its **text content, when it is a text target**: the text of a node
+//!    whose role takes typed text ([`is_text_target`]), in its `value` or,
+//!    past the 4,096 bytes one holds, in its `text_run` children
+//!    ([`super::runs`]). An edit in any run is an edit of the target;
 //! 5. its **removal or reparenting**. A removed node has no epoch at all
 //!    ([`TreeSlot::node_epoch`] is `None`), so every expected epoch fails
 //!    against it. A node identity could not carry is removed in the same
@@ -165,13 +167,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use vitrin_protocol::generated::vitrin_view::{NodeProperty, NodeRole, NodeState};
+use vitrin_protocol::generated::vitrin_view::{NodeRole, NodeState};
 use vitrin_protocol::tree::Node;
 
 use super::delta::TreeHistory;
 use super::identity::{Identity, Tier};
 use super::naming::Namings;
-use super::scope::TreeIndex;
+use super::runs::same_text;
+use super::scope::{same_places, TreeIndex};
 use super::{ReadTree, Tree, EMPTY_TREE};
 
 /// What moved a view's epoch. Carried to the trace log only: every cause
@@ -219,7 +222,7 @@ pub(crate) enum Invalidation {
     Role,
     /// It became disabled or enabled, hidden or shown.
     EnabledVisible,
-    /// Its text value changed, and it is a text target.
+    /// Its text changed, and it is a text target.
     Text,
     /// Its parent changed.
     Reparent,
@@ -245,7 +248,7 @@ impl Invalidation {
 const ENABLED_VISIBLE: [u32; 2] = [NodeState::Disabled as u32, NodeState::Hidden as u32];
 
 /// Whether a node of `role` is a text target: a node that takes typed
-/// text, so a change to its `value` is a change to what an action aimed at
+/// text, so a change to its text is a change to what an action aimed at
 /// it would edit. Every editable-text role of the pinned schema.
 pub(crate) fn is_text_target(role: u32) -> bool {
     matches!(
@@ -268,7 +271,8 @@ pub(crate) fn is_text_target(role: u32) -> bool {
 }
 
 /// How a node changed from one latched tree to the next, by class, `renamed`
-/// being whether its naming did: each class that applies, so a node that moved and was disabled
+/// being whether its naming did and `edited` whether it is a text target whose
+/// text did: each class that applies, so a node that moved and was disabled
 /// in one push counts under both.
 fn invalidations(
     old: &Node,
@@ -276,6 +280,7 @@ fn invalidations(
     new: &Node,
     new_parent: Option<u32>,
     renamed: bool,
+    edited: bool,
 ) -> Vec<Invalidation> {
     let mut out = Vec::new();
     if old.bounds != new.bounds {
@@ -293,8 +298,7 @@ fn invalidations(
     if gate(old) != gate(new) {
         out.push(Invalidation::EnabledVisible);
     }
-    let value = NodeProperty::Value.to_wire();
-    if is_text_target(new.role) && old.properties.get(&value) != new.properties.get(&value) {
+    if edited {
         out.push(Invalidation::Text);
     }
     if old_parent != new_parent {
@@ -316,7 +320,7 @@ pub(crate) struct InvalidationCounts {
     pub role: u64,
     /// ... because they became disabled or enabled, hidden or shown.
     pub enabled_visible: u64,
-    /// ... because their value changed and they are a text target.
+    /// ... because their text changed and they are a text target.
     pub text: u64,
     /// ... because their parent changed.
     pub reparent: u64,
@@ -511,6 +515,7 @@ fn node_epochs(
                     node,
                     new_parents.get(&id).copied(),
                     old_naming.get(&id) != new_naming.get(&id),
+                    is_text_target(node.role) && !same_text(old_tree, old, new, node),
                 );
                 if classes.is_empty() {
                     if old == node {
@@ -693,7 +698,8 @@ pub(crate) struct Prepared {
 impl Prepared {
     /// Whether it holds exactly the nodes of the tree it replaces, nested as
     /// they were and with the bounds they had, so that every `node:` grant
-    /// covers what it covered. Worked out with the tree, off the event loop.
+    /// covers what it covered ([`super::scope::same_places`]). Worked out with
+    /// the tree, off the event loop.
     pub fn same_places(&self) -> bool {
         self.same_places
     }
@@ -752,7 +758,9 @@ impl LatchBase {
         tracing::trace!(?counts, "node epochs");
         let index = TreeIndex::of(&rebound.tree);
         Prepared {
-            same_places: prev.as_ref().is_some_and(|p| p.index.same_places(&index)),
+            same_places: prev
+                .as_ref()
+                .is_some_and(|p| same_places(&p.tree.tree, &rebound.tree)),
             base: prev,
             identity,
             next: Some(Current {
@@ -990,6 +998,8 @@ mod tests {
 
     use vitrin_protocol::generated::vitrin_view::NodeRole;
     use vitrin_protocol::tree::{Node, Tree};
+
+    use vitrin_protocol::generated::vitrin_view::NodeProperty;
 
     use super::*;
     use crate::grants::RealmId;
@@ -1676,6 +1686,79 @@ mod tests {
             6,
             "PRD 7's five, and naming, which has its own tests"
         );
+    }
+
+    /// The table's base tree with the field's text in runs (P2.2.9), keyed as
+    /// the shim keys them; `None` is the mark of a text that goes on.
+    fn long_field(runs: &[Option<&str>]) -> Tree {
+        let mut t = base();
+        let field = t.nodes.get_mut(&5).unwrap();
+        field.properties.remove(&NodeProperty::Value.to_wire());
+        field.children = (7..7 + runs.len() as u32).collect();
+        for (i, text) in runs.iter().enumerate() {
+            let mut run = super::super::runs::tests::run(*text);
+            run.properties.insert(
+                NodeProperty::SourceKey.to_wire(),
+                format!("field\0{}", i + 1).into_bytes(),
+            );
+            t.nodes.insert(7 + i as u32, run);
+        }
+        t
+    }
+
+    #[test]
+    fn an_edit_in_any_run_moves_the_text_target_and_a_new_cut_does_not() {
+        let mut slot = TreeSlot::default();
+        let first = slot
+            .latch(read(&long_field(&[Some("one\n"), Some("two\n")])))
+            .unwrap();
+        let field = core_id(&slot, "field");
+        let run = core_id(&slot, "field\u{0}2");
+        let target = core_id(&slot, "target");
+
+        // The same bytes, cut elsewhere, and in one more run.
+        slot.latch(read(&long_field(&[Some("one\nt"), Some("wo"), Some("\n")])))
+            .unwrap();
+        assert_eq!(slot.node_epoch(field), Some(first), "no text changed");
+        assert_eq!(core_id(&slot, "field\u{0}2"), run, "a run keeps its id");
+        assert_eq!(slot.invalidation_counts().text, 0);
+
+        // An edit in the last run.
+        let edited = slot
+            .latch(read(&long_field(&[
+                Some("one\nt"),
+                Some("wo"),
+                Some("!\n"),
+            ])))
+            .unwrap();
+        assert_eq!(slot.node_epoch(field), Some(edited));
+        assert_eq!(cause(&slot, field, first), ["text"]);
+        assert_eq!(
+            slot.invalidation_counts().text,
+            1,
+            "the field, not its runs"
+        );
+        assert_eq!(
+            slot.node_epoch(target),
+            Some(first),
+            "nor what is beside it"
+        );
+
+        // The text now goes on past what is served.
+        let cut = slot
+            .latch(read(&long_field(&[
+                Some("one\nt"),
+                Some("wo"),
+                Some("!\n"),
+                None,
+            ])))
+            .unwrap();
+        assert_eq!(slot.node_epoch(field), Some(cut));
+
+        // Short again: the text is a `value`, and this one is another text.
+        let short = slot.latch(read(&base())).unwrap();
+        assert_eq!(slot.node_epoch(field), Some(short));
+        assert_eq!(slot.node_epoch(run), None, "the runs are gone");
     }
 
     #[test]

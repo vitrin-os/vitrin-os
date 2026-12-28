@@ -1502,7 +1502,7 @@ pub enum NodeProperty {
     Name = 1,
     /// the node's accessible description, UTF-8
     Description = 2,
-    /// the node's text value, UTF-8
+    /// the node's text value, UTF-8; a text over 4096 bytes is in text_run children instead
     Value = 3,
     /// reserved for E2.4: inference confidence of a synthetic node, one byte
     Confidence = 32768,

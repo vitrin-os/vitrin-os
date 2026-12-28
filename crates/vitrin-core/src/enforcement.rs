@@ -4683,6 +4683,44 @@ mod tests {
         stale_at(&fx.use_(type_into(field, observed)), field, now);
     }
 
+    /// P2.2.9: a field whose text is past one `value`'s 4,096 bytes carries it
+    /// as `text_run` children. An edit in the second of them, past byte 4,096,
+    /// is an edit of the text a `type_into` would land in: at the epoch the
+    /// field was observed at it is `stale`, at the new one it is performed,
+    /// and the button beside the field is as it was.
+    #[test]
+    fn an_edit_past_byte_4096_leaves_a_type_into_at_the_earlier_epoch_stale() {
+        let typed = |tail: &str| {
+            let mut t = app_tree(Some("field"), true);
+            t.nodes.get_mut(&4).unwrap().role = NodeRole::MultilineTextInput as u32;
+            for (id, text) in [(5, "a".repeat(4095) + "\n"), (6, tail.to_string())] {
+                let mut run = TreeNode {
+                    role: NodeRole::TextRun as u32,
+                    ..TreeNode::default()
+                };
+                let key = format!("field\0{}", id - 4);
+                run.properties
+                    .insert(NodeProperty::SourceKey as u32, key.into_bytes());
+                run.properties
+                    .insert(NodeProperty::Value as u32, text.into_bytes());
+                t.nodes.insert(id, run);
+                t.nodes.get_mut(&4).unwrap().children.push(id);
+            }
+            t
+        };
+        let mut fx = NodeFixture::new(Some("field"), whole_realm);
+        fx.push_tree(typed("Dear Ann"));
+        let observed = fx.slot.epoch();
+        let field = core_id(&fx.slot, "field");
+        let button = core_id(&fx.slot, "button");
+        fx.push_tree(typed("Dear Bob"));
+        let now = fx.slot.epoch();
+        assert_eq!(core_id(&fx.slot, "field"), field, "the same field");
+        stale_at(&fx.use_(type_into(field, observed)), field, now);
+        admitted(&fx.use_(type_into(field, now)));
+        admitted(&fx.use_(click(button, observed)));
+    }
+
     /// P2.3.4: a node pushed `in_transition` is refused `stale` whatever its
     /// epoch -- here the agent observed the very tree that marks it --
     /// naming the epoch it is expected to settle at, for both acts. The

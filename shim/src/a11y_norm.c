@@ -3,6 +3,8 @@
  *
  * SPDX-License-Identifier: MPL-2.0
  */
+#include <inttypes.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -420,7 +422,7 @@ static size_t utf8_seq(const unsigned char *p) {
 	return 0;
 }
 
-size_t vitrin_a11y_clean_string(const char *in, char out[VITRIN_TREE_MAX_STRING + 1]) {
+size_t vitrin_a11y_clean(const char *in, char *out, size_t max) {
 	size_t n = 0;
 	const unsigned char *p = (const unsigned char *)(in != NULL ? in : "");
 	while (*p != '\0') {
@@ -432,7 +434,7 @@ size_t vitrin_a11y_clean_string(const char *in, char out[VITRIN_TREE_MAX_STRING 
 			p += 3; /* U+FFFC OBJECT REPLACEMENT CHARACTER: a child's place */
 			continue;
 		}
-		if (n + k > VITRIN_TREE_MAX_STRING) {
+		if (n + k > max) {
 			break;
 		}
 		memcpy(out + n, p, k);
@@ -441,6 +443,10 @@ size_t vitrin_a11y_clean_string(const char *in, char out[VITRIN_TREE_MAX_STRING 
 	}
 	out[n] = '\0';
 	return n;
+}
+
+size_t vitrin_a11y_clean_string(const char *in, char out[VITRIN_TREE_MAX_STRING + 1]) {
+	return vitrin_a11y_clean(in, out, VITRIN_TREE_MAX_STRING);
 }
 
 /* ---- the whole tree -------------------------------------------------------- */
@@ -453,13 +459,72 @@ struct scratch {
 	uint8_t key[VITRIN_TREE_MAX_SOURCE_KEY];
 };
 
-/* Fill `t` (which points into `sc`) for nodes[i], with kids filtered to
- * ids at most `kept`. `kids` has room for nodes[i].n_kids ids. */
+/* What of nodes[i] the payload carries. */
+struct plan {
+	uint32_t id;
+	uint32_t runs; /* the first so many of its text's runs */
+	bool mark;     /* and the run that says the text goes on */
+};
+
+/* Whether the node's text is in runs, not in its `value`. */
+static bool in_runs(const struct vitrin_atspi_node *a) {
+	return a->runs != NULL && (a->runs->n > 0 || a->runs->cut);
+}
+
+/* The node's `source_key` in `key`, or 0 when it has none. */
+static size_t source_key(const struct vitrin_atspi_node *a,
+		uint8_t key[VITRIN_TREE_MAX_SOURCE_KEY]) {
+	if (a->bus == NULL || a->path == NULL) {
+		return 0;
+	}
+	size_t bl = strlen(a->bus), pl = strlen(a->path);
+	if (bl + 1 + pl > VITRIN_TREE_MAX_SOURCE_KEY) {
+		return 0;
+	}
+	memcpy(key, a->bus, bl);
+	key[bl] = 0;
+	memcpy(key + bl + 1, a->path, pl);
+	return bl + 1 + pl;
+}
+
+/* Fill `t` (which points into `sc` and at `v`) for a run of `a`'s text: `len`
+ * bytes at `v`, numbered `run`; NULL and 0 for the one that says the text goes
+ * on. Its key is its parent's, one NUL and the number in decimal: a node's own
+ * key has one NUL and its path has none, so no node's is equal to it. */
+static void normalize_run(const struct vitrin_atspi_node *a, uint32_t run, const char *v, size_t len,
+		struct scratch *sc, struct vitrin_tree_node *t) {
+	memset(t, 0, sizeof(*t));
+	t->role = VITRIN_VIEW_NODE_ROLE_TEXT_RUN;
+	t->value = v;
+	t->value_len = len;
+	size_t kl = source_key(a, sc->key);
+	char num[12];
+	size_t nl = (size_t)snprintf(num, sizeof(num), "%" PRIu32, run);
+	if (kl > 0 && kl + 1 + nl <= VITRIN_TREE_MAX_SOURCE_KEY) {
+		sc->key[kl] = 0;
+		memcpy(sc->key + kl + 1, num, nl);
+		t->source_key = sc->key;
+		t->source_key_len = kl + 1 + nl;
+	}
+}
+
+/* Bytes a run adds to the payload: its record, and its id in its parent's. */
+static size_t run_size(const struct vitrin_atspi_node *a, uint32_t run, const char *v, size_t len,
+		struct scratch *sc) {
+	struct vitrin_tree_node t;
+	normalize_run(a, run, v, len, sc, &t);
+	return vitrin_tree_record_size(&t) + 4;
+}
+
+/* Fill `t` (which points into `sc`) for nodes[i], its children the ones among
+ * the first `kept` nodes. `kids` has room for the node's runs, the mark and
+ * nodes[i].n_kids ids. */
 static void normalize(const struct vitrin_atspi_node *nodes, size_t i, size_t kept,
-		struct scratch *sc, uint32_t *kids, struct vitrin_tree_node *t) {
+		const struct plan *plans, struct scratch *sc, uint32_t *kids,
+		struct vitrin_tree_node *t) {
 	const struct vitrin_atspi_node *a = &nodes[i];
 	memset(t, 0, sizeof(*t));
-	t->id = (uint32_t)i + 1;
+	t->id = plans[i].id;
 	t->role = vitrin_a11y_map_role(a->role, a->states);
 	if (a->has_extents && a->extents[2] >= 0 && a->extents[3] >= 0) {
 		t->has_bounds = true;
@@ -475,10 +540,13 @@ static void normalize(const struct vitrin_atspi_node *nodes, size_t i, size_t ke
 		sc->states[t->n_states++] = VITRIN_VIEW_NODE_STATE_IN_TRANSITION;
 	}
 	t->states = sc->states;
-	size_t nk = 0;
+	size_t nk = plans[i].runs + (plans[i].mark ? 1 : 0);
+	for (size_t k = 0; k < nk; k++) {
+		kids[k] = plans[i].id + 1 + (uint32_t)k;
+	}
 	for (size_t k = 0; k < a->n_kids; k++) {
 		if (a->kids[k] < kept) {
-			kids[nk++] = a->kids[k] + 1;
+			kids[nk++] = plans[a->kids[k]].id;
 		}
 	}
 	t->kids = kids;
@@ -487,17 +555,49 @@ static void normalize(const struct vitrin_atspi_node *nodes, size_t i, size_t ke
 	t->name = t->name_len > 0 ? sc->name : NULL;
 	t->description_len = vitrin_a11y_clean_string(a->desc, sc->desc);
 	t->description = t->description_len > 0 ? sc->desc : NULL;
-	t->value_len = a->text != NULL ? vitrin_a11y_clean_string(a->text, sc->value) : 0;
+	if (a->text != NULL && !in_runs(a)) {
+		t->value_len = vitrin_a11y_clean_string(a->text, sc->value);
+	}
 	t->value = t->value_len > 0 ? sc->value : NULL;
-	if (a->bus != NULL && a->path != NULL) {
-		size_t bl = strlen(a->bus), pl = strlen(a->path);
-		if (bl + 1 + pl <= VITRIN_TREE_MAX_SOURCE_KEY) {
-			memcpy(sc->key, a->bus, bl);
-			sc->key[bl] = 0;
-			memcpy(sc->key + bl + 1, a->path, pl);
-			t->source_key = sc->key;
-			t->source_key_len = bl + 1 + pl;
+	t->source_key_len = source_key(a, sc->key);
+	t->source_key = t->source_key_len > 0 ? sc->key : NULL;
+}
+
+/* The runs that hold the first bytes of a text, as many as a `value` holds. */
+static uint32_t first_runs(const struct vitrin_text_runs *r) {
+	uint32_t n = 0;
+	for (size_t held = 0; n < r->n && held < VITRIN_TREE_MAX_STRING; n++) {
+		held += r->runs[n].len;
+	}
+	return n;
+}
+
+/* Give the rest of a text's runs the room `*total` bytes and `*count` nodes
+ * leave. Its first runs and the mark are in both already, so a text always has
+ * room to say it goes on. */
+static void plan_runs(const struct vitrin_atspi_node *a, struct plan *p, size_t *total,
+		size_t *count, struct scratch *sc) {
+	const struct vitrin_text_runs *r = a->runs;
+	size_t mark = run_size(a, 0, NULL, 0, sc), rest = 0, n_rest = r->n - p->runs;
+	for (size_t k = p->runs; k < r->n; k++) {
+		rest += run_size(a, r->runs[k].id, r->text, r->runs[k].len, sc);
+	}
+	if (!r->cut && *total - mark + rest <= VITRIN_TREE_MAX_BYTES &&
+			*count - 1 + n_rest <= VITRIN_TREE_MAX_NODES) {
+		p->mark = false;
+		p->runs = (uint32_t)r->n;
+		*total += rest - mark;
+		*count += n_rest - 1;
+		return;
+	}
+	for (p->mark = true; p->runs < r->n && *count < VITRIN_TREE_MAX_NODES; p->runs++) {
+		const struct vitrin_text_run *run = &r->runs[p->runs];
+		size_t size = run_size(a, run->id, r->text, run->len, sc);
+		if (*total + size > VITRIN_TREE_MAX_BYTES) {
+			break;
 		}
+		*total += size;
+		(*count)++;
 	}
 }
 
@@ -508,39 +608,79 @@ bool vitrin_a11y_serialize(const struct vitrin_atspi_node *nodes, size_t n, uint
 	struct scratch *sc = malloc(sizeof(*sc));
 	size_t max_kids = 0;
 	for (size_t i = 0; i < n; i++) {
-		max_kids = nodes[i].n_kids > max_kids ? nodes[i].n_kids : max_kids;
+		size_t k = nodes[i].n_kids + (in_runs(&nodes[i]) ? nodes[i].runs->n + 1 : 0);
+		max_kids = k > max_kids ? k : max_kids;
 	}
 	uint32_t *kids = malloc((max_kids > 0 ? max_kids : 1) * sizeof(*kids));
-	if (sc == NULL || kids == NULL) {
+	struct plan *plans = calloc(n > 0 ? n : 1, sizeof(*plans));
+	if (sc == NULL || kids == NULL || plans == NULL) {
 		free(sc);
 		free(kids);
+		free(plans);
 		return false;
 	}
 
 	/* Pass 1: the longest preorder prefix within the bounds. Each record is
 	 * sized with its FULL child list, which filtering can only shorten, so
-	 * the kept prefix fits whatever the filter removes. */
-	size_t kept = 0, total = VITRIN_TREE_HEADER_LEN;
+	 * the kept prefix fits whatever the filter removes. A text in runs is
+	 * counted as its first runs and the mark. */
+	size_t kept = 0, total = VITRIN_TREE_HEADER_LEN, count = 0;
 	struct vitrin_tree_node t;
-	while (kept < n && kept < VITRIN_TREE_MAX_NODES) {
-		normalize(nodes, kept, n, sc, kids, &t);
-		size_t rec = vitrin_tree_record_size(&t);
-		if (total + rec > VITRIN_TREE_MAX_BYTES) {
+	while (kept < n) {
+		const struct vitrin_atspi_node *a = &nodes[kept];
+		normalize(nodes, kept, n, plans, sc, kids, &t);
+		size_t size = vitrin_tree_record_size(&t), records = 1;
+		if (in_runs(a)) {
+			const struct vitrin_text_runs *r = a->runs;
+			plans[kept].runs = first_runs(r);
+			for (uint32_t k = 0; k < plans[kept].runs; k++) {
+				size += run_size(a, r->runs[k].id, r->text, r->runs[k].len, sc);
+			}
+			size += run_size(a, 0, NULL, 0, sc);
+			records += plans[kept].runs + 1;
+		}
+		if (total + size > VITRIN_TREE_MAX_BYTES || count + records > VITRIN_TREE_MAX_NODES) {
 			break;
 		}
-		total += rec;
+		total += size;
+		count += records;
 		kept++;
 	}
 
-	/* Pass 2: write it. */
-	struct vitrin_tree_buf b = {0};
-	vitrin_tree_begin(&b, (uint32_t)kept, kept > 0 ? 1u : 0u);
+	/* Pass 2: the rest of the texts' runs, in what room that leaves, and every
+	 * id. */
+	uint32_t next = 1;
 	for (size_t i = 0; i < kept; i++) {
-		normalize(nodes, i, kept, sc, kids, &t);
+		if (in_runs(&nodes[i])) {
+			plan_runs(&nodes[i], &plans[i], &total, &count, sc);
+		}
+		plans[i].id = next;
+		next += 1 + plans[i].runs + (plans[i].mark ? 1 : 0);
+	}
+
+	/* Pass 3: write it. */
+	struct vitrin_tree_buf b = {0};
+	vitrin_tree_begin(&b, next - 1, kept > 0 ? 1u : 0u);
+	for (size_t i = 0; i < kept; i++) {
+		normalize(nodes, i, kept, plans, sc, kids, &t);
 		vitrin_tree_put(&b, &t);
+		const char *text = plans[i].runs > 0 ? nodes[i].runs->text : NULL;
+		for (uint32_t k = 0; k < plans[i].runs; k++) {
+			const struct vitrin_text_run *run = &nodes[i].runs->runs[k];
+			normalize_run(&nodes[i], run->id, text, run->len, sc, &t);
+			t.id = plans[i].id + 1 + k;
+			vitrin_tree_put(&b, &t);
+			text += run->len;
+		}
+		if (plans[i].mark) {
+			normalize_run(&nodes[i], 0, NULL, 0, sc, &t);
+			t.id = plans[i].id + 1 + plans[i].runs;
+			vitrin_tree_put(&b, &t);
+		}
 	}
 	free(sc);
 	free(kids);
+	free(plans);
 	if (b.failed) {
 		free(b.data);
 		return false;

@@ -246,6 +246,27 @@ def test_the_builder_reproduces_the_pages_worked_example() -> None:
     assert decode_tree(_tree3()).find(NodeRole.BUTTON, nth=2).id == 3
 
 
+def test_a_text_over_4096_bytes_reads_back_from_its_runs() -> None:
+    """The page's two-run example, decoded and built (P2.2.9)."""
+    import vectors
+
+    def run(node_id: int, text: bytes) -> bytes:
+        key = b":1.2\0/n\0%d" % (node_id - 1)
+        return _record(node_id, role=1, props=[_prop(3, text), _prop(0x8001, key)])
+
+    text = b"a" * 4095 + b"\nb"
+    field = _record(1, role=31, children=[2, 3], props=[_prop(0x8001, b":1.2\0/n")])
+    payload = vectors.GOLDEN_TREE_PAYLOAD_TWO_RUNS
+    assert _payload([field, run(2, text[:4096]), run(3, text[4096:])], root=1) == payload
+
+    tree = decode_tree(payload)
+    node = tree.find(NodeRole.MULTILINE_TEXT_INPUT)
+    assert node.value is None
+    runs = tree.children(node)
+    assert {(r.role, r.bounds, r.name) for r in runs} == {(NodeRole.TEXT_RUN, None, None)}
+    assert "".join(r.value for r in runs).encode() == text
+
+
 MALFORMED = {
     # rule 1: magic, format, and a length the header accounts for exactly
     "short header": (b"VTRE\x01\x00\x00\x00", "shorter than the 16-byte header"),

@@ -11,6 +11,10 @@ every N ms, as every column's app does under that variable: the coverage
 matrix (tests/integration/test_semantic_coverage.py) reads the time back out
 of the tree to measure how long a change takes to reach an agent. Unset,
 nothing changes.
+
+VITRIN_A11Y_NOTES=PATH puts the text of the file at PATH in "Notes", focuses
+it, and applies each later change of the file as the edit it is: P2.2.9's
+long texts (tests/integration/test_real_long_text.py). Unset, "Notes" says "a", "b".
 """
 import os
 import time
@@ -21,13 +25,36 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import GLib, Gtk  # noqa: E402
 
 
-def row(box, label, widget):
+def follow(buf, path):
+    """Hold in `buf` what the file at `path` holds. A new text of the file is
+    applied as one edit, from the first character that differs to the last."""
+    held = [None]
+
+    def look():
+        with open(path, encoding="utf-8", newline="") as f:
+            new = f.read()
+        if new == held[0]:
+            return True
+        held[0] = new
+        old = buf.get_text(*buf.get_bounds(), True)
+        head = len(os.path.commonprefix((old, new)))
+        room = min(len(old), len(new)) - head
+        tail = len(os.path.commonprefix((old[::-1][:room], new[::-1][:room])))
+        buf.delete(buf.get_iter_at_offset(head), buf.get_iter_at_offset(len(old) - tail))
+        buf.insert(buf.get_iter_at_offset(head), new[head:len(new) - tail])
+        return True
+
+    look()
+    GLib.timeout_add(100, look)
+
+
+def row(box, label, widget, frame=None):
     h = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
     lab = Gtk.Label(label=label)
     lab.set_mnemonic_widget(widget)
     widget.update_relation([Gtk.AccessibleRelation.LABELLED_BY], [lab])
     h.append(lab)
-    h.append(widget)
+    h.append(frame or widget)
     box.append(h)
 
 
@@ -58,8 +85,14 @@ def build(app):
     country.set_selected(1)
     row(box, "Country", country)
     notes = Gtk.TextView()
-    notes.get_buffer().set_text("a\nb")
-    row(box, "Notes", notes)
+    path = os.environ.get("VITRIN_A11Y_NOTES")
+    if path:
+        follow(notes.get_buffer(), path)
+        row(box, "Notes", notes, Gtk.ScrolledWindow(child=notes, min_content_height=60,
+                                                    hexpand=True))
+    else:
+        notes.get_buffer().set_text("a\nb")
+        row(box, "Notes", notes)
     box.append(Gtk.ToggleButton(label="Bold", active=True))
     send = Gtk.Button(label="Send", sensitive=False)
     box.append(send)
@@ -68,6 +101,8 @@ def build(app):
     box.append(exp)
     win.set_child(box)
     win.present()
+    if path:
+        notes.grab_focus()
 
 
 app = Gtk.Application(application_id="org.vitrin.A11yFixtureGtk4")

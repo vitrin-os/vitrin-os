@@ -182,7 +182,7 @@ translated, and this page promises a client nothing about view coordinates.
 |---|---|---|---|
 | `name` | `1` | UTF-8, at most 4096 bytes, no NUL | `label` |
 | `description` | `2` | UTF-8, at most 4096 bytes, no NUL | `description` |
-| `value` | `3` | UTF-8, at most 4096 bytes, no NUL | `value` |
+| `value` | `3` | UTF-8, at most 4096 bytes, no NUL; a longer text is in [runs](#a-text-over-4096-bytes) | `value` |
 | `confidence` | `0x8000` | 1 byte, reserved for E2.4 | none: Vitrin extension |
 | `source_key` | `0x8001` | 1 to 255 opaque bytes (§ the source key) | none: Vitrin extension. AccessKit's nearest equivalent is its `NodeId`, which is the key of a tree update, not a property |
 
@@ -190,6 +190,57 @@ AccessKit carries far more properties than these three: text layout, table
 metrics, live-region settings and more. The rest are added by appending ids
 when a consumer needs one. A reader **skips** a property id it does not know,
 which is what lets the set grow inside `canonical_v1`.
+
+### A text over 4096 bytes
+
+A `value` holds a node's **whole** text or is not there. A text of more than
+4096 bytes is in the node's **runs** instead (P2.2.9): the node has no `value`,
+and its first children are `text_run` nodes whose `value`s, joined in document
+order, are the text byte for byte.
+
+**A run** is a `text_run` node with no bounds, no states, no children and no
+`name`. It has a `value` of 1 to 4096 bytes and, where its parent has a
+`source_key`, one of its own. A node's runs come before its other children. A
+`text_run` child with a name or bounds is an ordinary node, one the app
+described, and a reader does not join it to its parent's text.
+
+**Reading a text.** A node's text is its `value` if it has one. Otherwise it is
+the `value`s of its children, joined, from the first child on and as far as they
+are runs. A reader MUST NOT read anything into where one run ends and the next
+begins: a producer may cut the same text in other places.
+
+**A text that is cut says so.** The last run of a text its producer does not send
+whole has **no `value`**. So an agent that finds a run without a `value` holds
+the start of the text and not all of it, and one that finds none holds all of
+it. The reference shim's mirror holds at most 1 MiB (1 048 576 bytes) of a text,
+cut at a character boundary, and marks every longer one. It marks a text the
+payload has no room for too: under the 16 MiB and 65 536 nodes a payload may
+have, the other nodes and the first 4096 bytes of each text come first, and the
+runs after those get what is left, in document order. A shim MUST NOT send a node
+and leave out the start of its text: a node it has no room for goes whole.
+
+`name` and `description` have no runs. One over 4096 bytes is cut there, at a
+character boundary, and nothing marks it.
+
+**Where the reference shim cuts.** It keeps each text's runs from one tree to the
+next, so an edit changes the runs it touches and none after them, and a delta
+carries those alone: a small edit within a line changes one run, or two where it
+splits one. A new cut is after a line break where one is in reach, and never
+inside a character. None of this is owed to a reader, but a shim that cut every
+4096 bytes from the start would send the rest of the text again for each letter
+typed at its beginning.
+
+**Acting on a long text.** A run is how a text is carried, not an element. An
+agent acts on the node the runs belong to: a run has no bounds, so
+[`click_node`](07-vitrin_actuator_pointer.md#click_node-since-2) has no point to
+click on it, and it never holds focus, so
+[`type_into`](08-vitrin_actuator_text.md#type_into-since-2) has no target in it.
+Both are answered `stale`. The core compares a text target's **whole** text from
+tree to tree: its `value`, and the `value`s of all its `text_run` children, the
+app's own among them. An edit in any of them moves the epoch of the node,
+exactly as an edit of its `value` does, and other cuts of the same text move
+nothing. What the core is not sent it cannot compare: an edit wholly past the
+cut of a marked text moves no epoch.
 
 ### The source key
 
@@ -211,6 +262,10 @@ It is not an id, and nothing on the wire names a node by it.
   pair the collector's mirror is keyed by. AT-SPI vocabulary does not cross
   the TCB boundary this way: the core never reads the bytes, it only
   compares them. A node whose pair is over 255 bytes is sent without a key.
+  A [run](#a-text-over-4096-bytes)'s key is its parent's, one `0x00` byte, then
+  the run's number in decimal: the number a run keeps from tree to tree while
+  its text stands, or `0` for the one that says the text goes on. A run whose key
+  would be over 255 bytes, or whose parent has none, is sent without one.
 - **Optional, and unique when present.** A record may carry no key, and a
   shim that has none for any node sends none. A shim MUST NOT send the same
   key on two records of one payload. A core that receives a duplicate treats
@@ -265,7 +320,7 @@ check everything: the core is one reader, not a guarantee to the others.
 `0`. A view for which no tree has been stored serves it, with `tree_ready`
 `version` `0`.
 
-**Two worked examples**, which P2.1.5's and P2.1.7's golden vectors restate
+**Three worked examples**, which P2.1.5's and P2.1.7's golden vectors restate
 byte for byte:
 
 ```
@@ -279,6 +334,30 @@ one button named "OK" at (10, 20), 80 x 30 (70 bytes)
 0a 00 00 00  14 00 00 00  50 00 00 00  1e 00 00 00     x 10, y 20, width 80, height 30
 00 00 00 00  00 00 00 00                               no states, no children
 01 00 00 00  01 00 00 00  02 00 00 00  4f 4b           1 property: name (1), 2 bytes, "OK"
+
+a text of 4097 bytes, 4095 "a", a line break and "b", in two runs (4318 bytes)
+56 54 52 45  01 00 00 00  03 00 00 00  01 00 00 00     header: 3 nodes, root 1
+3f 00 00 00                                            record_len 63
+01 00 00 00  1f 00 00 00  00 00 00 00                  id 1, role multiline_text_input (31), no bounds
+00 00 00 00  00 00 00 00  00 00 00 00  00 00 00 00
+00 00 00 00  02 00 00 00  02 00 00 00  03 00 00 00     no states, 2 children: 2 and 3
+01 00 00 00  01 80 00 00  07 00 00 00                  1 property: source_key (0x8001), 7 bytes:
+3a 31 2e 32  00  2f 6e                                   ":1.2", NUL, "/n"
+41 10 00 00                                            record_len 4161
+02 00 00 00  01 00 00 00  00 00 00 00                  id 2, role text_run (1), no bounds
+00 00 00 00  00 00 00 00  00 00 00 00  00 00 00 00
+00 00 00 00  00 00 00 00                               no states, no children
+02 00 00 00  03 00 00 00  00 10 00 00                  2 properties: value (3), 4096 bytes:
+61 61 61 ... 61  0a                                      4095 "a" (61), then a line break
+01 80 00 00  09 00 00 00                                 source_key (0x8001), 9 bytes:
+3a 31 2e 32  00  2f 6e  00  31                           the parent's, NUL, "1"
+42 00 00 00                                            record_len 66
+03 00 00 00  01 00 00 00  00 00 00 00                  id 3, role text_run (1), no bounds
+00 00 00 00  00 00 00 00  00 00 00 00  00 00 00 00
+00 00 00 00  00 00 00 00                               no states, no children
+02 00 00 00  03 00 00 00  01 00 00 00  62              2 properties: value (3), 1 byte, "b"
+01 80 00 00  09 00 00 00                                 source_key (0x8001), 9 bytes:
+3a 31 2e 32  00  2f 6e  00  32                           the parent's, NUL, "2"
 ```
 
 ## The delta payload
@@ -541,6 +620,7 @@ What it means for this schema in particular:
 | 1 | no node schema |
 | 2 | P2.1.1: `vitrin_view.node_role` (182 entries, AccessKit 0.25.2) and `vitrin_view.node_state` (19 derived entries, `in_transition` and `synthetic` reserved in the extension namespace); property id `0x8000` reserved for `confidence`. P2.1.2: the `canonical_v1` payload, `vitrin_view.node_property` (`name`, `description`, `value`, and `confidence` at `0x8000`) and `vitrin_view.tree_format`. P2.2.1: `node_property.source_key` (`0x8001`), the shim's opaque name for a node's source |
 | 2 | P2.2.2: [the delta payload](#the-delta-payload) (`VTRD`): splice, remove, insert and patch ops in canonical order, the rules a reader applies them under, and the four resync triggers `observe_tree` makes normative; `tree_flags` `delta` defined |
+| 2 | P2.2.9: [a text over 4096 bytes](#a-text-over-4096-bytes) is served whole, in `text_run` children, where the shim cut it to its first 4096 bytes and nothing said so. No value, bound or rule of the payload changed |
 
 ## License
 

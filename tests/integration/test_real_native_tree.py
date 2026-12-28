@@ -25,7 +25,9 @@ by the real Python SDK over a real socket. The form has three text fields
    field makes it the focused node; `type_into` on it makes its value the
    text typed. A `stale` answer is the agent's to handle (re-observe, find
    afresh, act again), at most STALE_RETRIES times per act, as PRD Doc 2 §18
-   writes it; an act refused for any other reason fails.
+   writes it. A `rate_limited` answer, to an act or an observation, is waited
+   out for as long as the core says, within the same SETTLE_S deadline; a use
+   refused for any other reason fails.
 5. **The app saw the form submitted with those values.** Its own receipt
    (`SUBMITTED name=... email=... city=...` on its stdout, in the realm's
    log) carries exactly the text typed, and its tree shows the
@@ -93,7 +95,7 @@ from harness import (
 
 require_binaries()
 
-from vitrin_os import StaleEpoch, click, type_into  # noqa: E402  (PYTHONPATH from run.sh)
+from vitrin_os import RateLimited, StaleEpoch, click, type_into  # noqa: E402  (PYTHONPATH from run.sh)
 
 #: The realm view size. The demo lays its form out in whatever it is given.
 REALM_SIZE = "640x480"
@@ -161,12 +163,31 @@ class AgentGaveUp(AssertionError):
 # return trees; they never read a frame's bytes, a node's bounds, or a facet.
 
 
+def agent_paced(use, deadline, what):
+    """One use of the grant. `rate_limited` is the core's answer to an agent
+    that asks too fast, not a failure: wait as long as the core said, then
+    make the same use again, never past ``deadline``. Only the refused use is
+    repeated, so a tree read refused after its capture was served does not
+    spend another capture's token."""
+    while True:
+        try:
+            return use()
+        except RateLimited as limited:
+            wait_s = limited.retry_after_ms / 1000.0
+            if time.monotonic() + wait_s > deadline:
+                raise AgentGaveUp(f"{what}: still rate limited at the deadline") from limited
+            time.sleep(wait_s)
+
+
 def agent_wait(grant, holds, what):
-    """Observe until ``holds(tree)`` is true; return that observation."""
+    """Observe until ``holds(tree)`` is true; return that observation.
+
+    One look is two uses of the grant's rate: the capture, and the tree, which
+    the SDK asks for when ``obs.tree`` is first read."""
     deadline = time.monotonic() + SETTLE_S
     while True:
-        obs = grant.observe()
-        if holds(obs.tree):
+        obs = agent_paced(grant.observe, deadline, what)
+        if holds(agent_paced(lambda: obs.tree, deadline, what)):
             return obs
         if time.monotonic() > deadline:
             raise AgentGaveUp(f"{what}: not in the served tree after {SETTLE_S}s")
@@ -181,7 +202,11 @@ def agent_act(grant, role, name, make, done, what, stales):
         obs = agent_wait(grant, lambda t: t.find(role=role, name=name) is not None, what)
         node = obs.tree.find(role=role, name=name)
         try:
-            grant.actuate(make(node.id), expected_epoch=obs.epoch)
+            agent_paced(
+                lambda: grant.actuate(make(node.id), expected_epoch=obs.epoch),
+                time.monotonic() + SETTLE_S,
+                what,
+            )
         except StaleEpoch:
             stales.append(what)
             continue

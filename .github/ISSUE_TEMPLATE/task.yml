@@ -37,6 +37,18 @@ body:
       required: true
 
   - type: textarea
+    id: depends
+    attributes:
+      label: Depends on
+      description: >-
+        Hard dependencies by number, or "Nothing open." Each hard one also gets
+        a GitHub "blocked by" link, and the issue itself becomes a sub-issue of
+        its epic (`gh issue list --label epic`).
+      placeholder: Nothing open.
+    validations:
+      required: true
+
+  - type: textarea
     id: acceptance
     attributes:
       label: Acceptance criteria

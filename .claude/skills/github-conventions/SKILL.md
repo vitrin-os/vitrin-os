@@ -103,7 +103,12 @@ repo labels: `bug`, `documentation`, `duplicate`, `enhancement`,
 - [ ] Task 1
 - [ ] Task 2
 
-## Acceptance Criteria
+## Depends on
+
+{hard dependencies by number, each also a `blocked by` link; soft ones named as
+soft; or "Nothing open."}
+
+## Acceptance criteria
 
 - [ ] Criterion 1
 - [ ] Criterion 2
@@ -113,6 +118,64 @@ repo labels: `bug`, `documentation`, `duplicate`, `enhancement`,
 - docs/PRD.md - {relevant section}
 - docs/protocol/00-conventions.md - {relevant section, if protocol work}
 ```
+
+When an old issue's text has fallen behind `main`, do not rewrite its history.
+Put a dated note at the top (`> **Status on YYYY-MM-DD.** ...`) that says what is
+done, what is left and which sentences no longer hold.
+
+## Epic body template
+
+```markdown
+## Summary
+
+{what the epic delivers}
+
+**Today:** {what is on `main`, what is open}
+
+## Scope
+
+- {what it covers, with the design decisions that bound it}
+
+## Out of scope
+
+- {what a reader would expect here, and which issue or epic owns it}
+
+## Children
+
+- [x] #N (P2.2.1)
+- [ ] #M (P2.2.2)
+
+## Exit criteria
+
+- {what has to be true}
+
+**Gate:** ★{task} `test_real_….py`
+
+## References
+
+- {plan section, PRD section}
+```
+
+An epic that has not started lists the plan's rows under `## Children (issues are
+cut when this epic starts, D-047 decision 2)`. A tracking epic has no exit
+criteria and no gate.
+
+## Linking issues
+
+Every open issue is a sub-issue of an epic, and every hard dependency is a
+`blocked by` link.
+
+```bash
+gh issue create --parent <epic> --blocked-by <n>,<m> ...   # a new issue
+
+# an existing issue: both endpoints take a database id, not an issue number
+dbid() { gh api "repos/vitrin-os/vitrin-os/issues/$1" --jq .id; }
+gh api -X POST repos/vitrin-os/vitrin-os/issues/<n>/dependencies/blocked_by -F issue_id="$(dbid <blocker>)"
+gh api -X POST repos/vitrin-os/vitrin-os/issues/<epic>/sub_issues -F sub_issue_id="$(dbid <n>)"
+```
+
+Read the links back afterwards. A script that goes on after a failed call links
+the wrong issues.
 
 ## PR body template
 

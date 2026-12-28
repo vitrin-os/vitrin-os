@@ -1004,6 +1004,55 @@ fn golden_the_pages_delta_examples() {
     assert_eq!(Delta::decode(&renamed).unwrap().apply(&old, 3), Ok(new));
 }
 
+/// The page's two-run text (P2.2.9), and what an edit of its first line costs:
+/// a patch of that run's `value`, with nothing of the other run in it.
+#[test]
+fn golden_the_pages_two_run_text() {
+    let text = ["a".repeat(4095) + "\n", "b".to_owned()];
+    let mut bytes = vec![
+        0x56, 0x54, 0x52, 0x45, 1, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, // 3 nodes, root 1
+        63, 0, 0, 0, // record_len
+        1, 0, 0, 0, 31, 0, 0, 0, 0, 0, 0, 0, // id 1, multiline_text_input, no bounds
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, //
+        0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, // no states, children 2 and 3
+        1, 0, 0, 0, 0x01, 0x80, 0, 0, 7, 0, 0, 0, // source_key, 7 bytes
+        b':', b'1', b'.', b'2', 0, b'/', b'n',
+    ];
+    for (id, run) in [2u8, 3].into_iter().zip(&text) {
+        bytes.extend(((57 + run.len() + 8) as u32).to_le_bytes()); // record_len
+        bytes.extend([id, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]); // text_run, no bounds
+        bytes.extend([0; 24]); // nor states, nor children
+        bytes.extend([2, 0, 0, 0, 3, 0, 0, 0]); // 2 properties: value,
+        bytes.extend((run.len() as u32).to_le_bytes());
+        bytes.extend(run.as_bytes());
+        bytes.extend([0x01, 0x80, 0, 0, 9, 0, 0, 0]); // and source_key, 9 bytes
+        bytes.extend([b':', b'1', b'.', b'2', 0, b'/', b'n', 0, b'0' + id - 1]);
+    }
+    assert_eq!(bytes.len(), 4318);
+    let old = Tree::decode(&bytes).unwrap();
+    assert_eq!(old.encode(), bytes);
+    let read: Vec<u8> = old.nodes[&1]
+        .children
+        .iter()
+        .flat_map(|run| old.nodes[run].properties[&3].clone())
+        .collect();
+    assert_eq!(read, text.concat().into_bytes());
+
+    let mut new = old.clone();
+    let edited = b"A".to_vec();
+    new.nodes
+        .get_mut(&2)
+        .unwrap()
+        .properties
+        .insert(3, edited.clone());
+    let delta = diff(&old, &new, 3, 4);
+    let patch = Patch {
+        set: BTreeMap::from([(3, edited)]),
+        ..Patch::default()
+    };
+    assert_eq!(delta.ops, [Op::Patch { id: 2, patch }]);
+}
+
 // --- 4. the shared golden vectors (P2.2.5) ----------------------------------------------
 
 /// The delta vectors every other implementation replays: the SDK's tree

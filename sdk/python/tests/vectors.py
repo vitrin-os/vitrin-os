@@ -246,7 +246,7 @@ GOLDEN_PUSH_TREE = bytes(
     [9, 0, 0, 0, 20, 0, 3, 1, 70, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]
 )
 
-# The two worked payloads of 12-semantic-nodes.md, "The payload: canonical_v1".
+# The three worked payloads of 12-semantic-nodes.md, "The payload: canonical_v1".
 GOLDEN_TREE_PAYLOAD_EMPTY = bytes.fromhex("56545245" "01000000" "00000000" "00000000")
 GOLDEN_TREE_PAYLOAD_BUTTON = bytes.fromhex(
     "56545245" "01000000" "01000000" "01000000"  # header: 1 node, root 1
@@ -255,6 +255,32 @@ GOLDEN_TREE_PAYLOAD_BUTTON = bytes.fromhex(
     "0a000000" "14000000" "50000000" "1e000000"  # x 10, y 20, width 80, height 30
     "00000000" "00000000"  # no states, no children
     "01000000" "01000000" "02000000" "4f4b"  # name (1), 2 bytes, "OK"
+)
+GOLDEN_TREE_PAYLOAD_TWO_RUNS = (
+    bytes.fromhex(
+        "56545245" "01000000" "03000000" "01000000"  # header: 3 nodes, root 1
+        "3f000000"  # record_len 63
+        "01000000" "1f000000" "00000000"  # id 1, multiline_text_input (31), no bounds
+        "00000000" "00000000" "00000000" "00000000"
+        "00000000" "02000000" "02000000" "03000000"  # no states, children 2 and 3
+        "01000000" "01800000" "07000000" "3a312e32002f6e"  # source_key, ":1.2" NUL "/n"
+        "41100000"  # record_len 4161
+        "02000000" "01000000" "00000000"  # id 2, text_run (1), no bounds
+        "00000000" "00000000" "00000000" "00000000"
+        "00000000" "00000000"  # no states, no children
+        "02000000" "03000000" "00100000"  # value (3), 4096 bytes
+    )
+    + b"a" * 4095
+    + b"\n"
+    + bytes.fromhex(
+        "01800000" "09000000" "3a312e32002f6e0031"  # source_key: the parent's, NUL, "1"
+        "42000000"  # record_len 66
+        "03000000" "01000000" "00000000"  # id 3, text_run (1), no bounds
+        "00000000" "00000000" "00000000" "00000000"
+        "00000000" "00000000"  # no states, no children
+        "02000000" "03000000" "01000000" "62"  # value (3), 1 byte, "b"
+        "01800000" "09000000" "3a312e32002f6e0032"  # source_key: the parent's, NUL, "2"
+    )
 )
 
 # The two worked deltas of 12-semantic-nodes.md, "The delta payload", both

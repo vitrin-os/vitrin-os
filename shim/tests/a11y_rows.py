@@ -16,14 +16,19 @@ saying of its rows what a toolkit was measured to say:
             the number of elements that are there in the same places;
   silent    5 rows, and not a word about them (GTK 3, GTK 4.18, Qt);
   table     4 rows and their cells, and a Table of 60 rows;
+  chat      20 of 25 rows of a web page, with 10 headings between them, so that
+            it has more children than the page says it has rows;
+  loading   10 rows of a web page that says 10 on each, and nothing on the list,
+            as Chromium does and Firefox where the list starts with a heading;
   big       150 rows, all there: more than the shim reads in one call.
 
 What the shim pushes is read as an agent reads it, with the SDK's decoder
 (sdk/python). The mirror is compared with a fresh walk as in a11y_silent.py.
 
-THE SHIM IS BUILT FOR THIS TEST, from the same sources with two bounds lowered
-(meson.build): 64 rows to a part, not 4096, and 400 nodes to the mirror, not
-65,536. At the real ones the app would have to answer half a million calls.
+THE SHIM IS BUILT FOR THIS TEST, from the same sources with three bounds lowered
+(meson.build): 64 rows to a part, not 4096; 400 nodes to the mirror, not 65,536;
+and 20 levels, not 256. At the real ones the app would have to answer half a
+million calls.
 
 Not gate evidence: the app is repo-authored and the core is a mock (CLAUDE.md).
 
@@ -48,16 +53,17 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "..", "sdk", "python", "src"))
 from vitrin_os import PartialSearch, decode_tree  # noqa: E402
 
-MAX_NODES = 400  # meson.build's VITRIN_A11Y_MAX_NODES for this test's shim
+MAX_NODES, MAX_DEPTH = 400, 20  # meson.build's, for this test's shim
 FLOOD = 500
 #: Shorter than the late re-read's 500 ms, which finds the change in an app that
 #: draws nothing more.
 OWN_COUNT_S = 0.4
-LIST, LIST_ITEM, TABLE, CELL, ROW = 31, 32, 55, 56, 90
+LIST, LIST_ITEM, TABLE, CELL, ROW, HEADING, SECTION = 31, 32, 55, 56, 90, 83, 85
 
 
 class Lists(silent.App):
-    VERBS = ("surface_pid", "still", "grow", "scramble", "flood", "drain")
+    VERBS = ("surface_pid", "still", "grow", "scroll", "load", "delete", "scramble", "nest",
+             "flood", "last", "drain", "ebb")
 
     def build(self, frame):
         self.frame = frame
@@ -67,12 +73,16 @@ class Lists(silent.App):
         self.listing("web", 20, first=101, total=500, tag=True, items=500)
         self.listing("whole", 5, total=5)
         self.listing("plain", 5, total=5, tag=True, items=5)
+        self.headings("plain", 2)
         self.listing("silent", 5)
         self.table = self.add(frame, "table", TABLE, "table", n_rows=60)
         for i in range(4):
             row = self.add(self.table, None, ROW, "table %d" % i)
             self.add(row, None, CELL, "left")
             self.add(row, None, CELL, "right")
+        self.listing("chat", 20, total=25, tag=True)
+        self.headings("chat", 10)
+        self.listing("loading", 10, total=10, tag=True)
         self.listing("big", 151, total=150)  # call() leaves 150
 
     def listing(self, name, rows, first=1, total=None, tag=False, items=None):
@@ -83,6 +93,14 @@ class Lists(silent.App):
         for i in range(first, first + rows):
             self.row(name, i, total, tag)
         return self.lists[name]
+
+    def headings(self, name, n):
+        for i in range(n):
+            self.add(self.lists[name], None, HEADING, "", attrs={"tag": "h3"}, at=2 * i)
+
+    def rows_of(self, name):
+        return [self.nodes[k] for k in self.nodes[self.lists[name]]["kids"]
+                if self.nodes[k]["role"] == LIST_ITEM]
 
     def row(self, name, i, total=None, tag=False, at=None):
         attrs = {"tag": "li"} if tag else {}
@@ -102,6 +120,8 @@ class Lists(silent.App):
     def call(self, conn, sender, path, iface, method, params, inv):
         if method == "GetChildren" and len(self.nodes[path]["kids"]) >= 100:
             self.say("children %s %s\n" % (path, sender))
+        if method == "GetAttributes" and self.nodes[path]["role"] not in (LIST, LIST_ITEM, TABLE, ROW):
+            self.say("attributes %s %s\n" % (path, sender))
         if method == "GetChildAtIndex" and path == self.lists["big"]:
             # The list changes while it is being read, before the row that is
             # read next and after it.
@@ -144,22 +164,55 @@ class Lists(silent.App):
         self.nodes[self.lists["web"]]["attrs"]["child-item-count"] = "600"
         self.nodes[self.table]["n_rows"] = 61
 
+    def scroll(self):
+        """Rows 6 to 25 are drawn into the elements of 1 to 20, which keep their
+        names here: a page's new ones are announced, and no test of this."""
+        for i, row in enumerate(self.rows_of("chat"), 6):
+            row["attrs"]["posinset"] = str(i)
+
+    def load(self):
+        """The page learns how many rows there are."""
+        for row in self.rows_of("loading"):
+            row["attrs"]["setsize"] = "500"
+
+    def delete(self):
+        """A row goes from a page that declares nothing, and is announced. The
+        browser counts the rest again."""
+        self.lose("plain", 1)
+        for i, row in enumerate(self.rows_of("plain"), 1):
+            row["attrs"].update(posinset=str(i), setsize="4")
+        self.nodes[self.lists["plain"]]["attrs"]["child-item-count"] = "4"
+
     def scramble(self):
         """A row moves without a word, and the next signal does not fit."""
         kids = self.nodes[self.lists["big"]]["kids"]
         kids.insert(5, kids.pop(100))
         self.lose("big", 50)
 
-    def flood(self):
+    def nest(self):
+        """More levels than the mirror has."""
+        top = node = self.add(self.frame, None, SECTION, "level 0")
+        for i in range(1, MAX_DEPTH + 5):
+            node = self.add(node, None, SECTION, "level %d" % i)
+        self.told(self.frame, "add", len(self.nodes[self.frame]["kids"]) - 1, top)
+
+    def flood(self, name="flood", rows=FLOOD):
         """A list with more rows than the mirror has room for."""
         self.told(self.frame, "add", len(self.nodes[self.frame]["kids"]) - 1,
-                  self.listing("flood", FLOOD))
+                  self.listing(name, rows))
 
-    def drain(self):
-        """Another list goes, and leaves room."""
-        index = self.nodes[self.frame]["kids"].index(self.lists["big"])
-        self.forget(self.lists["big"])
-        self.told(self.frame, "remove", index, self.lists["big"])
+    def last(self):
+        """One more, when there is no room at all."""
+        self.flood("last", 30)
+
+    def drain(self, name="big"):
+        """A list goes, and leaves room."""
+        index = self.nodes[self.frame]["kids"].index(self.lists[name])
+        self.forget(self.lists[name])
+        self.told(self.frame, "remove", index, self.lists[name])
+
+    def ebb(self):
+        self.drain("flood")
 
 
 def app(client, cmd_path, acks_path):
@@ -242,11 +295,12 @@ def main():
         want = {"virtual": "20 of 500 partial", "web": "20 of 500 partial",
                 "whole": "5 of 5 complete", "plain": "5 of unknown unknown",
                 "silent": "5 of unknown unknown", "table": "4 of 60 partial",
+                "chat": "20 of 25 partial", "loading": "10 of unknown unknown",
                 "big": "150 of 150 complete"}
         tree = until(ctx, "at rest", want, timeout=40.0)
         for name in ("virtual 101", "web 101"):
             placed(ctx, name, 100)
-        if [n.name for n in tree.partial] != ["virtual", "web", "table"]:
+        if [n.name for n in tree.partial] != ["virtual", "web", "table", "chat"]:
             conv.fail("the partial lists are %s" % (tree.partial,), ctx)
         with warnings.catch_warnings(record=True) as said:
             warnings.simplefilter("always")
@@ -290,27 +344,78 @@ def main():
             conv.fail("a list read again was pushed cut short: %s nodes, not %d"
                       % (short, before - 1), ctx)
 
-        # Past the mirror's bound: what is there, and how much is not.
+        # A web page's list, whose rows say what the browser or the page does. No
+        # comparison with a walk after this: what is never sent is not kept fresh.
+        silent.send(ctx, "scroll", state)
+        placed(ctx, "chat 1", 5)
+        placed(ctx, "chat 20", 24)
+        print("OK: rows drawn into the same elements have their new places")
+        silent.send(ctx, "load", state)
+        until(ctx, "a total that came late", {"loading": "10 of 500 partial"})
+        silent.send(ctx, "delete", state)
+        # From the first tree on: the browser's old count is over the rows left.
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if (said := rows(pushed(ctx), "plain")) not in ("5 of unknown unknown",
+                                                            "4 of unknown unknown"):
+                conv.fail("a page that declares nothing: %s" % said, ctx)
+            time.sleep(0.002)
+        until(ctx, "a row fewer", {"plain": "4 of unknown unknown"})
+
+        # Past the mirror's depth, the last level that is there says that it is.
+        silent.send(ctx, "nest", state)
+        deadline = time.monotonic() + 15.0
+        while True:
+            tree = pushed(ctx)
+            if [n.children_omitted for n in tree.partial if "level" in (n.name or "")] == [1]:
+                break
+            if time.monotonic() > deadline:
+                conv.fail("the levels left out are not marked: %s" % (tree.partial,), ctx)
+            time.sleep(0.02)
+        print("OK: more levels than the mirror has: %s" % (tree.partial[-1],))
+
+        # Past its nodes: what is there, and how much is not.
         silent.send(ctx, "flood", state)
-        room = MAX_NODES - (before - 1) - 1
+        room = MAX_NODES - len(tree) - 1
         tree = until(ctx, "more rows than the mirror has room for",
                      {"flood": "%d of unknown partial" % room})
         cut = tree.find("list", "flood")
         if len(tree) != MAX_NODES or cut.children_omitted != FLOOD - room or cut not in tree.partial:
             conv.fail("%d nodes, and %d rows left out, not %d"
                       % (len(tree), cut.children_omitted, FLOOD - room), ctx)
-        silent.send(ctx, "drain", state)
-        room += 150
-        tree = until(ctx, "room again", {"flood": "%d of unknown partial" % room, "big": None})
-        if tree.find("list", "flood").children_omitted != FLOOD - room:
-            conv.fail("the rows left out were not counted again", ctx)
+        silent.send(ctx, "last", state)
+        until(ctx, "no room at all", {"last": None})
 
-        # No call that makes the app name every row at once.
+        # Room again: the rows that were left out are read, and none is skipped.
+        silent.send(ctx, "drain", state)
+        deadline = time.monotonic() + 15.0
+        while True:
+            tree = pushed(ctx)
+            cut = tree.find("list", "flood")
+            names = [n.name for n in tree.children(cut)]
+            if len(tree) == MAX_NODES and len(names) > room + 100 and \
+                    len(names) + cut.children_omitted == FLOOD and \
+                    names == ["flood %d" % i for i in range(1, len(names) + 1)]:
+                break
+            if time.monotonic() > deadline:
+                conv.fail("room again: %d nodes, %s, %d left out"
+                          % (len(tree), names, cut.children_omitted), ctx)
+            time.sleep(0.02)
+        print("OK: room again: %d rows of the list, and none skipped" % len(names))
+        silent.send(ctx, "ebb", state)
+        tree = until(ctx, "room for all", {"flood": None, "last": "30 of unknown unknown"})
+        if any(n.name in ("last", "Replay") for n in tree.partial):
+            conv.fail("what had no room is still marked: %s" % (tree.partial,), ctx)
+
+        # No call that makes the app name every row at once, and none for the
+        # attributes of a node that is no list and no row.
         with open(ctx["acks"]) as f:
-            asked = {line.split()[2] for line in f if line.startswith("children ")}
-        if asked - {conn.get_unique_name()}:
-            conv.fail("the shim asked a very large list for all of its rows at once", ctx)
-        print("OK: a very large list was never asked for all of its rows at once")
+            asked = [line.split() for line in f if line.startswith(("children ", "attributes "))]
+        for what, path, sender in asked:
+            if sender != conn.get_unique_name():
+                conv.fail("the shim asked %s for its %s" % (path, what), ctx)
+        print("OK: no very large list was asked for all of its rows at once, and only lists and "
+              "rows for their attributes")
     finally:
         if core.poll() is None:
             core.send_signal(signal.SIGTERM)

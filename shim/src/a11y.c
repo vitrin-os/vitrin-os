@@ -60,7 +60,9 @@
 
 /* A tree deeper than this is cut there, in the sweep and in the dump: an
  * app can hand back a cycle, and nothing here may recurse without end. */
+#ifndef A11Y_MAX_DEPTH /* smaller in a11y-list-rows's shim (meson.build) */
 #define A11Y_MAX_DEPTH 256
+#endif
 
 enum {
 	HAVE_ROLE = 1u << 0,
@@ -98,6 +100,7 @@ struct vitrin_a11y_node {
 	 * a11y_norm.h names it; 0 where it says nothing. */
 	uint32_t pos_in_set, set_size, item_count, n_rows;
 	bool markup;
+	uint64_t counts_swept; /* the relayout sweep that last asked it as a row */
 	bool table;      /* implements org.a11y.atspi.Table */
 	/* A VERY LARGE LIST (a11y.h). */
 	size_t unread;   /* children it has after `kids`, not read yet */
@@ -203,6 +206,7 @@ static void free_node(struct vitrin_a11y *a, struct vitrin_a11y_node *n) {
  * memory is out. Its fields are filled by reads (part 2). */
 static struct vitrin_a11y_node *insert(struct vitrin_a11y *a, const char *bus, const char *path) {
 	if (a->len >= VITRIN_A11Y_MAX_NODES) {
+		a->refused = true;
 		if (!a->cap_logged) {
 			wlr_log(WLR_ERROR,
 				"a11y: the app's tree passed %d nodes; the mirror stops growing there",
@@ -280,7 +284,7 @@ static void sweep(struct vitrin_shim *s) {
 	if (dropped > 0) {
 		a->gen++;
 		a->dirty = true;
-		a->parts_due = true; /* there is room for more of a list now */
+		a->parts_due = true; /* there is room for more now */
 	}
 }
 
@@ -542,25 +546,61 @@ static bool said_count(const struct vitrin_a11y_node *n) {
 	return n->pos_in_set > 0 || n->set_size > 0 || n->item_count > 0;
 }
 
-/* ... and ask again what may have changed with the frame just drawn. The rows of
- * a web page only if the page says that there are more than it has drawn: else
- * they say the browser's own count of them, which is never passed on, and a page
- * that has drawn all of its rows can have thousands. */
+/* The rows among `n`'s own children, those not read yet included. */
+static size_t count_rows(struct vitrin_a11y *a, const struct vitrin_a11y_node *n) {
+	size_t rows = n->unread;
+	for (size_t i = 0; i < n->n_kids; i++) {
+		struct vitrin_a11y_node *k = lookup(a, n->kids[i].bus, n->kids[i].path);
+		rows += k != NULL && vitrin_a11y_is_row(k->role);
+	}
+	return rows;
+}
+
+/* ... and ask again what may have changed with the frame just drawn. Of a web
+ * page's list, one row for them all, and the others only while something says
+ * that there are more rows than it has drawn: else they say the browser's own
+ * count, which is never passed on, and a page that has drawn all of its rows can
+ * have thousands. A node is asked once in a sweep, however often it is listed. */
 static void sweep_counts(struct vitrin_shim *s, const struct vitrin_a11y_node *n) {
 	struct vitrin_a11y *a = &s->a11y;
 	if (vitrin_a11y_is_list(n->role) && (n->table || said_count(n))) {
 		ask_counts(s, n, true);
 	}
-	size_t all = n->n_kids + n->unread;
-	bool more = n->item_count > all;
+	size_t rows = count_rows(a, n);
+	bool more = n->item_count > rows, asked = false;
 	for (size_t i = 0; i < n->n_kids && !more; i++) {
 		struct vitrin_a11y_node *k = lookup(a, n->kids[i].bus, n->kids[i].path);
-		more = k != NULL && vitrin_a11y_is_row(k->role) && k->set_size > all;
+		more = k != NULL && vitrin_a11y_is_row(k->role) && k->set_size > rows;
 	}
 	for (size_t i = 0; i < n->n_kids; i++) {
 		struct vitrin_a11y_node *k = lookup(a, n->kids[i].bus, n->kids[i].path);
-		if (k != NULL && vitrin_a11y_is_row(k->role) && said_count(k) && (more || !k->markup)) {
+		if (k == NULL || !vitrin_a11y_is_row(k->role) || k->counts_swept == a->relayouts) {
+			continue;
+		}
+		if (k->markup ? more || !asked : said_count(k)) {
+			k->counts_swept = a->relayouts;
 			ask_counts(s, k, true);
+			asked = true;
+		}
+	}
+}
+
+/* `n` had `before` rows and may have fewer now. In a web page a count that was
+ * not over them may be the browser's own, which nothing says has changed with
+ * them: it must not be left standing over the rows that remain, where it would
+ * read as a page's word that some are missing. */
+static void rows_left(struct vitrin_a11y *a, struct vitrin_a11y_node *n, size_t before) {
+	size_t now = count_rows(a, n);
+	if (now >= before) {
+		return;
+	}
+	if (n->markup && n->item_count <= before && n->item_count > now) {
+		n->item_count = (uint32_t)now;
+	}
+	for (size_t i = 0; i < n->n_kids; i++) {
+		struct vitrin_a11y_node *k = lookup(a, n->kids[i].bus, n->kids[i].path);
+		if (k != NULL && k->markup && k->set_size <= before && k->set_size > now) {
+			k->set_size = (uint32_t)now;
 		}
 	}
 }
@@ -687,6 +727,7 @@ static int read_kids(struct vitrin_shim *s, struct vitrin_a11y_node *n, sd_bus_m
 		return r;
 	}
 	bool same = (n->have & HAVE_KIDS) && n->n_kids == len && n->was == NULL;
+	size_t rows = count_rows(&s->a11y, n);
 	n->unread = 0;
 	n->distrust = false;
 	free_refs(n->was, n->n_was);
@@ -717,6 +758,7 @@ static int read_kids(struct vitrin_shim *s, struct vitrin_a11y_node *n, sd_bus_m
 	n->kids = kids;
 	n->n_kids = len;
 	n->have |= HAVE_KIDS;
+	rows_left(&s->a11y, n, rows);
 	s->a11y.gen++;
 	s->a11y.dirty = true;
 	/* `n` stays valid through adopt (insert never frees a node) but not
@@ -798,7 +840,7 @@ static void count_reply(struct vitrin_shim *s, struct vitrin_a11y_node *n, uint3
 	}
 	if (n->asked > 0) {
 		return; /* being read: read_parts reads it again once that part is in, so
-			 * that an app that never stops changing it does not hold every push */
+			 * that an app whose count never holds still does not hold every push */
 	}
 	/* From the start, and as far as it had been read before the next push, so
 	 * that a list read again is never pushed shorter than it was. */
@@ -852,6 +894,29 @@ static void row_reply(struct vitrin_shim *s, struct vitrin_a11y_node *n, size_t 
 	read_on(s, n);
 }
 
+/* Give a node to every child the mirror had no room for, while there is some.
+ * The way down is mark_from's, and so are the nodes it passes over: one below the
+ * depth bound would only be swept again. */
+static void adopt_refused(struct vitrin_shim *s, struct vitrin_a11y_node *n, int depth) {
+	struct vitrin_a11y *a = &s->a11y;
+	if (n == NULL || n->mark || depth >= A11Y_MAX_DEPTH) {
+		return;
+	}
+	n->mark = true;
+	for (size_t i = 0; i < n->n_kids; i++) {
+		const struct a11y_ref *k = &n->kids[i];
+		struct vitrin_a11y_node *kid = lookup(a, k->bus, k->path);
+		if (kid != NULL) {
+			adopt_refused(s, kid, depth + 1);
+		} else if (!is_null_ref(k->path)) {
+			adopt(s, k->bus, k->path);
+		}
+		if (a->refused) {
+			return;
+		}
+	}
+}
+
 /* What has been read of the very large lists has gone up: read the next part
  * of each, or, of one that changed under the reading, its length again. */
 static void read_parts(struct vitrin_shim *s) {
@@ -860,6 +925,18 @@ static void read_parts(struct vitrin_shim *s) {
 		return;
 	}
 	a->parts_due = false;
+	if (a->refused && a->len < VITRIN_A11Y_MAX_NODES) {
+		a->refused = false;
+		for (size_t i = 0; i < a->cap; i++) {
+			if (a->slots[i] != NULL && a->slots[i] != TOMB) {
+				a->slots[i]->mark = false;
+			}
+		}
+		const struct vitrin_a11y_bus *b = &s->a11y_bus;
+		for (size_t i = 0; i < b->n_plugs && !a->refused; i++) {
+			adopt_refused(s, lookup(a, b->plugs[i].bus_name, b->plugs[i].path), 0);
+		}
+	}
 	for (size_t i = 0; i < a->cap; i++) {
 		struct vitrin_a11y_node *n = a->slots[i];
 		if (n == NULL || n == TOMB || n->asked > 0) {
@@ -1197,6 +1274,9 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 		n->item_count = items;
 		n->markup = markup;
 		a->gen++;
+		if (c->sweep) {
+			relayout_arm(s); /* the other rows of its list, if it spoke for them */
+		}
 		break;
 	}
 	case R_NROWS: {
@@ -1630,8 +1710,10 @@ static bool apply_children(struct vitrin_shim *s, struct vitrin_a11y_node *n, co
 	if (has_prefix(kind, "remove")) {
 		/* The index must name the child the payload names: a mirror whose
 		 * order has drifted from the app's is re-read, not patched. */
+		size_t rows = count_rows(a, n);
 		if (index >= 0 && (size_t)index >= n->n_kids && (size_t)index < n->n_kids + n->unread) {
 			n->unread--;
+			rows_left(a, n, rows);
 			return true;
 		}
 		if (index < 0 || (size_t)index >= n->n_kids || !ref_equal(&n->kids[index], bus, path)) {
@@ -1642,8 +1724,8 @@ static bool apply_children(struct vitrin_shim *s, struct vitrin_a11y_node *n, co
 		memmove(&n->kids[index], &n->kids[index + 1],
 			(n->n_kids - (size_t)index - 1) * sizeof(*n->kids));
 		n->n_kids--;
+		rows_left(a, n, rows);
 		sweep(s);
-		(void)a;
 		return true;
 	}
 	return false;
@@ -1917,9 +1999,10 @@ void vitrin_a11y_surface_mapped(struct vitrin_shim *s) {
  * Component interface or answered GetExtents with an error. `rows` is on a list
  * and on a row of one (vitrin_a11y_is_list, _is_row): what it says of how many
  * rows there are, 0 for what it does not say, and 1 for an element of a web page
- * or a node that would not answer. A field the mirror has no
- * value for prints `?` -- which never matches a walk, and cannot appear in a
- * dump written at a push, because a push waits for every read. */
+ * or a node that would not answer. On the rows of a web page's list that has no
+ * more than it has drawn, they may be old: they are not sent. A field the mirror
+ * has no value for prints `?` -- which never matches a walk, and cannot appear in
+ * a dump written at a push, because a push waits for every read. */
 static void put_quoted(FILE *f, const char *v) {
 	fputc('"', f);
 	for (const unsigned char *p = (const unsigned char *)v; *p != '\0'; p++) {

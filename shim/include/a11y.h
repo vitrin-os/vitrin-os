@@ -266,16 +266,21 @@
  * `child-item-count`, and a list with a Table its NRows. Only those roles: read
  * for every node, it would be a call more for each. No signal tells of a change
  * to any of them, so the relayout sweep reads them again where they said
- * something before: scrolling or growing a list draws a frame. The late re-read
- * asks for them all once more: Firefox may answer at first with its own count of
- * the rows that are there, and with what the page declares a moment later, and
- * says nothing when that changes (measured 2026-12-29: 20, then 500 within 330
- * ms). A page that draws nothing more would keep the first answer otherwise.
+ * something before: scrolling or growing a list draws a frame. Of a web page's
+ * list it reads one row for them all, and the others while there are more rows
+ * than are drawn. The late re-read asks for them all once more: Firefox may
+ * answer at first with its own count of the rows that are there, and with what
+ * the page declares a moment later, and says nothing when that changes (measured
+ * 2026-12-29: 20, then 500 within 330 ms). A page that draws nothing more would
+ * keep the first answer otherwise. A browser's own count is as stale once a row
+ * has gone, and would read as a page's word that one is missing, so it is cut to
+ * the rows that remain until it is read again.
  *
  * What the shim leaves out itself is marked the same way. A child the app has
  * and the mirror does not -- past VITRIN_A11Y_MAX_NODES, below the depth bound,
- * not read yet, or one the app would not name -- is counted on its parent, and
- * goes up as `children_omitted`, so a cut tree is not taken for a whole one.
+ * not read yet, or in a very large list one the app would not name -- is counted
+ * on its parent, and goes up as `children_omitted`, so a cut tree is not taken
+ * for a whole one. When room comes free, the children that had none are read.
  *
  * A VERY LARGE LIST (P2.1.12). Not every toolkit gives only the rows it draws.
  * Qt's widgets return a child for every row, and one GetChildren of 1,000,000
@@ -405,6 +410,7 @@ struct vitrin_a11y {
 	} row_queue, queue; /* `row_queue` goes first: the rows of a very large list */
 	bool cap_logged, trunc_logged, tree_cut_logged;
 	bool parts_due; /* a very large list may have a part to read (A VERY LARGE LIST) */
+	bool refused;   /* a child had no room: it gets its node once there is some */
 
 	/* Counters, all in the dump's header line. */
 	uint64_t gen;       /* changes applied to the mirror, from any source */

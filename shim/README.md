@@ -556,8 +556,9 @@ measured to say. It decodes the pushed tree with the Python SDK and requires 20 
 500 rows to read as partial, a list that is all there as complete, and one the app
 says nothing of as unknown. A list too long for one call is read in parts while it
 changes, and must end up as the app has it; one past the mirror's node bound must
-be marked as cut. Its shim is built from the same sources with those two bounds
-lowered, so that an app can pass them in seconds.
+be marked as cut, and read on once there is room. Its shim is built from the same
+sources with those two bounds and the depth bound lowered, so that an app can pass
+them in seconds.
 
 `a11y-mirror-gtk4` (P2.1.4) is
 [`tests/a11y_gtk4_converge.py`](tests/a11y_gtk4_converge.py): the same

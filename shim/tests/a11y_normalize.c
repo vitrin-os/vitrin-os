@@ -1092,13 +1092,19 @@ static int check_rows(void) {
 	struct vitrin_atspi_node groups[] = {
 		{.role = LIST, .kids = two, .n_kids = 2},
 		{.role = GROUP, .kids = a, .n_kids = 2},
-		{.role = ITEM, .set_size = 2}, {.role = ITEM, .set_size = 2},
+		{.role = ITEM, .set_size = 2, .pos_in_set = 1}, {.role = ITEM, .set_size = 2},
 		{.role = GROUP, .kids = b, .n_kids = 2},
 		{.role = ITEM, .set_size = 4}, {.role = ITEM, .set_size = 4},
 	};
 	uint8_t *p = encode(groups, 7, &len, &kept);
 	if (count_of(p, VITRIN_TREE_HEADER_LEN, VITRIN_VIEW_NODE_PROPERTY_SIZE_OF_SET) != -1) {
 		bad += fail("two groups' own sizes are taken for the list's");
+	}
+	size_t first_row = VITRIN_TREE_HEADER_LEN;
+	(void)read_rec(p, &first_row);
+	(void)read_rec(p, &first_row);
+	if (count_of(p, first_row, VITRIN_VIEW_NODE_PROPERTY_POSITION_IN_SET) != -1) {
+		bad += fail("a place in a group is taken for one in the list");
 	}
 	free(p);
 	static const uint32_t row[] = {1}, cell[] = {2};

@@ -604,8 +604,10 @@ static void normalize(const struct vitrin_atspi_node *nodes, size_t i, size_t ke
 	t->n_kids = nk;
 	const struct plan *p = &plans[i], *list = p->list > 0 ? &plans[p->list - 1] : p;
 	/* A place counted among the elements that are there is no place in the
-	 * list: in a web page it goes with a total only. */
-	if (vitrin_a11y_is_row(a->role) && a->pos_in_set > 0 && (!list->markup || list->total > 0)) {
+	 * list: in a web page it goes with a total only. Nor is one in a group of
+	 * several that each number their own rows. */
+	if (vitrin_a11y_is_row(a->role) && a->pos_in_set > 0 && !list->mixed &&
+			(!list->markup || list->total > 0)) {
 		t->has_position = true;
 		t->position_in_set = a->pos_in_set - 1;
 	}

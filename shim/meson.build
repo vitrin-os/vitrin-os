@@ -1271,7 +1271,7 @@ test(
 
 # How many rows a list has, and what the shim left out of the tree (a11y.h, HOW
 # MANY ROWS and A VERY LARGE LIST), read back with the SDK's decoder. The shim is
-# built once more with two of its bounds lowered, so that the replayed app can
+# built once more with three of its bounds lowered, so that the replayed app can
 # pass them: nothing else is this binary, and it is never installed. A COMPONENT
 # test, never gate evidence; SKIP (exit 77) as above.
 shim_small_mirror = executable(
@@ -1284,7 +1284,7 @@ shim_small_mirror = executable(
   probe_catalogue_h,
   include_directories: inc,
   dependencies: shim_deps,
-  c_args: a11y_args + ['-DVITRIN_A11Y_MAX_NODES=400', '-DVITRIN_A11Y_PART=64'],
+  c_args: a11y_args + ['-DVITRIN_A11Y_MAX_NODES=400', '-DVITRIN_A11Y_PART=64', '-DA11Y_MAX_DEPTH=20'],
   install: false,
 )
 test(

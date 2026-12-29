@@ -1020,6 +1020,8 @@ class _Walk:
                 events = max(1, min(_BURST, int(distance / self._most)))
                 distance = min(distance, 1.5 * self._most)
             units = max(1, min(round(distance / self._rate), _JUMP))
+            if dead:
+                units = max(units, _NOTCH)  # as in _step
             self._turn(before, towards * units, events)
             window = self._still(before)
             if window is None:
@@ -1036,8 +1038,14 @@ class _Walk:
             if events == 1 and went < min(distance, units * self._rate) / 2:
                 self._most = max(went, before.pitch(), self._most or 0)
             # The first turn says too little when the list's end cut it short,
-            # and with that this would pass the row forever, up and down.
-            self._rate = max(self._rate, went / (events * units))
+            # and with that this would pass the row forever, up and down. What
+            # is learned here is at most what the rows moved by: too quick a
+            # pace would make every turn after it too small.
+            moved = abs(self._moved(before, window))
+            if not moved:
+                least = min(before.pitch(), window.pitch())
+                moved = abs(window.lo - before.lo) * least
+            self._rate = max(self._rate, moved / (events * units))
             left = abs(wanted - (window.lo + window.hi) / 2)
             worse = worse + 1 if left >= abs(off) else 0
             if worse >= _LOST:

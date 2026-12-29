@@ -908,6 +908,17 @@ def test_a_first_turn_that_the_top_cut_short_does_not_set_the_pace(monkeypatch) 
     assert len(app.turns()) < 15
 
 
+@pytest.mark.parametrize("whole_notches", [False, True])
+def test_a_long_move_from_tall_rows_to_low_ones_keeps_the_pace(monkeypatch, whole_notches) -> None:
+    # A count of rows times the tall ones' height is ten times too far here, and
+    # with a pace learned from that each turn was too small to move the list.
+    heights = [200] * 10 + [20] * 290
+    app = App(monkeypatch, 300, heights=heights, start=1800, whole_notches=whole_notches)
+    found = app.find_row(app.listed(), "Row 150")
+    assert found.row.index == 150 and found.read.put_back and _is_back(app)
+    assert len(app.turns()) < 60
+
+
 def test_find_row_from_the_middle_of_a_list_without_places(monkeypatch) -> None:
     for wanted in (3, 60, 110):
         app = App(monkeypatch, places=False, total=False, start=1100)

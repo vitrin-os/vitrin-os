@@ -2134,8 +2134,7 @@ things follow. An app that takes neither gives an error, and the view stays
 where the attempts left it. The SDK recognises a scrolling area by what the tree
 calls it, so an element hidden under the edge of an area the tree calls a plain
 container counts as in view. And only elements in the tree can be named: a row a
-long list has not drawn has none
-([#415](https://github.com/vitrin-os/vitrin-os/issues/415)).
+long list has not drawn has none, and the next limit says how it is reached.
 
 **A long list may show an agent only the rows on screen.** Many apps describe
 only the rows they have drawn: of 10,000 rows GTK 4 gave 29, Firefox and
@@ -2147,6 +2146,19 @@ nothing warns. A web page's list reads as unknown even when all of it is there,
 because a browser fills in the number of rows it sees where the page gives none,
 and the two look alike. Vitrin itself holds at most 65,536 elements of one app
 and 256 levels, and marks where it stopped.
+
+**Reading the rest of such a list scrolls it.** The Python SDK's `rows()` and
+`find_row()` read the rows that are not in the tree by turning the mouse wheel
+over the list and joining what they see, so an agent needs authority over the
+pointer for it, and the person sees the list move and come back. It is slow: 500
+rows took 14 seconds in GTK 4 and 36 in Firefox (December 2026). An endless feed
+may load more while it is read. Two rows that say the same, in a list that gives
+no positions and draws both into the same elements, cannot be told apart, and
+such a list is not read past them. It does not work in Qt's QML lists, which do
+not tell the accessibility bus of the rows a scroll brings. What could not be
+read is named, and a result says "complete" only when the app's own count was
+met. When the app gives no count the SDK can only see that the list scrolls no
+further, and it says "unknown".
 
 **An agent sees at most the first mebibyte of one text.** An app's text is
 served whole up to 1 MiB (1,048,576 bytes), less when an interface as a whole

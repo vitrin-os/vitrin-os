@@ -2396,6 +2396,71 @@ scrolling container by its role; a web page's scrolling box that the tree calls 
 plain container is not one it can tell, so a node hidden under the edge of such a
 box counts as in view.
 
+### D-055 — The rows a virtualized list has not drawn are read by the SDK, with ordinary `scroll` requests; `complete` is only ever the app's own total met, and what was not read is named
+
+**Status:** accepted (2026-12-29), append-only. **Executes** the P2.2.11 row of
+[02-phase-2-semantic-epochs.md](02-phase-2-semantic-epochs.md) §2 E2.2
+([#415](https://github.com/vitrin-os/vitrin-os/issues/415)). Decisions 1 to 3 are
+the issue's own; 4 to 7 were taken while building it.
+
+**The question.** A virtualized list has nodes only for the rows near the view.
+D-054 brings a node into view, and a row that is not drawn has none. An agent had
+to scroll, look, and work out by itself what it had missed.
+
+**What was measured first** (December 2026, the shipped core and shim, 500 rows).
+Every toolkit but one follows the wheel, each in its own way:
+
+- **GTK 4** scrolls by any size of event. When a long scroll is the first one,
+  it takes all its rows off the bus and puts none there until the next event.
+- **Firefox ESR 140** scrolls by a page at most for one event, whatever its size
+  (`EventStateManager::DoScrollText`), so a jump of 7,000 rows does not arrive and
+  many events in a row do. It gives turns that follow each other within 1.5 s to
+  the element the first one went to, also when that one could not scroll.
+- **Qt 6.12's QML `ListView`** scrolls by any size of event too, and Qt's own
+  tree has the right rows after it. But in a whole run Qt sent one
+  children-changed signal: a delegate is announced before it has a parent, that
+  is dropped, and the later change of parent is not sent. The shim is never told
+  to read the list again. A jump arrives in the app, and not in the tree.
+
+**Decision 1: in the SDK.** Each step is then judged, limited and recorded as any
+other act, and the trusted core and the shim do not grow.
+
+**Decision 2: it takes `actuate_pointer`.** A walk moves what the person sees.
+With `observe` alone the call returns the rows in the tree, and says `partial`.
+
+**Decision 3: a hole is named.** `missing` lists what was asked for and not read.
+
+**Decision 4: `state` is about the list, not the page.** `complete` is said only
+when the app's own total was met, because an agent will build on it. A list read
+end to end without a total is `unknown`, the word P2.1.12 uses for a list whose
+app says nothing. A page of a longer list is `partial` with nothing `missing`. A
+state for the page was rejected: "complete" for 200 of 500 rows invites the
+mistake the word is there to prevent.
+
+**Decision 5: an end has to give way.** Without a total, an end is where the
+wheel moves nothing, in three places and late enough not to count as one scroll;
+where the last row stands whole at the edge; and where the list moves again when
+the wheel is turned back. The last was added because a tree that stopped
+following its list can look like the first two. A timeout alone is never an end.
+
+**Decision 6: the pointer is put where it is, every 0.35 s.** The core holds an
+act off for 500 ms after a hand was on the input, and a step waits longer than
+that for the app. A short touch in between would go unseen, and the walk would
+scroll on under the person's hand. The repeated `move`s are in the record. A new
+event that tells a client of physical input was rejected here: it tells an agent
+when a person is at the machine, which is a decision of its own.
+
+**Decision 7: the list is put back, unless `find_row` is told not to.** A read
+should leave the screen as it was. A match can be acted on only while its row is
+in the tree, so `find_row(..., put_back=False)` leaves the list there.
+
+**What this entry does not do.** It does not make Qt's QML lists readable: that
+takes a change in Qt, or a shim that reads a list again after each scroll. It
+does not read a list with `observe` alone, which needs the app to hand its rows
+over ([#416](https://github.com/vitrin-os/vitrin-os/issues/416)). And it does not
+tell two equal rows apart in a list that gives no positions and reuses its
+elements: such a list is `partial`.
+
 ---
 
 ## Part B — Open questions (PRD §20), with owners and decide-by gates

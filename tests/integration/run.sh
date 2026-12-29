@@ -69,15 +69,21 @@ MILESTONE_GATES=(
                                 # a held node resolves to its element or raises
                                 # NodeInvalidated, with zero silent mis-bindings
   test_real_epoch_cas.py        # M2.4, epoch/CAS half (★P2.3.7, primary; with
-                                # ★P2.4.7, unwritten, and ★P2.5.5): over >= 500
+                                # ★P2.4.7, unwritten, ★P2.5.5 and ★P2.3.10): over >= 500
                                 # observe-then-act cycles on an animation-heavy
                                 # page, zero false accepts and at most 5% false
                                 # rejects, each refusal attributed; PRD Doc 2
                                 # §18 steps 4-5 run verbatim inside it
-  test_real_native_tree.py      # M2.4, native half (★P2.5.5; with ★P2.3.7 and
-                                # ★P2.4.7): an agent fills examples/native-demo's
+  test_real_native_tree.py      # M2.4, native half (★P2.5.5; with ★P2.3.7,
+                                # ★P2.4.7 and ★P2.3.10): an agent fills examples/native-demo's
                                 # form by find(role, name) and node acts alone,
                                 # the bridge off and zero bridge nodes counted
+  test_real_no_scroll.py        # M2.4, off-screen half (★P2.3.10, #411): an agent
+                                # reads and edits a 438,000-byte text and presses
+                                # a far row of two lists in Firefox ESR, GTK 4 and
+                                # GPUI, and never scrolls itself. Its apps are the
+                                # toolkit pins', so it skips here and runs in CI's
+                                # semantic-coverage job
 )
 # Named PROPERTY gates: mock-free, real-app, and equally invisible if they
 # vanish -- but deliberately NOT milestone gates. Kept in a second list rather

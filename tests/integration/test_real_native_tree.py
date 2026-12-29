@@ -257,8 +257,9 @@ def agent_value(node):
 # ---- the gate ---------------------------------------------------------------
 
 
-class RealNativeTree(IntegrationTest):
-    """★P2.5.5: shipped vitrind -> shipped vitrin-shim -> native-demo -> SDK."""
+class NativeRealm(IntegrationTest):
+    """shipped vitrind -> shipped vitrin-shim -> native-demo -> SDK, for this gate
+    and P2.5.7's (`test_real_native_rows.py`)."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -286,20 +287,25 @@ class RealNativeTree(IntegrationTest):
         self.work = pathlib.Path(tempfile.mkdtemp(prefix="vitrin-native-"))
         self.addCleanup(_rmtree, self.work)
 
-    def _core(self):
+    def boot(self, *args: str):
         env = dict(WLR_ENV)
         env.update(BRIDGE_OFF)
         return self.core(
             size=REALM_SIZE,
             shim=str(self.shim_bin),
             command=self.app_bin,
+            args=list(args),
             env_allow=tuple(env),
             extra_env=env,
             log_file=str(self.work / "core.log"),
         )
 
+
+class RealNativeTree(NativeRealm):
+    """★P2.5.5: the agent, the form, and what each of them says happened."""
+
     def test_the_agent_fills_the_form_by_find_and_node_acts_alone(self):
-        core = self._core()
+        core = self.boot()
         conn = core.connect()
         grant = whole_realm_grant(conn)
 

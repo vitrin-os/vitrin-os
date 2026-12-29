@@ -268,7 +268,8 @@ tree, carries their total in a `size_of_set` of its own.
   drawn or not. As in AccessKit they are on the list, where ARIA and AT-SPI2
   repeat `setsize` on every row.
 - **`position_in_set`** is a row's place among all the rows of its list, counted
-  from **0**, as in AccessKit. ARIA and AT-SPI2 count from 1.
+  from **0**, as in AccessKit. ARIA and AT-SPI2 count from 1. A place in one of
+  several groups that each number their own rows is not one, and is not sent.
 
 **A total is what the app says, never a count of what is there.** A producer
 MUST NOT send a total that somebody made by counting the rows in the tree. Such
@@ -291,7 +292,7 @@ A child the app lists twice is in the tree once and is not omitted.
 
 | The list | What an agent knows |
 |---|---|
-| has `children_omitted` | **partial**: rows are missing |
+| has `children_omitted`, or a node under it does that belongs to no nearer list or row | **partial**: rows may be missing |
 | has cells as its own children and no row (GTK 3 gives a tree view so) | **unknown**: its rows cannot be counted |
 | has a total larger than `n` | **partial**: `n` of the total |
 | has a total equal to `n` | **complete** |

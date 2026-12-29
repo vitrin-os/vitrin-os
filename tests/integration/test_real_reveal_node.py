@@ -31,40 +31,17 @@ own step, bounded to `Ran N` >= 3. There a missing app fails it.
 
 from __future__ import annotations
 
-import collections
-import os
-import pathlib
-import shutil
-import signal
-import subprocess
-import sys
-import tempfile
 import time
 import unittest
 
-from firefox_realm import BOOTS, PAGES, REALM_SIZE, FirefoxRealm, signature, text_of
-from harness import (
-    REPO,
-    CoreFailed,
-    IntegrationTest,
-    await_shims,
-    exe_identity,
-    file_identity,
-    require_binaries,
-    whole_realm_grant,
-)
+from firefox_realm import PAGES, FirefoxRealm, text_of
+from gtk4_realm import SHIM_TESTS, Gtk4Realm, await_tree, pointer_acts
+from harness import whole_realm_grant
 
-require_binaries()
+from vitrin_os import RevealFailed  # noqa: E402  (needs PYTHONPATH, which run.sh sets)
 
-from test_real_actuation import WLR_ENV, _require_shim  # noqa: E402
-from vitrin_os import RevealFailed, errors  # noqa: E402  (needs PYTHONPATH, which run.sh sets)
-
-SHIM_TESTS = REPO / "shim" / "tests"
 PAGE = PAGES / "reveal-node.html"
 GTK4_APP = SHIM_TESTS / "a11y_gtk4_scroll.py"
-#: The system's interpreter: the one the distribution's GTK bindings are for.
-PYTHON = "/usr/bin/python3"
-GTK4_ENV = {**WLR_ENV, "GDK_BACKEND": "wayland", "GSK_RENDERER": "cairo"}
 
 #: The call's timeout on an app that can be reached. A quarter of it is how
 #: long the SDK waits for the app before it turns the wheel, so it is far
@@ -73,36 +50,6 @@ GTK4_ENV = {**WLR_ENV, "GDK_BACKEND": "wayland", "GSK_RENDERER": "cairo"}
 TIMEOUT_S = 60.0
 #: ... and on the one that cannot, where what is measured is that it ends.
 DEAF_TIMEOUT_S = 20.0
-
-
-def pointer_acts(core) -> collections.Counter:
-    """What the core was asked on the pointer facet, by action and decision."""
-    return collections.Counter(
-        (e["input"]["action"], e["decision"])
-        for e in core.entries()
-        if e["kind"] == "use_decision" and e.get("verb") == "actuate_pointer" and e.get("input")
-    )
-
-
-def await_tree(test, grant, ready, what: str, timeout_s: float = 120.0, quiet_s: float = 0.0):
-    """The first observation `ready(tree)` holds for, once the tree has not
-    changed for `quiet_s`."""
-    deadline = time.monotonic() + timeout_s
-    last, since = None, 0.0
-    while time.monotonic() < deadline:
-        try:
-            obs = grant.observe_tree()
-            now = signature(obs.tree) if ready(obs.tree) else None
-            if now is None or now != last:
-                last, since = now, time.monotonic()
-            if now is not None and time.monotonic() - since >= quiet_s:
-                return obs
-        except errors.NoSurface:
-            pass
-        except errors.RateLimited as limited:
-            time.sleep(limited.retry_after_ms / 1000.0)
-        time.sleep(0.1)
-    test.fail(f"{what}: not reached within {timeout_s:.0f}s")
 
 
 class RevealInFirefox(FirefoxRealm):
@@ -146,74 +93,17 @@ class RevealInFirefox(FirefoxRealm):
         )
 
 
-class RevealInGtk4(IntegrationTest):
-    #: The test's own ceiling, replacing the harness's 90 s.
-    ALARM_S = 300
-
-    def setUp(self) -> None:
-        super().setUp()
-        signal.alarm(self.ALARM_S)
-        if os.environ.get("VITRIN_SKIP_FIREFOX_GATE") == "1":
-            self.skipTest(
-                "VITRIN_SKIP_FIREFOX_GATE=1 (explicit opt-out): both halves of this gate run "
-                "in one CI step of their own"
-            )
-        self.shim_bin = _require_shim(self)
-        probe = subprocess.run(
-            [PYTHON, "-I", "-c", "import gi; gi.require_version('Gtk', '4.0');"
-             "from gi.repository import Gtk;"
-             "print('%d.%d.%d' % (Gtk.get_major_version(), Gtk.get_minor_version(),"
-             " Gtk.get_micro_version()))"],
-            capture_output=True, text=True, timeout=60,
-        )
-        if probe.returncode != 0:
-            self.fail(
-                "GTK 4's Python bindings are missing (apt: gir1.2-gtk-4.0 python3-gi), but a real "
-                f"run was requested: {probe.stderr.strip()[-300:]}"
-            )
-        self.gtk4 = probe.stdout.strip()
-
+class RevealInGtk4(Gtk4Realm):
     def boot_list(self, *args: str):
         """The list app in a realm, and the first tree with its last row."""
-        work = pathlib.Path(tempfile.mkdtemp(prefix="vitrin-reveal-"))
-        self.addCleanup(shutil.rmtree, work, ignore_errors=True)
-        for attempt in range(1, BOOTS + 1):
-            try:
-                core = self.core(
-                    size=REALM_SIZE,
-                    shim=str(self.shim_bin),
-                    command=PYTHON,
-                    args=[str(GTK4_APP), *args],
-                    env_allow=tuple(GTK4_ENV),
-                    extra_env=GTK4_ENV,
-                    binds=(str(SHIM_TESTS),),
-                    log_file=str(work / "core.log"),
-                )
-                break
-            except CoreFailed as e:
-                if "helper_timeout" not in str(e) or attempt == BOOTS:
-                    raise
-                print(f"reveal-node: helper_timeout, boot {attempt} of {BOOTS}",
-                      file=sys.stderr, flush=True)
-                time.sleep(2.0 * attempt)
-        shims = await_shims(core.pid, timeout=20.0)
-        self.assertTrue(shims, "the core forked no shim")
-        self.assertEqual(
-            exe_identity(shims[0]),
-            file_identity(self.shim_bin),
-            "the realm's shim is not the C shim this gate named",
-        )
-        agent = whole_realm_grant(core.connect())
-        obs = await_tree(
-            self,
-            agent,
-            lambda t: (row := t.find("button", "Row 50")) is not None
+        return self.boot_app(
+            GTK4_APP,
+            *args,
+            ready=lambda t: (row := t.find("button", "Row 50")) is not None
             and row.bounds is not None
             and row.bounds.y > 768,
-            "the list's tree, with Row 50 below the window",
-            quiet_s=1.0,  # GTK lays out and moves its rows after the first tree
+            what="the list's tree, with Row 50 below the window",
         )
-        return core, agent, obs
 
     def test_the_same_call_reaches_a_far_row_with_the_wheel(self) -> None:
         core, agent, obs = self.boot_list()

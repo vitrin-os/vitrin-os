@@ -88,6 +88,9 @@ type CaptureFrame = gen::vitrin_view::requests::CaptureFrame;
 type FrameReady = gen::vitrin_view::events::FrameReady;
 type ObserveTree = gen::vitrin_view::requests::ObserveTree;
 type TreeReady = gen::vitrin_view::events::TreeReady;
+type RequestRows = gen::vitrin_view::requests::RequestRows;
+type RowsReady = gen::vitrin_view::events::RowsReady;
+type RowsUnavailable = gen::vitrin_view::events::RowsUnavailable;
 type PointerMove = gen::vitrin_actuator_pointer::requests::Move;
 type PointerButton = gen::vitrin_actuator_pointer::requests::Button;
 type PointerScroll = gen::vitrin_actuator_pointer::requests::Scroll;
@@ -113,6 +116,9 @@ type SetTreeSource = gen::vitrin_shim_surface::requests::SetTreeSource;
 type MarkDescribed = gen::vitrin_shim_surface::requests::MarkDescribed;
 type FrameDone = gen::vitrin_shim_surface::events::FrameDone;
 type BufferDone = gen::vitrin_shim_surface::events::BufferDone;
+type PushRows = gen::vitrin_shim_surface::requests::PushRows;
+type DeclineRows = gen::vitrin_shim_surface::requests::DeclineRows;
+type SurfaceRequestRows = gen::vitrin_shim_surface::events::RequestRows;
 type SeatMotion = gen::vitrin_shim_seat::events::Motion;
 type SeatButton = gen::vitrin_shim_seat::events::Button;
 type SeatScroll = gen::vitrin_shim_seat::events::Scroll;
@@ -253,6 +259,8 @@ impl_decode_msg_no_fd!(
     ConsentStateEvent,
     CaptureFrame,
     ObserveTree,
+    RequestRows,
+    RowsUnavailable,
     PointerMove,
     PointerButton,
     PointerScroll,
@@ -267,8 +275,10 @@ impl_decode_msg_no_fd!(
     Commit,
     SetTreeSource,
     MarkDescribed,
+    DeclineRows,
     FrameDone,
     BufferDone,
+    SurfaceRequestRows,
     SeatMotion,
     SeatButton,
     SeatScroll,
@@ -312,8 +322,10 @@ impl_decode_msg_no_fd!(
 impl_decode_msg_with_fd!(
     FrameReady,
     TreeReady,
+    RowsReady,
     Attach,
     PushTree,
+    PushRows,
     SessionDesignation,
     PowerboxDesignated,
     Connected
@@ -389,8 +401,11 @@ static DECODERS: &[Decoder] = decoder_table!(
     ConsentStateEvent,
     CaptureFrame,
     ObserveTree,
+    RequestRows,
     FrameReady,
     TreeReady,
+    RowsReady,
+    RowsUnavailable,
     PointerMove,
     PointerButton,
     PointerScroll,
@@ -414,8 +429,11 @@ static DECODERS: &[Decoder] = decoder_table!(
     PushTree,
     SetTreeSource,
     MarkDescribed,
+    PushRows,
+    DeclineRows,
     FrameDone,
     BufferDone,
+    SurfaceRequestRows,
     SeatMotion,
     SeatButton,
     SeatScroll,

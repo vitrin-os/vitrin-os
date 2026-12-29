@@ -315,7 +315,7 @@ static inline vitrin_decode_status_t vitrin_frame_header_decode(
 /* test_header_compiles.c) checks its own list length against this with */
 /* _Static_assert, so a message added to the IDL cannot ship without a */
 /* compile-time proof that its marshal functions type-check. */
-#define VITRIN_MESSAGE_COUNT 68
+#define VITRIN_MESSAGE_COUNT 74
 
 /* Total number of enums (plain and bitfield) across every interface. */
 /* The same gate VITRIN_MESSAGE_COUNT gives the message list, for the */
@@ -326,7 +326,7 @@ static inline vitrin_decode_status_t vitrin_frame_header_decode(
 /* already recorded two earlier misses in its own comment. An */
 /* untype-checked validity predicate is exactly the class of check that */
 /* stops checking while still compiling green. */
-#define VITRIN_ENUM_COUNT 33
+#define VITRIN_ENUM_COUNT 34
 
 /* ==================================================================== */
 /* Section 1: per-interface metadata and enums.                          */
@@ -726,6 +726,39 @@ typedef uint32_t vitrin_view_observe_options_t;
    VITRIN_VIEW_OBSERVE_OPTIONS_VALID_MASK. */
 static inline bool vitrin_view_observe_options_is_valid(uint32_t v) {
     return (v & ~((uint32_t)VITRIN_VIEW_OBSERVE_OPTIONS_VALID_MASK)) == 0u;
+}
+
+/* Enum `rows_failure` on `vitrin_view`.
+ *
+ * why an admitted request_rows brought no rows
+ *
+ * Plain enum: a wire value MUST exactly equal one defined entry. */
+typedef enum {
+    /* the app does not hand over the rows of this node, or of any: read the list another way */
+    VITRIN_VIEW_ROWS_FAILURE_NOT_OFFERED = 1,
+    /* the app did not answer in time, or still owes an answer that ran out */
+    VITRIN_VIEW_ROWS_FAILURE_TIMED_OUT = 2,
+    /* too many request_rows of this connection or on this view are unanswered; ask again when one is */
+    VITRIN_VIEW_ROWS_FAILURE_BUSY = 3,
+    /* the node is not in the view's tree, or left it (or the view lost its surface) while the app was asked */
+    VITRIN_VIEW_ROWS_FAILURE_GONE = 4,
+    /* this server failed while it carried the admitted use out; neither the grant nor the app is at fault */
+    VITRIN_VIEW_ROWS_FAILURE_INTERNAL = 5,
+} vitrin_view_rows_failure_t;
+
+/* Whole-value membership check for `vitrin_view_rows_failure_t` (decode a wire value by
+   whether it equals one of the defined entries above). */
+static inline bool vitrin_view_rows_failure_is_valid(uint32_t v) {
+    switch (v) {
+        case VITRIN_VIEW_ROWS_FAILURE_NOT_OFFERED:
+        case VITRIN_VIEW_ROWS_FAILURE_TIMED_OUT:
+        case VITRIN_VIEW_ROWS_FAILURE_BUSY:
+        case VITRIN_VIEW_ROWS_FAILURE_GONE:
+        case VITRIN_VIEW_ROWS_FAILURE_INTERNAL:
+            return true;
+        default:
+            return false;
+    }
 }
 
 /* Enum `node_role` on `vitrin_view`.
@@ -3948,6 +3981,116 @@ static inline vitrin_decode_status_t vitrin_view_req_observe_tree_decode(
     return VITRIN_DECODE_OK;
 }
 
+/* Request `request_rows` (opcode 2) on `vitrin_view`.
+ *
+ * ask the app for a range of a list's rows, drawn or not
+ */
+typedef struct {
+    /* echoed in rows_ready or rows_unavailable */
+    uint32_t cookie;
+    /* core-owned id of the list, table or tree, as observe_tree serves it; nonzero */
+    uint32_t node_id;
+    /* position_in_set of the first row asked for, from 0 */
+    uint32_t first;
+    /* how many rows are asked for, 1 to 4096 */
+    uint32_t count;
+} vitrin_view_req_request_rows_t;
+
+#define VITRIN_VIEW_REQ_REQUEST_ROWS_OPCODE ((uint8_t)2)
+#define VITRIN_VIEW_REQ_REQUEST_ROWS_HAS_FD 0
+/* First protocol version at which this message is defined (`message/@since`); */
+/* this opcode is not defined on a connection whose negotiated version is    */
+/* lower, where using it is fatal `invalid_opcode`.                          */
+#define VITRIN_VIEW_REQ_REQUEST_ROWS_SINCE 2u
+
+/* Encodes into a complete frame (header + argument payload). Returns the
+   number of bytes written (fits in an int32_t: the wire format's own u16
+   size field caps a frame at 65535 bytes), VITRIN_ENCODE_ERR_OVERFLOW if
+   out_capacity is too small or the frame would exceed 65535 bytes, or
+   VITRIN_ENCODE_ERR_STRING_TOO_LONG if a string argument exceeds its own
+   documented `(max N bytes)` bound. Nothing is written to `out` on either
+   error. Any fd argument is never written here -- send it out-of-band via
+   SCM_RIGHTS alongside these bytes. */
+static inline int32_t vitrin_view_req_request_rows_encode(const vitrin_view_req_request_rows_t *msg, uint32_t object_id, uint8_t *out, size_t out_capacity) {
+    uint64_t size = (uint64_t)VITRIN_HEADER_LEN + 4 + 4 + 4 + 4;
+    if (size > 0xffffu || size > (uint64_t)out_capacity) {
+        return VITRIN_ENCODE_ERR_OVERFLOW;
+    }
+    vitrin_frame_header_t hdr;
+    hdr.object_id = object_id;
+    hdr.size = (uint16_t)size;
+    hdr.opcode = VITRIN_VIEW_REQ_REQUEST_ROWS_OPCODE;
+    hdr.fd_count = (uint8_t)VITRIN_VIEW_REQ_REQUEST_ROWS_HAS_FD;
+    vitrin_frame_header_encode(&hdr, out);
+    size_t pos = VITRIN_HEADER_LEN;
+    vitrin_raw_write_u32(out + pos, msg->cookie);
+    pos += 4u;
+    vitrin_raw_write_u32(out + pos, msg->node_id);
+    pos += 4u;
+    vitrin_raw_write_u32(out + pos, msg->first);
+    pos += 4u;
+    vitrin_raw_write_u32(out + pos, msg->count);
+    pos += 4u;
+    return (int32_t)size;
+}
+
+/* Decodes one complete frame's bytes (in/in_len -- exactly one frame, e.g.
+   already delimited by a transport layer using the header's own size field,
+   out of scope here) plus, iff HAS_FD below, the fd received alongside it
+   out-of-band (fd = -1 if none). On success writes the frame's object_id to
+   *out_object_id and the decoded message to *out and returns
+   VITRIN_DECODE_OK; otherwise returns a negative vitrin_decode_status_t and
+   leaves *out_object_id and *out unspecified.
+
+   docs/protocol/00-conventions.md 2.4/5.2 define fd_violation as two
+   independent disjuncts, both checked here: the header's own fd_count byte
+   disagreeing with this message's signature, and the out-of-band fd
+   parameter disagreeing with it. A hostile or buggy peer can make either
+   one lie without the other, so neither check substitutes for the other.
+
+   The header's opcode and size fields are validated in the same
+   defense-in-depth spirit: the dispatcher already selected this message by
+   opcode and delimited the frame by size, but a dispatcher bug (or a
+   header whose size field lies about the delivered byte count, fatal
+   `oversized` per conventions 2.1) must surface as an error here, not as a
+   silently mis-decoded message. */
+static inline vitrin_decode_status_t vitrin_view_req_request_rows_decode(
+    const uint8_t *in, size_t in_len, int fd,
+    uint32_t *out_object_id, vitrin_view_req_request_rows_t *out) {
+    int fd_present = (fd >= 0) ? 1 : 0;
+    if (fd_present != VITRIN_VIEW_REQ_REQUEST_ROWS_HAS_FD) {
+        return VITRIN_DECODE_ERR_FD_MISMATCH;
+    }
+    vitrin_frame_header_t hdr;
+    vitrin_decode_status_t hdr_st = vitrin_frame_header_decode(in, in_len, &hdr);
+    if (hdr_st != VITRIN_DECODE_OK) {
+        return hdr_st;
+    }
+    if (hdr.opcode != VITRIN_VIEW_REQ_REQUEST_ROWS_OPCODE) {
+        return VITRIN_DECODE_ERR_OPCODE_MISMATCH;
+    }
+    if ((size_t)hdr.size != in_len) {
+        return VITRIN_DECODE_ERR_SIZE_MISMATCH;
+    }
+    if (hdr.fd_count != (uint8_t)VITRIN_VIEW_REQ_REQUEST_ROWS_HAS_FD) {
+        return VITRIN_DECODE_ERR_FD_MISMATCH;
+    }
+    size_t pos = VITRIN_HEADER_LEN;
+    vitrin_decode_status_t st_cookie = vitrin_raw_read_u32(in, in_len, &pos, &out->cookie);
+    if (st_cookie != VITRIN_DECODE_OK) { return st_cookie; }
+    vitrin_decode_status_t st_node_id = vitrin_raw_read_u32(in, in_len, &pos, &out->node_id);
+    if (st_node_id != VITRIN_DECODE_OK) { return st_node_id; }
+    vitrin_decode_status_t st_first = vitrin_raw_read_u32(in, in_len, &pos, &out->first);
+    if (st_first != VITRIN_DECODE_OK) { return st_first; }
+    vitrin_decode_status_t st_count = vitrin_raw_read_u32(in, in_len, &pos, &out->count);
+    if (st_count != VITRIN_DECODE_OK) { return st_count; }
+    if (pos != in_len) {
+        return VITRIN_DECODE_ERR_TRAILING_BYTES;
+    }
+    *out_object_id = hdr.object_id;
+    return VITRIN_DECODE_OK;
+}
+
 /* Event `frame_ready` (opcode 0) on `vitrin_view`.
  *
  * one captured frame
@@ -4178,6 +4321,215 @@ static inline vitrin_decode_status_t vitrin_view_evt_tree_ready_decode(
     if (st_flags != VITRIN_DECODE_OK) { return st_flags; }
     if (!vitrin_view_tree_flags_is_valid(flags_raw)) { return VITRIN_DECODE_ERR_INVALID_BITFIELD; }
     out->flags = (vitrin_view_tree_flags_t)flags_raw;
+    if (pos != in_len) {
+        return VITRIN_DECODE_ERR_TRAILING_BYTES;
+    }
+    *out_object_id = hdr.object_id;
+    return VITRIN_DECODE_OK;
+}
+
+/* Event `rows_ready` (opcode 2) on `vitrin_view`.
+ *
+ * rows an app handed over, in a fresh sealed memfd
+ */
+typedef struct {
+    /* the request_rows this answers */
+    uint32_t cookie;
+    /* fresh sealed memfd holding the rows' payload; ownership transfers to the receiver (not present in the byte buffer; carried out-of-band via SCM_RIGHTS) */
+    int fd;
+    /* payload length in bytes */
+    uint32_t size;
+    /* the view's epoch value when the server took the app's answer */
+    uint32_t version;
+} vitrin_view_evt_rows_ready_t;
+
+#define VITRIN_VIEW_EVT_ROWS_READY_OPCODE ((uint8_t)2)
+#define VITRIN_VIEW_EVT_ROWS_READY_HAS_FD 1
+/* First protocol version at which this message is defined (`message/@since`); */
+/* this opcode is not defined on a connection whose negotiated version is    */
+/* lower, where using it is fatal `invalid_opcode`.                          */
+#define VITRIN_VIEW_EVT_ROWS_READY_SINCE 2u
+
+/* Encodes into a complete frame (header + argument payload). Returns the
+   number of bytes written (fits in an int32_t: the wire format's own u16
+   size field caps a frame at 65535 bytes), VITRIN_ENCODE_ERR_OVERFLOW if
+   out_capacity is too small or the frame would exceed 65535 bytes, or
+   VITRIN_ENCODE_ERR_STRING_TOO_LONG if a string argument exceeds its own
+   documented `(max N bytes)` bound. Nothing is written to `out` on either
+   error. Any fd argument is never written here -- send it out-of-band via
+   SCM_RIGHTS alongside these bytes. */
+static inline int32_t vitrin_view_evt_rows_ready_encode(const vitrin_view_evt_rows_ready_t *msg, uint32_t object_id, uint8_t *out, size_t out_capacity) {
+    uint64_t size = (uint64_t)VITRIN_HEADER_LEN + 4 + 4 + 4;
+    if (size > 0xffffu || size > (uint64_t)out_capacity) {
+        return VITRIN_ENCODE_ERR_OVERFLOW;
+    }
+    vitrin_frame_header_t hdr;
+    hdr.object_id = object_id;
+    hdr.size = (uint16_t)size;
+    hdr.opcode = VITRIN_VIEW_EVT_ROWS_READY_OPCODE;
+    hdr.fd_count = (uint8_t)VITRIN_VIEW_EVT_ROWS_READY_HAS_FD;
+    vitrin_frame_header_encode(&hdr, out);
+    size_t pos = VITRIN_HEADER_LEN;
+    vitrin_raw_write_u32(out + pos, msg->cookie);
+    pos += 4u;
+    /* fd: fd argument, never written to the byte buffer */
+    vitrin_raw_write_u32(out + pos, msg->size);
+    pos += 4u;
+    vitrin_raw_write_u32(out + pos, msg->version);
+    pos += 4u;
+    return (int32_t)size;
+}
+
+/* Decodes one complete frame's bytes (in/in_len -- exactly one frame, e.g.
+   already delimited by a transport layer using the header's own size field,
+   out of scope here) plus, iff HAS_FD below, the fd received alongside it
+   out-of-band (fd = -1 if none). On success writes the frame's object_id to
+   *out_object_id and the decoded message to *out and returns
+   VITRIN_DECODE_OK; otherwise returns a negative vitrin_decode_status_t and
+   leaves *out_object_id and *out unspecified.
+
+   docs/protocol/00-conventions.md 2.4/5.2 define fd_violation as two
+   independent disjuncts, both checked here: the header's own fd_count byte
+   disagreeing with this message's signature, and the out-of-band fd
+   parameter disagreeing with it. A hostile or buggy peer can make either
+   one lie without the other, so neither check substitutes for the other.
+
+   The header's opcode and size fields are validated in the same
+   defense-in-depth spirit: the dispatcher already selected this message by
+   opcode and delimited the frame by size, but a dispatcher bug (or a
+   header whose size field lies about the delivered byte count, fatal
+   `oversized` per conventions 2.1) must surface as an error here, not as a
+   silently mis-decoded message. */
+static inline vitrin_decode_status_t vitrin_view_evt_rows_ready_decode(
+    const uint8_t *in, size_t in_len, int fd,
+    uint32_t *out_object_id, vitrin_view_evt_rows_ready_t *out) {
+    int fd_present = (fd >= 0) ? 1 : 0;
+    if (fd_present != VITRIN_VIEW_EVT_ROWS_READY_HAS_FD) {
+        return VITRIN_DECODE_ERR_FD_MISMATCH;
+    }
+    vitrin_frame_header_t hdr;
+    vitrin_decode_status_t hdr_st = vitrin_frame_header_decode(in, in_len, &hdr);
+    if (hdr_st != VITRIN_DECODE_OK) {
+        return hdr_st;
+    }
+    if (hdr.opcode != VITRIN_VIEW_EVT_ROWS_READY_OPCODE) {
+        return VITRIN_DECODE_ERR_OPCODE_MISMATCH;
+    }
+    if ((size_t)hdr.size != in_len) {
+        return VITRIN_DECODE_ERR_SIZE_MISMATCH;
+    }
+    if (hdr.fd_count != (uint8_t)VITRIN_VIEW_EVT_ROWS_READY_HAS_FD) {
+        return VITRIN_DECODE_ERR_FD_MISMATCH;
+    }
+    size_t pos = VITRIN_HEADER_LEN;
+    vitrin_decode_status_t st_cookie = vitrin_raw_read_u32(in, in_len, &pos, &out->cookie);
+    if (st_cookie != VITRIN_DECODE_OK) { return st_cookie; }
+    out->fd = fd;
+    vitrin_decode_status_t st_size = vitrin_raw_read_u32(in, in_len, &pos, &out->size);
+    if (st_size != VITRIN_DECODE_OK) { return st_size; }
+    vitrin_decode_status_t st_version = vitrin_raw_read_u32(in, in_len, &pos, &out->version);
+    if (st_version != VITRIN_DECODE_OK) { return st_version; }
+    if (pos != in_len) {
+        return VITRIN_DECODE_ERR_TRAILING_BYTES;
+    }
+    *out_object_id = hdr.object_id;
+    return VITRIN_DECODE_OK;
+}
+
+/* Event `rows_unavailable` (opcode 3) on `vitrin_view`.
+ *
+ * an admitted request_rows that brought no rows
+ */
+typedef struct {
+    /* the request_rows this answers */
+    uint32_t cookie;
+    /* why there are no rows */
+    vitrin_view_rows_failure_t reason;
+} vitrin_view_evt_rows_unavailable_t;
+
+#define VITRIN_VIEW_EVT_ROWS_UNAVAILABLE_OPCODE ((uint8_t)3)
+#define VITRIN_VIEW_EVT_ROWS_UNAVAILABLE_HAS_FD 0
+/* First protocol version at which this message is defined (`message/@since`); */
+/* this opcode is not defined on a connection whose negotiated version is    */
+/* lower, where using it is fatal `invalid_opcode`.                          */
+#define VITRIN_VIEW_EVT_ROWS_UNAVAILABLE_SINCE 2u
+
+/* Encodes into a complete frame (header + argument payload). Returns the
+   number of bytes written (fits in an int32_t: the wire format's own u16
+   size field caps a frame at 65535 bytes), VITRIN_ENCODE_ERR_OVERFLOW if
+   out_capacity is too small or the frame would exceed 65535 bytes, or
+   VITRIN_ENCODE_ERR_STRING_TOO_LONG if a string argument exceeds its own
+   documented `(max N bytes)` bound. Nothing is written to `out` on either
+   error. Any fd argument is never written here -- send it out-of-band via
+   SCM_RIGHTS alongside these bytes. */
+static inline int32_t vitrin_view_evt_rows_unavailable_encode(const vitrin_view_evt_rows_unavailable_t *msg, uint32_t object_id, uint8_t *out, size_t out_capacity) {
+    uint64_t size = (uint64_t)VITRIN_HEADER_LEN + 4 + 4;
+    if (size > 0xffffu || size > (uint64_t)out_capacity) {
+        return VITRIN_ENCODE_ERR_OVERFLOW;
+    }
+    vitrin_frame_header_t hdr;
+    hdr.object_id = object_id;
+    hdr.size = (uint16_t)size;
+    hdr.opcode = VITRIN_VIEW_EVT_ROWS_UNAVAILABLE_OPCODE;
+    hdr.fd_count = (uint8_t)VITRIN_VIEW_EVT_ROWS_UNAVAILABLE_HAS_FD;
+    vitrin_frame_header_encode(&hdr, out);
+    size_t pos = VITRIN_HEADER_LEN;
+    vitrin_raw_write_u32(out + pos, msg->cookie);
+    pos += 4u;
+    vitrin_raw_write_u32(out + pos, (uint32_t)msg->reason);
+    pos += 4u;
+    return (int32_t)size;
+}
+
+/* Decodes one complete frame's bytes (in/in_len -- exactly one frame, e.g.
+   already delimited by a transport layer using the header's own size field,
+   out of scope here) plus, iff HAS_FD below, the fd received alongside it
+   out-of-band (fd = -1 if none). On success writes the frame's object_id to
+   *out_object_id and the decoded message to *out and returns
+   VITRIN_DECODE_OK; otherwise returns a negative vitrin_decode_status_t and
+   leaves *out_object_id and *out unspecified.
+
+   docs/protocol/00-conventions.md 2.4/5.2 define fd_violation as two
+   independent disjuncts, both checked here: the header's own fd_count byte
+   disagreeing with this message's signature, and the out-of-band fd
+   parameter disagreeing with it. A hostile or buggy peer can make either
+   one lie without the other, so neither check substitutes for the other.
+
+   The header's opcode and size fields are validated in the same
+   defense-in-depth spirit: the dispatcher already selected this message by
+   opcode and delimited the frame by size, but a dispatcher bug (or a
+   header whose size field lies about the delivered byte count, fatal
+   `oversized` per conventions 2.1) must surface as an error here, not as a
+   silently mis-decoded message. */
+static inline vitrin_decode_status_t vitrin_view_evt_rows_unavailable_decode(
+    const uint8_t *in, size_t in_len, int fd,
+    uint32_t *out_object_id, vitrin_view_evt_rows_unavailable_t *out) {
+    int fd_present = (fd >= 0) ? 1 : 0;
+    if (fd_present != VITRIN_VIEW_EVT_ROWS_UNAVAILABLE_HAS_FD) {
+        return VITRIN_DECODE_ERR_FD_MISMATCH;
+    }
+    vitrin_frame_header_t hdr;
+    vitrin_decode_status_t hdr_st = vitrin_frame_header_decode(in, in_len, &hdr);
+    if (hdr_st != VITRIN_DECODE_OK) {
+        return hdr_st;
+    }
+    if (hdr.opcode != VITRIN_VIEW_EVT_ROWS_UNAVAILABLE_OPCODE) {
+        return VITRIN_DECODE_ERR_OPCODE_MISMATCH;
+    }
+    if ((size_t)hdr.size != in_len) {
+        return VITRIN_DECODE_ERR_SIZE_MISMATCH;
+    }
+    if (hdr.fd_count != (uint8_t)VITRIN_VIEW_EVT_ROWS_UNAVAILABLE_HAS_FD) {
+        return VITRIN_DECODE_ERR_FD_MISMATCH;
+    }
+    size_t pos = VITRIN_HEADER_LEN;
+    vitrin_decode_status_t st_cookie = vitrin_raw_read_u32(in, in_len, &pos, &out->cookie);
+    if (st_cookie != VITRIN_DECODE_OK) { return st_cookie; }
+    uint32_t reason_raw;
+    vitrin_decode_status_t st_reason = vitrin_raw_read_u32(in, in_len, &pos, &reason_raw);
+    if (st_reason != VITRIN_DECODE_OK) { return st_reason; }
+    if (!vitrin_view_rows_failure_is_valid(reason_raw)) { return VITRIN_DECODE_ERR_INVALID_ENUM; }
+    out->reason = (vitrin_view_rows_failure_t)reason_raw;
     if (pos != in_len) {
         return VITRIN_DECODE_ERR_TRAILING_BYTES;
     }
@@ -6598,6 +6950,209 @@ static inline vitrin_decode_status_t vitrin_shim_surface_req_mark_described_deco
     return VITRIN_DECODE_OK;
 }
 
+/* Request `push_rows` (opcode 6) on `vitrin_shim_surface`.
+ *
+ * answer one request_rows with the app's rows
+ */
+typedef struct {
+    /* the serial of the request_rows event this answers */
+    uint32_t serial;
+    /* sealed memfd holding the rows' payload (not present in the byte buffer; carried out-of-band via SCM_RIGHTS) */
+    int fd;
+    /* payload length in bytes */
+    uint32_t size;
+    /* the payload's serialization */
+    vitrin_view_tree_format_t format;
+} vitrin_shim_surface_req_push_rows_t;
+
+#define VITRIN_SHIM_SURFACE_REQ_PUSH_ROWS_OPCODE ((uint8_t)6)
+#define VITRIN_SHIM_SURFACE_REQ_PUSH_ROWS_HAS_FD 1
+/* First protocol version at which this message is defined (`message/@since`); */
+/* this opcode is not defined on a connection whose negotiated version is    */
+/* lower, where using it is fatal `invalid_opcode`.                          */
+#define VITRIN_SHIM_SURFACE_REQ_PUSH_ROWS_SINCE 2u
+
+/* Encodes into a complete frame (header + argument payload). Returns the
+   number of bytes written (fits in an int32_t: the wire format's own u16
+   size field caps a frame at 65535 bytes), VITRIN_ENCODE_ERR_OVERFLOW if
+   out_capacity is too small or the frame would exceed 65535 bytes, or
+   VITRIN_ENCODE_ERR_STRING_TOO_LONG if a string argument exceeds its own
+   documented `(max N bytes)` bound. Nothing is written to `out` on either
+   error. Any fd argument is never written here -- send it out-of-band via
+   SCM_RIGHTS alongside these bytes. */
+static inline int32_t vitrin_shim_surface_req_push_rows_encode(const vitrin_shim_surface_req_push_rows_t *msg, uint32_t object_id, uint8_t *out, size_t out_capacity) {
+    uint64_t size = (uint64_t)VITRIN_HEADER_LEN + 4 + 4 + 4;
+    if (size > 0xffffu || size > (uint64_t)out_capacity) {
+        return VITRIN_ENCODE_ERR_OVERFLOW;
+    }
+    vitrin_frame_header_t hdr;
+    hdr.object_id = object_id;
+    hdr.size = (uint16_t)size;
+    hdr.opcode = VITRIN_SHIM_SURFACE_REQ_PUSH_ROWS_OPCODE;
+    hdr.fd_count = (uint8_t)VITRIN_SHIM_SURFACE_REQ_PUSH_ROWS_HAS_FD;
+    vitrin_frame_header_encode(&hdr, out);
+    size_t pos = VITRIN_HEADER_LEN;
+    vitrin_raw_write_u32(out + pos, msg->serial);
+    pos += 4u;
+    /* fd: fd argument, never written to the byte buffer */
+    vitrin_raw_write_u32(out + pos, msg->size);
+    pos += 4u;
+    vitrin_raw_write_u32(out + pos, (uint32_t)msg->format);
+    pos += 4u;
+    return (int32_t)size;
+}
+
+/* Decodes one complete frame's bytes (in/in_len -- exactly one frame, e.g.
+   already delimited by a transport layer using the header's own size field,
+   out of scope here) plus, iff HAS_FD below, the fd received alongside it
+   out-of-band (fd = -1 if none). On success writes the frame's object_id to
+   *out_object_id and the decoded message to *out and returns
+   VITRIN_DECODE_OK; otherwise returns a negative vitrin_decode_status_t and
+   leaves *out_object_id and *out unspecified.
+
+   docs/protocol/00-conventions.md 2.4/5.2 define fd_violation as two
+   independent disjuncts, both checked here: the header's own fd_count byte
+   disagreeing with this message's signature, and the out-of-band fd
+   parameter disagreeing with it. A hostile or buggy peer can make either
+   one lie without the other, so neither check substitutes for the other.
+
+   The header's opcode and size fields are validated in the same
+   defense-in-depth spirit: the dispatcher already selected this message by
+   opcode and delimited the frame by size, but a dispatcher bug (or a
+   header whose size field lies about the delivered byte count, fatal
+   `oversized` per conventions 2.1) must surface as an error here, not as a
+   silently mis-decoded message. */
+static inline vitrin_decode_status_t vitrin_shim_surface_req_push_rows_decode(
+    const uint8_t *in, size_t in_len, int fd,
+    uint32_t *out_object_id, vitrin_shim_surface_req_push_rows_t *out) {
+    int fd_present = (fd >= 0) ? 1 : 0;
+    if (fd_present != VITRIN_SHIM_SURFACE_REQ_PUSH_ROWS_HAS_FD) {
+        return VITRIN_DECODE_ERR_FD_MISMATCH;
+    }
+    vitrin_frame_header_t hdr;
+    vitrin_decode_status_t hdr_st = vitrin_frame_header_decode(in, in_len, &hdr);
+    if (hdr_st != VITRIN_DECODE_OK) {
+        return hdr_st;
+    }
+    if (hdr.opcode != VITRIN_SHIM_SURFACE_REQ_PUSH_ROWS_OPCODE) {
+        return VITRIN_DECODE_ERR_OPCODE_MISMATCH;
+    }
+    if ((size_t)hdr.size != in_len) {
+        return VITRIN_DECODE_ERR_SIZE_MISMATCH;
+    }
+    if (hdr.fd_count != (uint8_t)VITRIN_SHIM_SURFACE_REQ_PUSH_ROWS_HAS_FD) {
+        return VITRIN_DECODE_ERR_FD_MISMATCH;
+    }
+    size_t pos = VITRIN_HEADER_LEN;
+    vitrin_decode_status_t st_serial = vitrin_raw_read_u32(in, in_len, &pos, &out->serial);
+    if (st_serial != VITRIN_DECODE_OK) { return st_serial; }
+    out->fd = fd;
+    vitrin_decode_status_t st_size = vitrin_raw_read_u32(in, in_len, &pos, &out->size);
+    if (st_size != VITRIN_DECODE_OK) { return st_size; }
+    uint32_t format_raw;
+    vitrin_decode_status_t st_format = vitrin_raw_read_u32(in, in_len, &pos, &format_raw);
+    if (st_format != VITRIN_DECODE_OK) { return st_format; }
+    if (!vitrin_view_tree_format_is_valid(format_raw)) { return VITRIN_DECODE_ERR_INVALID_ENUM; }
+    out->format = (vitrin_view_tree_format_t)format_raw;
+    if (pos != in_len) {
+        return VITRIN_DECODE_ERR_TRAILING_BYTES;
+    }
+    *out_object_id = hdr.object_id;
+    return VITRIN_DECODE_OK;
+}
+
+/* Request `decline_rows` (opcode 7) on `vitrin_shim_surface`.
+ *
+ * answer one request_rows: the app offers no rows
+ */
+typedef struct {
+    /* the serial of the request_rows event this answers */
+    uint32_t serial;
+} vitrin_shim_surface_req_decline_rows_t;
+
+#define VITRIN_SHIM_SURFACE_REQ_DECLINE_ROWS_OPCODE ((uint8_t)7)
+#define VITRIN_SHIM_SURFACE_REQ_DECLINE_ROWS_HAS_FD 0
+/* First protocol version at which this message is defined (`message/@since`); */
+/* this opcode is not defined on a connection whose negotiated version is    */
+/* lower, where using it is fatal `invalid_opcode`.                          */
+#define VITRIN_SHIM_SURFACE_REQ_DECLINE_ROWS_SINCE 2u
+
+/* Encodes into a complete frame (header + argument payload). Returns the
+   number of bytes written (fits in an int32_t: the wire format's own u16
+   size field caps a frame at 65535 bytes), VITRIN_ENCODE_ERR_OVERFLOW if
+   out_capacity is too small or the frame would exceed 65535 bytes, or
+   VITRIN_ENCODE_ERR_STRING_TOO_LONG if a string argument exceeds its own
+   documented `(max N bytes)` bound. Nothing is written to `out` on either
+   error. Any fd argument is never written here -- send it out-of-band via
+   SCM_RIGHTS alongside these bytes. */
+static inline int32_t vitrin_shim_surface_req_decline_rows_encode(const vitrin_shim_surface_req_decline_rows_t *msg, uint32_t object_id, uint8_t *out, size_t out_capacity) {
+    uint64_t size = (uint64_t)VITRIN_HEADER_LEN + 4;
+    if (size > 0xffffu || size > (uint64_t)out_capacity) {
+        return VITRIN_ENCODE_ERR_OVERFLOW;
+    }
+    vitrin_frame_header_t hdr;
+    hdr.object_id = object_id;
+    hdr.size = (uint16_t)size;
+    hdr.opcode = VITRIN_SHIM_SURFACE_REQ_DECLINE_ROWS_OPCODE;
+    hdr.fd_count = (uint8_t)VITRIN_SHIM_SURFACE_REQ_DECLINE_ROWS_HAS_FD;
+    vitrin_frame_header_encode(&hdr, out);
+    size_t pos = VITRIN_HEADER_LEN;
+    vitrin_raw_write_u32(out + pos, msg->serial);
+    pos += 4u;
+    return (int32_t)size;
+}
+
+/* Decodes one complete frame's bytes (in/in_len -- exactly one frame, e.g.
+   already delimited by a transport layer using the header's own size field,
+   out of scope here) plus, iff HAS_FD below, the fd received alongside it
+   out-of-band (fd = -1 if none). On success writes the frame's object_id to
+   *out_object_id and the decoded message to *out and returns
+   VITRIN_DECODE_OK; otherwise returns a negative vitrin_decode_status_t and
+   leaves *out_object_id and *out unspecified.
+
+   docs/protocol/00-conventions.md 2.4/5.2 define fd_violation as two
+   independent disjuncts, both checked here: the header's own fd_count byte
+   disagreeing with this message's signature, and the out-of-band fd
+   parameter disagreeing with it. A hostile or buggy peer can make either
+   one lie without the other, so neither check substitutes for the other.
+
+   The header's opcode and size fields are validated in the same
+   defense-in-depth spirit: the dispatcher already selected this message by
+   opcode and delimited the frame by size, but a dispatcher bug (or a
+   header whose size field lies about the delivered byte count, fatal
+   `oversized` per conventions 2.1) must surface as an error here, not as a
+   silently mis-decoded message. */
+static inline vitrin_decode_status_t vitrin_shim_surface_req_decline_rows_decode(
+    const uint8_t *in, size_t in_len, int fd,
+    uint32_t *out_object_id, vitrin_shim_surface_req_decline_rows_t *out) {
+    int fd_present = (fd >= 0) ? 1 : 0;
+    if (fd_present != VITRIN_SHIM_SURFACE_REQ_DECLINE_ROWS_HAS_FD) {
+        return VITRIN_DECODE_ERR_FD_MISMATCH;
+    }
+    vitrin_frame_header_t hdr;
+    vitrin_decode_status_t hdr_st = vitrin_frame_header_decode(in, in_len, &hdr);
+    if (hdr_st != VITRIN_DECODE_OK) {
+        return hdr_st;
+    }
+    if (hdr.opcode != VITRIN_SHIM_SURFACE_REQ_DECLINE_ROWS_OPCODE) {
+        return VITRIN_DECODE_ERR_OPCODE_MISMATCH;
+    }
+    if ((size_t)hdr.size != in_len) {
+        return VITRIN_DECODE_ERR_SIZE_MISMATCH;
+    }
+    if (hdr.fd_count != (uint8_t)VITRIN_SHIM_SURFACE_REQ_DECLINE_ROWS_HAS_FD) {
+        return VITRIN_DECODE_ERR_FD_MISMATCH;
+    }
+    size_t pos = VITRIN_HEADER_LEN;
+    vitrin_decode_status_t st_serial = vitrin_raw_read_u32(in, in_len, &pos, &out->serial);
+    if (st_serial != VITRIN_DECODE_OK) { return st_serial; }
+    if (pos != in_len) {
+        return VITRIN_DECODE_ERR_TRAILING_BYTES;
+    }
+    *out_object_id = hdr.object_id;
+    return VITRIN_DECODE_OK;
+}
+
 /* Event `frame_done` (opcode 0) on `vitrin_shim_surface`.
  *
  * frame pacing callback
@@ -6784,6 +7339,118 @@ static inline vitrin_decode_status_t vitrin_shim_surface_evt_buffer_done_decode(
     if (st_status != VITRIN_DECODE_OK) { return st_status; }
     if (!vitrin_shim_surface_buffer_status_is_valid(status_raw)) { return VITRIN_DECODE_ERR_INVALID_ENUM; }
     out->status = (vitrin_shim_surface_buffer_status_t)status_raw;
+    if (pos != in_len) {
+        return VITRIN_DECODE_ERR_TRAILING_BYTES;
+    }
+    *out_object_id = hdr.object_id;
+    return VITRIN_DECODE_OK;
+}
+
+/* Event `request_rows` (opcode 2) on `vitrin_shim_surface`.
+ *
+ * ask the app for a range of a list's rows
+ */
+typedef struct {
+    /* names this ask; strictly increasing on one connection */
+    uint32_t serial;
+    /* the container's source_key, in lowercase hex (max 510 bytes) */
+    vitrin_string_t source_key;
+    /* position_in_set of the first row asked for, from 0 */
+    uint32_t first;
+    /* how many rows are asked for, 1 to 4096 */
+    uint32_t count;
+} vitrin_shim_surface_evt_request_rows_t;
+
+#define VITRIN_SHIM_SURFACE_EVT_REQUEST_ROWS_OPCODE ((uint8_t)2)
+#define VITRIN_SHIM_SURFACE_EVT_REQUEST_ROWS_HAS_FD 0
+/* First protocol version at which this message is defined (`message/@since`); */
+/* this opcode is not defined on a connection whose negotiated version is    */
+/* lower, where using it is fatal `invalid_opcode`.                          */
+#define VITRIN_SHIM_SURFACE_EVT_REQUEST_ROWS_SINCE 2u
+
+/* Encodes into a complete frame (header + argument payload). Returns the
+   number of bytes written (fits in an int32_t: the wire format's own u16
+   size field caps a frame at 65535 bytes), VITRIN_ENCODE_ERR_OVERFLOW if
+   out_capacity is too small or the frame would exceed 65535 bytes, or
+   VITRIN_ENCODE_ERR_STRING_TOO_LONG if a string argument exceeds its own
+   documented `(max N bytes)` bound. Nothing is written to `out` on either
+   error. Any fd argument is never written here -- send it out-of-band via
+   SCM_RIGHTS alongside these bytes. */
+static inline int32_t vitrin_shim_surface_evt_request_rows_encode(const vitrin_shim_surface_evt_request_rows_t *msg, uint32_t object_id, uint8_t *out, size_t out_capacity) {
+    if (msg->source_key.len > 510u) {
+        return VITRIN_ENCODE_ERR_STRING_TOO_LONG;
+    }
+    uint64_t size = (uint64_t)VITRIN_HEADER_LEN + 4 + vitrin_raw_string_wire_len(msg->source_key.len) + 4 + 4;
+    if (size > 0xffffu || size > (uint64_t)out_capacity) {
+        return VITRIN_ENCODE_ERR_OVERFLOW;
+    }
+    vitrin_frame_header_t hdr;
+    hdr.object_id = object_id;
+    hdr.size = (uint16_t)size;
+    hdr.opcode = VITRIN_SHIM_SURFACE_EVT_REQUEST_ROWS_OPCODE;
+    hdr.fd_count = (uint8_t)VITRIN_SHIM_SURFACE_EVT_REQUEST_ROWS_HAS_FD;
+    vitrin_frame_header_encode(&hdr, out);
+    size_t pos = VITRIN_HEADER_LEN;
+    vitrin_raw_write_u32(out + pos, msg->serial);
+    pos += 4u;
+    pos += vitrin_raw_write_string(out + pos, msg->source_key);
+    vitrin_raw_write_u32(out + pos, msg->first);
+    pos += 4u;
+    vitrin_raw_write_u32(out + pos, msg->count);
+    pos += 4u;
+    return (int32_t)size;
+}
+
+/* Decodes one complete frame's bytes (in/in_len -- exactly one frame, e.g.
+   already delimited by a transport layer using the header's own size field,
+   out of scope here) plus, iff HAS_FD below, the fd received alongside it
+   out-of-band (fd = -1 if none). On success writes the frame's object_id to
+   *out_object_id and the decoded message to *out and returns
+   VITRIN_DECODE_OK; otherwise returns a negative vitrin_decode_status_t and
+   leaves *out_object_id and *out unspecified.
+
+   docs/protocol/00-conventions.md 2.4/5.2 define fd_violation as two
+   independent disjuncts, both checked here: the header's own fd_count byte
+   disagreeing with this message's signature, and the out-of-band fd
+   parameter disagreeing with it. A hostile or buggy peer can make either
+   one lie without the other, so neither check substitutes for the other.
+
+   The header's opcode and size fields are validated in the same
+   defense-in-depth spirit: the dispatcher already selected this message by
+   opcode and delimited the frame by size, but a dispatcher bug (or a
+   header whose size field lies about the delivered byte count, fatal
+   `oversized` per conventions 2.1) must surface as an error here, not as a
+   silently mis-decoded message. */
+static inline vitrin_decode_status_t vitrin_shim_surface_evt_request_rows_decode(
+    const uint8_t *in, size_t in_len, int fd,
+    uint32_t *out_object_id, vitrin_shim_surface_evt_request_rows_t *out) {
+    int fd_present = (fd >= 0) ? 1 : 0;
+    if (fd_present != VITRIN_SHIM_SURFACE_EVT_REQUEST_ROWS_HAS_FD) {
+        return VITRIN_DECODE_ERR_FD_MISMATCH;
+    }
+    vitrin_frame_header_t hdr;
+    vitrin_decode_status_t hdr_st = vitrin_frame_header_decode(in, in_len, &hdr);
+    if (hdr_st != VITRIN_DECODE_OK) {
+        return hdr_st;
+    }
+    if (hdr.opcode != VITRIN_SHIM_SURFACE_EVT_REQUEST_ROWS_OPCODE) {
+        return VITRIN_DECODE_ERR_OPCODE_MISMATCH;
+    }
+    if ((size_t)hdr.size != in_len) {
+        return VITRIN_DECODE_ERR_SIZE_MISMATCH;
+    }
+    if (hdr.fd_count != (uint8_t)VITRIN_SHIM_SURFACE_EVT_REQUEST_ROWS_HAS_FD) {
+        return VITRIN_DECODE_ERR_FD_MISMATCH;
+    }
+    size_t pos = VITRIN_HEADER_LEN;
+    vitrin_decode_status_t st_serial = vitrin_raw_read_u32(in, in_len, &pos, &out->serial);
+    if (st_serial != VITRIN_DECODE_OK) { return st_serial; }
+    vitrin_decode_status_t st_source_key = vitrin_raw_read_string(in, in_len, &pos, 510u, &out->source_key);
+    if (st_source_key != VITRIN_DECODE_OK) { return st_source_key; }
+    vitrin_decode_status_t st_first = vitrin_raw_read_u32(in, in_len, &pos, &out->first);
+    if (st_first != VITRIN_DECODE_OK) { return st_first; }
+    vitrin_decode_status_t st_count = vitrin_raw_read_u32(in, in_len, &pos, &out->count);
+    if (st_count != VITRIN_DECODE_OK) { return st_count; }
     if (pos != in_len) {
         return VITRIN_DECODE_ERR_TRAILING_BYTES;
     }

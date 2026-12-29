@@ -170,8 +170,13 @@ _Static_assert(VITRIN_SHIM_SEAT_EVT_REVEAL_NODE_OPCODE < VITRIN_SEAT_EVENT_SLOTS
  * `vitrin_actuator_pointer.reveal_node` is a request on the principal
  * connection, but `vitrin_shim_seat.reveal_node` IS a seat event, opcode 10,
  * and that interface's last. So VITRIN_SEAT_EVENT_SLOTS is derived from it
- * (now 11) and its assert is above. */
-_Static_assert(VITRIN_MESSAGE_COUNT == 68,
+ * (now 11) and its assert is above.
+ *
+ * Re-pinned 68 -> 74 by P2.5.7: `vitrin_view.request_rows`, `rows_ready` and
+ * `rows_unavailable` are principal messages, and `push_rows`, `decline_rows`
+ * and the event `request_rows` are on `vitrin_shim_surface`. No seat event
+ * among them, so the answer is no. */
+_Static_assert(VITRIN_MESSAGE_COUNT == 74,
 	"a message was appended to the IDL -- read the paragraph above before touching "
 	"delivered[]");
 

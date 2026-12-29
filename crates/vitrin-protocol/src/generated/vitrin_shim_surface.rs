@@ -678,6 +678,225 @@ pub mod requests {
             Ok((header.object_id, MarkDescribed {}))
         }
     }
+
+    /// Request `push_rows` (opcode 6) on `vitrin_shim_surface`.
+    ///
+    /// answer one request_rows with the app's rows
+    #[derive(Debug)]
+    pub struct PushRows {
+        /// the serial of the request_rows event this answers
+        pub serial: u32,
+        /// sealed memfd holding the rows' payload (not present in the byte buffer; carried out-of-band via SCM_RIGHTS)
+        pub fd: std::os::fd::OwnedFd,
+        /// payload length in bytes
+        pub size: u32,
+        /// the payload's serialization
+        pub format: crate::generated::vitrin_view::TreeFormat,
+    }
+
+    impl PushRows {
+        pub const OPCODE: u8 = 6;
+        pub const HAS_FD: bool = true;
+        /// First protocol version at which this message is defined (`message/@since`);
+        /// this opcode is not defined on a connection whose negotiated version is
+        /// lower, where using it is fatal `invalid_opcode`.
+        pub const SINCE: u32 = 2;
+
+        /// Encode into a complete frame (header + argument payload). The fd
+        /// argument, if this message has one, is not written here -- send it
+        /// out-of-band via `SCM_RIGHTS` alongside these bytes.
+        pub fn encode(&self, object_id: u32) -> Vec<u8> {
+            let mut out = Vec::new();
+            crate::wire::FrameHeader {
+                object_id,
+                size: 0,
+                opcode: Self::OPCODE,
+                fd_count: Self::HAS_FD as u8,
+            }
+            .encode_with_placeholder_size(&mut out);
+            crate::wire::write_uint(&mut out, self.serial);
+            crate::wire::write_uint(&mut out, self.size);
+            crate::wire::write_uint(&mut out, self.format.to_wire());
+            crate::wire::patch_size(&mut out);
+            out
+        }
+
+        /// Decode a complete frame (header + argument payload) plus, iff
+        /// `Self::HAS_FD`, the fd received alongside it out-of-band. Returns the
+        /// frame's `object_id` (routing data the caller's dispatcher needs)
+        /// alongside the decoded message.
+        ///
+        /// `docs/protocol/00-conventions.md` 2.4/5.2 define `fd_violation` as two
+        /// independent disjuncts, both checked here: the header's own `fd_count`
+        /// byte disagreeing with this message's signature, and the out-of-band
+        /// `fd` parameter disagreeing with it. A hostile or buggy peer can make
+        /// either one lie without the other, so neither check substitutes for
+        /// the other.
+        ///
+        /// The header's `opcode` and `size` fields are validated in the same
+        /// defense-in-depth spirit: the dispatcher already selected this message
+        /// type by opcode and delimited the frame by size, but a dispatcher bug
+        /// (or a header whose size field lies about the delivered byte count,
+        /// fatal `oversized` per conventions 2.1) must surface as an error here,
+        /// not as a silently mis-decoded message.
+        ///
+        /// `fd` may be any type that owns a descriptor. It is converted only
+        /// once the whole frame has been accepted, so on every error the
+        /// caller's own type is what gets dropped: a receiver that must not
+        /// close a peer's descriptor in place can say so with its type.
+        pub fn decode(
+            bytes: &[u8],
+            fd: Option<impl Into<std::os::fd::OwnedFd>>,
+        ) -> Result<(u32, Self), crate::error::DecodeError> {
+            if fd.is_some() != Self::HAS_FD {
+                return Err(crate::error::DecodeError::FdCountMismatch {
+                    expected: Self::HAS_FD as u8,
+                    actual: fd.is_some() as u8,
+                });
+            }
+            let header = crate::wire::FrameHeader::decode(bytes)?;
+            if header.opcode != Self::OPCODE {
+                return Err(crate::error::DecodeError::OpcodeMismatch {
+                    expected: Self::OPCODE,
+                    actual: header.opcode,
+                });
+            }
+            if header.size as usize != bytes.len() {
+                return Err(crate::error::DecodeError::SizeMismatch {
+                    declared: header.size,
+                    actual: bytes.len(),
+                });
+            }
+            if header.fd_count != Self::HAS_FD as u8 {
+                return Err(crate::error::DecodeError::FdCountMismatch {
+                    expected: Self::HAS_FD as u8,
+                    actual: header.fd_count,
+                });
+            }
+            #[allow(unused_mut)]
+            let mut pos = crate::wire::HEADER_LEN;
+            let serial = crate::wire::read_uint(bytes, &mut pos)?;
+            let fd = fd.expect("fd presence already validated above");
+            let size = crate::wire::read_uint(bytes, &mut pos)?;
+            let format = crate::generated::vitrin_view::TreeFormat::from_wire(
+                crate::wire::read_uint(bytes, &mut pos)?,
+            )?;
+            if pos != bytes.len() {
+                return Err(crate::error::DecodeError::TrailingBytes {
+                    consumed: pos,
+                    total: bytes.len(),
+                });
+            }
+            Ok((
+                header.object_id,
+                PushRows {
+                    serial,
+                    fd: fd.into(),
+                    size,
+                    format,
+                },
+            ))
+        }
+    }
+
+    /// Request `decline_rows` (opcode 7) on `vitrin_shim_surface`.
+    ///
+    /// answer one request_rows: the app offers no rows
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct DeclineRows {
+        /// the serial of the request_rows event this answers
+        pub serial: u32,
+    }
+
+    impl DeclineRows {
+        pub const OPCODE: u8 = 7;
+        pub const HAS_FD: bool = false;
+        /// First protocol version at which this message is defined (`message/@since`);
+        /// this opcode is not defined on a connection whose negotiated version is
+        /// lower, where using it is fatal `invalid_opcode`.
+        pub const SINCE: u32 = 2;
+
+        /// Encode into a complete frame (header + argument payload). The fd
+        /// argument, if this message has one, is not written here -- send it
+        /// out-of-band via `SCM_RIGHTS` alongside these bytes.
+        pub fn encode(&self, object_id: u32) -> Vec<u8> {
+            let mut out = Vec::new();
+            crate::wire::FrameHeader {
+                object_id,
+                size: 0,
+                opcode: Self::OPCODE,
+                fd_count: Self::HAS_FD as u8,
+            }
+            .encode_with_placeholder_size(&mut out);
+            crate::wire::write_uint(&mut out, self.serial);
+            crate::wire::patch_size(&mut out);
+            out
+        }
+
+        /// Decode a complete frame (header + argument payload) plus, iff
+        /// `Self::HAS_FD`, the fd received alongside it out-of-band. Returns the
+        /// frame's `object_id` (routing data the caller's dispatcher needs)
+        /// alongside the decoded message.
+        ///
+        /// `docs/protocol/00-conventions.md` 2.4/5.2 define `fd_violation` as two
+        /// independent disjuncts, both checked here: the header's own `fd_count`
+        /// byte disagreeing with this message's signature, and the out-of-band
+        /// `fd` parameter disagreeing with it. A hostile or buggy peer can make
+        /// either one lie without the other, so neither check substitutes for
+        /// the other.
+        ///
+        /// The header's `opcode` and `size` fields are validated in the same
+        /// defense-in-depth spirit: the dispatcher already selected this message
+        /// type by opcode and delimited the frame by size, but a dispatcher bug
+        /// (or a header whose size field lies about the delivered byte count,
+        /// fatal `oversized` per conventions 2.1) must surface as an error here,
+        /// not as a silently mis-decoded message.
+        ///
+        /// `fd` may be any type that owns a descriptor. It is converted only
+        /// once the whole frame has been accepted, so on every error the
+        /// caller's own type is what gets dropped: a receiver that must not
+        /// close a peer's descriptor in place can say so with its type.
+        pub fn decode(
+            bytes: &[u8],
+            fd: Option<impl Into<std::os::fd::OwnedFd>>,
+        ) -> Result<(u32, Self), crate::error::DecodeError> {
+            if fd.is_some() != Self::HAS_FD {
+                return Err(crate::error::DecodeError::FdCountMismatch {
+                    expected: Self::HAS_FD as u8,
+                    actual: fd.is_some() as u8,
+                });
+            }
+            let header = crate::wire::FrameHeader::decode(bytes)?;
+            if header.opcode != Self::OPCODE {
+                return Err(crate::error::DecodeError::OpcodeMismatch {
+                    expected: Self::OPCODE,
+                    actual: header.opcode,
+                });
+            }
+            if header.size as usize != bytes.len() {
+                return Err(crate::error::DecodeError::SizeMismatch {
+                    declared: header.size,
+                    actual: bytes.len(),
+                });
+            }
+            if header.fd_count != Self::HAS_FD as u8 {
+                return Err(crate::error::DecodeError::FdCountMismatch {
+                    expected: Self::HAS_FD as u8,
+                    actual: header.fd_count,
+                });
+            }
+            #[allow(unused_mut)]
+            let mut pos = crate::wire::HEADER_LEN;
+            let serial = crate::wire::read_uint(bytes, &mut pos)?;
+            if pos != bytes.len() {
+                return Err(crate::error::DecodeError::TrailingBytes {
+                    consumed: pos,
+                    total: bytes.len(),
+                });
+            }
+            Ok((header.object_id, DeclineRows { serial }))
+        }
+    }
 }
 
 pub mod events {
@@ -883,6 +1102,125 @@ pub mod events {
                 });
             }
             Ok((header.object_id, BufferDone { buffer_id, status }))
+        }
+    }
+
+    /// Event `request_rows` (opcode 2) on `vitrin_shim_surface`.
+    ///
+    /// ask the app for a range of a list's rows
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RequestRows {
+        /// names this ask; strictly increasing on one connection
+        pub serial: u32,
+        /// the container's source_key, in lowercase hex (max 510 bytes)
+        pub source_key: String,
+        /// position_in_set of the first row asked for, from 0
+        pub first: u32,
+        /// how many rows are asked for, 1 to 4096
+        pub count: u32,
+    }
+
+    impl RequestRows {
+        pub const OPCODE: u8 = 2;
+        pub const HAS_FD: bool = false;
+        /// First protocol version at which this message is defined (`message/@since`);
+        /// this opcode is not defined on a connection whose negotiated version is
+        /// lower, where using it is fatal `invalid_opcode`.
+        pub const SINCE: u32 = 2;
+
+        /// Encode into a complete frame (header + argument payload). The fd
+        /// argument, if this message has one, is not written here -- send it
+        /// out-of-band via `SCM_RIGHTS` alongside these bytes.
+        pub fn encode(&self, object_id: u32) -> Vec<u8> {
+            let mut out = Vec::new();
+            crate::wire::FrameHeader {
+                object_id,
+                size: 0,
+                opcode: Self::OPCODE,
+                fd_count: Self::HAS_FD as u8,
+            }
+            .encode_with_placeholder_size(&mut out);
+            crate::wire::write_uint(&mut out, self.serial);
+            crate::wire::write_string(&mut out, &self.source_key, 510);
+            crate::wire::write_uint(&mut out, self.first);
+            crate::wire::write_uint(&mut out, self.count);
+            crate::wire::patch_size(&mut out);
+            out
+        }
+
+        /// Decode a complete frame (header + argument payload) plus, iff
+        /// `Self::HAS_FD`, the fd received alongside it out-of-band. Returns the
+        /// frame's `object_id` (routing data the caller's dispatcher needs)
+        /// alongside the decoded message.
+        ///
+        /// `docs/protocol/00-conventions.md` 2.4/5.2 define `fd_violation` as two
+        /// independent disjuncts, both checked here: the header's own `fd_count`
+        /// byte disagreeing with this message's signature, and the out-of-band
+        /// `fd` parameter disagreeing with it. A hostile or buggy peer can make
+        /// either one lie without the other, so neither check substitutes for
+        /// the other.
+        ///
+        /// The header's `opcode` and `size` fields are validated in the same
+        /// defense-in-depth spirit: the dispatcher already selected this message
+        /// type by opcode and delimited the frame by size, but a dispatcher bug
+        /// (or a header whose size field lies about the delivered byte count,
+        /// fatal `oversized` per conventions 2.1) must surface as an error here,
+        /// not as a silently mis-decoded message.
+        ///
+        /// `fd` may be any type that owns a descriptor. It is converted only
+        /// once the whole frame has been accepted, so on every error the
+        /// caller's own type is what gets dropped: a receiver that must not
+        /// close a peer's descriptor in place can say so with its type.
+        pub fn decode(
+            bytes: &[u8],
+            fd: Option<impl Into<std::os::fd::OwnedFd>>,
+        ) -> Result<(u32, Self), crate::error::DecodeError> {
+            if fd.is_some() != Self::HAS_FD {
+                return Err(crate::error::DecodeError::FdCountMismatch {
+                    expected: Self::HAS_FD as u8,
+                    actual: fd.is_some() as u8,
+                });
+            }
+            let header = crate::wire::FrameHeader::decode(bytes)?;
+            if header.opcode != Self::OPCODE {
+                return Err(crate::error::DecodeError::OpcodeMismatch {
+                    expected: Self::OPCODE,
+                    actual: header.opcode,
+                });
+            }
+            if header.size as usize != bytes.len() {
+                return Err(crate::error::DecodeError::SizeMismatch {
+                    declared: header.size,
+                    actual: bytes.len(),
+                });
+            }
+            if header.fd_count != Self::HAS_FD as u8 {
+                return Err(crate::error::DecodeError::FdCountMismatch {
+                    expected: Self::HAS_FD as u8,
+                    actual: header.fd_count,
+                });
+            }
+            #[allow(unused_mut)]
+            let mut pos = crate::wire::HEADER_LEN;
+            let serial = crate::wire::read_uint(bytes, &mut pos)?;
+            let source_key = crate::wire::read_string(bytes, &mut pos, 510)?;
+            let first = crate::wire::read_uint(bytes, &mut pos)?;
+            let count = crate::wire::read_uint(bytes, &mut pos)?;
+            if pos != bytes.len() {
+                return Err(crate::error::DecodeError::TrailingBytes {
+                    consumed: pos,
+                    total: bytes.len(),
+                });
+            }
+            Ok((
+                header.object_id,
+                RequestRows {
+                    serial,
+                    source_key,
+                    first,
+                    count,
+                },
+            ))
         }
     }
 }

@@ -22,7 +22,8 @@ its shim over the shim's own Wayland socket, with Wayland's framing and errors.
 
 1. **Connect and bind.** From the registry, bind `wl_compositor`, `wl_shm`
    and `xdg_wm_base` at the versions you use, and
-   `vitrin_semantic_manager_v1` at version 1. A shim
+   `vitrin_semantic_manager_v1` at version 1, or at version 2 if the app will
+   answer for the rows of its lists (step 8). A shim
    advertises the manager to every app it hosts. If it is absent, the app is
    not running under a Vitrin shim, and it simply sets no tree.
 2. **Make a window.** Create a `wl_surface`, give it the `xdg_toplevel` role,
@@ -54,10 +55,20 @@ its shim over the shim's own Wayland socket, with Wayland's framing and errors.
 7. **Stop describing.** `destroy` the semantic object, then commit. At that
    commit the surface has no tree; if it is the front window, the shim relays
    the empty tree for it.
+8. **Rows you do not draw (version 2 only).** A client that bound version 2 is
+   sent `rows_requested(serial, container, first, count)` when an agent wants
+   rows of a list, and owes one `set_rows(serial, fd, size, canonical_v1)` for
+   each. `container` is the `source_key` you gave the list's node. Answer from
+   your data, in the same payload and the same kind of memfd as a tree: a root
+   with that `source_key` and, below it, the rows from `first` on, at most
+   `count`, each with a row role and its `position_in_set`, and **no bounds on
+   any node**. Send fewer when the list ends or the rest does not fit. Send the
+   empty tree for a node whose rows you do not hand over. Do not draw, scroll or
+   commit because you were asked. An app that does not want any of this binds
+   version 1 and is never asked.
 
 Every refusal is a Wayland protocol error: `wl_display.error` names the object
-and the code, and the connection is closed. There are no events and no
-recoverable answers in version 1.
+and the code, and the connection is closed. There are no recoverable answers.
 
 ## 2. The payload: `canonical_v1`, byte by byte
 
@@ -100,6 +111,10 @@ rest of `vitrin_view.node_state` up to `invalid_spelling` 18, plus
 | `description` | 2 | UTF-8, at most 4096 bytes, no NUL |
 | `value` | 3 | UTF-8, at most 4096 bytes, no NUL |
 | `source_key` | `0x8001` | 1 to 255 opaque bytes: your own name for the node's object, the same for as long as the object lives, and unique in the payload |
+| `position_in_set` | 4 | u32: a row's place in its list, from 0 *(version 2)* |
+| `size_of_set` | 5 | u32: how many rows a `list`, `list_box` or `tree` has, drawn or not *(version 2)* |
+| `row_count` | 6 | u32: the same for a `table`, `grid` or `tree_grid` *(version 2)* |
+| `children_omitted` | `0x8002` | u32, never 0: how many of the node's children you left out of the tree *(version 2)* |
 
 A text over 4096 bytes goes in `text_run` children instead of a `value`, as
 [page 12](12-semantic-nodes.md#a-text-over-4096-bytes) says: the core then
@@ -170,6 +185,21 @@ prints.
 | 25 | `confidence` | B, with `confidence` (`0x8000`, one zero byte) on the button, between `name` and `source_key` | surface `invalid_tree` (3) |
 | 26 | `key-duplicate` | B, with the button's `source_key` "a" | surface `invalid_tree` (3) |
 | 27 | `synthetic` | B, with the button's states `[0x8001]` | surface `invalid_tree` (3) |
+
+A `set_rows` meets the same errors, in the same order, once its serial has been
+checked. Its cases, on an object of version 2 that was asked for `count` 3 rows
+from `first` 5 of the list whose `source_key` is "list":
+
+| # | Name | What the client sends | Error |
+|---|---|---|---|
+| 28 | `rows-unasked` | a good answer, with a serial it was never sent | surface `invalid_serial` (4) |
+| 29 | `rows-twice` | the good answer, twice | surface `invalid_serial` (4) |
+| 30 | `rows-bounds` | the good answer, with bounds on one row | surface `invalid_tree` (3) |
+| 31 | `rows-too-many` | rows 5 to 8, one more than `count` | surface `invalid_tree` (3) |
+| 32 | `rows-gap` | rows 5 and 7 | surface `invalid_tree` (3) |
+| 33 | `rows-wrong-root` | the good answer, with the root's `source_key` "other" | surface `invalid_tree` (3) |
+| 34 | `rows-not-a-row` | the good answer, with a `button` for a row | surface `invalid_tree` (3) |
+| 35 | `rows-over-16mib` | the good answer and zero bytes up to 16 MiB + 1 in all | surface `invalid_tree` (3) |
 
 "Manager" is `vitrin_semantic_manager_v1` and "surface" is
 `vitrin_semantic_surface_v1`. Cases 24 to 27 are page 15's three rules of this

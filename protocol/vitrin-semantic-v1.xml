@@ -47,12 +47,19 @@
     docs/protocol/15-vitrin-semantic-v1.md is its prose page; where the two
     disagree, this file's description text wins.
 
-    Warning: this is version 1 of an experimental protocol. A backward-
-    incompatible change is a new protocol name (vitrin_semantic_v2), never
-    a change to this one.
+    ROWS THAT ARE NOT DRAWN. A long list is drawn a few rows at a time, and
+    a tree describes what is drawn. Since version 2 the shim can ask the app
+    for a range of a list's rows (rows_requested), and the app hands them
+    over (set_rows) from its own data, with nothing on screen changing.
+    Binding version 2 is the offer: a shim never asks a client that bound
+    version 1, and such a client works exactly as before.
+
+    Warning: the _v1 in this protocol's names marks it as experimental. A
+    backward-incompatible change is a new protocol name
+    (vitrin_semantic_v2), never a change to this one.
   </description>
 
-  <interface name="vitrin_semantic_manager_v1" version="1">
+  <interface name="vitrin_semantic_manager_v1" version="2">
     <description summary="the shim's native tree global">
       The global a Vitrin shim advertises. A client binds it once and asks
       for one vitrin_semantic_surface_v1 per wl_surface it describes.
@@ -73,10 +80,11 @@
       <description summary="describe a wl_surface with a semantic tree">
         Creates the object through which the client sets the semantic tree
         of one wl_surface. A wl_surface has at most one; asking for a second
-        while the first exists is the protocol error surface_exists.
+        while the first exists is the protocol error surface_exists. Its
+        version is the version the client bound this global at.
 
-        Any wl_surface may have one, with or without a role. In version 1 a
-        shim relays only the tree of an xdg_toplevel's surface: a window is
+        Any wl_surface may have one, with or without a role. A shim relays
+        only the tree of an xdg_toplevel's surface: a window is
         described by its toplevel, and a window's popups and subsurfaces
         are nodes of its toplevel's tree, in the toplevel's coordinates (see
         set_tree). A tree on any other surface is held and never relayed.
@@ -87,7 +95,7 @@
     </request>
   </interface>
 
-  <interface name="vitrin_semantic_surface_v1" version="1">
+  <interface name="vitrin_semantic_surface_v1" version="2">
     <description summary="the semantic tree of one wl_surface">
       Carries the semantic tree of one wl_surface. Tree state is double-
       buffered, like a buffer: set_tree stages a pending tree, and the
@@ -126,7 +134,9 @@
       <entry name="invalid_fd" value="2"
         summary="fd is not a sealed memfd holding at least size bytes"/>
       <entry name="invalid_tree" value="3"
-        summary="the payload breaks a rule of docs/protocol/12-semantic-nodes.md or of set_tree"/>
+        summary="the payload breaks a rule of docs/protocol/12-semantic-nodes.md, of set_tree or of set_rows"/>
+      <entry name="invalid_serial" value="4" since="2"
+        summary="serial names no rows_requested that is still unanswered"/>
     </enum>
 
     <enum name="format">
@@ -182,7 +192,9 @@
         enums' values, and strings of valid UTF-8 within their bounds. Three
         rules are this protocol's own, because they are the rules a shim
         relaying the bytes unchanged must itself keep: a node carries only
-        the properties name, description, value and source_key; no two
+        the properties name, description, value and source_key, and since
+        version 2 also position_in_set, size_of_set, row_count and
+        children_omitted, which say what of a list is not in the tree; no two
         records carry the same source_key; and no node carries the state
         synthetic, which says the node was inferred from pixels rather than
         reported by its app. A payload that breaks any rule is the protocol
@@ -205,6 +217,84 @@
       <arg name="size" type="uint" summary="payload length in bytes"/>
       <arg name="format" type="uint" enum="format" summary="the payload's serialization"/>
     </request>
+
+    <request name="set_rows" since="2">
+      <description summary="answer one rows_requested">
+        Hands over the rows one rows_requested asked for, or says there are
+        none to hand over. Every rows_requested is answered by exactly one
+        set_rows; answers may come in any order. A serial that names no
+        rows_requested of this object still unanswered is the protocol error
+        invalid_serial.
+
+        An answer is not surface state. It is not staged, no wl_surface.commit
+        applies it, and it neither replaces nor changes the surface's current
+        tree. A client answers from its own data and does not draw, scroll or
+        otherwise change its window because it was asked.
+
+        fd, size and format are set_tree's, checked in the same order after
+        the serial and refused with the same errors, and the payload is held
+        to every rule set_tree states, version 2's properties included.
+
+        THE PAYLOAD is one of two:
+
+        - The empty tree says that the client does not hand over the rows of
+          the node it was asked about: it holds none by that key, or it draws
+          all of them anyway.
+        - Otherwise the root stands for the container and carries its key as
+          source_key, and SHOULD carry its total (size_of_set, or row_count
+          for a table, a grid or a tree_grid). The root's children are the
+          rows, at most count of them and nothing else, in order and without
+          a gap: each has the role row, list_item, list_box_option or
+          tree_item, and the n-th, counted from 0, has the position_in_set
+          first + n. What a row holds, such as its cells, is below it.
+
+        Handing over fewer rows than count is no error. The list may end
+        there, or the rest may not fit the payload's bounds or not be at
+        hand; the asker asks again from where the answer stopped. A root
+        with no children says there is no row to hand over from first on.
+
+        NO NODE HAS BOUNDS, the root included. That is what marks the rows
+        as not drawn: a row that is on screen now is handed over without
+        bounds too, because an answer says nothing about the screen. A
+        client SHOULD give a row the source_key it has, or will have, in a
+        tree.
+
+        A payload that breaks any of these rules is the protocol error
+        invalid_tree, and no part of it is relayed.
+      </description>
+      <arg name="serial" type="uint" summary="the serial of the rows_requested this answers"/>
+      <arg name="fd" type="fd" summary="sealed memfd holding the rows' payload"/>
+      <arg name="size" type="uint" summary="payload length in bytes"/>
+      <arg name="format" type="uint" enum="format" summary="the payload's serialization"/>
+    </request>
+
+    <event name="rows_requested" since="2">
+      <description summary="asks for a range of a list's rows, drawn or not">
+        Asks the client for the count rows from first on of one container: a
+        list, a table, a tree, or a row that has rows of its own. first is a
+        position_in_set, counted from 0. The client answers with one
+        set_rows carrying serial.
+
+        container is the source_key the client gave the container's node in
+        a tree it set on this surface. It is the client's own name, handed
+        back unread. The client's list may have changed since that tree; it
+        answers for the list as it is now, and for a key it no longer holds
+        with the empty tree.
+
+        count is 1 to 4096, and first + count is at most 0xffffffff. At most
+        16 of these are unanswered on one object at a time.
+
+        The client owes the answer whenever it can give it. Whoever asked
+        stops waiting after some seconds (the reference core: 5), and is told
+        that the app did not answer. An answer that comes later is still
+        owed and is no error, but nobody receives it, and the client is asked
+        nothing more until it has come.
+      </description>
+      <arg name="serial" type="uint" summary="names this ask; set_rows carries it back"/>
+      <arg name="container" type="array" summary="the source_key of the container's node, 1 to 255 bytes"/>
+      <arg name="first" type="uint" summary="position_in_set of the first row asked for, from 0"/>
+      <arg name="count" type="uint" summary="how many rows are asked for, 1 to 4096"/>
+    </event>
   </interface>
 
 </protocol>

@@ -475,6 +475,35 @@ check_rejected reveal-node-event-drops-origin \
 check_rejected reveal-node-source-key-without-bound \
   's|summary="the node.s source_key, in lowercase hex (max 510 bytes)"|summary="the source_key, in lowercase hex"|'
 
+# --- P2.5.7: rows an app has not drawn ----------------------------------------
+#
+# Six messages. The range of `count`, a sum over 32 bits and the rows' own rules
+# are values and bytes, not shapes of this document: they belong to the core's
+# and the shim's tests.
+
+check_rejected request-rows-since-zero \
+  's|<request name="request_rows" since="2">|<request name="request_rows" since="0">|'
+
+# The description is where the three terminals and their pairing are stated.
+check_rejected request-rows-without-description \
+  '/<request name="request_rows" since="2">/,/<\/request>/{/<description summary="ask the app for a range of a list.s rows, drawn or not">/,/<\/description>/d}'
+
+# An fd has no null form, which is why rows_unavailable is an event of its own.
+check_rejected rows-ready-fd-allow-null \
+  '/<event name="rows_ready" since="2">/,/<\/event>/{s|<arg name="fd" type="fd" |<arg name="fd" type="fd" allow-null="true" |}'
+
+# A reason is read by its number, so every entry states one.
+check_rejected rows-failure-entry-without-value \
+  's|<entry name="not_offered" value="1" |<entry name="not_offered" |'
+
+# The container's key is bounded as reveal_node's is.
+check_rejected shim-request-rows-source-key-without-bound \
+  's|summary="the container.s source_key, in lowercase hex (max 510 bytes)"|summary="the source_key, in lowercase hex"|'
+
+# Every argument carries a summary: decline_rows is nothing but its serial.
+check_rejected decline-rows-serial-without-summary \
+  '/<request name="decline_rows" since="2">/,/<\/request>/{s|<arg name="serial" type="uint" summary="[^"]*"/>|<arg name="serial" type="uint"/>|}'
+
 # Every argument carries a summary. retry_after_epoch's carries its
 # reservation for nodes in transition (P2.3.4).
 check_rejected stale-retry-after-epoch-without-summary \

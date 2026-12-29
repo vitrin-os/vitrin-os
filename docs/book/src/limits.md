@@ -2137,6 +2137,17 @@ container counts as in view. And only elements in the tree can be named: a row a
 long list has not drawn has none
 ([#415](https://github.com/vitrin-os/vitrin-os/issues/415)).
 
+**A long list may show an agent only the rows on screen.** Many apps describe
+only the rows they have drawn: of 10,000 rows GTK 4 gave 29, Firefox and
+Chromium 30, Qt's QML lists 39 (measured December 2026). The rest are not in
+the tree. When the app says how many rows there are, the SDK reports "20 of
+500", and a search that finds nothing names the lists that lack rows. When the
+app says nothing (GTK 3 lists, GTK 4.18, Qt), the list reads as unknown, and
+nothing warns. A web page's list reads as unknown even when all of it is there,
+because a browser fills in the number of rows it sees where the page gives none,
+and the two look alike. Vitrin itself holds at most 65,536 elements of one app
+and 256 levels, and marks where it stopped.
+
 **An agent sees at most the first mebibyte of one text.** An app's text is
 served whole up to 1 MiB (1,048,576 bytes), less when an interface as a whole
 is over the format's 16 MiB, and never less than its first 4096 bytes. A longer

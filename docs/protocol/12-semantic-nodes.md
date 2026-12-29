@@ -292,6 +292,7 @@ A child the app lists twice is in the tree once and is not omitted.
 | The list | What an agent knows |
 |---|---|
 | has `children_omitted` | **partial**: rows are missing |
+| has cells as its own children and no row (GTK 3 gives a tree view so) | **unknown**: its rows cannot be counted |
 | has a total larger than `n` | **partial**: `n` of the total |
 | has a total equal to `n` | **complete** |
 | has no total, or one smaller than `n` | **unknown**: MUST NOT be taken for complete |
@@ -304,12 +305,13 @@ that grows by a row leaves the epoch of every other row alone.
 
 **What the reference shim reads.** Over AT-SPI2, for these roles only: the
 object attributes `posinset`, `setsize` and `child-item-count`, and the Table
-interface's `NRows`. The total is the largest of them. Where the rows of one list
-disagree about it, as in a list of several groups that each number their own
-rows, it is sent only if it is larger than the rows given. It asks a list for
-`ChildCount` before its children, and reads one of over 4096 in parts, a tree
-going up after each part: one Qt call for the 1,000,000 rows of a list took
-9.8 seconds, in which the app did nothing else.
+interface's `NRows`. The total is the largest of them, except that a table
+row's `child-item-count` is not read: Firefox counts its cells there. Where the
+rows of one list disagree about it, as in a list of several groups that each
+number their own rows, it is sent only if it is larger than the rows given. It
+asks a list for `ChildCount` before its children, and reads one of over 4096 in
+parts, a tree going up after each part: one Qt call for the 1,000,000 rows of a
+list took 9.8 seconds, in which the app did nothing else.
 
 ### The source key
 

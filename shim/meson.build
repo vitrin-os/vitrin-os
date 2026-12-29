@@ -477,29 +477,30 @@ a11y_args = [
 inc = include_directories('include')
 shim_deps = [wlroots, wayland_server, pixman, xkbcommon, drm, sdbus]
 
+shim_sources = files(
+  'src/main.c',
+  'src/server.c',
+  'src/globals.c',
+  'src/output.c',
+  'src/xdg.c',
+  'src/seat.c',
+  'src/clipboard.c',
+  'src/constraint.c',
+  'src/idle.c',
+  'src/wire.c',
+  'src/upstream.c',
+  'src/ledger.c',
+  'src/designation.c',
+  'src/app_landlock.c',
+  'src/a11y_bus.c',
+  'src/a11y.c',
+  'src/a11y_norm.c',
+  'src/a11y_runs.c',
+  'src/semantic.c',
+)
 shim_exe = executable(
   'vitrin-shim',
-  files(
-    'src/main.c',
-    'src/server.c',
-    'src/globals.c',
-    'src/output.c',
-    'src/xdg.c',
-    'src/seat.c',
-    'src/clipboard.c',
-    'src/constraint.c',
-    'src/idle.c',
-    'src/wire.c',
-    'src/upstream.c',
-    'src/ledger.c',
-    'src/designation.c',
-    'src/app_landlock.c',
-    'src/a11y_bus.c',
-    'src/a11y.c',
-    'src/a11y_norm.c',
-    'src/a11y_runs.c',
-    'src/semantic.c',
-  ),
+  shim_sources,
   protocol_sources,
   protocol_headers,
   semantic_server_header,
@@ -1265,6 +1266,37 @@ test(
     solid_client,
   ],
   depends: [shim_exe, mock_core, solid_client],
+  timeout: 120,
+)
+
+# How many rows a list has, and what the shim left out of the tree (a11y.h, HOW
+# MANY ROWS and A VERY LARGE LIST), read back with the SDK's decoder. The shim is
+# built once more with two of its bounds lowered, so that the replayed app can
+# pass them: nothing else is this binary, and it is never installed. A COMPONENT
+# test, never gate evidence; SKIP (exit 77) as above.
+shim_small_mirror = executable(
+  'vitrin-shim-small-mirror',
+  shim_sources,
+  protocol_sources,
+  protocol_headers,
+  semantic_server_header,
+  semantic_code,
+  probe_catalogue_h,
+  include_directories: inc,
+  dependencies: shim_deps,
+  c_args: a11y_args + ['-DVITRIN_A11Y_MAX_NODES=400', '-DVITRIN_A11Y_PART=64'],
+  install: false,
+)
+test(
+  'a11y-list-rows',
+  find_program('python3'),
+  args: [
+    files('tests/a11y_rows.py'),
+    shim_small_mirror,
+    mock_core,
+    solid_client,
+  ],
+  depends: [shim_small_mirror, mock_core, solid_client],
   timeout: 120,
 )
 

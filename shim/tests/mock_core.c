@@ -127,6 +127,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -251,6 +252,9 @@ struct core {
 	 * an image library either. Converting to PNG is the viewer's problem. */
 	const char *dump_path;
 	uint64_t dump_at;
+	/* --tree-out: the last push_tree's payload, for a test that reads what the
+	 * shim says as an agent would, with the SDK's decoder. */
+	const char *tree_out;
 
 	/* --designate (P2.6.5, issue #189): the one core -> shim event that
 	 * carries a descriptor. `designate_fd` is opened before the fork as the
@@ -1435,6 +1439,27 @@ static uint64_t tree_digest(int fd, uint32_t size) {
 	return h;
 }
 
+/* --tree-out: replaced whole, so a reader never sees half of one. */
+static void write_tree(struct core *c, int fd, size_t size) {
+	char tmp[4096];
+	uint8_t *data = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+	FILE *out = NULL;
+	if (data != MAP_FAILED &&
+			snprintf(tmp, sizeof(tmp), "%s.tmp", c->tree_out) < (int)sizeof(tmp)) {
+		out = fopen(tmp, "wb");
+	}
+	bool ok = out != NULL && fwrite(data, 1, size, out) == size;
+	if (out != NULL && fclose(out) != 0) {
+		ok = false;
+	}
+	if (!ok || rename(tmp, c->tree_out) != 0) {
+		fail(c, "--tree-out: cannot write %s", c->tree_out);
+	}
+	if (data != MAP_FAILED) {
+		munmap(data, size);
+	}
+}
+
 /* push_tree (P2.1.5): the shim stages its semantic tree. The mock checks
  * the envelope push_tree's IDL makes the log-and-close condition
  * invalid_tree -- sealed, long enough, within 16 MiB, a strictly increasing
@@ -1479,6 +1504,9 @@ static void handle_push_tree(struct core *c, const uint8_t *f, size_t len, int f
 			(unsigned)count[0] | (unsigned)count[1] << 8 | (unsigned)count[2] << 16 |
 				(unsigned)count[3] << 24,
 			(unsigned long long)tree_digest(fd, req.size));
+		if (c->tree_out != NULL) {
+			write_tree(c, fd, req.size);
+		}
 	}
 	c->next_tree_source = 0; /* it names one push_tree (IDL) */
 	close(fd);
@@ -1681,7 +1709,7 @@ static void usage(void) {
 		"usage: mock-core [--realm NAME] [--size WxH] [--frames N] [--run-ms MS]\n"
 		"                 [--frame-delay MS] [--defer-release]\n"
 		"                 [--input SCRIPT] [--input-after-commits N]\n"
-		"                 [--dump-frame N:PATH]\n"
+		"                 [--dump-frame N:PATH] [--tree-out PATH]\n"
 		"                 [--designate PATH] [--designate-after-ms MS]\n"
 		"                 [--designate-count N] [--designate-interval-ms MS]\n"
 		"                 [--designate-mode read|read_write]\n"
@@ -1770,6 +1798,8 @@ int main(int argc, char **argv) {
 			designate_trigger[designate_triggers++] = argv[++i];
 		} else if (strcmp(argv[i], "--smuggle-fd") == 0) {
 			smuggle_fd = true;
+		} else if (strcmp(argv[i], "--tree-out") == 0 && i + 1 < argc) {
+			g_core.tree_out = argv[++i];
 		} else if (strcmp(argv[i], "--dump-frame") == 0 && i + 1 < argc) {
 			/* N:PATH -- the commit index to capture, then where to put it.
 			 * Which frame matters: frame 0 of a browser is usually blank,

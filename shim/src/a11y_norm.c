@@ -57,8 +57,16 @@ void vitrin_tree_begin(struct vitrin_tree_buf *b, uint32_t node_count, uint32_t 
 	put_u32(b, root);
 }
 
+/* A u32 property: its id, its length and its value. */
+#define COUNT_PROP_SIZE 12u
+
+static size_t n_counts(const struct vitrin_tree_node *n) {
+	return (size_t)n->has_position + (n->size_of_set > 0) + (n->row_count > 0) +
+	       (n->children_omitted > 0);
+}
+
 static size_t n_props(const struct vitrin_tree_node *n) {
-	return (n->name != NULL) + (n->description != NULL) + (n->value != NULL) +
+	return (n->name != NULL) + (n->description != NULL) + (n->value != NULL) + n_counts(n) +
 	       (n->source_key != NULL);
 }
 
@@ -69,6 +77,7 @@ size_t vitrin_tree_record_size(const struct vitrin_tree_node *n) {
 	size += n->description != NULL ? n->description_len : 0;
 	size += n->value != NULL ? n->value_len : 0;
 	size += n->source_key != NULL ? n->source_key_len : 0;
+	size += (COUNT_PROP_SIZE - 8) * n_counts(n);
 	return size;
 }
 
@@ -79,6 +88,14 @@ static void put_prop(struct vitrin_tree_buf *b, uint32_t id, const char *v, size
 	put_u32(b, id);
 	put_u32(b, (uint32_t)len);
 	put_bytes(b, v, len);
+}
+
+static void put_count(struct vitrin_tree_buf *b, uint32_t id, bool there, uint32_t v) {
+	if (there) {
+		put_u32(b, id);
+		put_u32(b, 4);
+		put_u32(b, v);
+	}
 }
 
 void vitrin_tree_put(struct vitrin_tree_buf *b, const struct vitrin_tree_node *n) {
@@ -99,13 +116,20 @@ void vitrin_tree_put(struct vitrin_tree_buf *b, const struct vitrin_tree_node *n
 		put_u32(b, n->kids[i]);
 	}
 	/* Strictly ascending property id: name (1), description (2), value (3),
-	 * source_key (0x8001). */
+	 * position_in_set (4), size_of_set (5), row_count (6), source_key (0x8001),
+	 * children_omitted (0x8002). */
 	put_u32(b, (uint32_t)n_props(n));
 	put_prop(b, VITRIN_VIEW_NODE_PROPERTY_NAME, n->name, n->name_len);
 	put_prop(b, VITRIN_VIEW_NODE_PROPERTY_DESCRIPTION, n->description, n->description_len);
 	put_prop(b, VITRIN_VIEW_NODE_PROPERTY_VALUE, n->value, n->value_len);
+	put_count(b, VITRIN_VIEW_NODE_PROPERTY_POSITION_IN_SET, n->has_position,
+		n->position_in_set);
+	put_count(b, VITRIN_VIEW_NODE_PROPERTY_SIZE_OF_SET, n->size_of_set > 0, n->size_of_set);
+	put_count(b, VITRIN_VIEW_NODE_PROPERTY_ROW_COUNT, n->row_count > 0, n->row_count);
 	put_prop(b, VITRIN_VIEW_NODE_PROPERTY_SOURCE_KEY, (const char *)n->source_key,
 		n->source_key_len);
+	put_count(b, VITRIN_VIEW_NODE_PROPERTY_CHILDREN_OMITTED, n->children_omitted > 0,
+		n->children_omitted);
 }
 
 /* ---- roles ----------------------------------------------------------------- */
@@ -289,11 +313,19 @@ enum {
 	R_CHECK_BOX = 7,
 	R_CHECK_MENU_ITEM = 8,
 	R_ENTRY = 79,
+	R_LIST = 31,
+	R_LIST_BOX = 98,
+	R_LIST_ITEM = 32,
 	R_RADIO_BUTTON = 44,
 	R_RADIO_MENU_ITEM = 45,
 	R_SWITCH = 130,
+	R_TABLE = 55,
+	R_TABLE_ROW = 90,
 	R_TEXT = 61,
 	R_TOGGLE_BUTTON = 62,
+	R_TREE = 65,
+	R_TREE_ITEM = 91,
+	R_TREE_TABLE = 66,
 };
 
 static bool has(const uint32_t st[2], unsigned bit) {
@@ -308,6 +340,14 @@ uint32_t vitrin_a11y_map_role(uint32_t atspi_role, const uint32_t atspi_states[2
 		return VITRIN_VIEW_NODE_ROLE_MULTILINE_TEXT_INPUT;
 	}
 	return role_map[atspi_role];
+}
+
+bool vitrin_a11y_is_list(uint32_t r) {
+	return r == R_LIST || r == R_LIST_BOX || r == R_TABLE || r == R_TREE || r == R_TREE_TABLE;
+}
+
+bool vitrin_a11y_is_row(uint32_t r) {
+	return r == R_LIST_ITEM || r == R_TABLE_ROW || r == R_TREE_ITEM;
 }
 
 /* ---- states ---------------------------------------------------------------- */
@@ -464,6 +504,14 @@ struct plan {
 	uint32_t id;
 	uint32_t runs; /* the first so many of its text's runs */
 	bool mark;     /* and the run that says the text goes on */
+	uint32_t depth;
+	uint32_t list; /* 1 + the nearest list or row above it; 0 when none is */
+	/* Of a list, or of a row with rows of its own (plan_rows). */
+	uint32_t rows;     /* rows of its that are in `nodes` */
+	uint32_t set_size; /* the largest any of them gave, or 0 */
+	bool mixed;        /* they do not all give the same */
+	bool markup;       /* it, or one of them, is an element of a web page */
+	uint32_t total;    /* the rows it has, or 0 when the app said no such thing */
 };
 
 /* Whether the node's text is in runs, not in its `value`. */
@@ -544,13 +592,28 @@ static void normalize(const struct vitrin_atspi_node *nodes, size_t i, size_t ke
 	for (size_t k = 0; k < nk; k++) {
 		kids[k] = plans[i].id + 1 + (uint32_t)k;
 	}
+	t->children_omitted = a->omitted;
 	for (size_t k = 0; k < a->n_kids; k++) {
 		if (a->kids[k] < kept) {
 			kids[nk++] = plans[a->kids[k]].id;
+		} else {
+			t->children_omitted++;
 		}
 	}
 	t->kids = kids;
 	t->n_kids = nk;
+	const struct plan *p = &plans[i], *list = p->list > 0 ? &plans[p->list - 1] : p;
+	/* A place counted among the elements that are there is no place in the
+	 * list: in a web page it goes with a total only. */
+	if (vitrin_a11y_is_row(a->role) && a->pos_in_set > 0 && (!list->markup || list->total > 0)) {
+		t->has_position = true;
+		t->position_in_set = a->pos_in_set - 1;
+	}
+	if (a->role == R_TABLE || a->role == R_TREE_TABLE) {
+		t->row_count = p->total;
+	} else {
+		t->size_of_set = p->total;
+	}
 	t->name_len = vitrin_a11y_clean_string(a->name, sc->name);
 	t->name = t->name_len > 0 ? sc->name : NULL;
 	t->description_len = vitrin_a11y_clean_string(a->desc, sc->desc);
@@ -561,6 +624,63 @@ static void normalize(const struct vitrin_atspi_node *nodes, size_t i, size_t ke
 	t->value = t->value_len > 0 ? sc->value : NULL;
 	t->source_key_len = source_key(a, sc->key);
 	t->source_key = t->source_key_len > 0 ? sc->key : NULL;
+}
+
+/* Rows that are not in the tree (P2.1.12; the schema page has the rules).
+ *
+ * AT-SPI says how many rows a list has in four places, and no toolkit in all of
+ * them: `setsize` on each row, `child-item-count` on the list, and the Table
+ * interface's NRows. Measured 2026-12-29: GTK 4.22 gives the first, from its
+ * model; Firefox the first two, and NRows for the rows in the page; GTK 3 the
+ * last, for its model. The total is the largest, so a list is called whole only
+ * if none of them says that there is more.
+ *
+ * It is dropped where it cannot tell a whole list from one with missing rows:
+ *
+ *   - In a web page, unless it is over the rows given. Firefox answers with the
+ *     number of elements when the page declares nothing, even for the
+ *     `aria-setsize="-1"` that says the page does not know: a virtualized list
+ *     of 20 drawn rows then says 20.
+ *   - Where a list's rows disagree (two groups, each numbering its own), unless
+ *     it is over them: the largest group's size may equal the rows given of all
+ *     of them by chance. */
+static void plan_rows(const struct vitrin_atspi_node *nodes, size_t n, struct plan *plans) {
+	for (size_t i = 0; i < n; i++) {
+		const struct vitrin_atspi_node *a = &nodes[i];
+		struct plan *p = &plans[i];
+		bool row = vitrin_a11y_is_row(a->role);
+		p->markup |= a->markup;
+		if (row && p->list > 0) {
+			struct plan *l = &plans[p->list - 1];
+			l->mixed |= l->rows > 0 && a->set_size != l->set_size;
+			l->set_size = a->set_size > l->set_size ? a->set_size : l->set_size;
+			l->markup |= a->markup;
+			l->rows++;
+		}
+		uint32_t list = row || vitrin_a11y_is_list(a->role) ? (uint32_t)i + 1 : p->list;
+		for (size_t k = 0; k < a->n_kids; k++) {
+			if (a->kids[k] < n) {
+				plans[a->kids[k]].list = list;
+				plans[a->kids[k]].depth = p->depth + 1;
+			}
+		}
+	}
+	for (size_t i = 0; i < n; i++) {
+		const struct vitrin_atspi_node *a = &nodes[i];
+		struct plan *p = &plans[i];
+		if (!vitrin_a11y_is_list(a->role) && !vitrin_a11y_is_row(a->role)) {
+			continue;
+		}
+		uint32_t items = a->role == R_TABLE_ROW ? 0 : a->item_count; /* its cells */
+		uint32_t total = p->set_size > items ? p->set_size : items;
+		total = total > a->n_rows ? total : a->n_rows;
+		/* What the page may have been counted to: what the shim left out of
+		 * the tree was in it. */
+		uint64_t given = (uint64_t)p->rows + (p->markup ? a->omitted : 0);
+		if (total > given || (total == given && !p->markup && !p->mixed)) {
+			p->total = total;
+		}
+	}
 }
 
 /* The runs that hold the first bytes of a text, as many as a `value` holds. */
@@ -620,10 +740,14 @@ bool vitrin_a11y_serialize(const struct vitrin_atspi_node *nodes, size_t n, uint
 		return false;
 	}
 
+	plan_rows(nodes, n, plans);
+
 	/* Pass 1: the longest preorder prefix within the bounds. Each record is
 	 * sized with its FULL child list, which filtering can only shorten, so
 	 * the kept prefix fits whatever the filter removes. A text in runs is
-	 * counted as its first runs and the mark. */
+	 * counted as its first runs and the mark. A cut leaves a mark on each node
+	 * that lost a child, all of them above the first one left out, so while more
+	 * nodes follow there is room for one on every node above the next. */
 	size_t kept = 0, total = VITRIN_TREE_HEADER_LEN, count = 0;
 	struct vitrin_tree_node t;
 	while (kept < n) {
@@ -639,12 +763,23 @@ bool vitrin_a11y_serialize(const struct vitrin_atspi_node *nodes, size_t n, uint
 			size += run_size(a, 0, NULL, 0, sc);
 			records += plans[kept].runs + 1;
 		}
-		if (total + size > VITRIN_TREE_MAX_BYTES || count + records > VITRIN_TREE_MAX_NODES) {
+		size_t marks = kept + 1 < n ? COUNT_PROP_SIZE * ((size_t)plans[kept].depth + 1) : 0;
+		if (total + size + marks > VITRIN_TREE_MAX_BYTES ||
+				count + records > VITRIN_TREE_MAX_NODES) {
 			break;
 		}
 		total += size;
 		count += records;
 		kept++;
+	}
+
+	for (size_t i = 0; i < kept; i++) {
+		for (size_t k = 0; nodes[i].omitted == 0 && k < nodes[i].n_kids; k++) {
+			if (nodes[i].kids[k] >= kept) {
+				total += COUNT_PROP_SIZE;
+				break;
+			}
+		}
 	}
 
 	/* Pass 2: the rest of the texts' runs, in what room that leaves, and every

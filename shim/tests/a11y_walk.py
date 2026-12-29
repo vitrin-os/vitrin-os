@@ -18,6 +18,11 @@ NULL_PATH = "/org/a11y/atspi/null"
 ACCESSIBLE = "org.a11y.atspi.Accessible"
 TEXT = "org.a11y.atspi.Text"
 COMPONENT = "org.a11y.atspi.Component"
+TABLE = "org.a11y.atspi.Table"
+#: The roles of a list and of a row of one (AtspiRole): the only nodes that
+#: are asked how many rows there are.
+LISTS = {31, 55, 65, 66, 98}  # list, table, tree, tree_table, list_box
+ROWS = {32, 90, 91}  # list_item, table_row, tree_item
 #: AtspiCoordType WINDOW: the collector reads the same (shim/src/a11y.c).
 COORD_TYPE_WINDOW = 1
 MAX_DEPTH = 256
@@ -51,6 +56,25 @@ def quote(s):
             out.append(byte)
     out += b'"'
     return bytes(out)
+
+
+def _count(v):
+    """An attribute that is a count, or 0."""
+    return int(v) if v.isascii() and v.isdigit() and int(v) < 2**31 else 0
+
+
+def _rows(conn, bus, path, role, ifaces):
+    """What a list or a row says of how many rows there are."""
+    attrs = _call(conn, bus, path, ACCESSIBLE, "GetAttributes", None, "(a{ss})")
+    said = attrs[0] if attrs else {}
+    n_rows = None
+    if role in LISTS and TABLE in ifaces:
+        n_rows = _call(conn, bus, path, "org.freedesktop.DBus.Properties", "Get",
+                       GLib.Variant("(ss)", (TABLE, "NRows")), "(v)")
+    counts = [_count(said.get(k, "")) for k in ("posinset", "setsize", "child-item-count")]
+    counts.append(max(n_rows[0], 0) if n_rows else 0)
+    counts.append(int(attrs is None or "tag" in said))
+    return b" rows=%d,%d,%d,%d,%d" % tuple(counts)
 
 
 def _node(conn, bus, path, depth, out):
@@ -87,6 +111,8 @@ def _node(conn, bus, path, depth, out):
         line += b" ext=%d,%d,%d,%d" % tuple(ext[0])
     else:
         line += b" ext=-"
+    if role and role[0] in LISTS | ROWS:
+        line += _rows(conn, bus, path, role[0], ifaces[0] if ifaces else [])
     out.append(line)
     for kbus, kpath in (kids[0] if kids else []):
         if kpath != NULL_PATH:

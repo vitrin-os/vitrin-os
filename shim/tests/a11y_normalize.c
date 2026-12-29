@@ -189,6 +189,15 @@ static size_t parse_dump(const char *path, struct pnode **out) {
 			}
 			p->n.has_extents = true;
 		}
+		/* Not in a dump recorded before the collector read it (P2.1.12). */
+		s = strstr(s, " rows=");
+		int markup = 0;
+		if (s != NULL && sscanf(s, " rows=%" SCNu32 ",%" SCNu32 ",%" SCNu32 ",%" SCNu32 ",%d",
+				&p->n.pos_in_set, &p->n.set_size, &p->n.item_count, &p->n.n_rows,
+				&markup) != 5) {
+			die("bad rows", line);
+		}
+		p->n.markup = markup != 0;
 		p->n.name = p->name;
 		p->n.desc = p->desc;
 		p->n.text = p->text;
@@ -999,6 +1008,174 @@ static int check_text_cut(void) {
 	return bad;
 }
 
+/* ---- rows that are not in the tree (P2.1.12; the schema page's section) ---- */
+
+/* The u32 property `id` of the record at `off`, or -1. */
+static int64_t count_of(const uint8_t *p, size_t off, uint32_t id) {
+	const uint8_t *q = p + off + 32;
+	q += 4 + 4 * rd32(q); /* states */
+	q += 4 + 4 * rd32(q); /* children */
+	uint32_t n = rd32(q);
+	q += 4;
+	for (uint32_t i = 0; i < n; i++) {
+		if (rd32(q) == id) {
+			return rd32(q + 4) == 4 ? (int64_t)rd32(q + 8) : -2;
+		}
+		q += 8 + rd32(q + 4);
+	}
+	return -1;
+}
+
+enum { LIST = 31, ITEM = 32, TABLE = 55, GROUP = 99, TREE = 65, TREE_ITEM = 91, ROW = 90,
+	CELL = 56 };
+
+/* A list of role `role` with `n` rows, each saying `set`, the first of them at
+ * place `pos`; and what the payload says of it. */
+struct rows_case {
+	const char *what;
+	uint32_t role, row, n, pos, set, items, n_rows, omitted;
+	bool markup;
+	int64_t total, first; /* wanted; -1: no such property */
+};
+
+static int check_rows(void) {
+	static const struct rows_case cases[] = {
+		{"20 of 500, from each row (GTK 4.22)", LIST, ITEM, 20, 101, 500, 0, 0, 0, false, 500, 100},
+		{"every row, from each row", LIST, ITEM, 20, 1, 20, 0, 0, 0, false, 20, 0},
+		{"a list that says nothing", LIST, ITEM, 20, 0, 0, 0, 0, 0, false, -1, -1},
+		{"20 of 500, declared by a page", LIST, ITEM, 20, 101, 500, 0, 0, 0, true, 500, 100},
+		{"20 of 500, on the list", 98, ITEM, 20, 101, 500, 500, 0, 0, true, 500, 100},
+		{"a page that declares nothing", LIST, ITEM, 20, 1, 20, 20, 0, 0, true, -1, -1},
+		{"a table's own count", TABLE, ROW, 4, 0, 0, 0, 60, 0, false, 60, -1},
+		{"a table of a page, declared", TABLE, ROW, 4, 9, 500, 500, 4, 0, true, 500, 8},
+		{"a table of a page, not declared", TABLE, ROW, 4, 1, 4, 4, 4, 0, true, -1, -1},
+		{"a total under the rows given", LIST, ITEM, 20, 1, 3, 0, 0, 0, false, -1, 0},
+		{"a list still being read", LIST, ITEM, 20, 1, 9000, 0, 0, 8980, false, 9000, 0},
+		{"... in a page that declares nothing", LIST, ITEM, 20, 1, 9000, 9000, 0, 8980, true, -1, -1},
+	};
+	int bad = 0;
+	uint32_t kids[64];
+	size_t len = 0, kept = 0;
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		const struct rows_case *c = &cases[i];
+		struct vitrin_atspi_node nodes[64] = {{.role = c->role, .item_count = c->items,
+			.n_rows = c->n_rows, .omitted = c->omitted, .markup = c->markup, .kids = kids,
+			.n_kids = c->n}};
+		for (uint32_t k = 0; k < c->n; k++) {
+			kids[k] = k + 1;
+			nodes[k + 1] = (struct vitrin_atspi_node){.role = c->row, .set_size = c->set,
+				.pos_in_set = c->pos > 0 ? c->pos + k : 0, .markup = c->markup};
+		}
+		uint8_t *p = encode(nodes, c->n + 1, &len, &kept);
+		bool table = c->role == TABLE;
+		size_t row = VITRIN_TREE_HEADER_LEN;
+		(void)read_rec(p, &row);
+		int64_t total = count_of(p, VITRIN_TREE_HEADER_LEN,
+			table ? VITRIN_VIEW_NODE_PROPERTY_ROW_COUNT : VITRIN_VIEW_NODE_PROPERTY_SIZE_OF_SET);
+		int64_t other = count_of(p, VITRIN_TREE_HEADER_LEN,
+			table ? VITRIN_VIEW_NODE_PROPERTY_SIZE_OF_SET : VITRIN_VIEW_NODE_PROPERTY_ROW_COUNT);
+		int64_t first = count_of(p, row, VITRIN_VIEW_NODE_PROPERTY_POSITION_IN_SET);
+		int64_t left = count_of(p, VITRIN_TREE_HEADER_LEN, VITRIN_VIEW_NODE_PROPERTY_CHILDREN_OMITTED);
+		if (total != c->total || first != c->first || other != -1 ||
+				left != (c->omitted > 0 ? (int64_t)c->omitted : -1)) {
+			fprintf(stderr, "FAIL: %s: total %" PRId64 " (want %" PRId64 "), first row at %" PRId64
+				" (want %" PRId64 "), %" PRId64 " omitted\n", c->what, total, c->total, first,
+				c->first, left);
+			bad++;
+		}
+		free(p);
+	}
+
+	/* Groups number their own rows: 2 and 2 of 4 are four rows, and four is
+	 * no total of theirs. And a tree's row has rows of its own. */
+	static const uint32_t two[] = {1, 4}, a[] = {2, 3}, b[] = {5, 6};
+	struct vitrin_atspi_node groups[] = {
+		{.role = LIST, .kids = two, .n_kids = 2},
+		{.role = GROUP, .kids = a, .n_kids = 2},
+		{.role = ITEM, .set_size = 2}, {.role = ITEM, .set_size = 2},
+		{.role = GROUP, .kids = b, .n_kids = 2},
+		{.role = ITEM, .set_size = 4}, {.role = ITEM, .set_size = 4},
+	};
+	uint8_t *p = encode(groups, 7, &len, &kept);
+	if (count_of(p, VITRIN_TREE_HEADER_LEN, VITRIN_VIEW_NODE_PROPERTY_SIZE_OF_SET) != -1) {
+		bad += fail("two groups' own sizes are taken for the list's");
+	}
+	free(p);
+	static const uint32_t row[] = {1}, cell[] = {2};
+	struct vitrin_atspi_node table[] = {
+		{.role = TABLE, .kids = row, .n_kids = 1},
+		{.role = ROW, .item_count = 7, .markup = true, .kids = cell, .n_kids = 1},
+		{.role = CELL, .markup = true},
+	};
+	p = encode(table, 3, &len, &kept);
+	size_t at_row = VITRIN_TREE_HEADER_LEN;
+	(void)read_rec(p, &at_row);
+	if (count_of(p, at_row, VITRIN_VIEW_NODE_PROPERTY_SIZE_OF_SET) != -1) {
+		bad += fail("the number of a table row's cells is taken for rows of its own");
+	}
+	free(p);
+	static const uint32_t top[] = {1}, in[] = {2}, under[] = {3, 4};
+	struct vitrin_atspi_node tree[] = {
+		{.role = TREE, .kids = top, .n_kids = 1},
+		{.role = TREE_ITEM, .set_size = 1, .kids = in, .n_kids = 1},
+		{.role = GROUP, .kids = under, .n_kids = 2},
+		{.role = TREE_ITEM, .set_size = 9}, {.role = TREE_ITEM, .set_size = 9},
+	};
+	p = encode(tree, 5, &len, &kept);
+	size_t item = VITRIN_TREE_HEADER_LEN;
+	(void)read_rec(p, &item);
+	if (count_of(p, VITRIN_TREE_HEADER_LEN, VITRIN_VIEW_NODE_PROPERTY_SIZE_OF_SET) != 1 ||
+			count_of(p, item, VITRIN_VIEW_NODE_PROPERTY_SIZE_OF_SET) != 9) {
+		bad += fail("a tree's own rows and a row's rows are not counted apart");
+	}
+	free(p);
+
+	/* The payload's own cut, by nodes and then by bytes: the list, two levels
+	 * down, says how many of its rows went, and nothing else says anything. */
+	for (int heavy = 0; heavy < 2; heavy++) {
+		size_t n = VITRIN_TREE_MAX_NODES + 500;
+		struct vitrin_atspi_node *big = calloc(n, sizeof(*big));
+		uint32_t *ids = calloc(n, sizeof(*ids));
+		char *name = malloc(VITRIN_TREE_MAX_STRING + 1);
+		memset(name, 'n', VITRIN_TREE_MAX_STRING);
+		name[VITRIN_TREE_MAX_STRING] = '\0';
+		for (size_t i = 0; i < n; i++) {
+			ids[i] = (uint32_t)i;
+			big[i] = (struct vitrin_atspi_node){.role = i < 2 ? 39 : i == 2 ? LIST : ITEM,
+				.name = heavy ? name : NULL};
+		}
+		big[0].kids = &ids[1];
+		big[1].kids = &ids[2];
+		big[0].n_kids = big[1].n_kids = 1;
+		big[2].kids = &ids[3];
+		big[2].n_kids = n - 3;
+		p = encode(big, n, &len, &kept);
+		size_t off = VITRIN_TREE_HEADER_LEN, marks = 0;
+		int64_t left = -1;
+		for (size_t i = 0; i < kept; i++) {
+			int64_t v = count_of(p, off, VITRIN_VIEW_NODE_PROPERTY_CHILDREN_OMITTED);
+			marks += v != -1;
+			left = i == 2 ? v : left;
+			(void)read_rec(p, &off);
+		}
+		if (kept >= n || marks != 1 || left != (int64_t)(n - kept) || off != len ||
+				len > VITRIN_TREE_MAX_BYTES || (!heavy && kept != VITRIN_TREE_MAX_NODES)) {
+			fprintf(stderr, "FAIL: a list cut at %zu of %zu nodes (%zu bytes) has %zu marks, "
+				"its own %" PRId64 "\n", kept, n, len, marks, left);
+			bad++;
+		}
+		free(p);
+		free(name);
+		free(ids);
+		free(big);
+	}
+	if (bad == 0) {
+		printf("ok: a list's total is the app's word and never a count of its rows; a cut tree "
+		       "says where\n");
+	}
+	return bad;
+}
+
 static int cmp_str(const void *a, const void *b) {
 	return strcmp(*(char *const *)a, *(char *const *)b);
 }
@@ -1007,7 +1184,8 @@ static int check_dir(const char *dir) {
 	bool regen = getenv("VITRIN_REGEN_GOLDEN") != NULL &&
 		     strcmp(getenv("VITRIN_REGEN_GOLDEN"), "1") == 0;
 	int bad = check_worked_examples() + check_edges() + check_bounds() + check_two_runs() +
-		  check_run_edits() + check_growing() + check_document() + check_text_cut();
+		  check_run_edits() + check_growing() + check_document() + check_text_cut() +
+		  check_rows();
 	DIR *d = opendir(dir);
 	if (d == NULL) {
 		die("cannot open the fixture directory", dir);

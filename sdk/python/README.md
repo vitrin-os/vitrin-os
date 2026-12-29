@@ -426,15 +426,21 @@ What a result says:
 | `rows` | each with `index` (from 0), `text`, `node`, `nodes` (the row and all in it) and `epoch`, the version it was read at and the one to act on it at |
 | `state` | of the **list**. `complete`: these are all of its rows, by the app's own total. `unknown`: it was read from end to end, and the app gives no total to check that with. `partial`: it has, or may have, others |
 | `missing` | the rows that were asked for and not read, as `Gap(first, end)` |
-| `next` | the `first` to go on with, `None` when nothing is left |
+| `next` | the `first` to go on with, `None` when nothing is left. A loop over the pages also ends at a `stopped` read, whose `next` is the first row that is missing |
 | `stopped` | why a read ended early: `no_pointer`, `physical_input`, `timeout`, `not_followed` (the rows do not follow the wheel), `not_joined`, `changed`, `out_of_view`, `gone` |
 | `put_back` | whether the list is known to stand where it stood |
+
+When nothing says where the rows belong, as with `observe` alone on a list that
+gives no positions, `index` is `None`, `missing` is one `Gap(None, None)`, and
+`rows` are the first `count` that were read, wherever `first` is.
 
 A person comes first. The core refuses an act for half a second after a hand was
 on the realm's input. The read ends at that refusal with the rows it has, and
 leaves the list to them. So that a short touch is not missed, the pointer is put
-where it already is every 0.35 s while the SDK waits, and the record shows those
-`move`s.
+where it already is some twice a second while the SDK waits, and the record shows
+those `move`s. A grant with less than some three uses a second, or a tree that
+takes over half a second to read, can still miss one: the core refuses what is
+sent during it, and the read goes on after.
 
 `grant.find_row(contacts, "Ada Lovelace")` stops at the first row that says so.
 `match` is the whole text of the row or of a node in it, or a callable that gets
@@ -442,9 +448,14 @@ the `Row`. To act on the row, leave the list there:
 
 ```python
 found = grant.find_row(contacts, "Ada Lovelace", put_back=False)
-if found.row:
+if found.row and not found.read.stopped:
     grant.click(found.row.node, expected_epoch=found.row.epoch)
 ```
+
+A web list has rows in the tree that are drawn past the edge of its box, and the
+tree does not say where that edge is: a click on one lands on what is below the
+list. So with `put_back=False` the wheel is turned until the match is near the
+middle of the rows, also when it was in the tree from the start.
 
 No match means that there is no such row only when `found.read.state` is
 `complete`.
@@ -454,8 +465,13 @@ No match means that there is no such row only when `found.read.state` is
   brings, so it reads as `partial`, `not_followed`.
 - A GTK 4 before 4.22 and many web lists give no total. Each end is then found by
   turning the wheel against it, which takes some 5 s an end.
+- A short list that gives no total, fills its box and scrolls nowhere is
+  `partial`, `not_followed`: one whose tree does not follow looks the same.
+- In a list that gives no positions, windows are joined by what the rows say.
+  Where all the rows two windows share say one and the same thing, the read
+  goes back for a better place to join them, and ends as `not_joined` without one.
 - Refusals are raised as themselves, but for `RateLimited`, which is waited out,
-  and `Preempted`, which is `physical_input`.
+  and `Preempted`, which is `physical_input`. The list then stays where it is.
 
 **The PRD's lines are running code.** `examples/prd-18/steps_4_5.py` carries
 §18 steps 4 and 5 verbatim. `tests/test_prd_18.py` cuts the same lines out

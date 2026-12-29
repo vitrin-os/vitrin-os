@@ -2152,13 +2152,17 @@ and 256 levels, and marks where it stopped.
 over the list and joining what they see, so an agent needs authority over the
 pointer for it, and the person sees the list move and come back. It is slow: 500
 rows took 14 seconds in GTK 4 and 36 in Firefox (December 2026). An endless feed
-may load more while it is read. Two rows that say the same, in a list that gives
-no positions and draws both into the same elements, cannot be told apart, and
-such a list is not read past them. It does not work in Qt's QML lists, which do
+may load more while it is read. In a list that gives no positions, what the SDK
+sees after a turn is joined to what it saw before by what the rows say, so where
+many rows say the same it can stop early, and a row whose element is missing from
+the tree goes unnoticed. It does not work in Qt's QML lists, which do
 not tell the accessibility bus of the rows a scroll brings. What could not be
 read is named, and a result says "complete" only when the app's own count was
 met. When the app gives no count the SDK can only see that the list scrolls no
-further, and it says "unknown".
+further, and it says "unknown". A person's touch ends a read, but a short one can
+go unseen when the agent may do less than some three things a second, or when the
+app's tree takes over half a second to read. The core refuses the agent during
+the touch all the same.
 
 **An agent sees at most the first mebibyte of one text.** An app's text is
 served whole up to 1 MiB (1,048,576 bytes), less when an interface as a whole

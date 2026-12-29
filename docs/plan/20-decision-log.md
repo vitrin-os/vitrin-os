@@ -2441,25 +2441,34 @@ mistake the word is there to prevent.
 wheel moves nothing, in three places and late enough not to count as one scroll;
 where the last row stands whole at the edge; and where the list moves again when
 the wheel is turned back. The last was added because a tree that stopped
-following its list can look like the first two. A timeout alone is never an end.
+following its list can look like the first two. Until the list has moved, no end
+is claimed: a timeout or a touch in between makes the read `partial`. So does a
+list that fills its box, gives no total and scrolls nowhere, though most such
+lists are simply short: nothing tells them from one whose tree does not follow.
 
-**Decision 6: the pointer is put where it is, every 0.35 s.** The core holds an
-act off for 500 ms after a hand was on the input, and a step waits longer than
-that for the app. A short touch in between would go unseen, and the walk would
-scroll on under the person's hand. The repeated `move`s are in the record. A new
-event that tells a client of physical input was rejected here: it tells an agent
-when a person is at the machine, which is a decision of its own.
+**Decision 6: the pointer is put where it is, some twice a second.** The core
+holds an act off for 500 ms after a hand was on the input, and a step waits
+longer than that for the app. A short touch in between would go unseen, and the
+walk would scroll on under the person's hand. The repeated `move`s are in the
+record. They need some three uses a second and a tree that is read in under half
+a second; with less, a short touch can still go unseen. A new event that tells a
+client of physical input was rejected here: it tells an agent when a person is at
+the machine, which is a decision of its own.
 
 **Decision 7: the list is put back, unless `find_row` is told not to.** A read
 should leave the screen as it was. A match can be acted on only while its row is
-in the tree, so `find_row(..., put_back=False)` leaves the list there.
+in the tree, so `find_row(..., put_back=False)` leaves the list there. In the
+tree is not enough on the web: a list's box can end above the last rows in the
+tree, and the tree does not say where. In Firefox a click on such a row landed on
+the list below. So the match is brought near the middle of the rows first.
 
 **What this entry does not do.** It does not make Qt's QML lists readable: that
 takes a change in Qt, or a shim that reads a list again after each scroll. It
 does not read a list with `observe` alone, which needs the app to hand its rows
-over ([#416](https://github.com/vitrin-os/vitrin-os/issues/416)). And it does not
-tell two equal rows apart in a list that gives no positions and reuses its
-elements: such a list is `partial`.
+over ([#416](https://github.com/vitrin-os/vitrin-os/issues/416)). And in a list
+that gives no positions it has only what the rows say to go by. Windows that
+share nothing but rows of one text are not joined on that. A row whose node the
+tree lost is not noticed there, nor is one passed in a pattern that repeats.
 
 ---
 

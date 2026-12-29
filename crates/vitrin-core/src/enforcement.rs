@@ -262,7 +262,9 @@
 //! A `node:` row ([`crate::grants::ResourceRef::Node`]) is judged against
 //! [`crate::semantic::NodeScope`], computed once at step 5a' from the same
 //! [`UseEnv`] the operation then runs against, so a use is judged and
-//! performed against one tree:
+//! performed against one tree. While other text names the node than when the
+//! grant was asked for, the scope is empty, as for a node that is gone
+//! ([`crate::semantic::TreeSlot::still_names`]):
 //!
 //! - **capture**: [`capture::render_frame`] is given the scope's
 //!   rectangles and redacts every other pixel before the digest and the
@@ -390,7 +392,7 @@ use vitrin_protocol::generated::vitrin_launcher as launcher;
 use crate::capture::{self, RealmViewFrame};
 use crate::designation::{AskedFor, DesignationId};
 use crate::egress::ConnectId;
-use crate::grants::{GrantId, GrantTable, Lookup, NetEndpoint, NodeSelector, OutOfReach, RealmId};
+use crate::grants::{GrantId, GrantTable, Lookup, NetEndpoint, NodeTarget, OutOfReach, RealmId};
 use crate::identity::PrincipalIdentity;
 use crate::input::{PhysicalPresenceMap, SeatInput, SeatInputKind};
 use crate::petitions::PetitionRegistry;
@@ -2664,11 +2666,16 @@ fn live_view<'v, 'p>(view: Option<&'v RealmViewFrame<'p>>) -> Option<&'v RealmVi
 /// A `node:` grant's reach in the grant's realm's view now (P2.2.6): the
 /// view's tree, the surface's placement and the view's size, from the same
 /// `env` the use is performed against.
-fn node_scope<'a>(node: NodeSelector, env: &UseEnv<'a>) -> NodeScope<'a> {
+///
+/// Nothing, while other text names the node than when the grant was asked
+/// for ([`semantic::TreeSlot::still_names`]): the human approved it for that
+/// text, and an app draws another row into the same objects.
+fn node_scope<'a>(target: NodeTarget, env: &UseEnv<'a>) -> NodeScope<'a> {
     let view = live_view(env.realm_view);
+    let slot = env.realm_tree.filter(|slot| slot.still_names(target));
     NodeScope::of(
-        env.realm_tree.and_then(semantic::TreeSlot::index),
-        node,
+        slot.and_then(semantic::TreeSlot::index),
+        target.selector,
         view.and_then(|v| v.surface),
         view.map_or((0, 0), |v| (v.width, v.height)),
     )
@@ -3792,9 +3799,8 @@ mod tests {
         }
 
         fn toolbar(slot: &TreeSlot) -> ResourceRef {
-            ResourceRef::Node(
-                NodeSelector::parse(&format!("node:{}", core_id(slot, "toolbar"))).unwrap(),
-            )
+            let id = core_id(slot, "toolbar");
+            ResourceRef::Node(slot.target(NodeSelector::parse(&format!("node:{id}")).unwrap()))
         }
 
         /// The app pushes a new tree, and the view latches it.
@@ -3996,6 +4002,97 @@ mod tests {
         let used = fx.use_(UseKind::Capture);
         admitted(&used);
         assert_redacted(&fx, used.payload.as_deref().unwrap(), &[]);
+    }
+
+    /// **A grant for one row's button is not one for the next row's.** The app
+    /// draws row 4 into the objects of row 5, so the button keeps its id, its
+    /// place and its name. The grant covers nothing while the row says "Row 4",
+    /// at any epoch: not the button, not its pixels, not its record. It covers
+    /// the button again once row 5 is back in it.
+    #[test]
+    fn a_node_grant_does_not_pass_to_the_next_row_drawn_into_its_button() {
+        let _fd = crate::capture::tests::fd_lock();
+        let row = |text: &str| {
+            let mut tree = app_tree(Some("button"), true);
+            let mut say = |id: u32, role: NodeRole, name: &str| {
+                let node = tree.nodes.get_mut(&id).unwrap();
+                node.role = role.to_wire();
+                node.properties
+                    .insert(NodeProperty::Name as u32, name.as_bytes().to_vec());
+            };
+            say(2, NodeRole::ListItem, text);
+            say(3, NodeRole::Button, "Delete");
+            tree
+        };
+        let mut fx = NodeFixture::new(None, |_| ResourceRef::WholeRealm);
+        fx.push_tree(row("Row 5"));
+        let button = core_id(&fx.slot, "button");
+        let target = fx
+            .slot
+            .target(NodeSelector::parse(&format!("node:{button}")).unwrap());
+        fx.row = fx
+            .grants
+            .insert(
+                crate::grants::GrantSpec {
+                    principal_id: fx.who.clone(),
+                    realm_id: RealmId::new("realm-0"),
+                    resource_ref: ResourceRef::Node(target),
+                    verbs: Verb::OBSERVE | Verb::ACTUATE_POINTER | Verb::ACTUATE_TEXT,
+                    expiry: None,
+                    max_event_rate: rate(1000),
+                    persistence: crate::grants::PersistenceRung::WhileRunning,
+                    issuer: crate::grants::Issuer::HumanConsent,
+                    pinned_addrs: None,
+                },
+                Instant::now(),
+            )
+            .unwrap();
+        // The button is at (10, 13) in the view, 10 by 6.
+        let click = |fx: &NodeFixture| {
+            UseKind::ClickNode(NodeAct {
+                node: button,
+                expected_epoch: fx.slot.epoch(),
+            })
+        };
+        let covers = |fx: &mut NodeFixture| {
+            admitted(&fx.use_(motion(12.0, 14.0)));
+            admitted(&fx.use_(press()));
+            admitted(&fx.use_(type_("x")));
+            admitted(&fx.use_(click(fx)));
+            let used = fx.use_(UseKind::Capture);
+            assert_redacted(fx, used.payload.as_deref().unwrap(), &[(10, 13, 10, 6)]);
+            let used = fx.use_(UseKind::ObserveTree { since_version: 0 });
+            let tree = Tree::decode(used.payload.as_deref().unwrap()).unwrap();
+            assert_eq!(tree.root, button);
+        };
+        covers(&mut fx);
+
+        fx.push_tree(row("Row 4"));
+        assert_eq!(core_id(&fx.slot, "button"), button, "the same object");
+        refused_not_granted(&fx.use_(press()));
+        refused_not_granted(&fx.use_(motion(12.0, 14.0)));
+        refused_not_granted(&fx.use_(type_("x")));
+        let fresh = click(&fx);
+        refused_not_granted(&fx.use_(fresh));
+        let used = fx.use_(UseKind::Capture);
+        assert_redacted(&fx, used.payload.as_deref().unwrap(), &[]);
+        let used = fx.use_(UseKind::ObserveTree { since_version: 0 });
+        assert_eq!(used.payload.as_deref().unwrap(), &semantic::EMPTY_TREE);
+
+        fx.push_tree(row("Row 5"));
+        covers(&mut fx);
+    }
+
+    /// A grant over a node the tree did not hold when it was asked for covers
+    /// nothing once a node carries that id: nobody saw what they approved.
+    #[test]
+    fn a_node_grant_asked_for_before_its_node_was_there_covers_nothing() {
+        let mut fx = NodeFixture::new(None, |slot| {
+            let id = core_id(slot, "toolbar");
+            let selector = NodeSelector::parse(&format!("node:{id}")).unwrap();
+            ResourceRef::Node(TreeSlot::default().target(selector))
+        });
+        refused_not_granted(&fx.use_(motion(12.0, 14.0)));
     }
 
     /// The same view under a whole-realm grant is not redacted at all: the

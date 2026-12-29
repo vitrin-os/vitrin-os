@@ -190,6 +190,8 @@ pub(crate) enum Resync {
     NotRetained,
     /// Trigger 4: the delta is not smaller than the full tree.
     NotSmaller,
+    /// Under a `node:` grant whose node other text names now: the empty tree.
+    Renamed,
 }
 
 /// The answer to one `observe_tree`.
@@ -411,6 +413,26 @@ pub(crate) struct ScopedAnswer {
 }
 
 impl TreeSlot {
+    /// The answer to an observer whose `node:` grant covers nothing now
+    /// because other text names its node: the empty tree at the view's
+    /// version, whole, as for a node that is gone.
+    pub fn answer_renamed(&self, since_version: u32) -> Result<ScopedAnswer, AheadOfView> {
+        let epoch = self.epoch();
+        if since_version > epoch {
+            return Err(AheadOfView {
+                since_version,
+                epoch,
+            });
+        }
+        Ok(ScopedAnswer {
+            bytes: EMPTY_TREE.to_vec(),
+            base: None,
+            version: epoch,
+            why: Some(Resync::Renamed),
+            walked: 0,
+        })
+    }
+
     /// [`Self::answer`], for an observer whose grant names `node`: the same
     /// triggers in the same order, over the subtree of every tree instead of
     /// the tree. A delta is the difference between the subtree the observer

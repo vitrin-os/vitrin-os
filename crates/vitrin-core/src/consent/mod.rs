@@ -275,6 +275,11 @@ pub(crate) struct PromptContent {
     /// prompt that did not show the program would be asking for consent to
     /// the one fact it hid.
     pub command: Option<crate::realm::AuditedCommand>,
+    /// **The one element a `node:` petition is over** (P2.2.6), or `None` for
+    /// the whole realm: its id, and the role the realm view's tree gave it
+    /// when the petition was admitted. The element's own text is not here, so
+    /// no card can show it: an app would then write on the trusted surface.
+    pub node: Option<crate::grants::NodeTarget>,
     /// **Every endpoint an `egress` approval lets this principal connect
     /// to**, as admission resolved them: the one of a `net:` selector (P2.7.3,
     /// issue #197), or the whole list of a template (P2.7.5, issue #199). A
@@ -1027,6 +1032,7 @@ pub(crate) mod tests {
             // named -- the golden card stays what it was, and the launch
             // card is a separate fixture beside it.
             command: None,
+            node: None,
             endpoints: Vec::new(),
             pinned: HostPins::default(),
             // No panel: this fixture backs `consent_prompt_golden`, and the
@@ -1256,6 +1262,7 @@ pub(crate) mod tests {
             expiry_ms: 60_000,
             max_event_rate: std::num::NonZeroU32::new(20).unwrap(),
             command: None,
+            node: None,
             endpoints: Vec::new(),
             pinned: HostPins::default(),
             panel: None,
@@ -1270,6 +1277,21 @@ pub(crate) mod tests {
             pins.pin(host, addresses.expect("the fixture has addresses"));
         }
         pins
+    }
+
+    /// The fixture behind [`consent_prompt_node_golden`]: a petition for one
+    /// button of the realm.
+    pub(crate) fn node_fixture() -> PromptContent {
+        PromptContent {
+            node: Some(crate::grants::NodeTarget {
+                selector: crate::grants::NodeSelector::parse("node:42").unwrap(),
+                seen: Some(crate::grants::SeenNode {
+                    role: vitrin_protocol::generated::vitrin_view::NodeRole::Button.to_wire(),
+                    naming: crate::semantic::Naming::for_test(b"Delete"),
+                }),
+            }),
+            ..prompt_fixture()
+        }
     }
 
     /// The fixture behind [`consent_prompt_egress_golden`].
@@ -1324,6 +1346,19 @@ pub(crate) mod tests {
             "egress template",
             "P2.7.5",
             "consent_prompt_template",
+        );
+    }
+
+    /// **The visual golden of a `node:` petition's card**: the three verbs of
+    /// [`prompt_fixture`] over one button. Regenerate with `cargo xtask bless
+    /// --filter node_golden`.
+    #[test]
+    fn consent_prompt_node_golden() {
+        check_prompt_golden(
+            &node_fixture(),
+            "one element",
+            "P2.2.6",
+            "consent_prompt_node",
         );
     }
 
@@ -1683,6 +1718,7 @@ pub(crate) mod tests {
             grant_wire_id: 10,
             consent_wire_id: 11,
             resource: String::new(),
+            seen: None,
             verbs,
             expiry_ms: 60_000,
             max_event_rate: 0,

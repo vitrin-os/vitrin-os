@@ -228,7 +228,8 @@ death.
   a `node:` petition naming any other verb, or a selector that does not parse,
   resolves `unsupported`. What it covers is read from the view's tree at each
   use: captures are redacted outside it, trees are served as its subtree, and
-  an actuation outside it is refused `not_granted`. See
+  an actuation outside it is refused `not_granted`. While other text names the
+  node than when the petition arrived, it covers nothing. See
   [the `node:` prefix](./04-vitrin_grant.md#the-node-resource-prefix).
 - `verbs` is the requested verb bitfield. It MUST be non-zero — a petition for
   nothing is a client bug, not a world change (see failure modes below).

@@ -29,7 +29,7 @@ import os
 from collections import deque
 from typing import Callable, Iterable, NoReturn
 
-from . import messages, png, protocol, viewport
+from . import listwalk, messages, png, protocol, viewport
 from .actions import Click, NodeAct, Reveal, TypeInto
 from .errors import (
     ConnectionClosed,
@@ -815,6 +815,67 @@ class Grant(_Proxy):
         no frame captures one, because the view's size is on no other event.
         """
         viewport.click_node(self, node.id, expected_epoch=expected_epoch, timeout=timeout)
+
+    # -- the rows of a list (P2.2.11) ------------------------------------------
+
+    def rows(
+        self, node: Node | NodeRef, first: int = 0, count: int = 200, *, timeout: float = 120.0
+    ) -> listwalk.ListRows:
+        """The rows of the list ``node``, from ``first`` on and at most
+        ``count``, also those that are not in the tree.
+
+        A virtualized list has nodes only for the rows near the view. When the
+        rows asked for are in the tree they are taken from it and nothing is
+        sent. Otherwise the wheel is turned over the list, one step at a time,
+        and what each step shows is joined to what was read. **That moves what
+        the person sees, and an endless feed may load more.** It needs
+        ``actuate_pointer``: without it the result is what the tree holds, and
+        ``partial``.
+
+        The result says what is known (:class:`~vitrin_os.listwalk.ListRows`):
+        ``state`` is ``complete`` only when the app's own total was met,
+        ``missing`` names every row asked for and not read, ``stopped`` says
+        why a read ended early, and ``next`` is the ``first`` of the next page.
+        Each row carries the epoch it was read at.
+
+        Afterwards the list is put back where it was. When a person uses the
+        realm's input the read ends at once, with the rows it has, and the list
+        is left to them. ``timeout`` bounds the reading; putting the list back
+        may take as long again, or 15 seconds if that is more.
+
+        Raises :class:`~vitrin_os.errors.NodeInvalidated` when ``node`` is not
+        in the tree any more, :class:`ValueError` when it is not a list, and
+        the typed :class:`~vitrin_os.errors.GrantRefused` when the core refused
+        a use for another reason than the rate or the person's input.
+        """
+        return listwalk.read_rows(self, node.id, first, count, timeout)
+
+    def find_row(
+        self,
+        node: Node | NodeRef,
+        match: str | Callable[[listwalk.Row], bool],
+        first: int = 0,
+        *,
+        timeout: float = 120.0,
+        put_back: bool = True,
+    ) -> listwalk.FoundRow:
+        """The first row of the list ``node`` that matches, reading no further
+        than it.
+
+        ``match`` is the whole text of the row, or of a node in it, as a
+        string, or a callable that is given each
+        :class:`~vitrin_os.listwalk.Row`. The rows in the tree are looked at
+        first and then the list is read from ``first`` on, as :meth:`rows`
+        does: of two rows alike, the one met first is returned.
+
+        ``put_back=False`` leaves the list where the match was found, so that
+        the match can be acted on: ``grant.click(found.row.node,
+        expected_epoch=found.row.epoch)``. With the list put back, a row that
+        was not in the tree before is not in it any more.
+
+        Raises what :meth:`rows` raises, and whatever ``match`` raises.
+        """
+        return listwalk.find_row(self, node.id, match, first, timeout, put_back)
 
     def _tree_since(self, version: int) -> Tree:
         """The newest tree this view was served, if it is no older than

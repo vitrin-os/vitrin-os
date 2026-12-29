@@ -49,6 +49,7 @@ from .errors import (
     VersionUnsupported,
     VitrinError,
 )
+from .listwalk import FoundRow, Gap, ListRows, Row, Stopped
 # The two powerbox terminals are the only *event* types re-exported here, and
 # they are here because they are the RETURN TYPES of `Connection.request_file`
 # and `request_dir`: a caller has to tell the two apart to use either, and
@@ -126,6 +127,12 @@ __all__ = [
     "Reveal",
     "StaleEpoch",
     "RevealFailed",
+    # the rows of a list (Grant.rows, Grant.find_row, P2.2.11)
+    "ListRows",
+    "FoundRow",
+    "Row",
+    "Gap",
+    "Stopped",
     # errors
     "VitrinError",
     "ConnectionClosed",

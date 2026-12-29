@@ -519,6 +519,13 @@ def test_rows_of_one_text_are_told_apart_by_their_elements(monkeypatch) -> None:
     assert len(result.rows) == 120 and result.state is Completeness.UNKNOWN
 
 
+def test_elements_that_are_handed_on_only_once_the_list_moved_are_no_hindrance(monkeypatch) -> None:
+    # The first turn only draws more rows, and every row keeps its element. The
+    # next ones give each element to another row.
+    app = App(monkeypatch, places=False, total=False, reuses=True, over=6)
+    _whole(app, app.rows(app.listed()))
+
+
 def test_one_row_that_repeats_is_no_overlap(monkeypatch) -> None:
     # The wheel passes 30 rows, and the first row then shown has the text of
     # the last one read: joined there, 29 rows would be missing without a word.

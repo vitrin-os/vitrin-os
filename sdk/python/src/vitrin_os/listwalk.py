@@ -691,7 +691,8 @@ class _Walk:
             ]
             if self._keeps and not any(both):
                 return False
-            self._keeps = self._keeps or all(both)
+            # While rows only come, one that hands its elements on looks the same.
+            self._keeps = self._keeps or (fits[0] != before.lo and all(both))
         window.lo = fits[0]
         return True
 

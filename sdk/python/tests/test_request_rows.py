@@ -10,6 +10,7 @@ answers is ``test_rows.py``. This is a component test; the real chain is
 
 from __future__ import annotations
 
+import errno
 import os
 import struct
 
@@ -195,9 +196,13 @@ def test_the_answer_to_an_interrupted_ask_is_not_taken_for_the_next(server, monk
     assert [row.position_in_set for row in tree.children(tree.root)] == [20, 21, 22]
     (left,) = grant._view._rows_answers.values()
     assert isinstance(left, RowsReadyEvent)
+    was = os.fstat(left.fd)
     grant._ask_rows(LIST, 30, 3)
-    with pytest.raises(OSError):
-        os.fstat(left.fd)
+    # Closed; the server's thread may have been given its number since.
+    try:
+        assert not os.path.samestat(os.fstat(left.fd), was)
+    except OSError as error:
+        assert error.errno == errno.EBADF
     conn.close()
 
 

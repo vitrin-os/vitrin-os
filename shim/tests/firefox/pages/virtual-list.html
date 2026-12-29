@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+<!--
+  The page of the list gate, P2.1.12 (issue #414):
+  tests/integration/test_real_list_rows.py.
+
+  "Contacts" is a virtualized list of 500 rows. The page draws 20 of them, says
+  with aria-setsize and aria-posinset how many there are and which one each is,
+  and draws other rows into the same 20 elements when the list is scrolled.
+  "Fruits" is a plain list of 8, all of them there, and says nothing.
+
+  No network, fonts or images: opened as file://, everything it needs is in
+  it.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Vitrin list gate</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #444444; color: #ffffff; font: 14px sans-serif; }
+  ul { margin: 0; padding: 0; list-style: none; }
+  #box { height: 360px; margin: 20px; overflow: auto; background: #222222; }
+  #contacts { position: relative; height: 10000px; }
+  #contacts li { position: absolute; height: 20px; line-height: 20px; }
+</style>
+</head>
+<body>
+<div id="box"><ul id="contacts" aria-label="Contacts"></ul></div>
+<ul id="fruits" aria-label="Fruits"></ul>
+<script>
+  "use strict";
+  const ROWS = 500, DRAWN = 20, HEIGHT = 20;
+  const box = document.getElementById("box");
+  const contacts = document.getElementById("contacts");
+  const row = (list) => list.appendChild(document.createElement("li"));
+  const drawn = Array.from({ length: DRAWN }, () => row(contacts));
+  function draw() {
+    const first = Math.min(Math.floor(box.scrollTop / HEIGHT), ROWS - DRAWN);
+    drawn.forEach((li, i) => {
+      li.setAttribute("aria-setsize", ROWS);
+      li.setAttribute("aria-posinset", first + i + 1);
+      li.setAttribute("aria-label", `Contact ${first + i + 1}`);
+      li.style.top = `${(first + i) * HEIGHT}px`;
+      li.textContent = `Contact ${first + i + 1}`;
+    });
+  }
+  box.addEventListener("scroll", draw);
+  draw();
+  for (let n = 1; n <= 8; n++) {
+    const li = row(document.getElementById("fruits"));
+    li.setAttribute("aria-label", `Fruit ${n}`);
+    li.textContent = `Fruit ${n}`;
+  }
+</script>
+</body>
+</html>

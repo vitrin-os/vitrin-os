@@ -108,6 +108,7 @@ fn accepts_n_connections_in_one_event_loop() {
                         .unwrap();
                 }
                 ListenerEvent::AcceptError(e) => panic!("unexpected accept error: {e}"),
+                ListenerEvent::Held => panic!("nothing here is slow to close"),
             },
         )
         .unwrap();

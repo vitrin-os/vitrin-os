@@ -1497,6 +1497,9 @@ impl TokenBucket {
 #[derive(Debug, Default)]
 struct GrantUseState {
     bucket: Option<TokenBucket>,
+    /// What its `observe_tree`s have cost the event loop, beside `bucket`,
+    /// which counts them.
+    walks: semantic::WalkBudget,
     /// `(verb bits, refusal wire code)` pairs already voiced since the
     /// last admitted use on this grant (coalescing rule: at most one per
     /// pair until a subsequent request succeeds).
@@ -1842,7 +1845,14 @@ impl Chokepoint {
             let bucket = state
                 .bucket
                 .get_or_insert_with(|| TokenBucket::full(allowed.max_event_rate, now));
-            let token = if paid {
+            let walk = match req.kind {
+                UseKind::ObserveTree { .. } => state.walks.check(now),
+                _ => Ok(()),
+            };
+            let token = if let Err(retry_after_ms) = walk {
+                // Before the bucket: a refused use spends no token.
+                Err(retry_after_ms)
+            } else if paid {
                 Ok(())
             } else {
                 bucket.take(allowed.max_event_rate, now)
@@ -2039,6 +2049,9 @@ impl Chokepoint {
                 };
                 match served {
                     Ok(served) => {
+                        if let Some(state) = self.states.get_mut(&req.grant_wire_id) {
+                            state.walks.charge(served.walked, now);
+                        }
                         // Exactly one terminal per request, in request
                         // order: the tree, in its fresh sealed memfd. The
                         // server's copy of the fd drops with `served`.
@@ -3701,6 +3714,8 @@ mod tests {
         rgba: Vec<u8>,
         /// What the tree does not describe of the view's pixels.
         undescribed: Option<Vec<crate::scene::DamageRect>>,
+        /// The view object's record of what it was served.
+        observer: semantic::ServedVersions,
     }
 
     /// What one use did: its outcome, every seat input handed to the
@@ -3772,6 +3787,7 @@ mod tests {
                 slot,
                 rgba,
                 undescribed: Some(Vec::new()),
+                observer: semantic::ServedVersions::default(),
             }
         }
 
@@ -3811,7 +3827,6 @@ mod tests {
             let mut delivered = Vec::new();
             let mut payload = None;
             let mut sent = Vec::new();
-            let mut observer = semantic::ServedVersions::default();
             let outcome = self
                 .chokepoint
                 .enforce_use(
@@ -3828,7 +3843,7 @@ mod tests {
                         own_designation_pending: false,
                         realm_view: Some(&view),
                         realm_tree: Some(&self.slot),
-                        tree_observer: Some(&mut observer),
+                        tree_observer: Some(&mut self.observer),
                         presence: &self.presence,
                         attention: &std::cell::RefCell::new(
                             crate::attention::AttentionSignal::detached(),
@@ -4206,6 +4221,41 @@ mod tests {
             admitted(&used);
             assert_eq!(used.delivered, [SeatInputKind::Text { text: text.into() }]);
         }
+    }
+
+    /// **An observe pays for the trees it has compared**, beside its token: a
+    /// grant that has had too much worked out is refused `rate_limited`, with
+    /// the time to wait, until that is paid for. Nothing else it does waits.
+    #[test]
+    fn an_observe_pays_for_the_trees_it_has_compared() {
+        use std::os::fd::OwnedFd;
+        let _fd = crate::capture::tests::fd_lock();
+        let mut fx = NodeFixture::new(None, whole_realm);
+        let first = fx.slot.epoch();
+        let observe = || UseKind::ObserveTree {
+            since_version: first,
+        };
+        admitted(&fx.use_(UseKind::ObserveTree { since_version: 0 }));
+        let owed = |fx: &NodeFixture| fx.chokepoint.states[&10].walks.owed(Instant::now());
+        assert_eq!(owed(&fx), Duration::ZERO, "a full tree is only copied");
+        fx.push(Some("field"), true);
+        admitted(&fx.use_(observe()));
+        let walks = &mut fx.chokepoint.states.get_mut(&10).unwrap().walks;
+        assert_ne!(*walks, semantic::WalkBudget::default(), "it was charged");
+
+        let minute = 60 * semantic::WALKED_PER_SECOND as usize;
+        walks.charge(minute, Instant::now());
+        let used = fx.use_(observe());
+        assert!(matches!(
+            used.outcome,
+            UseOutcome::Refused {
+                code: Refusal::RateLimited,
+                ..
+            }
+        ));
+        let (_, refused) = grant::events::Refused::decode(&used.sent[0], None::<OwnedFd>).unwrap();
+        assert!((50_000..60_000).contains(&refused.retry_after_ms));
+        admitted(&fx.use_(UseKind::Capture));
     }
 
     /// **The tree, under a `node:` grant**: the subtree rooted at the

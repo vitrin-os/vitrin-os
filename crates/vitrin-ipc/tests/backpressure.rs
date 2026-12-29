@@ -288,6 +288,7 @@ fn start_server(path: &Path) -> (EventLoop<'static, Server>, Server) {
                         .unwrap();
                 }
                 ListenerEvent::AcceptError(e) => panic!("unexpected accept error: {e}"),
+                ListenerEvent::Held => panic!("nothing here is slow to close"),
             }
         })
         .unwrap();

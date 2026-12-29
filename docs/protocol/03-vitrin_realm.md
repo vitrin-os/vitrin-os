@@ -180,9 +180,12 @@ death.
   petition may leave `resource` null and let the human choose without a stated
   kind. Adding a prefix breaks no client at any version, because an unserved
   prefix already resolves `unsupported` recoverably — which is what these two
-  resolved to in every deployment until P2.6.6 landed the core-drawn picker;
-  the reference core serves them since, exactly as it serves
-  `designate_file`. Whether a prefix is *served* is a property of a
+  resolved to in every deployment until P2.6.6 landed the core-drawn picker,
+  **and still resolve to in the reference core**: it serves `designate_file` to
+  a petition that leaves `resource` null or empty, and each ask then states its
+  kind (`request_file` or `request_dir`). One that names `file:` or `dir:` it
+  refuses whole, rather than granting a kind it would not hold the asks to.
+  Whether a prefix is *served* is a property of a
   deployment, exactly as it is for a verb.
 - **`net:HOST:PORT` is the one prefix whose grammar is normative rather than
   illustrative** *(version 2)*. It names the single host and single port an

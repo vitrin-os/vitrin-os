@@ -147,7 +147,7 @@ use std::time::{Duration, Instant};
 
 use crate::grants::{GrantId, RealmId};
 use crate::identity::PrincipalIdentity;
-use crate::petitions::ConnectionId;
+use crate::petitions::{ConnectionId, CoolDowns};
 
 /// The core's id for one designation.
 ///
@@ -287,6 +287,8 @@ pub(crate) struct DesignationTicket {
     spent_once: bool,
     /// When this obligation dies unredeemed.
     deadline: Instant,
+    /// Whether its picker has been on screen. See [`Ledger::mark_shown`].
+    shown: bool,
 }
 
 impl DesignationTicket {
@@ -428,6 +430,11 @@ pub(crate) struct Ledger {
     /// Principals whose last ask raised no card, and until when their next one
     /// is answered [`OpenRefusal::Busy`]. See [`Self::hold`].
     held: Vec<(PrincipalIdentity, Instant)>,
+    /// Principals whose pickers the human turned down, on the consent cards'
+    /// schedule ([`COOL_DOWN_FIRST`](crate::petitions::COOL_DOWN_FIRST)): a
+    /// picker seizes the keyboard as a consent card does, so an agent told no
+    /// may not put the next one up at once.
+    refused: CoolDowns,
     next: u32,
     policy: TimeoutPolicy,
 }
@@ -437,6 +444,7 @@ impl Ledger {
         Self {
             open: BTreeMap::new(),
             held: Vec::new(),
+            refused: CoolDowns::default(),
             next: 1,
             policy,
         }
@@ -453,6 +461,24 @@ impl Ledger {
         self.held.push((principal.clone(), now + UNRAISED_HOLD));
     }
 
+    /// `id`'s picker is on screen. From here on, ending without a file counts
+    /// as a refusal.
+    pub(crate) fn mark_shown(&mut self, id: DesignationId) {
+        if let Some(ticket) = self.open.get_mut(&id) {
+            ticket.shown = true;
+        }
+    }
+
+    /// The human dismissed this principal's picker.
+    pub(crate) fn dismissed(&mut self, principal: &PrincipalIdentity, now: Instant) {
+        self.refused.refused(principal, now);
+    }
+
+    /// The human chose a file for this principal: its count starts over.
+    pub(crate) fn chosen(&mut self, principal: &PrincipalIdentity) {
+        self.refused.accepted(principal);
+    }
+
     pub(crate) fn timeout_policy(&self) -> TimeoutPolicy {
         self.policy
     }
@@ -460,8 +486,8 @@ impl Ledger {
     /// **The one mint.**
     ///
     /// Refuses [`OpenRefusal::Busy`] when this principal already owes a
-    /// terminal or is [held](Self::hold), and [`OpenRefusal::Full`] at the
-    /// resource bound.
+    /// terminal, is [held](Self::hold), or had its last pickers refused, and
+    /// [`OpenRefusal::Full`] at the resource bound.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         &mut self,
@@ -477,7 +503,10 @@ impl Ledger {
         now: Instant,
     ) -> Result<DesignationId, OpenRefusal> {
         self.held.retain(|(_, until)| now < *until);
-        if self.owes(principal) || self.held.iter().any(|(who, _)| who == principal) {
+        if self.owes(principal)
+            || self.held.iter().any(|(who, _)| who == principal)
+            || self.refused.cooling(principal, now)
+        {
             return Err(OpenRefusal::Busy);
         }
         if self.open.len() >= MAX_OUTSTANDING {
@@ -502,6 +531,7 @@ impl Ledger {
                 ask,
                 spent_once,
                 deadline,
+                shown: false,
             },
         );
         Ok(id)
@@ -612,7 +642,9 @@ impl Ledger {
         Ok(Redeemed { ticket })
     }
 
-    /// Tickets whose deadline has passed, removed. Ascending by id.
+    /// Tickets whose deadline has passed, removed. Ascending by id. One whose
+    /// picker was up counts as refused; one that waited its whole life in the
+    /// queue cost the human nothing.
     pub(crate) fn expire_due(&mut self, now: Instant) -> Vec<DesignationTicket> {
         let due: Vec<DesignationId> = self
             .open
@@ -620,18 +652,24 @@ impl Ledger {
             .filter(|(_, t)| now >= t.deadline)
             .map(|(id, _)| *id)
             .collect();
-        due.into_iter()
+        let due: Vec<_> = due
+            .into_iter()
             .filter_map(|id| self.open.remove(&id))
-            .collect()
+            .collect();
+        self.count_shown(&due, now);
+        due
     }
 
     /// Every ticket of one connection, removed.
     ///
     /// The teardown path: a peer that disconnects is owed nothing, and an
-    /// obligation naming a connection that is gone must not outlive it.
+    /// obligation naming a connection that is gone must not outlive it. A
+    /// picker taken off the screen this way counts as refused, or leaving just
+    /// before the human answers would be a way never to be told no.
     pub(crate) fn withdraw_connection(
         &mut self,
         connection: ConnectionId,
+        now: Instant,
     ) -> Vec<DesignationTicket> {
         let theirs: Vec<DesignationId> = self
             .open
@@ -639,10 +677,18 @@ impl Ledger {
             .filter(|(_, t)| t.connection == connection)
             .map(|(id, _)| *id)
             .collect();
-        theirs
+        let theirs: Vec<_> = theirs
             .into_iter()
             .filter_map(|id| self.open.remove(&id))
-            .collect()
+            .collect();
+        self.count_shown(&theirs, now);
+        theirs
+    }
+
+    fn count_shown(&mut self, ended: &[DesignationTicket], now: Instant) {
+        for ticket in ended.iter().filter(|t| t.shown) {
+            self.refused.refused(&ticket.principal, now);
+        }
     }
 
     /// Every ticket naming one realm, removed.
@@ -785,17 +831,10 @@ mod tests {
         }
     }
 
-    /// An ask that raised no card keeps its principal's slot for a moment, and
-    /// nobody else's (GHSA-qjrr-fvr4-g8hc).
-    #[test]
-    fn an_ask_that_raised_no_card_is_not_followed_at_once() {
-        let mut f = Fixture::new();
-        let id = f.open_for(IDENT_A, 1, "realm-0", false);
-        f.ledger.hold(&ident(IDENT_A), f.now);
-        assert!(f.ledger.take(id).is_some());
-        let ask = |ledger: &mut Ledger, connection, who, now| {
-            ledger.open(
-                connection,
+    impl Fixture {
+        fn ask(&mut self, who: &str, now: Instant) -> Result<DesignationId, OpenRefusal> {
+            self.ledger.open(
+                self.connection,
                 7,
                 9,
                 grant(1),
@@ -806,15 +845,85 @@ mod tests {
                 now + Duration::from_secs(30),
                 now,
             )
-        };
-        let (connection, now) = (f.connection, f.now);
+        }
+    }
+
+    /// An ask that raised no card keeps its principal's slot for a moment, and
+    /// nobody else's (GHSA-qjrr-fvr4-g8hc).
+    #[test]
+    fn an_ask_that_raised_no_card_is_not_followed_at_once() {
+        let mut f = Fixture::new();
+        let id = f.open_for(IDENT_A, 1, "realm-0", false);
+        f.ledger.hold(&ident(IDENT_A), f.now);
+        assert!(f.ledger.take(id).is_some());
+        let now = f.now;
         let almost = now + UNRAISED_HOLD - Duration::from_millis(1);
-        assert_eq!(
-            ask(&mut f.ledger, connection, IDENT_A, almost),
-            Err(OpenRefusal::Busy)
-        );
-        assert!(ask(&mut f.ledger, connection, IDENT_B, almost).is_ok());
-        assert!(ask(&mut f.ledger, connection, IDENT_A, now + UNRAISED_HOLD).is_ok());
+        assert_eq!(f.ask(IDENT_A, almost), Err(OpenRefusal::Busy));
+        assert!(f.ask(IDENT_B, almost).is_ok());
+        assert!(f.ask(IDENT_A, now + UNRAISED_HOLD).is_ok());
+    }
+
+    /// A picker the human turned down is not followed by another at once, and
+    /// each further one waits twice as long, as a consent card does. Turned
+    /// down is dismissed, left until it timed out, or taken away by a
+    /// disconnect; an ask nobody saw is not, and a chosen file starts it over.
+    #[test]
+    fn a_refused_picker_costs_its_principal_a_growing_wait() {
+        type End = fn(&mut Fixture, DesignationId, Instant);
+        let dismiss: End = |f, id, now| {
+            assert!(f.ledger.take(id).is_some());
+            f.ledger.dismissed(&ident(IDENT_A), now);
+        };
+        let time_out: End = |f, _, now| {
+            let late = now + Duration::from_secs(30);
+            assert_eq!(f.ledger.expire_due(late).len(), 1);
+        };
+        let disconnect: End = |f, _, now| {
+            assert_eq!(f.ledger.withdraw_connection(f.connection, now).len(), 1);
+        };
+        let first = crate::petitions::COOL_DOWN_FIRST;
+        for (end, ends_after) in [
+            (dismiss, Duration::ZERO),
+            (time_out, Duration::from_secs(30)),
+            (disconnect, Duration::ZERO),
+        ] {
+            let mut f = Fixture::new();
+            for wait in [Duration::ZERO, first, 2 * first] {
+                let id = f.open_for(IDENT_A, 1, "realm-0", false);
+                f.ledger.mark_shown(id);
+                let now = f.now;
+                end(&mut f, id, now);
+                f.now += ends_after;
+                if !wait.is_zero() {
+                    let almost = f.now + wait - Duration::from_millis(1);
+                    assert_eq!(f.ask(IDENT_A, almost), Err(OpenRefusal::Busy), "{wait:?}");
+                }
+                f.now += wait;
+            }
+            // Nobody else waits.
+            f.now -= first;
+            let other = f.open_for(IDENT_B, 2, "realm-0", false);
+            assert!(f.ledger.take(other).is_some());
+            f.now += first;
+
+            // A chosen file starts the count over.
+            f.ledger.chosen(&ident(IDENT_A));
+            let id = f.open_for(IDENT_A, 1, "realm-0", false);
+            f.ledger.mark_shown(id);
+            let now = f.now;
+            end(&mut f, id, now);
+            f.now += ends_after;
+            f.open_for(IDENT_A, 1, "realm-0", false);
+        }
+
+        // An ask that timed out in the queue was never refused.
+        let mut f = Fixture::new();
+        for _ in 0..3 {
+            f.open_for(IDENT_A, 1, "realm-0", false);
+            f.now += Duration::from_secs(30);
+            assert_eq!(f.ledger.expire_due(f.now).len(), 1);
+        }
+        f.open_for(IDENT_A, 1, "realm-0", false);
     }
 
     /// **One terminal per ask, and a second redemption is unreachable.**
@@ -1024,7 +1133,7 @@ mod tests {
     fn ids_are_never_reused() {
         let mut f = Fixture::new();
         let first = f.open_for(IDENT_A, 1, "realm-0", false);
-        assert_eq!(f.ledger.withdraw_connection(f.connection).len(), 1);
+        assert_eq!(f.ledger.withdraw_connection(f.connection, f.now).len(), 1);
         let second = f.open_for(IDENT_A, 1, "realm-0", false);
         assert_ne!(
             first, second,
@@ -1048,7 +1157,7 @@ mod tests {
         assert_eq!(forgotten[0].realm().as_str(), "realm-0");
         assert_eq!(f.ledger.outstanding(), 1);
 
-        assert_eq!(f.ledger.withdraw_connection(f.connection).len(), 1);
+        assert_eq!(f.ledger.withdraw_connection(f.connection, f.now).len(), 1);
         assert_eq!(f.ledger.outstanding(), 0);
     }
 

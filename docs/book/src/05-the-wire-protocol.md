@@ -194,7 +194,9 @@ Version 0 is frozen for Phase 1 — **not forever**. The wire integer is now
 - the `designate_file` verb, the `file:`/`dir:` resource prefixes, and
   `vitrin_shim_session.designation` — the powerbox vocabulary, refused
   `unsupported` by every deployment until P2.6.6 landed the core-drawn picker,
-  and **served by this core since**; a deployment with no picker root it can
+  and **served by this core since, except the two prefixes**: a petition for the
+  verb leaves its resource empty, and one that names `file:` or `dir:` still
+  resolves `unsupported`; a deployment with no picker root it can
   open answers `internal` rather than serving a verb with nothing behind it,
   and the consent copy naming what approving it costs landed at P2.6.8 (issue
   #192, D-048), replacing the minimum line that named the verb without

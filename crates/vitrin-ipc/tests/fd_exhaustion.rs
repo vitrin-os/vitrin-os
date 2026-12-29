@@ -214,6 +214,7 @@ fn a_listener_that_cannot_accept_rests_and_then_recovers() {
             |event, (), seen| match event {
                 ListenerEvent::Incoming(_) => seen.accepted += 1,
                 ListenerEvent::AcceptError(_) => seen.errors += 1,
+                ListenerEvent::Held => panic!("nothing here is slow to close"),
             },
         )
         .unwrap();

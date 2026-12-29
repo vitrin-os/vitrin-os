@@ -3488,15 +3488,6 @@ where
         Ok(pair) => pair,
         Err(()) => return ExitCode::FAILURE,
     };
-    // The standing warning for an unconfined session -- a third instance of
-    // the `AutoApproveBanner`/`InjectorBanner` shape, still not generalised
-    // (three is where a pattern becomes a refactor, and the three differ in
-    // what they say and when they stop). Held for the session's whole life:
-    // a one-line startup notice scrolls off, and a session whose realms are
-    // not confined at all should keep saying so.
-    let _unconfined_banner = (isolation_applied.isolation() == spawn::isolation::Isolation::Off)
-        .then(|| UnconfinedBanner::start(UNCONFINED_BANNER_INTERVAL));
-
     // The R6 guard runs before anything at all, including the realm: a
     // session that must not start should abort at the earliest point where
     // that is knowable, leaving nothing behind and doing nothing first.
@@ -3526,6 +3517,19 @@ where
         );
         return ExitCode::FAILURE;
     }
+
+    // The standing warning for an unconfined session -- a third instance of
+    // the `AutoApproveBanner`/`InjectorBanner` shape, still not generalised
+    // (three is where a pattern becomes a refactor, and the three differ in
+    // what they say and when they stop). Held for the session's whole life:
+    // a one-line startup notice scrolls off, and a session whose realms are
+    // not confined at all should keep saying so.
+    //
+    // After `block_loop_signals`, because its thread inherits this one's
+    // signal mask: started any earlier, it was the one thread SIGTERM could be
+    // delivered to, and the default action ended the process on the spot.
+    let _unconfined_banner = (isolation_applied.isolation() == spawn::isolation::Isolation::Off)
+        .then(|| UnconfinedBanner::start(UNCONFINED_BANNER_INTERVAL));
 
     let Ok((banner, guard_verifier)) = announce_consent_policy(consent, principals_path.as_deref())
     else {

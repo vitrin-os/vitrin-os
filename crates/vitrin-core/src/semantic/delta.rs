@@ -70,6 +70,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use vitrin_protocol::tree::{self, Delta, Tree};
 
@@ -97,6 +98,7 @@ struct Past {
     first: u32,
     last: u32,
     bytes: Arc<[u8]>,
+    nodes: usize,
 }
 
 /// One view's past trees, oldest first, within [`RETAINED_TREES`] and
@@ -110,9 +112,14 @@ pub(crate) struct TreeHistory {
 impl TreeHistory {
     /// The tree that was current over `first..=last` has been replaced: keep
     /// it as a base, then drop the oldest while either bound is exceeded.
-    pub fn retire(&mut self, first: u32, last: u32, bytes: Arc<[u8]>) {
+    pub fn retire(&mut self, first: u32, last: u32, bytes: Arc<[u8]>, nodes: usize) {
         self.bytes += bytes.len();
-        self.past.push_back(Past { first, last, bytes });
+        self.past.push_back(Past {
+            first,
+            last,
+            bytes,
+            nodes,
+        });
         while self.past.len() > RETAINED_TREES || self.bytes > RETAINED_BYTES {
             let Some(oldest) = self.past.pop_front() else {
                 break;
@@ -129,11 +136,10 @@ impl TreeHistory {
     }
 
     /// The retained tree that was current at `version`, if any.
-    fn at(&self, version: u32) -> Option<&[u8]> {
+    fn at(&self, version: u32) -> Option<&Past> {
         self.past
             .iter()
             .find(|p| p.first <= version && version <= p.last)
-            .map(|p| &*p.bytes)
     }
 
     /// How many past trees are retained, and their bytes.
@@ -220,7 +226,75 @@ pub(crate) struct AheadOfView {
     pub epoch: u32,
 }
 
+/// Payload bytes that count as one node, so that a tree of few nodes and long
+/// strings is charged for its strings. The two payload bounds divided: a tree
+/// at either one costs the same.
+pub(super) const BYTES_PER_NODE: usize = tree::MAX_PAYLOAD_BYTES / tree::MAX_NODES;
+
+fn cost(nodes: usize, bytes: usize) -> usize {
+    nodes.max(bytes / BYTES_PER_NODE)
+}
+
+/// Nodes one grant's `observe_tree`s may have the event loop walk per second,
+/// sustained.
+///
+/// A delta is worked out on the event loop, which everybody shares, from two
+/// whole trees. `max_event_rate` counts requests, and one against a tree at
+/// the node bound costs what hundreds against a small one do: 0.3 s, measured
+/// in a release build with every other node changed, against 4 ms at 2 000
+/// nodes. This is one such answer a second, and 32 a second for an app of
+/// 2 000 nodes that changes between any two: more than the default ceiling
+/// asks for.
+pub(crate) const WALKED_PER_SECOND: u32 = 2 * tree::MAX_NODES as u32;
+
+/// How far ahead of [`WALKED_PER_SECOND`] a grant may run.
+const LENT: Duration = Duration::from_millis(500);
+
+/// What a grant's `observe_tree`s have cost the event loop.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct WalkBudget {
+    /// When everything charged so far will have been paid for.
+    paid_at: Option<Instant>,
+}
+
+impl WalkBudget {
+    /// Whether another answer may be worked out at `now`, or in how many
+    /// milliseconds it may, never zero. Asked before the work, which is
+    /// charged after it, once its cost is known.
+    pub fn check(&self, now: Instant) -> Result<(), u32> {
+        let owed = self.owed(now);
+        if owed < LENT {
+            return Ok(());
+        }
+        Err((owed - LENT).as_millis() as u32 + 1)
+    }
+
+    /// How long until everything charged so far is paid for.
+    pub fn owed(&self, now: Instant) -> Duration {
+        self.paid_at
+            .map_or(Duration::ZERO, |at| at.saturating_duration_since(now))
+    }
+
+    pub fn charge(&mut self, walked: usize, now: Instant) {
+        let paid_at = self.paid_at.map_or(now, |at| at.max(now));
+        let time = Duration::from_secs(1) * walked as u32 / WALKED_PER_SECOND;
+        self.paid_at = Some(paid_at + time);
+    }
+}
+
 impl TreeSlot {
+    /// What [`Self::answer`] costs beyond copying it out, in nodes: both trees
+    /// when there is a base to compare with, and nothing otherwise.
+    pub fn diff_cost(&self, since_version: u32, served: &ServedVersions) -> usize {
+        match (self.current(), self.history().at(since_version)) {
+            (Some((current, _)), Some(base)) if served.contains(since_version) => {
+                cost(base.nodes, base.bytes.len())
+                    + cost(current.tree.nodes.len(), current.bytes.len())
+            }
+            _ => 0,
+        }
+    }
+
     /// The answer to an `observe_tree(since_version)` from a view object that
     /// was served `served`. Reads the slot and nothing else: the caller
     /// records the answer's version in `served` once it is on the wire.
@@ -283,7 +357,7 @@ impl TreeSlot {
         // A retained tree passed the reader when it was pushed, so this
         // cannot fail; if it did, the base is as good as not retained, and
         // the observer gets the full tree rather than a guess.
-        let base = match Tree::decode(base) {
+        let base = match Tree::decode(&base.bytes) {
             Ok(tree) => tree,
             Err(err) => {
                 tracing::error!(%err, since_version, "a retained tree no longer reads; resyncing");
@@ -325,6 +399,9 @@ pub(crate) fn scoped(tree: &Tree, node: NodeSelector) -> Tree {
 /// because the bytes are a subtree's encoding and never the stored ones.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ScopedAnswer {
+    /// What it cost, as [`TreeSlot::diff_cost`] counts: every tree decoded,
+    /// cut to the subtree or compared.
+    pub walked: usize,
     /// A `VTRE` full tree when `base` is `None`, a `VTRD` delta otherwise.
     pub bytes: Vec<u8>,
     pub base: Option<u32>,
@@ -359,13 +436,19 @@ impl TreeSlot {
         // scoped current tree at the view's version, or the empty tree at 0
         // when the view holds none.
         let full = |why| match self.current() {
-            Some((current, _)) => ScopedAnswer {
-                bytes: scoped(&current.tree, node).encode(),
-                base: None,
-                version: epoch,
-                why: Some(why),
-            },
+            Some((current, _)) => {
+                let now = scoped(&current.tree, node);
+                let bytes = now.encode();
+                ScopedAnswer {
+                    walked: cost(now.nodes.len(), bytes.len()),
+                    bytes,
+                    base: None,
+                    version: epoch,
+                    why: Some(why),
+                }
+            }
             None => ScopedAnswer {
+                walked: 0,
                 bytes: EMPTY_TREE.to_vec(),
                 base: None,
                 version: 0,
@@ -390,6 +473,7 @@ impl TreeSlot {
                 ops: Vec::new(),
             };
             return Ok(ScopedAnswer {
+                walked: now.nodes.len(),
                 bytes: delta.encode(),
                 base: Some(since_version),
                 version: epoch,
@@ -399,7 +483,8 @@ impl TreeSlot {
         let Some(base) = self.history().at(since_version) else {
             return Ok(full(Resync::NotRetained));
         };
-        let base = match Tree::decode(base) {
+        let base_cost = cost(base.nodes, base.bytes.len());
+        let base = match Tree::decode(&base.bytes) {
             Ok(tree) => scoped(&tree, node),
             Err(err) => {
                 tracing::error!(%err, since_version, "a retained tree no longer reads; resyncing");
@@ -409,10 +494,15 @@ impl TreeSlot {
         let delta = tree::diff(&base, &now, since_version, epoch);
         let bytes = delta.encode();
         let full_len = now.encode().len();
+        let walked = base_cost + cost(now.nodes.len(), full_len);
         if !tree::delta_is_worth_sending(bytes.len(), full_len, delta.ops.len()) {
-            return Ok(full(Resync::NotSmaller));
+            return Ok(ScopedAnswer {
+                walked,
+                ..full(Resync::NotSmaller)
+            });
         }
         Ok(ScopedAnswer {
+            walked,
             bytes,
             base: Some(since_version),
             version: epoch,
@@ -611,6 +701,54 @@ mod tests {
         let empty = TreeSlot::default();
         let (none, answer) = observe_scoped(&empty, None, &mut ServedVersions::default(), granted);
         assert_eq!((none, answer.version), (Tree::empty(), 0));
+    }
+
+    // --- what an answer costs the event loop -----------------------------------
+
+    /// The largest comparison is admitted at once and then once a second; an
+    /// ordinary app's, at the default ceiling, never waits.
+    #[test]
+    fn comparing_the_largest_trees_is_paced_and_ordinary_ones_are_not() {
+        let start = Instant::now();
+        let largest = 2 * tree::MAX_NODES;
+        let mut budget = WalkBudget::default();
+        assert_eq!(budget.check(start), Ok(()));
+        budget.charge(largest, start);
+        assert_eq!(budget.check(start), Err(501));
+        let next = start + Duration::from_millis(501);
+        assert_eq!(budget.check(next), Ok(()));
+        budget.charge(largest, next);
+        assert_eq!(budget.check(next), Err(1000));
+        assert_eq!(budget.check(next + Duration::from_secs(1)), Ok(()));
+
+        let mut budget = WalkBudget::default();
+        for ask in 0..200 {
+            let now = start + Duration::from_millis(50) * ask;
+            assert_eq!(budget.check(now), Ok(()), "ask {ask}");
+            budget.charge(2 * 3_000, now);
+        }
+    }
+
+    /// Only an answer that walks trees costs anything, and a `node:` grant's
+    /// costs its subtree, plus the whole base when there is one to cut.
+    #[test]
+    fn an_answer_costs_the_trees_it_walks() {
+        let mut slot = TreeSlot::default();
+        let mut served = ServedVersions::default();
+        let first = slot.latch(read(&buttons(40, "a"))).unwrap();
+        let before = slot.tree().unwrap().nodes.len();
+        assert_eq!(slot.diff_cost(0, &served), 0, "a full tree is copied");
+        served.record(first);
+        assert_eq!(slot.diff_cost(first, &served), 0, "nothing changed");
+        slot.latch(read(&buttons(30, "b"))).unwrap();
+        let now = slot.tree().unwrap().nodes.len();
+        assert_eq!(slot.diff_cost(first, &served), before + now);
+        let unserved = ServedVersions::default();
+        assert_eq!(slot.diff_cost(first, &unserved), 0, "a full tree again");
+
+        let root = NodeSelector::parse(&format!("node:{}", slot.tree().unwrap().root)).unwrap();
+        let scoped = |since| slot.answer_scoped(since, &served, root).unwrap().walked;
+        assert_eq!((scoped(0), scoped(first)), (now, before + now));
     }
 
     // --- the plan's three unit tests (P2.2.4) --------------------------------
@@ -897,7 +1035,7 @@ mod tests {
     fn the_history_never_exceeds_its_count_or_its_bytes() {
         let mut history = TreeHistory::default();
         for v in 1..=3 * RETAINED_TREES as u32 {
-            history.retire(v, v, vec![0u8; 10].into());
+            history.retire(v, v, vec![0u8; 10].into(), 1);
             assert!(history.retained().0 <= RETAINED_TREES);
         }
         assert_eq!(history.retained(), (RETAINED_TREES, 10 * RETAINED_TREES));
@@ -911,15 +1049,15 @@ mod tests {
         // Bytes: two half-budget trees and a third push the first out.
         let half = RETAINED_BYTES / 2;
         let mut history = TreeHistory::default();
-        history.retire(1, 1, vec![0u8; half].into());
-        history.retire(2, 2, vec![0u8; half].into());
+        history.retire(1, 1, vec![0u8; half].into(), 1);
+        history.retire(2, 2, vec![0u8; half].into(), 1);
         assert_eq!(history.retained(), (2, RETAINED_BYTES));
-        history.retire(3, 3, vec![0u8; 1].into());
+        history.retire(3, 3, vec![0u8; 1].into(), 1);
         assert_eq!(history.retained(), (2, half + 1));
         assert!(history.at(1).is_none());
 
         // A tree over the whole budget is not retained at all.
-        history.retire(4, 4, vec![0u8; RETAINED_BYTES + 1].into());
+        history.retire(4, 4, vec![0u8; RETAINED_BYTES + 1].into(), 1);
         assert_eq!(history.retained(), (0, 0));
     }
 

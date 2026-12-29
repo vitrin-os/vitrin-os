@@ -619,6 +619,19 @@ class RealRansomwareContainment(IntegrationTest):
             f"a read-only designated fd is the kernel's EBADF on write, not a grant: {ro_write}",
         )
 
+        # What read-only does NOT cover, and `docs/book/src/limits.md` and the
+        # card say so: the kernel lets a file's owner change its mode and dates
+        # through any descriptor, and the app runs as the file's owner.
+        meta = self._report_lines(text, "DESIGNATED-META")
+        self.assertEqual(
+            [(r["op"], r["errno"]) for r in meta if r["n"] == by_mode["read"]["n"]],
+            [("fchmod", "0"), ("futimens", "0")],
+            "a read-only designation now protects the file's mode or dates: tell the card and "
+            "limits.md",
+        )
+        ro_file = (self.root / os.fsdecode(self.ro_name)).stat()
+        self.assertEqual((ro_file.st_mode & 0o777, ro_file.st_mtime), (0o640, 0))
+
         # SECOND WITNESS: the core's designation journal. Every fd the payload
         # received is a `designation_settled` row delivered with a matching
         # (st_dev, st_ino), and the count of delivered rows equals the count of

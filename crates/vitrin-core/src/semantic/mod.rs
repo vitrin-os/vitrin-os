@@ -133,7 +133,9 @@ mod runs;
 mod scope;
 pub(crate) mod worker;
 
-pub(crate) use delta::{AheadOfView, Answer, ServedVersions};
+#[cfg(test)]
+pub(crate) use delta::WALKED_PER_SECOND;
+pub(crate) use delta::{AheadOfView, Answer, ServedVersions, WalkBudget};
 #[cfg(test)]
 pub(crate) use epoch::TreeSnapshot;
 pub(crate) use epoch::{EpochCause, InvalidationCounts, LatchBase, Moved, Prepared, TreeSlot};
@@ -398,6 +400,8 @@ pub(crate) struct ServedTree {
     pub digest: ObservationDigest,
     /// The delta's base, `None` for a full tree.
     pub base: Option<u32>,
+    /// What it cost the event loop, for [`WalkBudget::charge`].
+    pub walked: usize,
 }
 
 /// Why an admitted `observe_tree` delivered nothing.
@@ -436,8 +440,10 @@ pub(crate) fn render_tree(
 ) -> Result<ServedTree, ServeTreeError> {
     let whole;
     let scoped;
+    let walked;
     let (bytes, flags, base, version): (&[u8], TreeFlags, Option<u32>, u32) = match scope {
         None => {
+            walked = slot.diff_cost(since_version, served);
             whole = slot
                 .answer(since_version, served)
                 .map_err(ServeTreeError::Ahead)?;
@@ -456,6 +462,7 @@ pub(crate) fn render_tree(
             scoped = slot
                 .answer_scoped(since_version, served, node)
                 .map_err(ServeTreeError::Ahead)?;
+            walked = scoped.walked;
             let flags = if scoped.base.is_some() {
                 TreeFlags::DELTA
             } else {
@@ -483,6 +490,7 @@ pub(crate) fn render_tree(
         },
         digest,
         base,
+        walked,
     })
 }
 

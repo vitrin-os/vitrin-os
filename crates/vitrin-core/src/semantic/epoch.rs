@@ -821,8 +821,12 @@ impl TreeSlot {
         self.counts.add(&prepared.counts);
         if let Some(old) = self.current.replace(Arc::new(next)) {
             // Current from its latch until the step before this one.
-            self.history
-                .retire(old.since, version - 1, Arc::clone(&old.tree.bytes));
+            self.history.retire(
+                old.since,
+                version - 1,
+                Arc::clone(&old.tree.bytes),
+                old.tree.tree.nodes.len(),
+            );
         }
         Some(version)
     }

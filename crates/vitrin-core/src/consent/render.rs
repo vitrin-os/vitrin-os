@@ -1420,6 +1420,9 @@ const TITLE_PICK_DIR: &str = "Choose a folder to hand over";
 /// states outright: **one** item, a handle that lasts until the app exits,
 /// and a handle revoking the grant does not take back.
 ///
+/// The read line does not say "read-only": the kernel lets a file's owner change
+/// its mode and dates through any descriptor, and the app runs as the owner.
+///
 /// The directory line names the agent, because the realm's app is never sent a
 /// directory ([`crate::picker::delivery`]): "this app" would let a human think
 /// they had opened the folder in the app on their screen.
@@ -1430,8 +1433,8 @@ const TITLE_PICK_DIR: &str = "Choose a folder to hand over";
 /// mode. Saying "read-only" would be the kind of narrow-sounding claim a human
 /// would rely on and this core does not enforce.
 const CONSEQUENCE_READ: &str =
-    "This app gets a read-only handle to the one file you pick, and keeps it until it exits. \
-     Revoking the grant does not take it back.";
+    "This app can read the one file you pick, until it exits. It cannot change what is in it, \
+     but can change its permissions and dates. Revoking the grant does not take it back.";
 const CONSEQUENCE_WRITE: &str =
     "This app gets a read-and-write handle to the one file you pick, and keeps it until it \
      exits. Revoking the grant does not take it back.";

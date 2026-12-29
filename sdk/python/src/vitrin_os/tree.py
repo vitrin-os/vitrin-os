@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The semantic tree: a ``canonical_v1`` deserializer and ``find``.
+"""The semantic tree: a ``canonical_v1`` deserializer, ``find``, and pages.
 
 **A second, independent implementation of the payload (decision D8).** This
 module is written against docs/protocol/12-semantic-nodes.md, "The payload:
@@ -35,6 +35,14 @@ them; ``Tree.partial`` holds every node known to lack some. A lookup that finds
 nothing in such a tree says so: it warns with
 :class:`~vitrin_os.errors.PartialSearch`, which names the lists.
 
+**``outline`` and ``text``** read the tree in pages, for an agent that does
+not know a name yet or whose document is larger than what it can take in at
+once (P2.2.10). They read what is held here: no request, no scrolling.
+``outline`` lists what is there, ``text`` gives one node's text by lines, and
+``str()`` of either page is what to show a model. A page belongs to one tree
+version: going on from it in another raises
+:class:`~vitrin_os.errors.StaleCursor`, never a line skipped or read twice.
+
 **Bounds are in the surface's buffer coordinates**, exactly as the shim
 pushed them. The core serves the payload without parsing it in E2.1, so it
 does not translate them into the realm view's coordinates (the space of
@@ -53,14 +61,24 @@ released SDK.
 from __future__ import annotations
 
 import enum
+import re
 import struct
 import warnings
+import zlib
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
+from itertools import islice
 from types import MappingProxyType
+from typing import Any
 
 from . import protocol
-from .errors import AmbiguousMatch, MalformedTree, NodeInvalidated, PartialSearch
+from .errors import (
+    AmbiguousMatch,
+    MalformedTree,
+    NodeInvalidated,
+    PartialSearch,
+    StaleCursor,
+)
 from .protocol import NodeProperty, NodeRole, NodeState
 
 __all__ = [
@@ -68,7 +86,10 @@ __all__ = [
     "Completeness",
     "Node",
     "NodeRef",
+    "OutlinePage",
+    "OutlineRow",
     "RowsInTree",
+    "TextPage",
     "Tree",
     "TreeCache",
     "decode_tree",
@@ -99,6 +120,20 @@ _TABLES = frozenset({NodeRole.TABLE, NodeRole.GRID, NodeRole.TREE_GRID})
 _LISTS = _TABLES | {NodeRole.LIST, NodeRole.LIST_BOX, NodeRole.TREE}
 _CELLS = frozenset({NodeRole.CELL, NodeRole.GRID_CELL})
 _ROLES_BY_NAME = {member.name.lower(): member for member in NodeRole}
+
+# What a page shows at most, in UTF-8 bytes: 16 KB with room for the line that
+# heads it. A page ends early rather than pass it, and a line that is longer on
+# its own is cut. A row is not: it is at most a name of 4096 bytes, escaped.
+_PAGE_BYTES = 16_000
+# Where the next page starts: the tree's key, what was being read, and the
+# place in it. A string, so that it still says so after a model wrote it back.
+_CURSOR = re.compile(r"([0-9]+-[0-9a-f]{8})/(.+)/([0-9]+)\.([0-9]+)")
+# What in a line of text could pass for another line, or act on a terminal:
+# the controls but tab, the line separators, the bidi overrides and isolates.
+_UNSEEN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]")
+# `within` where it is not given. Not None, which is what a `find` that found
+# nothing returns: a lookup inside that must not become one of the whole tree.
+_WHOLE_TREE: Any = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,6 +224,95 @@ class Node:
         return f"<Node {self.id} {self.role.name.lower()}{label}>"
 
 
+@dataclass(frozen=True, slots=True)
+class OutlineRow:
+    """One node as :meth:`Tree.outline` lists it. ``tree[row.id]`` is the node.
+
+    ``level`` is how deep it is, 1 for the outermost nodes listed.
+    ``child_count`` counts every child, the runs of its text included, which
+    get no row of their own. ``text_bytes`` is how long the text is that
+    :meth:`Tree.text` reads, in UTF-8 bytes.
+    """
+
+    level: int
+    role: NodeRole
+    name: str | None
+    id: int
+    child_count: int
+    text_bytes: int
+
+    def __str__(self) -> str:
+        # The name is the app's: repr keeps it on this line and in its quotes.
+        name = f" {self.name!r}" if self.name is not None else ""
+        children = f" children={self.child_count}" if self.child_count else ""
+        text = f" text={self.text_bytes}" if self.text_bytes else ""
+        return f"{self.level} {self.role.name.lower()}{name} id={self.id}{children}{text}"
+
+
+@dataclass(frozen=True, slots=True)
+class OutlinePage:
+    """A page of :meth:`Tree.outline`: ``str(page)`` is it as a model reads it.
+
+    ``next_cursor`` is the ``after=`` of the next page, ``None`` on the last.
+    """
+
+    rows: tuple[OutlineRow, ...]
+    next_cursor: str | None
+
+    def __str__(self) -> str:
+        more = f", more with after={self.next_cursor!r}" if self.next_cursor else ""
+        return "\n".join([f"{len(self.rows)} nodes{more}", *map(str, self.rows)])
+
+
+@dataclass(frozen=True, slots=True)
+class TextPage:
+    """A page of :meth:`Tree.text`: ``str(page)`` is it as a model reads it.
+
+    ``lines`` are the lines from ``start_line`` on, each with its line break,
+    so the pages' :attr:`text` joined is the node's text byte for byte.
+    ``start_char`` is 0, or how much of the first of them the pages before
+    held: a line too long for one page goes on in the next. ``total_lines``
+    counts the whole text's lines. ``next_line`` is the ``start_line`` of the
+    next page, ``None`` on the last: a string, which names the tree and the
+    node beside the line. ``whole`` is ``False`` when these ``total_lines``
+    are only the start of the app's text: the reference shim sends at most
+    the first 1 MiB of one (docs/protocol/12-semantic-nodes.md, "A text that
+    is cut says so").
+
+    ``str(page)`` numbers each line and writes control characters as escapes,
+    so that no text of an app's can pass for a line the SDK wrote.
+    """
+
+    lines: tuple[str, ...]
+    start_line: int
+    start_char: int
+    total_lines: int
+    next_line: str | None
+    whole: bool
+
+    @property
+    def text(self) -> str:
+        """The page's lines as one string, exactly as the app has them."""
+        return "".join(self.lines)
+
+    def __str__(self) -> str:
+        last = self.start_line + len(self.lines) - 1
+        if self.lines:
+            head = f"lines {self.start_line}-{last} of {self.total_lines}"
+        else:
+            head = f"no line {self.start_line}, of {self.total_lines}"
+        if self.next_line is not None:
+            head += f", more with start_line={self.next_line!r}"
+        if self.start_char:
+            head += f"; line {self.start_line} from its character {self.start_char + 1} on"
+        if self.next_line is not None and not self.lines[-1].endswith("\n"):
+            head += f"; line {last} goes on"
+        if not self.whole:
+            head += "; this is only the start of the app's text"
+        numbered = (_shown(n, line) for n, line in enumerate(self.lines, self.start_line))
+        return f"{head}\n{''.join(numbered)}"
+
+
 class Tree:
     """A decoded semantic tree: immutable, fd-free, in document order.
 
@@ -199,7 +323,15 @@ class Tree:
     by its payload id.
     """
 
-    __slots__ = ("_nodes", "_order", "_parents", "_partial", "_root", "accept_synthetic")
+    __slots__ = (
+        "_key",
+        "_nodes",
+        "_order",
+        "_parents",
+        "_partial",
+        "_root",
+        "accept_synthetic",
+    )
 
     def __init__(
         self,
@@ -209,7 +341,12 @@ class Tree:
         parents: Mapping[int, int],
         root: Node | None,
         accept_synthetic: bool,
+        key: str = "",
     ) -> None:
+        # What a cursor names this tree by: its version and its payload's
+        # checksum. The version alone is not enough: two views, or a view and
+        # a `node:` grant's part of it, can be at one version.
+        self._key = key
         self._nodes = MappingProxyType(dict(nodes))
         self._order = order
         self._parents = MappingProxyType(dict(parents))
@@ -267,7 +404,13 @@ class Tree:
         """``node``'s children, in document order."""
         return tuple(self._nodes[c] for c in self._own(node).children)
 
-    def find_all(self, role: NodeRole | str | None = None, name: str | None = None) -> list[Node]:
+    def find_all(
+        self,
+        role: NodeRole | str | None = None,
+        name: str | None = None,
+        *,
+        within: Node = _WHOLE_TREE,
+    ) -> list[Node]:
         """Every node matching ``role`` and ``name``, in document order.
 
         ``role`` is a :class:`~vitrin_os.protocol.NodeRole` or its name as the
@@ -276,15 +419,28 @@ class Tree:
         exactly, case and whitespace included. Leaving one out means "any".
         At least one of the two is required, because a lookup that names
         nothing is not a lookup. No match is an empty list, with a
-        :class:`~vitrin_os.errors.PartialSearch` warning when the tree is known
-        to lack some of the app's rows (:attr:`partial`).
-        """
-        return self._matches(role, name, 0)
+        :class:`~vitrin_os.errors.PartialSearch` warning when the nodes looked
+        at are known to lack some of the app's rows (:attr:`partial`).
 
-    def _matches(self, role: NodeRole | str | None, name: str | None, nth: int) -> list[Node]:
+        ``within`` looks only below that node of this tree, the node itself
+        not included: what is inside a dialog is never the dialog. ``None``
+        raises :class:`TypeError`: it is what the lookup of a dialog that is
+        not there returns, and an agent that asked for the button in it must
+        not be handed one from somewhere else.
+        """
+        return self._matches(role, name, 0, within)
+
+    def _matches(
+        self, role: NodeRole | str | None, name: str | None, nth: int, within: Node
+    ) -> list[Node]:
         """Every match, and a warning when there are not more than ``nth`` and
-        the tree is partial. Called by the public lookups alone: the warning
-        points at their caller."""
+        a list that was searched is not all there. Called by the public lookups
+        alone: the warning points at their caller."""
+        if within is None:
+            raise TypeError(
+                "within is None: the lookup it came from found nothing, so there is nothing "
+                "to look in. Leave within= out to look in the whole tree"
+            )
         wanted_role = _resolve_role(role) if role is not None else None
         if wanted_role is None and name is None:
             raise TypeError("find needs a role, a name, or both")
@@ -292,20 +448,27 @@ class Tree:
             raise TypeError(f"name must be a str, not {type(name).__name__}")
         matches = [
             node
-            for node in self._order
+            for node in self._below(within)
             if (wanted_role is None or node.role == wanted_role)
             and (name is None or node.name == name)
         ]
         if len(matches) <= nth and self._partial:
-            warnings.warn(
-                PartialSearch(
-                    f"nothing matches {_describe(role, name)}, and the tree does not hold all of "
-                    + ", ".join(_lacking(node) for node in self._partial[:8])
-                    + (", ..." if len(self._partial) > 8 else ""),
-                    self._partial,
-                ),
-                stacklevel=3,
-            )
+            lacking = self._partial
+            if within is not _WHOLE_TREE:
+                # A list looked in lacks rows of its own, so it counts too.
+                searched = {within.id, *(node.id for node in self._below(within))}
+                lacking = tuple(node for node in lacking if node.id in searched)
+            if lacking:
+                warnings.warn(
+                    PartialSearch(
+                        f"nothing matches {_describe(role, name)}, and the tree does not hold "
+                        "all of "
+                        + ", ".join(_lacking(node) for node in lacking[:8])
+                        + (", ..." if len(lacking) > 8 else ""),
+                        lacking,
+                    ),
+                    stacklevel=3,
+                )
         return matches
 
     def find(
@@ -314,6 +477,7 @@ class Tree:
         name: str | None = None,
         *,
         nth: int | None = None,
+        within: Node = _WHOLE_TREE,
     ) -> Node | None:
         """The one node matching ``role`` and ``name``, or ``None``.
 
@@ -321,7 +485,8 @@ class Tree:
 
         * no match returns ``None``, with a
           :class:`~vitrin_os.errors.PartialSearch` warning that names the lists
-          known to lack rows, if there are any (:attr:`partial`);
+          it looked in that are known to lack rows, if there are any
+          (:attr:`partial`);
         * one match returns it;
         * more than one raises :class:`~vitrin_os.errors.AmbiguousMatch`,
           unless ``nth`` is given: ``nth=0`` is the first match in document
@@ -330,7 +495,7 @@ class Tree:
         """
         if nth is not None and (isinstance(nth, bool) or not isinstance(nth, int) or nth < 0):
             raise ValueError(f"nth must be a non-negative int, not {nth!r}")
-        matches = self._matches(role, name, nth or 0)
+        matches = self._matches(role, name, nth or 0, within)
         if nth is not None:
             return matches[nth] if nth < len(matches) else None
         if not matches:
@@ -340,10 +505,181 @@ class Tree:
                 f"{len(matches)} nodes match {_describe(role, name)}: "
                 + ", ".join(repr(m) for m in matches[:8])
                 + (", ..." if len(matches) > 8 else "")
-                + "; narrow the lookup or pass nth= to choose one in document order",
+                + "; narrow the lookup (within= looks below one node) "
+                "or pass nth= to choose one in document order",
                 tuple(matches),
             )
         return matches[0]
+
+    def outline(
+        self,
+        within: Node | None = None,
+        depth: int | None = None,
+        after: str | None = None,
+        limit: int = 200,
+    ) -> OutlinePage:
+        """What is there: a page of the tree's nodes, in document order.
+
+        Each row has the node's role, name, id, child count and text length
+        (:class:`OutlineRow`). The runs that carry a long text are counted
+        among the children and not listed: they are one text, which
+        :meth:`text` reads. A ``text_run`` the app described itself, with a
+        name or bounds, is a node like any other.
+
+        ``within`` lists only what is below that node (``None``, unlike
+        :meth:`find`'s, is the whole tree), ``depth`` only that many levels:
+        ``outline(depth=2)`` is the root and its children, and
+        ``outline(within=node, depth=1)`` is ``node``'s children.
+
+        A page has at most ``limit`` rows and stays under 16 KB as text.
+        ``page.next_cursor`` is the ``after`` of the next one, asked for with
+        the same ``within`` and ``depth``. A cursor of another tree version
+        raises :class:`~vitrin_os.errors.StaleCursor`.
+        """
+        _check_positive("limit", limit)
+        if depth is not None:
+            _check_positive("depth", depth)
+        scope = f"outline/{within.id if within is not None else 0}/{depth or 0}"
+        listed = self._resume(after, scope)[0] if after is not None else 0
+
+        rows: list[OutlineRow] = []
+        size = 0
+        for level, node in islice(self._outlined(within, depth), listed, None):
+            text, _ = self._text(node)
+            row = OutlineRow(
+                level=level,
+                role=node.role,
+                name=node.name,
+                id=node.id,
+                child_count=len(node.children),
+                text_bytes=len(text.encode()),
+            )
+            size += len(str(row).encode()) + 1
+            if len(rows) == limit or (rows and size > _PAGE_BYTES):
+                return OutlinePage(tuple(rows), f"{self._key}/{scope}/{listed + len(rows)}.0")
+            rows.append(row)
+        return OutlinePage(tuple(rows), None)
+
+    def text(self, node: Node, start_line: int | str = 1, lines: int = 200) -> TextPage:
+        """``node``'s text from line ``start_line`` on, at most ``lines`` lines.
+
+        The text is the node's ``value``, or the runs a text too long for one
+        is carried in, joined: which of the two it was makes no difference
+        here. A node with no text has no lines. A line ends at its ``\\n``,
+        which it keeps. ``start_line`` past the last line is an empty page,
+        and ``page.total_lines`` says how many there are.
+
+        A page stays under 16 KB as text and may so have fewer lines than
+        asked for. A line longer than that is cut, and goes on in the next.
+        ``page.next_line`` is the ``start_line`` of the next page. Used on
+        another tree version it raises :class:`~vitrin_os.errors.StaleCursor`,
+        whichever tree ``node`` is of. A plain number carries no version: it
+        is that line of the tree you ask.
+        """
+        _check_positive("lines", lines)
+        start_char = 0
+        if isinstance(start_line, str):
+            start_line, start_char = self._resume(start_line, f"text/{node.id}")
+        _check_positive("start_line", start_line)
+        text, whole = self._text(self._own(node))
+        # Not str.splitlines: it also breaks lines at \\r, \\f and U+2028.
+        every = re.findall(r"[^\n]*\n|[^\n]+", text)
+        page: list[str] = []
+        size = 0
+        number, char = start_line, start_char  # what the page after this one starts at
+        while len(page) < lines and number <= len(every):
+            line = every[number - 1][char:]
+            size += len(_shown(number, line).encode())
+            if size <= _PAGE_BYTES:
+                page.append(line)
+                number, char = number + 1, 0
+                continue
+            if not page:
+                page.append(_start_of(number, line))
+                char += len(page[0])
+            break
+        more = number <= len(every)
+        return TextPage(
+            lines=tuple(page),
+            start_line=start_line,
+            start_char=start_char,
+            total_lines=len(every),
+            next_line=f"{self._key}/text/{node.id}/{number}.{char}" if page and more else None,
+            whole=whole,
+        )
+
+    def _below(self, within: Node) -> Iterator[Node]:
+        """The nodes below ``within`` in document order."""
+        if within is _WHOLE_TREE:
+            yield from self._order
+            return
+        stack = list(reversed(self._own(within).children))
+        while stack:
+            node = self._nodes[stack.pop()]
+            yield node
+            stack.extend(reversed(node.children))
+
+    def _outlined(self, within: Node | None, depth: int | None) -> Iterator[tuple[int, Node]]:
+        """The nodes an outline lists, in document order, each with its level."""
+
+        def below(node: Node, level: int) -> list[tuple[int, int]]:
+            if depth is not None and level > depth:
+                return []
+            listed = node.children[len(self._runs(node)) :]
+            return [(level, child) for child in reversed(listed)]
+
+        if within is not None:
+            stack = below(self._own(within), 1)
+        else:
+            stack = [(1, self._root.id)] if self._root is not None else []
+        while stack:
+            level, node_id = stack.pop()
+            node = self._nodes[node_id]
+            yield level, node
+            stack.extend(below(node, level + 1))
+
+    def _runs(self, node: Node) -> list[Node]:
+        """The first children of ``node`` that are the runs of its text, as
+        docs/protocol/12-semantic-nodes.md, "A text over 4096 bytes", says to
+        tell them: none when it has a ``value``, and none after a run without
+        one, which marks where a text was cut."""
+        runs: list[Node] = []
+        if node.value is None:
+            for child in self.children(node):
+                if child.role != NodeRole.TEXT_RUN or (
+                    child.bounds or child.states or child.children or child.name is not None
+                ):
+                    break
+                runs.append(child)
+                if child.value is None:
+                    break
+        return runs
+
+    def _text(self, node: Node) -> tuple[str, bool]:
+        """``node``'s text, and whether that is all of it."""
+        runs = self._runs(node)
+        if not runs:
+            return node.value or "", True
+        return "".join(run.value or "" for run in runs), runs[-1].value is not None
+
+    def _resume(self, cursor: str, scope: str) -> tuple[int, int]:
+        """The place a page's cursor names, if it is of this tree and of the
+        same read: ``scope`` says which."""
+        parts = _CURSOR.fullmatch(cursor)
+        if parts is None:
+            raise ValueError(f"{cursor!r} is not what a page gave to go on with")
+        if parts[1] != self._key:
+            raise StaleCursor(
+                f"this page was read in tree {parts[1]} and the next one is asked of tree "
+                f"{self._key or 'none'} (version-checksum): start again at the first page, "
+                "or keep to the tree the first page came from"
+            )
+        if parts[2] != scope:
+            raise ValueError(
+                f"{cursor!r} goes on with {parts[2]}, not with {scope}: ask for the next "
+                "page with the same node, or the same within= and depth="
+            )
+        return int(parts[3]), int(parts[4])
 
     def _own(self, node: Node) -> Node:
         mine = self._nodes.get(node.id)
@@ -353,6 +689,30 @@ class Tree:
 
     def __repr__(self) -> str:
         return f"<Tree {len(self)} nodes>"
+
+
+def _visible(text: str) -> str:
+    return _UNSEEN.sub(lambda unseen: repr(unseen[0])[1:-1], text)
+
+
+def _shown(number: int, line: str) -> str:
+    """A line of an app's text as ``str(page)`` shows it."""
+    return f"{number}\t{_visible(line)}"
+
+
+def _start_of(number: int, line: str) -> str:
+    """As much of the start of ``line`` as one page shows."""
+    room = _PAGE_BYTES - len(_shown(number, "").encode())
+    for at, char in enumerate(line):
+        room -= len(_visible(char).encode())
+        if room < 0:
+            return line[:at]
+    return line
+
+
+def _check_positive(what: str, value: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{what} must be a positive int, not {value!r}")
 
 
 def _resolve_role(role: NodeRole | str) -> NodeRole:
@@ -422,7 +782,7 @@ class _Reader:
         return _RECORD_FIXED.unpack(self.take(_RECORD_FIXED.size, "a record's fixed fields"))
 
 
-def decode_tree(payload: bytes, *, accept_synthetic: bool = False) -> Tree:
+def decode_tree(payload: bytes, *, accept_synthetic: bool = False, version: int = 0) -> Tree:
     """Decode one ``canonical_v1`` payload, or raise :class:`MalformedTree`.
 
     Every rule of the page's "What makes a payload well-formed" is checked,
@@ -435,6 +795,9 @@ def decode_tree(payload: bytes, *, accept_synthetic: bool = False) -> Tree:
     ``accept_synthetic`` says whether the observer asked for synthetic nodes
     (E2.4). Without it, a node carrying the ``synthetic`` state is a reason
     to reject the payload: the observer did not agree to see one.
+
+    ``version`` is the version the tree was served at, which the cursors of
+    its pages carry (:meth:`Tree.outline`).
     """
     data = memoryview(bytes(payload))
     size = len(data)
@@ -487,7 +850,7 @@ def decode_tree(payload: bytes, *, accept_synthetic: bool = False) -> Tree:
             f"{size - pos} bytes follow the last record: the header does not account for them"
         )
 
-    return _link(nodes, root_id, accept_synthetic)
+    return _link(nodes, root_id, accept_synthetic, f"{version}-{zlib.crc32(data):08x}")
 
 
 def _decode_record(reader: _Reader, index: int, accept_synthetic: bool) -> Node:
@@ -606,10 +969,17 @@ def _decode_string(raw: memoryview, what: str) -> str:
         raise MalformedTree(f"{what} is not valid UTF-8") from None
 
 
-def _link(nodes: dict[int, Node], root_id: int, accept_synthetic: bool) -> Tree:
+def _link(nodes: dict[int, Node], root_id: int, accept_synthetic: bool, key: str) -> Tree:
     """Check rules 3 and 4 (one tree, no cycle, all reachable) and order it."""
     if not nodes:
-        return Tree(nodes={}, order=(), parents={}, root=None, accept_synthetic=accept_synthetic)
+        return Tree(
+            nodes={},
+            order=(),
+            parents={},
+            root=None,
+            accept_synthetic=accept_synthetic,
+            key=key,
+        )
     if root_id not in nodes:
         raise MalformedTree(f"root {root_id} is not the id of a record")
     parents: dict[int, int] = {}
@@ -649,6 +1019,7 @@ def _link(nodes: dict[int, Node], root_id: int, accept_synthetic: bool) -> Tree:
         parents=parents,
         root=nodes[root_id],
         accept_synthetic=accept_synthetic,
+        key=key,
     )
 
 
@@ -1021,7 +1392,7 @@ class TreeCache:
     def take_full(self, payload: bytes, version: int, *, accept_synthetic: bool) -> Tree:
         """Hold a full tree served at ``version``. A payload that is not
         well-formed raises :class:`MalformedTree` and changes nothing."""
-        tree = decode_tree(payload, accept_synthetic=accept_synthetic)
+        tree = decode_tree(payload, accept_synthetic=accept_synthetic, version=version)
         root, nodes = _raw_records(payload)
         self._commit(root, nodes, tree, version, accept_synthetic)
         return tree
@@ -1037,7 +1408,9 @@ class TreeCache:
         if result_version != version:
             raise _refuse(f"its version {result_version} is not tree_ready's {version}")
         try:
-            tree = decode_tree(_encode_full(root, nodes), accept_synthetic=accept_synthetic)
+            tree = decode_tree(
+                _encode_full(root, nodes), accept_synthetic=accept_synthetic, version=version
+            )
         except MalformedTree as err:
             raise _refuse(f"the result is not a valid tree: {err}") from None
         self._commit(root, nodes, tree, version, accept_synthetic)

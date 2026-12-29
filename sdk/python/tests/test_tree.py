@@ -608,6 +608,29 @@ def test_a_lookup_that_finds_nothing_names_the_partial_lists() -> None:
         assert cut.find(name="Row 7") is None
 
 
+def test_a_lookup_within_a_node_names_only_the_lists_it_looked_in() -> None:
+    cut = [*_u32(_OMITTED, 9)]
+    records = [
+        _record(1, children=[2, 4]),
+        _record(2, children=[3]),
+        _record(3, role=24, props=cut),
+        _record(4, children=[5]),
+        _record(5, role=24, props=cut),
+    ]
+    tree = decode_tree(_payload(records, root=1))
+    assert tree.partial == (tree[3], tree[5])
+    for within, lists in ((tree[2], (tree[3],)), (tree[5], (tree[5],)), (tree[1], tree.partial)):
+        with pytest.warns(PartialSearch) as said:
+            assert tree.find(name="Row 7", within=within) is None
+        assert said[0].message.lists == lists
+
+    whole = [_record(1, children=[2, 3]), _record(2, role=24, props=cut), _record(3)]
+    tree = decode_tree(_payload(whole, root=1))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert tree.find(name="Row 7", within=tree[3]) is None
+
+
 def test_a_long_list_name_is_cut_in_the_warning() -> None:
     lists = [_record(2, role=24, props=[_prop(1, b"x" * 4096), *_u32(_OMITTED, 9)])]
     tree = decode_tree(_payload([_record(1, children=[2]), *lists], root=1))

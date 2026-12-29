@@ -33,9 +33,14 @@
 //! [`MAX_PER_VIEW`] of them, because an answer that is not read yet still takes
 //! its ask's place. That thread is not the one the commits' trees are read on,
 //! so rows never make a frame wait.
+//!
+//! The descriptors come out of the principals' share of the table, because it is
+//! principals that ask ([`crate::admission`]). An answer that would be held above
+//! it, or whose copy would, is closed and its request ends as `internal`.
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::os::fd::{AsRawFd, RawFd};
 use std::time::{Duration, Instant};
 
 use vitrin_protocol::generated::vitrin_grant::Refusal;
@@ -141,6 +146,8 @@ pub(crate) struct Asks {
     last_serial: u32,
     open: BTreeMap<u32, Ask>,
     reader: Reader<ReadRows>,
+    /// The first descriptor number an answer may not be held at.
+    fd_ceiling: RawFd,
     /// What ended since the runtime last looked ([`Self::take_ended`]).
     ended: Vec<(AskedRows, RowsEnd)>,
 }
@@ -166,6 +173,7 @@ impl Asks {
             last_serial: 0,
             open: BTreeMap::new(),
             reader: Reader::in_place(),
+            fd_ceiling: crate::admission::principal_fd_ceiling(),
             ended: Vec::new(),
         }
     }
@@ -248,8 +256,13 @@ impl Asks {
         serial: u32,
         payload: impl FnOnce() -> Result<StagedTree, InvalidTree>,
     ) -> Result<(), BadAnswer> {
-        let ask = self.owed(serial)?;
-        ask.answer = Answer::Unread(payload()?);
+        self.owed(serial)?;
+        let payload = payload()?;
+        if payload.raw_fd() >= self.fd_ceiling {
+            self.end(serial, RowsEnd::Unavailable(RowsFailure::Internal));
+            return Ok(());
+        }
+        self.owed(serial)?.answer = Answer::Unread(payload);
         self.read_next();
         Ok(self.finish_reading()?)
     }
@@ -294,6 +307,9 @@ impl Asks {
                 break;
             };
             let end = match outcome? {
+                Ok(rows) if rows.fd.as_raw_fd() >= self.fd_ceiling => {
+                    RowsEnd::Unavailable(RowsFailure::Internal)
+                }
                 Ok(rows) => RowsEnd::Ready(rows),
                 Err(err) => {
                     tracing::warn!(%err, "an app's rows could not be copied out");
@@ -328,11 +344,16 @@ impl Asks {
         }
     }
 
-    /// `connection` closed: nobody waits for what it asked for.
+    /// `connection` closed: nobody waits for what it asked for, nor for an end
+    /// it was not told of yet.
     pub fn forget_connection(&mut self, connection: ConnectionId) -> Vec<AskedRows> {
+        let ended = self
+            .ended
+            .extract_if(.., |(asked, _)| asked.connection == connection)
+            .map(|(asked, _)| asked);
         let asked = self.open.values_mut().map(|ask| &mut ask.asked);
-        asked
-            .filter_map(|asked| asked.take_if(|asked| asked.connection == connection))
+        ended
+            .chain(asked.filter_map(|asked| asked.take_if(|asked| asked.connection == connection)))
             .collect()
     }
 
@@ -513,6 +534,39 @@ mod tests {
             asks.answered(serial, rows).unwrap();
         }
         assert_eq!(ended(&mut asks), [(20, "ready")]);
+    }
+
+    /// A connection may close in the turn its answer came, before it was told.
+    #[test]
+    fn a_connection_that_closes_before_it_is_told_is_not_told() {
+        let mut asks = Asks::new();
+        let now = Instant::now();
+        asks.ask(b"list", asked(1, 10), now).unwrap();
+        asks.ask(b"list", asked(1, 11), now).unwrap();
+        asks.ask(b"list", asked(2, 20), now).unwrap();
+        asks.declined(1).unwrap();
+        asks.declined(3).unwrap();
+        let gone = asks.forget_connection(ConnectionId::from_u64_for_test(1));
+        assert_eq!(gone.iter().map(|a| a.id.0).collect::<Vec<_>>(), [10, 11]);
+        assert_eq!(ended(&mut asks), [(20, "not_offered")]);
+    }
+
+    /// Rows are held in the principals' share of the descriptor table, or not
+    /// at all. The shim did nothing wrong, and is asked again.
+    #[test]
+    fn an_answer_there_is_no_descriptor_for_is_not_kept() {
+        let mut asks = Asks::new();
+        let now = Instant::now();
+        asks.fd_ceiling = 3;
+        asks.ask(b"list", asked(1, 10), now).unwrap();
+        asks.answered(1, || payload(&rows_tree("list", 5, 3)))
+            .unwrap();
+        assert_eq!(ended(&mut asks), [(10, "internal")]);
+        asks.fd_ceiling = RawFd::MAX;
+        asks.ask(b"list", asked(1, 11), now).unwrap();
+        asks.answered(2, || payload(&rows_tree("list", 5, 3)))
+            .unwrap();
+        assert_eq!(ended(&mut asks), [(11, "ready")]);
     }
 
     /// Answers are read one at a time, off the loop.

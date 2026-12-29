@@ -114,7 +114,7 @@ mod identity;
 use std::fmt;
 use std::fs::File;
 use std::io;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
@@ -393,6 +393,11 @@ impl StagedTree {
             size,
             nodes: nodes as u32,
         })
+    }
+
+    /// Where in the descriptor table it is held.
+    pub fn raw_fd(&self) -> RawFd {
+        self.fd.as_fd().as_raw_fd()
     }
 
     /// What reading it costs, in nodes.

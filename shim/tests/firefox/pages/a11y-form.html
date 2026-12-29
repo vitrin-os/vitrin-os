@@ -2,7 +2,9 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 <!-- The page of the Firefox golden normalization fixture (P2.1.5, #327):
      one of each kind of node the schema's roles and states have to carry,
-     and nothing that changes over time, so a recording settles. -->
+     and nothing that changes over time, so a recording settles.
+     ?lines=N&rows=M in the URL adds what an agent reads and acts on off
+     screen (P2.3.10); the script below says what. -->
 <html lang="en">
 <head><meta charset="utf-8"><title>Vitrin form</title></head>
 <body>
@@ -38,6 +40,84 @@ const tick = Number(new URLSearchParams(location.search).get("tick"));
 if (tick > 0) {
   const h1 = document.querySelector("h1");
   setInterval(() => { h1.textContent = "tick " + Date.now(); }, tick);
+}
+// ?lines=N&rows=M: what VITRIN_A11Y_NOTES and VITRIN_A11Y_ROWS do in the other
+// columns' apps (a11y_gtk4_app.py says it in full). "Notes" holds a text of N
+// lines, the one test_real_long_text.py writes for the others, because a
+// file:// page can read no file. Beside the form stand two lists of M rows:
+// all of "Messages" is in the document, and of "Contacts" the page draws
+// DRAWN rows, as virtual-list.html does. Two lines are the page's own word on
+// what happened to it: `pressed: <row>`, and `line <n>: <text>` for the line
+// of "Notes" the caret is in. "Go to line" puts the caret at the end of a line.
+const query = new URLSearchParams(location.search);
+const rows = Number(query.get("rows"));
+if (rows > 0) {
+  const DRAWN = 20, HEIGHT = 20, BOX = 220;
+  const add = (parent, name, set = {}, style = {}) => {
+    const node = parent.appendChild(document.createElement(name));
+    Object.assign(node, set);
+    Object.assign(node.style, style);
+    return node;
+  };
+  const main = document.querySelector("main");
+  const notes = document.querySelector("textarea");
+  main.style.width = "480px";
+  notes.value = Array.from({ length: Number(query.get("lines")) }, (_, i) =>
+    `${String(i).padStart(5, "0")} The quick brown fox jumps over the lazy dog. \u00e9\u00e7 abc\n`
+  ).join("");
+
+  const label = add(main, "label", { textContent: "Go to line " });
+  const field = add(label, "input", { type: "text" });
+  const edited = add(main, "p", { textContent: "line 0: " });
+  field.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    e.preventDefault(); // or the key goes on to "Notes", as a new line
+    const text = notes.value;
+    let start = 0;
+    for (let n = Number(field.value); n > 1; n--) start = text.indexOf("\n", start) + 1;
+    const end = text.indexOf("\n", start);
+    field.value = "";
+    notes.focus();
+    notes.setSelectionRange(end, end);
+  });
+  document.addEventListener("selectionchange", () => {
+    if (document.activeElement !== notes) return;
+    const text = notes.value, at = notes.selectionStart;
+    const start = text.lastIndexOf("\n", at - 1) + 1, end = text.indexOf("\n", at);
+    const n = text.slice(0, start).split("\n").length;
+    edited.textContent = `line ${n}: ${text.slice(start, end < 0 ? text.length : end)}`;
+  });
+
+  const side = add(document.body, "div", {},
+    { position: "fixed", left: "520px", top: "8px", width: "440px" });
+  const pressed = add(side, "p", { textContent: "pressed: nothing" });
+  const list = (name) => {
+    const box = add(side, "div", {}, { overflow: "auto", height: `${BOX}px`, margin: "8px 0" });
+    const ul = add(box, "ul", { ariaLabel: name },
+      { position: "relative", margin: 0, padding: 0, listStyle: "none" });
+    ul.addEventListener("click", (e) => {
+      pressed.textContent = `pressed: ${e.target.textContent}`;
+    });
+    return [box, ul];
+  };
+  const row = (ul) => add(ul, "li", {}, { height: `${HEIGHT}px`, lineHeight: `${HEIGHT}px` });
+  const [, messages] = list("Messages");
+  for (let n = 1; n <= rows; n++) row(messages).textContent = `Message ${n}`;
+  const [box, contacts] = list("Contacts");
+  contacts.style.height = `${rows * HEIGHT}px`;
+  const drawn = Array.from({ length: DRAWN }, () => row(contacts));
+  const draw = () => {
+    const first = Math.min(Math.floor(box.scrollTop / HEIGHT), rows - DRAWN);
+    drawn.forEach((li, i) => {
+      li.ariaSetSize = rows;
+      li.ariaPosInSet = first + i + 1;
+      li.style.position = "absolute";
+      li.style.top = `${(first + i) * HEIGHT}px`;
+      li.textContent = `Contact ${first + i + 1}`;
+    });
+  };
+  box.addEventListener("scroll", draw);
+  draw();
 }
 </script>
 </body>

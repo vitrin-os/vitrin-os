@@ -615,7 +615,9 @@ fixtures. Each one runs the same form
 ([`tests/a11y_gtk4_app.py`](tests/a11y_gtk4_app.py),
 [`tests/toolkits/qt6_app.py`](tests/toolkits/qt6_app.py),
 [`tests/toolkits/gpui_form/src/main.rs`](tests/toolkits/gpui_form/src/main.rs),
-and the Firefox fixtures' `a11y-form.html` for Chromium) as the real shim's
+and the Firefox fixtures' `a11y-form.html` for Chromium; given a long text and
+a row count, the form also has a long document and long lists, which only the
+tests in [`tests/integration`](../tests/integration/README.md) use) as the real shim's
 app under the mock core, with the toolkit's accessibility switched on. Each fixture has to pass
 four checks:
 

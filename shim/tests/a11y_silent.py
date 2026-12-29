@@ -23,6 +23,13 @@ neighbour's text that grew -- and sends no bounds-changed for any of them:
   move   every toolbar button answers GetExtents with a new place, and
          nothing is sent; only the app's frames go on.
 
+And a fifth, measured on 2026-12-29 (a11y.h, FOCUS LEFT WITHOUT A WORD):
+
+  focus  a node says that the focus came to it, and the one it left says
+         nothing: only its GetState tells;
+  arrive a node is added with the focus in it: the add is announced, and the
+         focus only on the node the collector does not know yet.
+
 The replayed chrome also has a paragraph whose first GetText is answered
 with "" and every later one with its text, and nothing is sent between:
 what Firefox did, in a realm, to the article page's marker paragraph and
@@ -32,7 +39,7 @@ only once the collector reads it again.
 This script's app (`--app`, run by the shim as its app) is a minimal AT-SPI
 app written here, on GDBus. It exports a small tree shaped like that chrome,
 embeds it in the shim's registry, maps a Wayland surface (solid-client) so
-the collector walks it, and replays the four traces on command, sending
+the collector walks it, and replays the traces on command, sending
 nothing else. solid-client re-commits its frame on every frame callback, so
 the app's frames go on after each trace, and the relayout sweep they start
 is the only thing that lets `move` converge at all. The driver checks after each one that the shim's mirror
@@ -113,7 +120,7 @@ NULL = ("", "/org/a11y/atspi/null")
 class App:
     """The replayed chrome: a toolbar of buttons and a hypertext box."""
 
-    VERBS = ("swap", "embed", "move", "move draw")
+    VERBS = ("swap", "embed", "move", "move draw", "focus", "arrive")
 
     def __init__(self, conn):
         self.conn = conn
@@ -121,12 +128,14 @@ class App:
         self.nodes = {}
         self.regs = {}
         self.serial = 0
+        self.focused = None
         self.on_scroll_to = lambda path, kind: True  # whether to answer it
         self.late, self.late_told = None, False
         root = self.add(None, "root", 75, "replay")
         self.build(self.add(root, None, 23, "Replay"))
 
     def build(self, frame):
+        self.frame = frame
         self.bar = self.add(frame, None, 63, "Navigation")
         for i, name in enumerate(("Back", "Reload", "Extensions")):
             self.add(self.bar, None, 43, name, ext=[8 + 90 * i, 8, 80, 32])
@@ -178,7 +187,8 @@ class App:
         if method == "GetRole":
             inv.return_value(GLib.Variant("(u)", (n["role"],)))
         elif method == "GetState":
-            inv.return_value(GLib.Variant("(au)", ([0x43080100, 0],)))
+            focused = 1 << 12 if path == self.focused else 0
+            inv.return_value(GLib.Variant("(au)", ([0x43080100 | focused, 0],)))
         elif method == "GetInterfaces":
             ifaces = ["org.a11y.atspi.Accessible"]
             if n["text"] is not None:
@@ -254,6 +264,21 @@ class App:
         (trace 4: a scroll or a reflow in Firefox)."""
         for k in self.nodes[self.bar]["kids"]:
             self.nodes[k]["ext"][0] += 40
+
+    def focus(self):
+        """The focus goes to the toolbar's next button, which says so. The one
+        it leaves does not (trace 5)."""
+        kids = self.nodes[self.bar]["kids"]
+        self.focused = kids[(kids.index(self.focused) + 1) % len(kids) if self.focused else 0]
+        self.emit(self.focused, "StateChanged", "focused", 1, 0, GLib.Variant("i", 0))
+
+    def arrive(self):
+        """A field is added at the end of the window with the focus in it."""
+        self.focused = self.add(self.frame, None, 79, "Find")
+        self.emit(self.focused, "StateChanged", "focused", 1, 0, GLib.Variant("i", 0))
+        self.emit(self.frame, "ChildrenChanged", "add/system",
+                  len(self.nodes[self.frame]["kids"]) - 1, 0,
+                  GLib.Variant("(so)", (self.me, self.focused)))
 
 
 def app(client, cmd_path, acks_path, *client_args, cls=App):
@@ -403,6 +428,17 @@ def main():
             # moves (`got`), not for 3.
             header = settle(ctx, pre, got, what)
 
+        # FOCUS LEFT WITHOUT A WORD: one node is focused in a fresh walk after
+        # each of these and of the one at the end, and the mirror has to hold
+        # no other.
+        def focus(verb, what):
+            send(ctx, verb, state)
+            conv.converge(ctx, conn, what)
+            print("OK: %s: converged" % what)
+
+        focus("focus", "a button focused")
+        focus("focus", "the next one focused, the first saying nothing")
+
         # A sweep that finds nothing moved changes nothing and costs no push.
         # The dump is written at a push and only then, so an unchanged file
         # over 2 s of the app's frames is that.
@@ -413,6 +449,7 @@ def main():
             if f.read() != still:
                 conv.fail("the tree was pushed again with nothing changed", ctx)
         print("OK: 2 s with nothing moved: no push")
+        focus("arrive", "a field added with the focus in it")
     finally:
         if core.poll() is None:
             core.send_signal(signal.SIGTERM)

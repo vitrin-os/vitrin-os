@@ -531,7 +531,9 @@ replaced at its index with only the new one announced, an embedded child
 leaving a hypertext with only its U+FFFC deleted, and in the same change a
 label and a description under a sibling with no signal at all (`SILENT
 REMOVALS` in [`include/a11y.h`](include/a11y.h)) -- and requires the mirror to
-converge to a fresh walk after each, with the drops counted. It is a replay and
+converge to a fresh walk after each, with the drops counted. It replays two more
+things Firefox does without a word the same way: nodes that move, and a focus
+that leaves a node (P2.3.10). It is a replay and
 not the GTK 3 fixture because GTK's newly added children signal before their
 add, which starts a climb that re-reads the list anyway: a collector without
 the re-reads passes that, and fails this. Also a component test; it reports

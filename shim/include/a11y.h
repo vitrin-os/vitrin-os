@@ -237,6 +237,18 @@
  * column moved from run to run; with it, the mirror's nodes equal a fresh
  * walk's on both pages (tests/a11y_silent.py replays the three shapes).
  *
+ * FOCUS LEFT WITHOUT A WORD. Firefox ESR 140.12 says which node the focus came
+ * to and never which one it left: measured 2026-12-29 on the coverage matrix's
+ * page, five clicks from field to field sent one state-changed:focused each,
+ * with detail1 1, and none with 0. The page and every field once clicked
+ * stayed focused in the mirror, and the core types into a node (type_into)
+ * only while it is the tree's one focused node, so it never did in a Firefox
+ * page. So a node that gains focus, by a signal or by a read of its states (a
+ * field that is added with the focus in it), owes one re-read of the states of
+ * each other node the mirror holds focused. It asks and does not clear:
+ * whether an app has one focus or one a window is the app's to say. Not
+ * quiet, unlike the re-reads above: a push between the two would show both.
+ *
  * What stays silent at the source, and no push model sees: a first name or
  * description (ATK, above); a removal no signal and no drop leads to --
  * GTK 3's packed child above, until its parent's next add or a climb; and

@@ -75,6 +75,9 @@ enum {
 	HAVE_EXTENTS = 1u << 7,
 };
 
+/* AtspiStateType FOCUSED: an index into state_names, and into the mask. */
+#define STATE_FOCUSED 12
+
 struct a11y_ref {
 	char *bus;
 	char *path;
@@ -622,6 +625,19 @@ static void set_role(struct vitrin_shim *s, struct vitrin_a11y_node *n, uint32_t
 static void refetch(struct vitrin_shim *s, struct vitrin_a11y_node *n, enum read_kind kind) {
 	s->a11y.refetches++;
 	issue(s, n->bus, n->path, kind);
+}
+
+/* `n` has the focus now: ask each other node the mirror holds focused whether
+ * it still is (a11y.h, FOCUS LEFT WITHOUT A WORD). */
+static void focus_came(struct vitrin_shim *s, const struct vitrin_a11y_node *n) {
+	struct vitrin_a11y *a = &s->a11y;
+	for (size_t i = 0; i < a->cap; i++) {
+		struct vitrin_a11y_node *e = a->slots[i];
+		if (e != NULL && e != TOMB && e != n && (e->have & HAVE_STATES) &&
+				(e->states[0] & 1u << STATE_FOCUSED) != 0) {
+			refetch(s, e, R_STATES);
+		}
+	}
 }
 
 /* Re-read one node's child list, because the app may have dropped a child
@@ -1312,9 +1328,13 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 		r = sd_bus_message_read_array(m, 'u', &data, &size);
 		if (r >= 0) {
 			memcpy(st, data, size < sizeof(st) ? size : sizeof(st));
+			bool came = (st[0] & ~n->states[0] & 1u << STATE_FOCUSED) != 0;
 			if (!(n->have & HAVE_STATES) || memcmp(st, n->states, sizeof(st)) != 0) {
 				memcpy(n->states, st, sizeof(st));
 				a->gen++;
+			}
+			if (came) {
+				focus_came(s, n);
 			}
 		}
 		n->have |= HAVE_STATES;
@@ -1824,6 +1844,9 @@ static int on_event(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) 
 			uint32_t *word = &n->states[idx / 32];
 			*word = d1 != 0 ? (*word | bit) : (*word & ~bit);
 			applied = true;
+			if (idx == STATE_FOCUSED && d1 != 0) {
+				focus_came(s, n);
+			}
 		}
 	} else if (strcmp(member, "TextChanged") == 0) {
 		if (!(n->have & HAVE_TEXT) || !n->text_iface) {

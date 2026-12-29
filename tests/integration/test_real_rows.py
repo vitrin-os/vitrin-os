@@ -14,8 +14,10 @@ Every list here has 500 rows and nodes for 20 to 40 of them.
 3. **A hand on the realm's input** in the middle of a read ends it: the result
    says so, holds the rows read so far and names the others, and nothing is
    done after the refusal.
-4. **`find_row`** stops at the row it was asked for, with that row in the tree,
-   and a click at the epoch it was read at lands on it, by the app's word.
+4. **`find_row`** stops at the row it was asked for, with that row where it can
+   be acted on, and a click at the epoch it was read at lands on it, by the
+   app's word: in GTK 4, and in Firefox also for a row that is in the tree from
+   the start and drawn under the edge of the box the list is seen in.
 5. **A list that cannot be read whole** is `partial`: a GTK 4 list that takes no
    wheel, and Qt Quick's `ListView`, whose rows on the accessibility bus do not
    follow a scroll.
@@ -43,7 +45,7 @@ import unittest
 from unittest import mock
 
 import test_semantic_coverage as coverage
-from firefox_realm import PAGES, FirefoxRealm, text_of
+from firefox_realm import PAGES, FirefoxRealm
 from gtk4_realm import SHIM_TESTS, Gtk4Realm, await_tree, pointer_acts
 from harness import whole_realm_grant
 
@@ -69,8 +71,35 @@ def the_list(tree, word: str = "Row"):
     return None
 
 
+def pressed(tree) -> str | None:
+    """The app's word on what was clicked. A GTK 4 label has it as its name,
+    and can go on with the old text as its value; a page's paragraph has a
+    value only."""
+    said = (node.name or node.value or "" for node in tree)
+    return next((text for text in said if text.startswith("pressed: ")), None)
+
+
 class Reads:
     """What the read of each list is held to."""
+
+    def assert_finds_and_clicks(self, agent, watcher, listed, name: str, app: str) -> None:
+        """`find_row` leaves the row where a click lands on it."""
+        started = time.monotonic()
+        found = agent.find_row(listed, name, timeout=READ_S, put_back=False)
+        print(f"[rows] {app}, find_row: {name} in {time.monotonic() - started:.1f} s, "
+              f"{len(found.read.rows)} rows read", flush=True)
+        self.assertEqual((found.row.text, found.row.index), (name, int(name.split()[1]) - 1))
+        self.assertIsNone(found.read.stopped)
+        self.assertLess(len(found.read.rows), ROWS // 2, "it read on after the match")
+        agent.click(found.row.node, expected_epoch=found.row.epoch, timeout=60.0)
+        seen = await_tree(
+            self,
+            watcher,
+            lambda t: pressed(t) not in (None, "pressed: nothing"),
+            "the app never saw a click",
+            30.0,
+        )
+        self.assertEqual(pressed(seen.tree), f"pressed: {name}")
 
     def assert_in_order(self, result, word: str) -> None:
         texts = [row.text for row in result.rows]
@@ -127,16 +156,18 @@ class Reads:
 class RowsInFirefox(FirefoxRealm, Reads):
     ALARM_S = 240 + int(RUNS * (READ_S + 20))
 
-    def check(self, suffix: str, app: str) -> None:
+    def boot_page(self, suffix: str):
+        """The page in a realm, a grant that watches it, and the list."""
         core = self.boot(PAGE, suffix)
         self.assertTrue(self.spine(core)[2].startswith("firefox"))
         watcher = whole_realm_grant(core.connect())
-        listed = the_list(
-            self.settle(
-                watcher, lambda t: the_list(t, "Contact") is not None, 1.0, 120.0, "the page's list"
-            ).tree,
-            "Contact",
+        obs = self.settle(
+            watcher, lambda t: the_list(t, "Contact") is not None, 1.0, 120.0, "the page's list"
         )
+        return core, watcher, the_list(obs.tree, "Contact")
+
+    def check(self, suffix: str, app: str) -> None:
+        core, watcher, listed = self.boot_page(suffix)
         self.assert_reads_the_tree_only(core, listed, "Contact")
         agent = whole_realm_grant(core.connect())
         self.assert_reads_all(core, agent, watcher, "Contact", f"Firefox, {app}")
@@ -146,6 +177,13 @@ class RowsInFirefox(FirefoxRealm, Reads):
 
     def test_all_500_rows_when_the_elements_are_reused(self) -> None:
         self.check("", "elements reused")
+
+    def test_a_row_under_the_edge_is_found_and_the_click_lands_on_it(self) -> None:
+        # The tree has row 20 from the start, and the box ends above it.
+        core, watcher, listed = self.boot_page("")
+        self.assertEqual(listed.rows.present, 20)
+        agent = whole_realm_grant(core.connect())
+        self.assert_finds_and_clicks(agent, watcher, listed, "Contact 20", "Firefox")
 
 
 class RowsInGtk4(Gtk4Realm, Reads):
@@ -210,21 +248,7 @@ class RowsInGtk4(Gtk4Realm, Reads):
     def test_a_row_is_found_and_the_click_lands_on_it(self) -> None:
         core, watcher, listed = self.boot_rows()
         agent = whole_realm_grant(core.connect())
-        started = time.monotonic()
-        found = agent.find_row(listed, "Row 137", timeout=READ_S, put_back=False)
-        print(f"[rows] GTK {self.gtk4}, find_row: Row 137 in {time.monotonic() - started:.1f} s, "
-              f"{len(found.read.rows)} rows read", flush=True)
-        self.assertEqual((found.row.text, found.row.index), ("Row 137", 136))
-        self.assertLess(len(found.read.rows), ROWS // 2, "it read on after the match")
-        agent.click(found.row.node, expected_epoch=found.row.epoch, timeout=60.0)
-        seen = await_tree(
-            self,
-            watcher,
-            lambda t: text_of(t, "pressed: ") not in (None, "pressed: nothing"),
-            "the app never saw a click",
-            30.0,
-        )
-        self.assertEqual(text_of(seen.tree, "pressed: "), "pressed: Row 137")
+        self.assert_finds_and_clicks(agent, watcher, listed, "Row 137", f"GTK {self.gtk4}")
 
     def test_a_list_that_takes_no_wheel_is_partial(self) -> None:
         core, _, listed = self.boot_rows("--deaf")

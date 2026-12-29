@@ -10,6 +10,8 @@
   and draws other rows into the same 20 elements when the list is scrolled. With
   #fresh in the URL each row gets an element of its own instead, made when the
   row comes near the view and dropped when it is gone from there.
+  The box shows 18 of the 20, and nothing in the tree says where it ends: the
+  last two are drawn under its edge. The last line says which one was clicked.
   "Fruits" is a plain list of 8, all of them there, and says nothing.
 
   No network, fonts or images: opened as file://, everything it needs is in
@@ -30,6 +32,7 @@
 <body>
 <div id="box"><ul id="contacts" aria-label="Contacts"></ul></div>
 <ul id="fruits" aria-label="Fruits"></ul>
+<p id="receipt">pressed: nothing</p>
 <script>
   "use strict";
   const ROWS = 500, DRAWN = 20, HEIGHT = 20;
@@ -63,6 +66,9 @@
     });
   }
   box.addEventListener("scroll", draw);
+  document.addEventListener("click", (event) => {
+    document.getElementById("receipt").textContent = `pressed: ${event.target.textContent}`;
+  });
   draw();
   for (let n = 1; n <= 8; n++) {
     const li = row(document.getElementById("fruits"));

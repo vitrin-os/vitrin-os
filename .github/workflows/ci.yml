@@ -452,7 +452,7 @@ jobs:
         #     `Ran N` with N >= 3, its three apps, for the same reason.
         #   * `integration`'s whole-list gate (P2.2.11), which filters
         #     `unittest discover` to `test_real_rows.py` and asserts `Ran N`
-        #     with N >= 7 the same way, for the same reason.
+        #     with N >= 8 the same way, for the same reason.
         #   * `integration`'s epoch/CAS gate (★P2.3.7), which filters
         #     `unittest discover` to `test_real_epoch_cas.py` and asserts
         #     `Ran N` with N >= 1 the same way, for the same reason.
@@ -2592,7 +2592,7 @@ jobs:
         # `actuate_pointer`; ends with what it has when a hand is on the
         # input; and says `partial` of a list that takes no wheel. A property
         # gate, not a milestone gate. Same browser and GTK 4, same
-        # FAIL-not-skip rule as the steps above, and `Ran N >= 7`: its Qt Quick
+        # FAIL-not-skip rule as the steps above, and `Ran N >= 8`: its Qt Quick
         # test is collected here, skips, and runs in `semantic-coverage`. Three
         # reads of each kind of list, about 40 s each in Firefox and 15 s in
         # GTK 4: some seven minutes.
@@ -2610,8 +2610,8 @@ jobs:
           { echo "## Every row of a virtualized list"; echo ""; grep '\[rows\]' "$log" | sed 's/^.*\[rows\]/-/' || true; } >> "$GITHUB_STEP_SUMMARY"
           [ "$status" -eq 0 ] || exit "$status"
           ran="$(sed -n 's/^Ran \([0-9][0-9]*\) test.*/\1/p' "$log" | tail -1)"
-          if [ -z "$ran" ] || [ "$ran" -lt 7 ]; then
-            echo "::error::the whole-list gate collected ${ran:-no} test(s), not its seven: the name filter matched too little, so this step held less than it says. Restore tests/integration/test_real_rows.py under that name, or retire this step in the same commit."
+          if [ -z "$ran" ] || [ "$ran" -lt 8 ]; then
+            echo "::error::the whole-list gate collected ${ran:-no} test(s), not its eight: the name filter matched too little, so this step held less than it says. Restore tests/integration/test_real_rows.py under that name, or retire this step in the same commit."
             exit 1
           fi
           echo "Whole-list gate: ${ran} test(s) actually ran"

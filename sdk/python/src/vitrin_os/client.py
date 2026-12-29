@@ -839,14 +839,17 @@ class Grant(_Proxy):
         Each row carries the epoch it was read at.
 
         Afterwards the list is put back where it was. When a person uses the
-        realm's input the read ends at once, with the rows it has, and the list
-        is left to them. ``timeout`` bounds the reading; putting the list back
-        may take as long again, or 15 seconds if that is more.
+        realm's input the read ends, with the rows it has, and the list is left
+        to them. A short touch can go unseen when the grant has less than some
+        three uses a second, or the tree takes over half a second to read.
+        ``timeout`` bounds the reading; putting the list back may take as long
+        again, or 15 seconds if that is more.
 
         Raises :class:`~vitrin_os.errors.NodeInvalidated` when ``node`` is not
         in the tree any more, :class:`ValueError` when it is not a list, and
         the typed :class:`~vitrin_os.errors.GrantRefused` when the core refused
-        a use for another reason than the rate or the person's input.
+        a use for another reason than the rate or the person's input. The list
+        is then left where it is.
         """
         return listwalk.read_rows(self, node.id, first, count, timeout)
 
@@ -864,14 +867,20 @@ class Grant(_Proxy):
 
         ``match`` is the whole text of the row, or of a node in it, as a
         string, or a callable that is given each
-        :class:`~vitrin_os.listwalk.Row`. The rows in the tree are looked at
-        first and then the list is read from ``first`` on, as :meth:`rows`
-        does: of two rows alike, the one met first is returned.
+        :class:`~vitrin_os.listwalk.Row`. In a list that gives no positions a
+        callable can be given a row twice: with ``index`` ``None``, and with
+        its index once that is known. While it runs, nothing watches for a
+        person's input. The rows in the tree are looked at first and then the
+        list is read from ``first`` on, as :meth:`rows` does: of two rows
+        alike, the one met first is returned.
 
-        ``put_back=False`` leaves the list where the match was found, so that
-        the match can be acted on: ``grant.click(found.row.node,
-        expected_epoch=found.row.epoch)``. With the list put back, a row that
-        was not in the tree before is not in it any more.
+        ``put_back=False`` leaves the list with the match where it can be acted
+        on: ``grant.click(found.row.node, expected_epoch=found.row.epoch)``.
+        When the tree does not say which part of the list is seen, as on the
+        web, that takes a turn of the wheel also for a row that was in the tree
+        from the start. ``found.read.stopped`` is ``None`` if it worked. With
+        the list put back, a row that was not in the tree before is not in it
+        any more.
 
         Raises what :meth:`rows` raises, and whatever ``match`` raises.
         """

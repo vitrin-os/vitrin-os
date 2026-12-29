@@ -15,6 +15,8 @@ from __future__ import annotations
 import bisect
 import itertools
 import math
+import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -43,7 +45,7 @@ from vitrin_os.tree import _count_rows
 VIEW = Bounds(0, 0, 400, 300)
 BAND = 8  # the view is this much higher than the window, which is in its middle
 LIST = Bounds(0, 20, 400, 200)
-WINDOW_ID, BOX_ID, LIST_ID, BELOW_ID = 1, 2, 3, 4
+WINDOW_ID, BOX_ID, LIST_ID, BELOW_ID, CHROME_ID, PAGE_ID = range(1, 7)
 HAND_S = 0.5  # how long the core holds an act off after a hand was there
 
 
@@ -211,6 +213,12 @@ class App:
             _plain(BOX_ID, box, LIST, (LIST_ID,)),
             listed,
         ]
+        if self.web:  # in a browser, which is a scroll view itself
+            above[:1] = [
+                _plain(WINDOW_ID, NodeRole.WINDOW, VIEW, (CHROME_ID,)),
+                _plain(CHROME_ID, NodeRole.SCROLL_VIEW, VIEW, (PAGE_ID,)),
+                _plain(PAGE_ID, NodeRole.ROOT_WEB_AREA, VIEW, (BOX_ID, BELOW_ID)),
+            ]
         below = [_plain(BELOW_ID, NodeRole.BUTTON, Bounds(0, 220, 400, 80), ())]
         if self.scoped:
             above, below = [listed], []
@@ -526,6 +534,37 @@ def test_elements_that_are_handed_on_only_once_the_list_moved_are_no_hindrance(m
     _whole(app, app.rows(app.listed()))
 
 
+@pytest.mark.parametrize("reuses", [True, False])
+@pytest.mark.parametrize("px_per_notch", [102, 150, 190, 240])
+def test_no_row_is_lost_silently_among_equal_ones(monkeypatch, px_per_notch, reuses) -> None:
+    # The first turn, by a wheel nothing is known of, can pass some of them.
+    for at, equal, heights in itertools.product(range(3, 12), (2, 5), ([20], [90, 60])):
+        names = [f"Row {n}" for n in range(40)]
+        app = App(
+            monkeypatch,
+            names[:at] + ["OK"] * equal + names[at:],
+            places=False,
+            total=False,
+            over=0,
+            heights=heights,
+            px_per_notch=px_per_notch,
+            reuses=reuses,
+        )
+        result = app.rows(app.listed())
+        whole = [row.text for row in result.rows] == app.texts
+        assert whole or result.state is Completeness.PARTIAL, (at, equal, heights)
+
+
+def test_a_far_page_of_a_list_without_places_is_walked_to(monkeypatch) -> None:
+    # A row far down says what the first one does: a jump would take it for it.
+    names = [f"Row {n}" for n in range(30)]
+    names[3] = "Row 0"
+    app = App(monkeypatch, names, places=False, heights=[250], px_per_notch=20, web=True, over=0)
+    result = app.rows(app.listed(), first=4, count=3, timeout=600.0)
+    assert [row.text for row in result.rows] == names[4:7]
+    assert result.put_back and _is_back(app)
+
+
 def test_one_row_that_repeats_is_no_overlap(monkeypatch) -> None:
     # The wheel passes 30 rows, and the first row then shown has the text of
     # the last one read: joined there, 29 rows would be missing without a word.
@@ -585,6 +624,73 @@ def test_the_timeout_ends_the_read_and_the_list_is_still_put_back(monkeypatch) -
     assert _numbers(result) + _numbers(rest) == list(range(120))
 
 
+@pytest.mark.parametrize("freezes_at", [200, 600])
+def test_an_end_that_was_not_tried_to_its_end_is_none(monkeypatch, freezes_at) -> None:
+    # The tree stops following with a row standing whole at the edge, which
+    # looks like the end. The read ends while that is being tried.
+    ends = set()
+    for tenth in range(20, 200):
+        how = {"timeout": tenth / 10}, {"hand_at": tenth / 10}
+        for call, app_does in ((how[0], {}), ({}, how[1])):
+            app = App(
+                monkeypatch,
+                places=False,
+                total=False,
+                over=0,
+                px_per_notch=20,
+                freezes_at=freezes_at,
+                **app_does,
+            )
+            result = app.rows(app.listed(), **call)
+            assert result.state is Completeness.PARTIAL and result.missing and result.stopped
+            assert not result.put_back or _is_back(app)
+            ends.add(result.stopped)
+    assert ends == {Stopped.TIMEOUT, Stopped.PHYSICAL_INPUT, Stopped.NOT_FOLLOWED}
+
+
+def test_a_top_that_was_not_tried_to_its_end_numbers_no_row(monkeypatch) -> None:
+    class Up(App):
+        def _build(self) -> Tree:
+            if self._frozen is not None and self.offset <= 700:
+                return self._frozen
+            return super()._build()
+
+    for tenth in range(20, 150):
+        app = Up(monkeypatch, places=False, total=False, over=0, px_per_notch=20, start=1100)
+        result = app.rows(app.listed(), timeout=tenth / 10)
+        assert {row.index for row in result.rows} == {None}, tenth
+        assert result.missing == (Gap(None, None),)
+
+
+def test_rows_that_just_fill_the_list_and_never_move_may_not_be_all(monkeypatch) -> None:
+    app = App(monkeypatch, places=False, total=False, over=0, freezes_at=0)
+    result = app.rows(app.listed())
+    assert len(result.rows) == 10 and result.state is Completeness.PARTIAL
+    assert result.stopped is Stopped.NOT_FOLLOWED and not result.put_back
+
+
+def test_a_way_back_of_any_length_is_a_wheel_turn_the_wire_can_carry(monkeypatch) -> None:
+    app = App(monkeypatch)
+    real = app._build
+
+    def far_off() -> Tree:
+        tree = real()
+        if not app.turns() or app.turns()[-1] > 0 or app.offset >= 60:
+            return tree
+        rows = [
+            replace(node, bounds=Bounds(0, 2_000_000_000 + 20 * (node.position_in_set or 0), 9, 20))
+            if (node.position_in_set or 0) >= 6
+            else node
+            for node in tree
+        ]
+        return build(*rows)
+
+    monkeypatch.setattr(app, "_build", far_off)
+    result = app.rows(app.listed())
+    assert _numbers(result) == list(range(120)) and not result.put_back
+    assert max(map(abs, app.turns())) <= 1000 * 120
+
+
 def test_a_list_out_of_view_is_not_turned(monkeypatch) -> None:
     app = App(monkeypatch)
     listed = app.listed()
@@ -610,6 +716,36 @@ def test_a_hand_on_the_input_ends_the_read_with_what_it_has(monkeypatch, hand_at
     assert not result.put_back
     assert app.log[-1][1] == "refused", "nothing is sent after it, not even to put it back"
     assert app.log[-1][0] < hand_at + HAND_S
+
+
+@pytest.mark.parametrize("budget", [None, 2.0])
+def test_nothing_is_sent_after_a_hand_also_when_all_was_read(monkeypatch, budget) -> None:
+    told = set()
+    for tenth in range(10, 330 if budget is None else 800):
+        how = {} if budget is None else {"budget": budget, "rate": budget}
+        app = App(monkeypatch, 30, places=False, total=False, hand_at=tenth / 10, **how)
+        result = app.rows(app.listed(), timeout=300.0)
+        refused = [at for at, entry in enumerate(app.log) if entry[1] == "refused"]
+        if refused:
+            assert refused == [len(app.log) - 1], tenth
+            assert result.stopped is Stopped.PHYSICAL_INPUT
+            assert result.put_back == (not app.turns())
+            told.add(result.state)
+    assert told == {Completeness.PARTIAL, Completeness.UNKNOWN}
+
+
+@pytest.mark.parametrize("reads_in", [0.1, 0.2, 0.3])
+def test_a_hand_is_seen_while_a_tree_takes_long_to_read(monkeypatch, reads_in) -> None:
+    class Slow(App):
+        def observe_tree(self, **how):
+            obs = super().observe_tree(**how)
+            self.now += reads_in
+            return obs
+
+    for tenth in range(20, 70):
+        app = Slow(monkeypatch, glide=0.3, hand_at=tenth / 10)
+        result = app.rows(app.listed(), timeout=300.0)
+        assert result.stopped is Stopped.PHYSICAL_INPUT, tenth
 
 
 def test_a_hand_while_the_list_is_put_back_leaves_it(monkeypatch) -> None:
@@ -657,6 +793,50 @@ def test_find_row_leaves_the_match_in_the_tree_when_asked_to(monkeypatch) -> Non
     found = app.find_row(app.listed(), "Row 90", put_back=False)
     assert app.observe_tree().tree[found.row.node.id].name == "Row 90"
     assert found.row.epoch == app.version and not found.read.put_back
+
+
+@pytest.mark.parametrize("start", [0, 1100])
+def test_find_row_leaves_the_match_in_the_tree_from_any_start(monkeypatch, start) -> None:
+    # Which row is the 20th is known only at the top, with the match passed.
+    for wanted in range(25, 110, 5):
+        app = App(monkeypatch, places=False, total=False, start=start)
+        found = app.find_row(app.listed(), f"Row {wanted}", first=20, put_back=False)
+        assert found.row.index == wanted
+        assert app.observe_tree().tree[found.row.node.id].name == f"Row {wanted}"
+
+
+@pytest.mark.parametrize(
+    "how", [{"over": 2}, {"over": 6, "reuses": True}, {"over": 6, "places": False, "total": False}]
+)
+def test_find_row_leaves_the_match_where_a_click_lands_on_it(monkeypatch, how) -> None:
+    # The tree has rows that are past the edge of the box, and nothing in it
+    # says where that edge is: a click there lands on the button below.
+    for start, wanted in itertools.product((0, 37, 2200), range(0, 120, 7)):
+        app = App(monkeypatch, web=True, start=start, **how)
+        found = app.find_row(app.listed(), f"Row {wanted}", put_back=False)
+        node = app.observe_tree().tree[found.row.node.id]
+        assert node.name == f"Row {wanted}" and found.read.stopped is None
+        assert LIST.y <= node.bounds.center[1] < LIST.y + LIST.height, (start, wanted)
+
+
+def test_find_row_says_when_the_match_could_not_be_brought_into_view(monkeypatch) -> None:
+    app = App(monkeypatch, web=True, over=6, start=600, freezes_at=0)
+    found = app.find_row(app.listed(), "Row 44", put_back=False)
+    assert found.row.text == "Row 44" and found.read.stopped is Stopped.NOT_FOLLOWED
+    app = App(monkeypatch, web=True, over=6, start=600, hand_at=0.4)
+    found = app.find_row(app.listed(), "Row 44", put_back=False)
+    assert found.row.text == "Row 44" and found.read.stopped is Stopped.PHYSICAL_INPUT
+
+
+def test_a_match_is_given_the_index_and_each_row_once(monkeypatch) -> None:
+    app = App(monkeypatch, 8, places=False)
+    assert app.find_row(app.listed(), lambda row: row.index == 5).row.text == "Row 5"
+    for start in (0, 1100):
+        app = App(monkeypatch, places=False, total=False, start=start)
+        assert app.find_row(app.listed(), lambda row: row.index == 50).row.text == "Row 50"
+    app, given = App(monkeypatch), []
+    app.find_row(app.listed(), lambda row: given.append(row.index))
+    assert given == list(range(120))
 
 
 def test_find_row_puts_the_list_back_when_nothing_matched(monkeypatch) -> None:
@@ -713,6 +893,19 @@ def test_room_for_a_row_is_a_break_and_a_heading_is_not() -> None:
     assert len(_look(rows, (heading,), (20,)).run) == 4
 
 
+def test_many_rows_are_compared_in_time() -> None:
+    # Both once took a time that grew with the square of the rows.
+    began = time.perf_counter()
+    apart = _look([_item(10 + n, 50 * n, f"Row {n}") for n in range(6000)])
+    assert len(apart.run) == 1
+    window = _look([_item(10 + n, 20 * n, f"Row {n}") for n in range(6000)])
+    seen = dict(enumerate(window.run))
+    asked = []
+    assert listwalk._fits(seen, window, range(6000), 3, lambda: asked.append(1)) == [0]
+    assert len(asked) == 6000, "whether to go on, between any two places"
+    assert time.perf_counter() - began < 5
+
+
 def test_a_window_that_makes_no_sense_is_not_sound() -> None:
     assert _look([_item(10, 0, "a"), _item(11, 20, "b")]).sound
     assert not _look([_item(10, 0, "a"), _item(11, 5, "b")]).sound
@@ -735,6 +928,16 @@ def test_a_row_says_its_name_or_what_is_written_in_it() -> None:
     assert cell.says == ("Row 7053",)
     (cell,) = _look([_item(10, 0, "Row 9", (30,))], (label,)).cells
     assert cell.says == ("Row 9",)
+
+
+def test_cells_that_say_the_same_are_all_said_and_a_label_is_not_said_twice() -> None:
+    cells = [
+        _plain(30 + n, NodeRole.CELL, None, (), said) for n, said in enumerate(("Apples", "2", "2"))
+    ]
+    button = _plain(40, NodeRole.BUTTON, None, (41,), "Delete")
+    label = _plain(41, NodeRole.LABEL, None, (), "Delete")
+    (cell,) = _look([_item(10, 0, None, (30, 31, 32, 40))], (*cells, button, label)).cells
+    assert cell.says == ("Apples", "2", "2", "Delete")
 
 
 def test_a_list_in_a_list_keeps_its_own_rows() -> None:

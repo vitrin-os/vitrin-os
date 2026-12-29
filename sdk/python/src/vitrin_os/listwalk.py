@@ -28,13 +28,17 @@ list, or its tree, does not follow, and the result says so.
 
 **The person comes first.** The core refuses an act for half a second after a
 hand was on the realm's input. A step takes longer than that, so between two
-wheel turns the pointer is also put where it already is, often enough that no
-touch goes unseen.
+wheel turns the pointer is also put where it already is, often enough to see a
+short touch. That takes some three uses a second, and a tree that is read in
+less than half a second. With less, a touch can come and go between two acts:
+the core refuses what is sent during it, and the walk does not learn of it.
 """
 
 from __future__ import annotations
 
+import bisect
 import enum
+import itertools
 import math
 import time
 from collections.abc import Callable
@@ -43,9 +47,10 @@ from functools import partial
 from typing import TYPE_CHECKING, TypeVar
 
 from .errors import NodeInvalidated, Preempted, RateLimited
-from .protocol import Axis, NodeState, Verb
+from .protocol import Axis, NodeRole, NodeState, Verb
 from .tree import _ROWS, Bounds, Completeness, Node, Tree
 from .viewport import (
+    _CLIPS,
     _DEAD_STEPS,
     _NOTCH,
     _POLL_S,
@@ -54,6 +59,7 @@ from .viewport import (
     _STILL_S,
     _RANGES,
     _TEXT_TARGETS,
+    _above,
     _cut,
     _is_run,
     _region,
@@ -73,7 +79,7 @@ _DOUBT_S = 1.5
 _SETTLE_S = 5.0
 #: At most this long between two acts, so that a hand on the realm's input is
 #: seen: the core holds an act off for 500 ms after one.
-_HAND_S = 0.35
+_HAND_S = 0.45
 #: Firefox gives the wheel turns that follow each other within 1.5 s to the
 #: element the first one went to, also when that one could not scroll.
 _FORGET_S = 1.6
@@ -83,8 +89,8 @@ _ARRIVE_S = 0.3
 _SHARED = 3
 #: How often a window that fits nowhere is gone back for.
 _LOST = 3
-#: The most notches in one event, and events in one go, over a long way.
-_JUMP_NOTCHES = 1000
+#: The most wheel in one event, and events in one go, over a long way.
+_JUMP = 1000 * _NOTCH
 _BURST = 20
 #: What putting the list back may take, if that is more than what came before
 #: it took.
@@ -113,12 +119,14 @@ class Stopped(enum.StrEnum):
 
     #: The grant has no ``actuate_pointer``, so only the tree was read.
     NO_POINTER = "no_pointer"
-    #: A person used the realm's input. Nothing was sent after that.
+    #: A person used the realm's input. Nothing was sent after that, also
+    #: when all the rows had been read and the list was on its way back.
     PHYSICAL_INPUT = "physical_input"
     #: The call's timeout, or a rate budget too small for it.
     TIMEOUT = "timeout"
     #: The rows in the tree do not follow the list: the wheel moved none of
-    #: them where more are known or likely, or left them where no list has rows.
+    #: them, and nothing shows that there are no others, or it left them where
+    #: no list has rows.
     NOT_FOLLOWED = "not_followed"
     #: Two windows could not be joined with nothing left out between them.
     NOT_JOINED = "not_joined"
@@ -137,7 +145,7 @@ class Row:
 
     ``index`` is its place among all the rows of the list, from 0, or ``None``
     when neither the app nor the walk could tell. ``text`` is the row's name,
-    or, when it has none, what is written in it. ``nodes`` are the row and
+    or, when it has none, what is written in it, one after the other. ``nodes`` are the row and
     everything in it, in document order, ``node`` the row itself.
 
     ``epoch`` is the version of the tree they were read in: the epoch to act on
@@ -181,8 +189,15 @@ class ListRows:
     ``missing`` names the rows that were asked for and not read, and is empty
     when the page is whole. ``next`` is the ``first`` to go on with, ``None``
     when there is nothing after this page. ``stopped`` says why a read ended
-    early. ``put_back`` is whether the list is known to stand where it stood
-    before the call.
+    early, and a loop over the pages has to end there too: ``next`` is then the
+    first row that is missing, and can be the ``first`` that was asked for.
+    ``put_back`` is whether the list is known to stand where it stood before
+    the call.
+
+    When nothing says where the rows that were read belong, their ``index`` is
+    ``None``, ``missing`` is one :class:`Gap` with no ``first`` and no ``end``,
+    ``next`` is ``None``, and ``rows`` are the first ``count`` of those that
+    were read, wherever ``first`` is.
     """
 
     rows: tuple[Row, ...]
@@ -201,6 +216,10 @@ class FoundRow:
     ``row`` is the match, or ``None``. ``read`` is everything that was read on
     the way. No match in a list that was not read whole does not mean that the
     row is not there: only ``read.state`` ``complete`` does.
+
+    With ``put_back=False``, a match and a ``read.stopped`` mean that the row
+    was found and could not be brought to where a click is sure to land on it,
+    or that a person took over.
     """
 
     row: Row | None
@@ -298,12 +317,26 @@ def _said(tree: Tree, node: Node) -> tuple[str, ...]:
     return (said,) if said else ()
 
 
+def _written(tree: Tree, row: Node, below: list[Node]) -> tuple[str, ...]:
+    """What is written in a row without a name. What a node says is not said
+    again for what is in it, as the label of a button. Two cells that say the
+    same are both said."""
+    written: list[str] = []
+    said: dict[int, tuple[str, ...]] = {}
+    for node in (row, *below):
+        parent = tree.parent(node) if node is not row else None
+        above = said.get(parent.id, ()) if parent else ()
+        own = tuple(text for text in dict.fromkeys(_said(tree, node)) if text not in above)
+        written += own
+        said[node.id] = above + own
+    return tuple(written)
+
+
 def _cell(tree: Tree, row: Node) -> _Cell:
     below = [node for node in tree._below(row) if not _is_run(node)]
-    says = [row.name] if row.name else [said for at in (row, *below) for said in _said(tree, at)]
+    says = (row.name,) if row.name else _written(tree, row, below)
     full = [text for at in (row, *below) for text in (at.name, tree._text(at)[0]) if text]
-    # A row's child often says what the row does.
-    return _Cell(row, tuple(dict.fromkeys(says)), tuple(full), row.position_in_set)
+    return _Cell(row, says, tuple(full), row.position_in_set)
 
 
 def _follows(above: _Cell, below: _Cell) -> bool:
@@ -321,22 +354,32 @@ def _least(cells: list[_Cell]) -> int:
     return min((cell.box.height for cell in cells[1:-1] or cells), default=1)
 
 
-def _apart(window: _Window, above: _Cell, below: _Cell, room: int) -> bool:
+def _others(window: _Window) -> tuple[list[int], list[int]]:
+    """What the list draws that is in no row, as a heading: the upper edges in
+    order, and with each the lowest lower edge up to there."""
+    inside = {node.id for cell in window.cells for node in window.tree._below(cell.node)}
+    inside.update(cell.node.id for cell in window.cells)
+    boxes = sorted(
+        (node.bounds.y, node.bounds.y + node.bounds.height)
+        for node in window.tree._below(window.listed)
+        if node.id not in inside and not node.children and node.bounds
+    )
+    lowest = list(itertools.accumulate((end for _, end in boxes), max))
+    return [top for top, _ in boxes], lowest
+
+
+def _apart(others: tuple[list[int], list[int]], above: _Cell, below: _Cell, room: int) -> bool:
     """Whether there is ``room`` for a row between the two, with nothing drawn
     there: a heading between two rows is no missing row."""
     at, end = above.bottom, below.box.y
-    if end - at < room:
-        return False
-    inside = {node.id for cell in window.cells for node in window.tree._below(cell.node)}
-    inside.update(cell.node.id for cell in window.cells)
-    between = [
-        node.bounds
-        for node in window.tree._below(window.listed)
-        if node.id not in inside and not node.children and node.bounds
-    ]
-    for box in sorted(between, key=lambda box: box.y):
-        if box.y - at < room:
-            at = max(at, box.y + box.height)
+    tops, lowest = others
+    n = bisect.bisect_right(tops, at)
+    while end - at >= room:
+        if n:
+            at = max(at, lowest[n - 1])
+        if n == len(tops) or tops[n] - at >= room:
+            break
+        n += 1
     return end - at >= room
 
 
@@ -364,12 +407,13 @@ def _look(
     # A row the app keeps alive far from the others, as the focused one, is
     # not next to them.
     room = int(min(least, _least(cells)))
+    others = _others(window) if not placed else ([], [])
     runs = [[cells[0]]]
     for above, below in zip(cells, cells[1:]):
         if placed:
             next_to = below.place == (above.place or 0) + 1
         else:
-            next_to = not _apart(window, above, below, room)
+            next_to = not _apart(others, above, below, room)
         if next_to:
             runs[-1].append(below)
         else:
@@ -381,29 +425,36 @@ def _look(
     return window
 
 
-def _fits(seen: dict[int, _Cell], window: _Window, starts: range, shared: int) -> list[int]:
+def _shared(seen: range, window: _Window, start: int) -> range:
+    """The places the run shares with ``seen`` if it begins at ``start``."""
+    return range(max(start, seen.start), min(start + len(window.run), seen.stop))
+
+
+def _fits(
+    seen: dict[int, _Cell], window: _Window, starts: range, shared: int, mind: Callable[[], None]
+) -> list[int]:
     """The places in ``starts`` the run can begin at: all the rows it then
-    shares with ``seen`` are the same, and they are at least ``shared``."""
-
-    def pairs(start: int) -> list[tuple[_Cell, _Cell]]:
-        return [
-            (seen[start + at], cell) for at, cell in enumerate(window.run) if start + at in seen
-        ]
-
+    shares with ``seen`` are the same, and they are at least ``shared``.
+    ``mind`` is called between any two of them: the app decides how many rows
+    there are to compare, and whether they all say the same."""
+    # Without places there is no hole in what was read: a window is only ever
+    # joined to another.
+    read, run = range(min(seen), max(seen) + 1), window.run
     fits = []
     for start in starts:
-        both = pairs(start)
-        if len(both) >= shared and all(old.says == new.says for old, new in both):
+        mind()
+        both = _shared(read, window, start)
+        if len(both) >= shared and all(seen[at].says == run[at - start].says for at in both):
             fits.append(start)
-    # Rows of the same name: what else is in them may tell, and else whether
-    # the toolkit kept each row's own widget.
-    for same in (
-        lambda old, new: old.full == new.full,
-        lambda old, new: old.node.id == new.node.id,
-    ):
-        if len(fits) > 1:
-            closer = [start for start in fits if all(same(*pair) for pair in pairs(start))]
-            fits = closer or fits
+    if len(fits) > 1:
+        # Rows of the same name: what else is in them may tell.
+        closer = []
+        for start in fits:
+            mind()
+            both = _shared(read, window, start)
+            if all(seen[at].full == run[at - start].full for at in both):
+                closer.append(start)
+        fits = closer or fits
     return fits
 
 
@@ -464,7 +515,9 @@ class _Walk:
         self._latest: tuple[Tree, _Window] | None = None
         #: Where the match is, and the places not looked at for one yet.
         self._found: int | None = None
-        self._unmatched: list[int] = []
+        self._unmatched: set[int] = set()
+        #: Whether the rows were looked at with their index known.
+        self._numbers = False
         #: Places that have no row in the tree, whatever was tried.
         self._absent: set[int] = set()
         #: Which place was gone for last, and how often in a row.
@@ -482,6 +535,8 @@ class _Walk:
         self._spot = 0
         self._point: tuple[int, int] | None = None
         self._acted = self._turned = -math.inf
+        #: How long the latest tree took to read, which nothing interrupts.
+        self._slow = 0.0
         #: Whether the last turn moved nothing.
         self._dead = False
         #: The wheel's turns that moved the rows, added up, and those since
@@ -489,6 +544,9 @@ class _Walk:
         self._net = self._unseen = 0
         #: Whether the latest window is of after the latest turn.
         self._sure = True
+        #: Whether the rows were ever seen to follow the wheel, and whether an
+        #: end is being tried that the list has not given way from.
+        self._followed = self._doubt = False
 
     # -- the call -------------------------------------------------------------
 
@@ -496,34 +554,48 @@ class _Walk:
         began = time.monotonic()
         try:
             self._begin()
-            if self._wanted() is None:
-                return
-            if Verb.ACTUATE_POINTER not in self._grant.effective_verbs:
-                raise _End(Stopped.NO_POINTER)
-            if not self._now.sound:
-                raise _End(Stopped.NOT_FOLLOWED)
-            if not self._grant._view._size:
-                self._use(self._grant.observe)
-            self._size = self._grant._view._size or (0, 0)
-            self._origin = self._stands()
-            self._if_all_is_shown()
-            while (wanted := self._wanted()) is not None:
-                self._go(wanted)
+            if self._wanted() is not None:
+                self._walk()
         except _End as end:
-            # The last window may have had the last rows, whatever it lacked.
-            self.stopped = end.why if self._wanted() is not None else None
-        if self._turned == -math.inf:
-            return
-        self.put_back = False
+            # The last window may have had the last rows, whatever it lacked. A
+            # hand is told of in any case, and ends all that is done here.
+            late = end.why is Stopped.PHYSICAL_INPUT or self._wanted() is not None
+            self.stopped = end.why if late else None
+        turned = self._turned > -math.inf
+        self.put_back = not turned
         leaves = self._leaves and self._found is not None
-        if not leaves and self.stopped not in (Stopped.PHYSICAL_INPUT, Stopped.GONE):
-            now = time.monotonic()
-            self._deadline = max(self._deadline, now + max(_BACK_S, now - began))
-            try:
+        if self.stopped in (Stopped.PHYSICAL_INPUT, Stopped.GONE) or not (turned or leaves):
+            return
+        now = time.monotonic()
+        self._deadline = max(self._deadline, now + max(_BACK_S, now - began))
+        try:
+            if leaves:
+                self._bring()
+            else:
                 self.put_back = self._find_again() and self._go_back()
-            except _End as end:
-                if end.why is Stopped.PHYSICAL_INPUT:
-                    self.stopped = end.why
+        except _End as end:
+            if leaves or end.why is Stopped.PHYSICAL_INPUT:
+                self.stopped = end.why
+        if leaves:
+            self.put_back = self._turned == -math.inf
+
+    def _walk(self) -> None:
+        """Read until nothing more is wanted."""
+        if Verb.ACTUATE_POINTER not in self._grant.effective_verbs:
+            raise _End(Stopped.NO_POINTER)
+        if not self._now.sound:
+            raise _End(Stopped.NOT_FOLLOWED)
+        self._measure()
+        self._origin = self._stands()
+        if not self._placed and self._all_is_shown(self._now):
+            self._top, self._bottom = self._now.lo, self._now.hi
+        while (wanted := self._wanted()) is not None:
+            self._go(wanted)
+
+    def _measure(self) -> None:
+        if not self._grant._view._size:
+            self._use(self._grant.observe)
+        self._size = self._grant._view._size or (0, 0)
 
     def _begin(self) -> None:
         """Read the first window, and take what the tree has."""
@@ -604,8 +676,14 @@ class _Walk:
         elif self._placed:
             self._seek(wanted, around=True)
         else:
-            # Only rows that were read before say where a window belongs.
-            self._seek(wanted - 1 if wanted - 1 in self._seen else wanted + 1)
+            # Only rows that were read before say where a window belongs, so
+            # those in between are read too.
+            towards = 1 if wanted > window.hi else -1
+            edge = max(self._seen) if towards > 0 else min(self._seen)
+            if window.lo <= edge <= window.hi:
+                self._step(towards)
+            else:
+                self._seek(edge)
 
     # -- reading --------------------------------------------------------------
 
@@ -628,6 +706,8 @@ class _Walk:
         key: tuple[object, ...] | None = None
         was = before.key() if before else None
         while True:
+            self._mind(self._slow)
+            began = time.monotonic()
             obs = self._observe()
             listed = obs.tree.nodes.get(self._list_id)
             if listed is None or listed.rows is None:
@@ -637,6 +717,7 @@ class _Walk:
                 window = _look(obs.tree, obs.version, listed, self._placed, self._least)
                 if window.key() != key or window.moving():
                     key, since = window.key(), now
+            self._slow = time.monotonic() - began
             stood = now - since
             if before is None:
                 # What the tree has is taken as it is, once it had its time.
@@ -652,6 +733,7 @@ class _Walk:
                     return None
             elif stood >= _STEADY_S and window.sound:
                 if self._join(window, before, towards):
+                    self._doubt, self._followed = False, True
                     self._take(window)
                     return window
                 if stood >= _DOUBT_S:
@@ -680,21 +762,43 @@ class _Walk:
             starts = range(before.lo - size + 1, before.lo + 1)
         else:
             starts = range(min(self._seen) - size + 1, max(self._seen) + 1)
-        fits = _fits(self._seen, window, starts, shared)
+        fits = _fits(self._seen, window, starts, shared, self._mind_both)
+        read = range(min(self._seen), max(self._seen) + 1)
+
+        def kept(start: int) -> list[bool]:
+            """Of each shared row, whether it is in the element it was in. That
+            says nothing where a list that hands its elements on would have
+            them the same: when no row left, or none is thought to have."""
+            self._mind_both()
+            return [
+                self._seen[at].node.id == window.run[at - start].node.id
+                and (self._keeps or start != before.lo)
+                for at in _shared(read, window, start)
+            ]
+
+        if len(fits) > 1:
+            fits = [start for start in fits if all(kept(start))]
         if len(fits) != 1:
             return False
-        if towards:
-            both = [
-                self._seen[at].node.id == cell.node.id
-                for at, cell in enumerate(window.run, fits[0])
-                if at in self._seen
-            ]
-            if self._keeps and not any(both):
-                return False
-            # While rows only come, one that hands its elements on looks the same.
-            self._keeps = self._keeps or (fits[0] != before.lo and all(both))
+        both = kept(fits[0])
+        if towards and self._keeps and not any(both):
+            return False
+        if not all(both) and self._repeats(window, fits[0], _shared(read, window, fits[0])):
+            return False
+        self._keeps = self._keeps or bool(towards and all(both))
         window.lo = fits[0]
         return True
+
+    def _repeats(self, window: _Window, start: int, shared: range) -> bool:
+        """Whether the ``shared`` rows all say one thing that more than one row
+        says: then any of those could be the ones that are seen again."""
+        says = self._seen[shared[0]].says
+        if any(self._seen[at].says != says for at in shared):
+            return False
+        return len(shared) > 1 or any(
+            at not in shared and cell.says == says
+            for at, cell in itertools.chain(self._seen.items(), enumerate(window.run, start))
+        )
 
     def _take(self, window: _Window) -> None:
         """Keep the rows of a window that fits. The latest read of a row is the
@@ -712,6 +816,9 @@ class _Walk:
         if self._placed:
             placed = [(cell.place, cell) for cell in window.cells if cell.place is not None]
         for at, cell in placed:
+            old = self._seen.get(at)
+            if old is None or (old.says, old.full) != (cell.says, cell.full):
+                self._unmatched.add(at)
             self._seen[at] = cell
             self._rows[at] = Row(
                 index=at if self._placed else None,
@@ -725,7 +832,6 @@ class _Walk:
                     for said in _said(window.tree, at_node)
                 ),
             )
-            self._unmatched.append(at)
         # A total below what is there counts something else.
         there = max(self._seen, default=-1) + 1 if self._placed else len(self._seen)
         if self._total is not None and there > self._total:
@@ -736,12 +842,21 @@ class _Walk:
             return
         if self._first and self._top is None:
             return  # which row is `first` is not known yet
+        if self._top is not None and not self._numbers:
+            # Those looked at before were given without their index.
+            self._numbers = True
+            self._unmatched.update(self._rows)
         least = self._top + self._first if self._first and self._top is not None else -math.inf
-        unmatched, self._unmatched = self._unmatched, []
+        unmatched, self._unmatched = self._unmatched, set()
         for at in sorted(unmatched):
-            if at >= least and self._match(self._rows[at]):
+            if at >= least and self._match(self._numbered(at)):
                 self._found = at
                 return
+
+    def _numbered(self, at: int) -> Row:
+        """The row read at ``at``, with its index if that is known."""
+        row = self._rows[at]
+        return row if self._top is None else replace(row, index=at - self._top)
 
     # -- the wheel ------------------------------------------------------------
 
@@ -756,9 +871,21 @@ class _Walk:
         """Wait, with an eye on whether a person took over."""
         until = time.monotonic() + seconds
         while (left := until - time.monotonic()) > 0:
-            time.sleep(min(left, _POLL_S))
-            if self._point and time.monotonic() - self._acted >= _HAND_S:
-                self._act(partial(self._grant.pointer.move, *self._point))
+            nap = min(left, _POLL_S)
+            self._mind(nap)
+            time.sleep(nap)
+
+    def _mind(self, ahead: float = 0.0) -> None:
+        """Before something that takes ``ahead`` seconds: put the pointer where
+        it is, if the next act would come too late to see a short touch."""
+        if self._point and time.monotonic() + ahead - self._acted >= _HAND_S:
+            self._act(partial(self._grant.pointer.move, *self._point))
+
+    def _mind_both(self) -> None:
+        """The same in a long comparison, which must also end in time."""
+        if time.monotonic() >= self._deadline:
+            raise _End(Stopped.TIMEOUT)
+        self._mind()
 
     def _shown(self, window: _Window) -> Bounds | None:
         """The part of the view the window's rows are in."""
@@ -807,7 +934,8 @@ class _Walk:
         tallest = max(cell.box.height for cell in window.run)
         extent = shown.height if shown else tallest
         goal = max(extent - _SHARED * tallest, extent / 3) * self._share
-        return max(1, round(goal / self._rate if self._rate else _NOTCH * self._share))
+        units = goal / self._rate if self._rate else _NOTCH * self._share
+        return max(1, min(round(units), _JUMP))
 
     def _step(self, towards: int) -> None:
         """Move the list by a little less than what is shown, so that the next
@@ -890,7 +1018,7 @@ class _Walk:
                 # As many as surely fall short, and a last one of the right size.
                 events = max(1, min(_BURST, int(distance / self._most)))
                 distance = min(distance, 1.5 * self._most)
-            units = max(1, min(round(distance / self._rate), _NOTCH * _JUMP_NOTCHES))
+            units = max(1, min(round(distance / self._rate), _JUMP))
             self._turn(before, towards * units, events)
             window = self._still(before)
             if window is None:
@@ -933,50 +1061,110 @@ class _Walk:
         return top, bottom
 
     def _edge(self, towards: int) -> None:
-        """The wheel moved nothing. That is the list's end if it looks like it
-        and nothing says otherwise."""
+        """The wheel moved nothing. That is the list's end if it looks like it,
+        nothing says otherwise, and the list gives way the other way."""
         window = self._now
         at_top, at_bottom = self._edges(window)
         if towards < 0:
-            if self._placed or not at_top:
-                raise _End(Stopped.NOT_FOLLOWED)
-            self._top = window.lo
+            no_end = self._placed or not at_top
         else:
-            if self._total is not None or not at_bottom:
-                raise _End(Stopped.NOT_FOLLOWED)
-            self._bottom = window.hi
-        # What moved nothing at an end is no turn to take back.
+            no_end = self._total is not None or not at_bottom
+        if no_end:
+            raise _End(Stopped.NOT_FOLLOWED)
+        # A tree that does not follow its list can look like an end too, so
+        # until the rows have moved nothing is known. What moved nothing at an
+        # end is no turn to take back.
+        self._doubt = True
         turned, self._unseen, self._sure = self._unseen, 0, True
-        if at_top and at_bottom and not self._rate:
-            return  # all of it is shown, so it gives way to neither side
-        # A tree that no longer follows its list can look like an end too. An
-        # end gives way at once when the wheel is turned back.
         self._turn(window, -turned // _DEAD_STEPS)
         after = self._still(window, -towards)
         if after is window:
-            self._top = self._top if towards > 0 or self._placed else None
-            self._bottom = None
             # At the top the list was where it seemed: the tree was new then.
             self._unseen += turned if towards > 0 else 0
             raise _End(Stopped.NOT_FOLLOWED)
+        self._doubt, self._followed = False, True
+        if towards < 0:
+            self._top = window.lo
+        else:
+            self._bottom = window.hi
         if after is None:
             self._recover(window, towards)
 
-    def _if_all_is_shown(self) -> None:
-        """A list with room left under its last row, all in view, has nothing
-        to scroll: both its ends are there."""
-        window = self._now
+    def _all_is_shown(self, window: _Window) -> bool:
+        """Whether there is room left under the last row of a list that is all
+        in view: it has nothing to scroll, and both its ends are there."""
         region = _region(window.tree, window.listed, self._size)
         box = window.listed.bounds
-        if self._placed or region is None or box is None or len(window.run) < len(window.cells):
-            return
+        if region is None or box is None or len(window.run) < len(window.cells):
+            return False
         last = window.run[-1]
-        if (
+        return (
             self._edges(window)[0]
             and box.y + box.height <= region.y + region.height + _SLACK
             and box.y + box.height - last.bottom >= last.box.height
-        ):
-            self._top, self._bottom = window.lo, window.hi
+        )
+
+    # -- to the match ---------------------------------------------------------
+
+    def _bring(self) -> None:
+        """Leave the list with the match where it can be acted on: in the tree,
+        and in view.
+
+        A tree does not always say where the box ends that a web list is seen
+        in, and the rows past its edge are in the tree too: a click on one
+        lands on what is drawn there. Then the match is brought near the
+        middle of the rows, or as near as the list goes.
+        """
+        at = self._found
+        assert at is not None
+        if Verb.ACTUATE_POINTER not in self._grant.effective_verbs or not self._now.sound:
+            return
+        rows = self._now.listed.rows
+        assert rows is not None
+        self._measure()
+        if not self._now.lo <= at <= self._now.hi:
+            self._seek(at)
+        if rows.state is Completeness.COMPLETE or self._all_is_shown(self._now):
+            return
+        # A browser is a scroll view itself, so only the nearest of what clips
+        # the list says anything about the box it is in.
+        for above in _above(self._now.tree, self._now.listed):
+            if above.role is NodeRole.SCROLL_VIEW:
+                return
+            if above.role in _CLIPS:
+                break
+        dead = 0
+        for _ in range(4 * _LOST):
+            window = self._now
+            top, end = window.run[0].box.y, window.run[-1].bottom
+            box = window.run[at - window.lo].box
+            off = box.y + box.height // 2 - (top + end) // 2
+            if abs(off) <= (end - top) // 10:
+                return
+            towards = 1 if off > 0 else -1
+            units = max(1, min(round(abs(off) / self._rate), _JUMP)) if self._rate else _NOTCH
+            if dead:
+                units = max(units, _NOTCH)
+            self._turn(window, towards * units)
+            after = self._still(window, towards)
+            if after is None:
+                self._recover(window, -towards)
+            elif after is window:
+                dead += 1
+                self._moved_nothing()
+                if dead == _DEAD_STEPS:
+                    # At an end, the rows on this side of the middle are seen.
+                    at_top, at_bottom = self._edges(window)
+                    if at_top if towards < 0 else at_bottom:
+                        return
+                    raise _End(Stopped.NOT_FOLLOWED)
+                continue
+            else:
+                self._rate = max(self._rate, abs(self._moved(window, after)) / units)
+            dead = 0
+            if not self._now.lo <= at <= self._now.hi:
+                self._seek(at)
+        raise _End(Stopped.NOT_FOLLOWED)
 
     # -- back to where it was -------------------------------------------------
 
@@ -999,7 +1187,10 @@ class _Walk:
             # if that moves the rows can they tell where the list is.
             turned += self._net
         if turned:
-            self._turn(before, -turned)
+            events = -(-abs(turned) // _JUMP)
+            if events > _BURST:
+                return False
+            self._turn(before, -int(turned / events), events)
         window = self._still(None)
         if window is None or not window.sound or not self._join(window, before, 0):
             return False
@@ -1009,6 +1200,8 @@ class _Walk:
         return True
 
     def _go_back(self) -> bool:
+        """Bring the list to where it stood, and whether it is known to be
+        there: a tree that was not seen to follow the wheel cannot say."""
         anchor, y, around = self._origin
         if anchor not in self._seen:
             return False
@@ -1030,8 +1223,9 @@ class _Walk:
                     dead += 1
                     continue
                 parent = window.tree.parent(window.listed)
-                return (parent.bounds if parent else None) == around
-            units = max(1, round(abs(off) / rate)) if rate else _NOTCH
+                stands = (parent.bounds if parent else None) == around
+                return stands and not self._doubt and self._followed
+            units = max(1, min(round(abs(off) / rate), _JUMP)) if rate else _NOTCH
             self._turn(window, units if off > 0 else -units)
             after = self._still(window)
             if after is None:
@@ -1097,10 +1291,7 @@ class _Walk:
 
     def found(self) -> Row | None:
         """The match, as it was last read."""
-        if self._found is None:
-            return None
-        row = self._rows[self._found]
-        return row if self._top is None else replace(row, index=self._found - self._top)
+        return None if self._found is None else self._numbered(self._found)
 
 
 def _matcher(match: str | Callable[[Row], bool]) -> Callable[[Row], bool]:

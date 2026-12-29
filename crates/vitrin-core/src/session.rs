@@ -105,6 +105,7 @@ use vitrin_ipc::{
 };
 use vitrin_protocol::generated::vitrin_egress::Failure;
 use vitrin_protocol::generated::vitrin_grant::Refusal;
+use vitrin_protocol::generated::vitrin_view::RowsFailure;
 
 use crate::admission::{
     principal_fd_ceiling, LogThrottle, MAX_PRINCIPAL_CONNECTIONS, MAX_UNAUTHENTICATED,
@@ -126,7 +127,8 @@ use crate::lifecycle::{
 use crate::petitions::{ConnectionId, PetitionRegistry, PromptRoute, Resolution};
 use crate::principal::{PrincipalServer, ServerCtx};
 use crate::realm::RealmRegistry;
-use crate::recorder::Recorder;
+use crate::recorder::{ObservedTree, Recorder};
+use crate::rows::{AskedRows, RowsEnd};
 use crate::scene::Scene;
 use crate::semantic::PlacedSurface;
 use crate::shim::ShimServer;
@@ -1783,7 +1785,7 @@ fn attach_spawned_realm<H: RuntimeHost>(
         Ok::<_, Box<dyn Error>>(Hangup::registered(move || releaser.remove(token)))
     })?;
     let outbox = registered.expect("adopt runs `place` exactly once on the success path");
-    server.read_trees_on_a_thread(outbox.waker());
+    server.read_on_threads(outbox.waker());
 
     // **The output's first binding**, and a placeholder in exactly the sense
     // [`seat_target`]'s fallback is one: the first realm to attach gets the
@@ -2006,6 +2008,8 @@ fn with_realm_teardown<H: RuntimeHost, T>(
     realm_id: &RealmId,
     f: impl FnOnce(&mut RealmLifecycle, &mut RealmTeardown<'_, '_, H::Hook>) -> T,
 ) -> Option<T> {
+    let mut rows = Vec::new();
+    let unanswered = &mut rows;
     let out = {
         let (runtime, view) = host.split();
         view.teardown_view(realm_id, move |scene, retained, importer| {
@@ -2019,6 +2023,7 @@ fn with_realm_teardown<H: RuntimeHost, T>(
             let mut teardown = RealmTeardown {
                 scene,
                 shim: &mut realm.server,
+                rows: unanswered,
                 importer,
                 router,
                 retained,
@@ -2031,6 +2036,11 @@ fn with_realm_teardown<H: RuntimeHost, T>(
             Some(f(&mut realm.life, &mut teardown))
         })
     };
+    // Before the realm can leave the table below: the grants over it still name
+    // it, and its scene is empty by now (P2.5.7).
+    for (asked, end) in rows {
+        settle_rows(host, &asked, end, Instant::now());
+    }
     // **A reaped realm gives its descriptors back now, not at shutdown**
     // (GHSA-63xq-4gp9-v9rw): the entry holds the realm's `flock` and its
     // outbox's eventfd, and a session that kept them for every realm it ever
@@ -4186,6 +4196,21 @@ fn close_principal<H: RuntimeHost>(host: &mut H, id: ConnectionId, cause: CloseC
     for (connect, opening) in runtime.kernel.egress.forget_connection(id) {
         journal_connect(runtime, connect, opening, "connection_gone");
     }
+    // ...and the rows it had asked for (P2.5.7), which the apps still owe.
+    for server in runtime
+        .realms
+        .values_mut()
+        .filter_map(|r| r.server.as_mut())
+    {
+        for asked in server.rows().forget_connection(id) {
+            journal_rows(
+                &mut runtime.kernel.recorder,
+                &asked,
+                "connection_gone",
+                None,
+            );
+        }
+    }
     if let Some(deadline) = conn.deadline.take() {
         handle.remove(deadline);
     }
@@ -4223,12 +4248,14 @@ fn dispatch_principal<H: RuntimeHost>(
         // agent never received.
         ConnectionEvent::Woken => {
             deliver_agent_copy(host, id, conn);
-            // ...and so does a connected socket (P2.7.3). A failed send needs
-            // nothing here: the source reports it and the connection closes.
+            // ...and so do a connected socket (P2.7.3) and an app's rows
+            // (P2.5.7). A failed send needs nothing here: the source reports
+            // it and the connection closes.
             if let Some(state) = host.runtime().conns.get_mut(&id) {
-                let _ = state
-                    .server
-                    .deliver_connects(&mut |frame, fd| vitrin_ipc::reply(conn, frame, fd));
+                let mut send =
+                    |frame: &[u8], fd: Option<BorrowedFd<'_>>| vitrin_ipc::reply(conn, frame, fd);
+                let _ = state.server.deliver_connects(&mut send);
+                let _ = state.server.deliver_rows(&mut send);
             }
         }
         ConnectionEvent::Message(msg) => {
@@ -4629,6 +4656,14 @@ fn dispatch_principal<H: RuntimeHost>(
             flush_powerbox_refusals(host, id, powerbox_refusals);
             apply_layout(host, layout_acts);
             route_seat(host, seat);
+            let asked = host
+                .runtime()
+                .conns
+                .get_mut(&id)
+                .and_then(|state| state.server.take_asked_rows());
+            if let Some(asked) = asked {
+                ask_for_rows(host, asked, now);
+            }
             // **Last**, and it does not compete with the two above: a
             // launched realm is new, so no act in this turn can be about it
             // and nothing here can move the output or the seat. Running it
@@ -5054,6 +5089,116 @@ fn journal_connect<H: PreemptionHook>(
             grant_id: opening.grant,
             outcome,
         });
+}
+
+/// Put an admitted `request_rows` to the app that has the rows, or end it here
+/// (P2.5.7).
+///
+/// What is decided here is whether there is anything to ask and anybody to ask
+/// it of. Whether it may be asked is decided already.
+fn ask_for_rows<H: RuntimeHost>(host: &mut H, asked: AskedRows, now: Instant) {
+    let (runtime, view) = host.split();
+    let Runtime {
+        kernel,
+        realms,
+        conns,
+        ..
+    } = runtime;
+    let connection = asked.connection;
+    let waiting: usize = realms
+        .values_mut()
+        .filter_map(|realm| realm.server.as_mut())
+        .map(|server| server.rows().waiting_for(connection))
+        .sum();
+    let ready = conns.get(&connection).map_or(0, |c| c.server.rows_ready());
+    let realm_id = kernel.grants.realm_of(asked.grant);
+    let slot = realm_id
+        .and_then(|id| view.scene(id))
+        .map(Scene::tree_slot)
+        .filter(|slot| slot.reaches(asked.scope, asked.range.node));
+    let shim = realm_id
+        .and_then(|id| realms.get_mut(id))
+        .and_then(|realm| Some((realm.server.as_mut()?, &realm.outbox)));
+    let ended = match (slot, shim) {
+        (Some(slot), Some((server, outbox))) => match slot.source_key(asked.range.node) {
+            // A node its app gave no name, or gave a name it does not have to
+            // itself, cannot be asked about.
+            None => Err((asked, RowsFailure::NotOffered)),
+            Some(_) if waiting + ready >= crate::rows::MAX_PER_CONNECTION => {
+                Err((asked, RowsFailure::Busy))
+            }
+            Some(key) => server.ask_for_rows(key, asked, now, &mut |frame| outbox.send(frame)),
+        },
+        _ => Err((asked, RowsFailure::Gone)),
+    };
+    if let Err((asked, reason)) = ended {
+        settle_rows(host, &asked, RowsEnd::Unavailable(reason), now);
+    }
+}
+
+/// Give a principal the end of one `request_rows`, and journal it. The grant
+/// and the view are read again here, at the instant of delivery
+/// ([`crate::enforcement::Chokepoint::settle_rows`]).
+fn settle_rows<H: RuntimeHost>(host: &mut H, asked: &AskedRows, end: RowsEnd, now: Instant) {
+    let (runtime, view) = host.split();
+    let Runtime { kernel, conns, .. } = runtime;
+    // Its connection closed: `close_principal` journaled that.
+    let Some(conn) = conns.get_mut(&asked.connection) else {
+        return;
+    };
+    let standing = kernel.grants.connection_standing(asked.grant, now);
+    let tree = kernel
+        .grants
+        .realm_of(asked.grant)
+        .and_then(|realm| view.scene(realm))
+        .map(Scene::tree_slot);
+    let settled = conn.server.settle_rows(asked, end, standing, tree, now);
+    if settled.frame.is_empty() {
+        conn.outbox.wake();
+    } else if let Err(err) = conn.outbox.send(&settled.frame) {
+        tracing::debug!(%err, "the end of a request_rows did not reach its connection");
+    }
+    journal_rows(
+        &mut kernel.recorder,
+        asked,
+        settled.outcome,
+        settled.delivered,
+    );
+}
+
+fn journal_rows(
+    recorder: &mut Recorder,
+    asked: &AskedRows,
+    outcome: &'static str,
+    delivered: Option<(u32, ObservedTree)>,
+) {
+    recorder.record(crate::recorder::Event::RowsSettled {
+        connection: asked.connection,
+        rows: asked.id,
+        grant_id: asked.grant,
+        outcome,
+        delivered,
+    });
+}
+
+/// End the `request_rows` whose app has answered, and those nobody should wait
+/// for any longer: their time ran out, or their grant ended. Run every turn, so
+/// a revocation is answered from the turn that made it.
+fn service_rows<H: RuntimeHost>(host: &mut H, now: Instant) {
+    let Runtime { kernel, realms, .. } = host.split().0;
+    let denied = |grant| match kernel.grants.connection_standing(grant, now) {
+        ConnectionStanding::Stands { .. } => None,
+        ConnectionStanding::Expired => Some(Refusal::Expired),
+        ConnectionStanding::Revoked => Some(Refusal::Revoked),
+    };
+    let mut ended = Vec::new();
+    for server in realms.values_mut().filter_map(|r| r.server.as_mut()) {
+        server.rows().sweep(now, denied);
+        ended.append(&mut server.rows().take_ended());
+    }
+    for (asked, end) in ended {
+        settle_rows(host, &asked, end, now);
+    }
 }
 
 /// Forget the link to the egress proxy and answer what it leaves unanswered.
@@ -6915,12 +7060,13 @@ fn dispatch_shim<H: RuntimeHost>(
         // is what `dup` produces, so the two share a file offset. Two opens
         // would be two race windows and could name two different inodes.
         //
-        // The other reason for a turn is a commit whose tree has been read
-        // (`crate::semantic::worker`). The flag does not say which, so both
-        // are looked at.
+        // The other reason for a turn is something of this shim's that has
+        // been read (`crate::semantic::worker`): a commit's tree, or an app's
+        // rows, whose agents `service_rows` answers at the end of this turn.
+        // The flag does not say which, so all are looked at.
         ConnectionEvent::Woken => {
             let live = serve_shim(host, realm_id, conn, |server, scene, importer, mut send| {
-                server.finish_commit(scene, importer, &mut send)
+                server.finish_reading(scene, importer, &mut send)
             });
             if live {
                 deliver_realm_copy(host, realm_id, conn);
@@ -7312,6 +7458,8 @@ pub(crate) fn post_dispatch<H: RuntimeHost>(host: &mut H) {
     // revoked is revoked for a connection too, and a session with nothing to
     // draw has as much to say to it as any other.
     service_egress(host, Instant::now());
+    // ...and the rows apps were asked for, for the same reason.
+    service_rows(host, Instant::now());
     // ...and the picker, immediately after and on identical terms (P2.6.6):
     // raising or lowering one is exactly what makes the frame dirty, and it
     // runs after consent for the same reason the lock does -- the journal
@@ -15384,9 +15532,18 @@ mod tests {
         // through the same chokepoint as `click_node`, and what it asks for
         // is a scroll inside the app's own surface: it places, stacks and
         // routes nothing, so invariant 2 is not at stake.
+        //
+        // Re-pinned 68 -> 74 by P2.5.7, decision taken: the six messages are
+        // `vitrin_view.request_rows` with its `rows_ready` and
+        // `rows_unavailable` events, and `vitrin_shim_surface.request_rows`
+        // with its `push_rows` and `decline_rows` answers. The one request a
+        // principal can send is served, as a use of the `observe` verb
+        // through the same chokepoint as `observe_tree`, and asks an app for
+        // data it has: nothing is placed, stacked or routed, so invariant 2
+        // is not at stake.
         assert_eq!(
             vitrin_protocol::generated::MESSAGE_COUNT,
-            68,
+            74,
             "a message was added to the IDL. If it is a request on \
              vitrin_layout_arrange or vitrin_layout_focus, D-018(2) invariant 2 is at \
              stake: this scene shows one realm, unstacked and unoverlapped, so it cannot \
@@ -18087,6 +18244,11 @@ mod tests {
     /// the tree and the view cache holds the frame, so the `no_surface`
     /// gate cannot be what a test below is reading.
     fn tree_rig(label: &str) -> Rig {
+        tree_rig_with(label, &["--serve", "--tree", "--animate", "1"])
+    }
+
+    /// [`tree_rig`] with a fixture whose flags are `args`.
+    fn tree_rig_with(label: &str, args: &[&str]) -> Rig {
         let mut rig = Rig::new(
             label,
             ConsentPolicyArg {
@@ -18094,7 +18256,7 @@ mod tests {
                 config: PetitionConfig::default(),
             },
         );
-        rig.start_realm(&["--serve", "--tree", "--animate", "1"]);
+        rig.start_realm(args);
         let realm = RealmId::new(crate::realm::WELL_KNOWN_REALM_ID);
         rig.pump_until(Duration::from_secs(10), |host| {
             host.view
@@ -18355,6 +18517,255 @@ mod tests {
                 other => panic!("a tree past the ceiling was served: {other:?}"),
             }
         }
+    }
+
+    // -- rows an app has not drawn (P2.5.7, issue #416) ---------------------
+
+    /// A rig whose app has a list and answers for its rows as `how` says
+    /// (`vitrin_mock_shim::Rows`), an agent that may observe it, and the id
+    /// of the list's node.
+    fn rows_rig(label: &str, how: &str) -> (Rig, Connection, u32) {
+        let args = ["--serve", "--tree-list", "--animate", "1", "--rows", how];
+        let mut rig = tree_rig_with(label, &args);
+        let client = observer(&mut rig);
+        let realm = RealmId::new(crate::realm::WELL_KNOWN_REALM_ID);
+        let slot = rig.host.view.scene(&realm).unwrap().tree_slot();
+        let list = slot.tree().expect("a tree is latched").root;
+        (rig, client, list)
+    }
+
+    /// An agent granted `observe` over the rig's realm.
+    fn observer(rig: &mut Rig) -> Connection {
+        let mut client = agent(&rig.socket);
+        send_preamble(&mut client);
+        send_observe_petition(&mut client, 0);
+        rig.pump(Duration::from_millis(400));
+        assert_eq!(await_resolution(&mut client), Outcome::Granted);
+        client
+    }
+
+    /// Ask for the three rows of `node` from the 7 000th on.
+    fn request_rows(client: &mut Connection, cookie: u32, node: u32) {
+        let req = vitrin_protocol::generated::vitrin_view::requests::RequestRows {
+            cookie,
+            node_id: node,
+            first: 7_000,
+            count: 3,
+        };
+        client
+            .send_message(&req.encode(TREE_VIEW_ID), None)
+            .expect("request_rows");
+    }
+
+    /// How a `request_rows` ended, as the client saw it.
+    #[derive(Debug, PartialEq)]
+    enum RowsTerminal {
+        Ready {
+            cookie: u32,
+            tree: vitrin_protocol::tree::Tree,
+        },
+        Unavailable(u32, RowsFailure),
+        Refused(Refusal),
+    }
+
+    /// Pump the loop until the client has the next end of a `request_rows`.
+    fn next_rows_terminal(rig: &mut Rig, client: &mut Connection) -> RowsTerminal {
+        use std::os::unix::fs::FileExt;
+        use vitrin_protocol::generated::vitrin_view::events::{RowsReady, RowsUnavailable};
+        let wait = Duration::from_millis(20);
+        let timeout = rustix::net::sockopt::Timeout::Recv;
+        rustix::net::sockopt::set_socket_timeout(&*client, timeout, Some(wait)).unwrap();
+        for _ in 0..500 {
+            rig.pump(wait);
+            let Ok(Some(msg)) = client.recv_message() else {
+                continue;
+            };
+            match (msg.header.object_id, msg.header.opcode) {
+                (TREE_VIEW_ID, RowsReady::OPCODE) => {
+                    let (_, ready) = RowsReady::decode(&msg.bytes, msg.fd).unwrap();
+                    let seals = rustix::fs::fcntl_get_seals(&ready.fd).expect("a memfd");
+                    assert!(seals.contains(rustix::fs::SealFlags::WRITE));
+                    let mut bytes = vec![0; ready.size as usize];
+                    let file = std::fs::File::from(ready.fd);
+                    file.read_exact_at(&mut bytes, 0).unwrap();
+                    return RowsTerminal::Ready {
+                        cookie: ready.cookie,
+                        tree: vitrin_protocol::tree::Tree::decode(&bytes).unwrap(),
+                    };
+                }
+                (TREE_VIEW_ID, RowsUnavailable::OPCODE) => {
+                    let (_, end) = RowsUnavailable::decode(&msg.bytes, msg.fd).unwrap();
+                    return RowsTerminal::Unavailable(end.cookie, end.reason);
+                }
+                (GRANT_ID, op) if op == vitrin_grant::events::Refused::OPCODE => {
+                    let (_, end) =
+                        vitrin_grant::events::Refused::decode(&msg.bytes, msg.fd).unwrap();
+                    assert_eq!(end.verb, Verb::OBSERVE);
+                    return RowsTerminal::Refused(end.code);
+                }
+                _ => {}
+            }
+        }
+        panic!("no end of a request_rows arrived");
+    }
+
+    /// The outcome of every `rows_settled` entry, in order.
+    fn rows_outcomes(entries: &[crate::recorder::tests::Json]) -> Vec<String> {
+        let settled = entries.iter().filter(|e| e.str("kind") == "rows_settled");
+        settled.map(|e| e.str("outcome").to_string()).collect()
+    }
+
+    /// **Rows nobody drew reach the agent that asked for them**, and nothing
+    /// else happened: no input went to the app, and the frame before and after
+    /// is the same.
+    #[test]
+    fn an_apps_undrawn_rows_reach_the_agent_and_the_view_does_not_change() {
+        let _fd = crate::capture::tests::fd_lock();
+        let (mut rig, mut client, list) = rows_rig("rows-ready", "hand-over");
+        let realm = RealmId::new(crate::realm::WELL_KNOWN_REALM_ID);
+        let before = (rig.host.view.capture_view(&realm), stored_version(&rig));
+
+        request_rows(&mut client, 41, list);
+        let RowsTerminal::Ready { cookie, tree } = next_rows_terminal(&mut rig, &mut client) else {
+            panic!("the app hands its rows over");
+        };
+        assert_eq!(cookie, 41);
+        assert!(tree.nodes.keys().all(|&id| id >= 0x8000_0000));
+        let name = vitrin_protocol::generated::vitrin_view::NodeProperty::Name.to_wire();
+        let rows = tree.nodes[&tree.root].children.iter();
+        let names: Vec<_> = rows.map(|row| &tree.nodes[row].properties[&name]).collect();
+        assert_eq!(names, [b"Row 7000", b"Row 7001", b"Row 7002"]);
+        let after = (rig.host.view.capture_view(&realm), stored_version(&rig));
+        assert_eq!(before, after);
+
+        let entries = rig.entries();
+        let used = entries
+            .iter()
+            .find(|e| e.str("kind") == "use_decision")
+            .expect("the use is journaled");
+        assert_eq!(used.str("decision"), "owed");
+        assert_eq!(used.str("input.action"), "request_rows");
+        assert_eq!(used.u64("input.first"), 7_000);
+        assert_eq!(used.u64("epoch.target"), u64::from(list));
+        let settled = entries
+            .iter()
+            .find(|e| e.str("kind") == "rows_settled")
+            .expect("and how it ended");
+        assert_eq!(settled.str("rows_id"), used.str("rows_id"));
+        assert_eq!(settled.str("outcome"), "ready");
+        assert_eq!(settled.u64("rows"), 3);
+        assert!(!settled.str("tree.digest").is_empty());
+    }
+
+    /// An app that has no such rows to give, and a node that is not in the
+    /// tree, each say so.
+    #[test]
+    fn an_app_that_declines_and_a_node_that_is_gone_are_told_apart() {
+        let _fd = crate::capture::tests::fd_lock();
+        let (mut rig, mut client, list) = rows_rig("rows-declined", "decline");
+        request_rows(&mut client, 1, list);
+        assert_eq!(
+            next_rows_terminal(&mut rig, &mut client),
+            RowsTerminal::Unavailable(1, RowsFailure::NotOffered)
+        );
+        request_rows(&mut client, 2, list + 1_000);
+        assert_eq!(
+            next_rows_terminal(&mut rig, &mut client),
+            RowsTerminal::Unavailable(2, RowsFailure::Gone)
+        );
+    }
+
+    /// **An app that never answers costs its own rows and nothing else**: the
+    /// agent hears `timed_out`, is served everything else meanwhile, and so is
+    /// another agent. No more than the bound is ever asked of the app.
+    #[test]
+    fn an_app_that_never_answers_ends_in_timed_out_and_holds_nobody_up() {
+        let _fd = crate::capture::tests::fd_lock();
+        let (mut rig, mut client, list) = rows_rig("rows-silent", "silent");
+        let mut other = observer(&mut rig);
+        let bound = crate::rows::MAX_PER_CONNECTION as u32;
+        for cookie in 0..=bound {
+            request_rows(&mut client, cookie, list);
+        }
+        assert_eq!(
+            next_rows_terminal(&mut rig, &mut client),
+            RowsTerminal::Unavailable(bound, RowsFailure::Busy)
+        );
+        for served in [&mut client, &mut other] {
+            observe_tree(served);
+            rig.pump(Duration::from_millis(100));
+            assert!(matches!(
+                next_tree_terminal(served),
+                TreeTerminal::Tree { .. }
+            ));
+        }
+
+        // Five seconds later, without waiting for them.
+        service_rows(&mut rig.host, Instant::now() + crate::rows::ANSWER_WITHIN);
+        for cookie in 0..bound {
+            assert_eq!(
+                next_rows_terminal(&mut rig, &mut client),
+                RowsTerminal::Unavailable(cookie, RowsFailure::TimedOut)
+            );
+        }
+        observe_tree(&mut other);
+        rig.pump(Duration::from_millis(100));
+        assert!(matches!(
+            next_tree_terminal(&mut other),
+            TreeTerminal::Tree { .. }
+        ));
+    }
+
+    /// **A grant that ends while the app is asked ends the request**, in the
+    /// turn that ended the grant: `refused`, and never the rows.
+    #[test]
+    fn a_grant_revoked_while_the_app_is_asked_refuses_the_rows() {
+        let _fd = crate::capture::tests::fd_lock();
+        let (mut rig, mut client, list) = rows_rig("rows-revoked", "silent");
+        request_rows(&mut client, 1, list);
+        rig.pump(Duration::from_millis(100));
+        let who = PrincipalIdentity::parse(DEMO_IDENTITY).unwrap();
+        rig.host.runtime.kernel.grants.revoke_principal(&who);
+        assert_eq!(
+            next_rows_terminal(&mut rig, &mut client),
+            RowsTerminal::Refused(Refusal::Revoked)
+        );
+        assert_eq!(rows_outcomes(&rig.entries()), ["revoked"]);
+    }
+
+    /// **An answer that is not the rows asked for is an invalid tree**: the
+    /// shim's connection closes, its realm dies, the journal names the rule,
+    /// and the agent hears that the view is gone.
+    #[test]
+    fn a_shim_that_answers_too_much_loses_its_realm_and_the_agent_hears_gone() {
+        let _fd = crate::capture::tests::fd_lock();
+        let (mut rig, mut client, list) = rows_rig("rows-too-many", "too-many");
+        request_rows(&mut client, 1, list);
+        assert_eq!(
+            next_rows_terminal(&mut rig, &mut client),
+            RowsTerminal::Unavailable(1, RowsFailure::Gone)
+        );
+        let entries = rig.entries();
+        let refused = entries
+            .iter()
+            .find(|e| e.str("kind") == "tree_refused")
+            .expect("the refusal is journaled by name");
+        assert_eq!(refused.str("rule"), "not_the_rows");
+        assert_eq!(refused.str("reader_rule"), "too_many_rows");
+        assert_eq!(rows_outcomes(&entries), ["gone"]);
+    }
+
+    /// An agent that leaves is owed nothing, and what it asked for is
+    /// journaled as ended all the same.
+    #[test]
+    fn a_connection_that_closes_takes_its_requests_for_rows_with_it() {
+        let _fd = crate::capture::tests::fd_lock();
+        let (mut rig, mut client, list) = rows_rig("rows-left", "silent");
+        request_rows(&mut client, 1, list);
+        rig.pump(Duration::from_millis(100));
+        drop(client);
+        rig.pump(Duration::from_millis(100));
+        assert_eq!(rows_outcomes(&rig.entries()), ["connection_gone"]);
     }
 
     /// **The tree goes with its shim.** A realm whose shim died is refused

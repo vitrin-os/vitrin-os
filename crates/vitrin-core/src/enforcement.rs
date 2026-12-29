@@ -380,7 +380,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::num::NonZeroU32;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use vitrin_ipc::TransportError;
@@ -388,16 +388,20 @@ use vitrin_protocol::generated::vitrin_actuator_pointer::ButtonState;
 use vitrin_protocol::generated::vitrin_egress::Failure;
 use vitrin_protocol::generated::vitrin_grant::{self as grant, Refusal, Verb};
 use vitrin_protocol::generated::vitrin_launcher as launcher;
+use vitrin_protocol::generated::vitrin_view::{self as view, RowsFailure};
 
 use crate::capture::{self, RealmViewFrame};
 use crate::designation::{AskedFor, DesignationId};
 use crate::egress::ConnectId;
-use crate::grants::{GrantId, GrantTable, Lookup, NetEndpoint, NodeTarget, OutOfReach, RealmId};
+use crate::grants::{
+    ConnectionStanding, GrantId, GrantTable, Lookup, NetEndpoint, NodeTarget, OutOfReach, RealmId,
+};
 use crate::identity::PrincipalIdentity;
 use crate::input::{PhysicalPresenceMap, SeatInput, SeatInputKind};
 use crate::petitions::PetitionRegistry;
 use crate::realm::MintedRealmId;
 use crate::recorder::{ObservedFrame, ObservedTree};
+use crate::rows::{AskedRows, RowsEnd, RowsId, RowsRange};
 use crate::semantic::{self, InvalidationCounts, Moved, NodeScope};
 
 /// Nanoseconds per second, for exact integer bucket arithmetic.
@@ -475,6 +479,13 @@ pub(crate) enum UseKind {
     /// a delta is the same tree, smaller. The one `observe_options` bit
     /// changes nothing before E2.4, so it is not carried.
     ObserveTree { since_version: u32 },
+    /// `vitrin_view.request_rows` (reply-bearing, since version 2; P2.5.7):
+    /// rows of a list in that tree, which the app has not drawn and is asked
+    /// for. Classified as [`Self::ObserveTree`] is: it is the same verb, and
+    /// what the app hands over is what its tree would say if a person scrolled
+    /// the list. The one difference is that it names a node, so a `node:` grant
+    /// refuses one outside its subtree where it narrows a tree.
+    RequestRows(RowsAsk),
     /// `vitrin_actuator_pointer.move`/`button`/`scroll` (fire-and-forget).
     Pointer(SeatInputKind),
     /// `vitrin_actuator_text.type` (fire-and-forget).
@@ -557,6 +568,14 @@ pub(crate) enum UseKind {
     /// domain (1-65535, fatal `invalid_argument`), and the proxy's own framing
     /// does for an app's.
     Egress(EgressAsk),
+}
+
+/// One `request_rows`: what it asks for, and the number its connection's
+/// server gave it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RowsAsk {
+    pub id: RowsId,
+    pub range: RowsRange,
 }
 
 /// One outbound connection, as asked for (P2.7.3, issue #197).
@@ -658,7 +677,9 @@ impl UseKind {
     /// field of the flight recorder's `use_decision` entry).
     pub fn verb(&self) -> Verb {
         match self {
-            UseKind::Capture | UseKind::ObserveTree { .. } => Verb::OBSERVE,
+            UseKind::Capture | UseKind::ObserveTree { .. } | UseKind::RequestRows(_) => {
+                Verb::OBSERVE
+            }
             UseKind::Pointer(_) | UseKind::ClickNode(_) | UseKind::RevealNode(_) => {
                 Verb::ACTUATE_POINTER
             }
@@ -687,6 +708,7 @@ impl UseKind {
             self,
             UseKind::Capture
                 | UseKind::ObserveTree { .. }
+                | UseKind::RequestRows(_)
                 | UseKind::Launch
                 | UseKind::Designate(_)
                 | UseKind::Egress(_)
@@ -1200,6 +1222,18 @@ pub(crate) enum UseOutcome {
         connect: ConnectId,
         spent_once: bool,
     },
+    /// **Admitted, and the terminal waits on the app** (P2.5.7): the caller
+    /// puts the request to the realm's shim, and what comes of it settles this
+    /// obligation through [`Chokepoint::settle_rows`]. Nothing was observed
+    /// yet.
+    Asking {
+        grant: GrantId,
+        rows: RowsId,
+        /// The grant's `node:` target, which the rows are judged against once
+        /// more when they come.
+        node: Option<NodeTarget>,
+        spent_once: bool,
+    },
     /// **Not judged yet** (P2.7.4): the host of a connection has to be looked
     /// up first, and then the use is judged again. It took a token of the
     /// grant's rate and nothing else, and nothing was said, so there is nothing
@@ -1250,6 +1284,19 @@ pub(crate) enum UseOutcome {
         spent_once: bool,
         attention_claimed: bool,
     },
+}
+
+/// The terminal of an admitted `request_rows` ([`Chokepoint::settle_rows`]),
+/// and what the flight recorder says of it.
+#[derive(Debug)]
+pub(crate) struct SettledRows {
+    pub frame: Vec<u8>,
+    /// The rows, for a `rows_ready`.
+    pub fd: Option<OwnedFd>,
+    /// [`RowsEnd::label`].
+    pub outcome: &'static str,
+    /// How many rows are delivered, and their payload's identity (B1).
+    pub delivered: Option<(u32, ObservedTree)>,
 }
 
 /// What made an admitted use fatal ([`UseOutcome::Fatal`]).
@@ -1310,9 +1357,12 @@ impl UseOutcome {
                 spent_once,
                 attention_claimed,
             }),
-            // Egress never contends for the human's attention, so it never
-            // spends a press.
+            // Neither contends for the human's attention, so neither spends a
+            // press.
             UseOutcome::Connecting {
+                grant, spent_once, ..
+            }
+            | UseOutcome::Asking {
                 grant, spent_once, ..
             } => Some(Admission {
                 grant,
@@ -1499,7 +1549,8 @@ impl TokenBucket {
 #[derive(Debug, Default)]
 struct GrantUseState {
     bucket: Option<TokenBucket>,
-    /// What its `observe_tree`s have cost the event loop, beside `bucket`,
+    /// What its `observe_tree`s have cost the event loop, and its
+    /// `request_rows`s the thread that reads their answers, beside `bucket`,
     /// which counts them.
     walks: semantic::WalkBudget,
     /// `(verb bits, refusal wire code)` pairs already voiced since the
@@ -1693,6 +1744,9 @@ impl Chokepoint {
                     // grant a removed target is answered `not_granted`
                     // where a whole-realm grant hears `stale`.
                     UseKind::ClickNode(act) | UseKind::RevealNode(act) => reach.holds(act.node),
+                    // The same answer for the same reason: an id outside the
+                    // subtree is refused whether or not it exists.
+                    UseKind::RequestRows(ask) => reach.holds(ask.range.node),
                     UseKind::TypeInto(act, text) => reach.holds(act.node) && text_stays_put(text),
                     // Admission serves `node:` only for the three verbs
                     // above, so nothing else reaches here; if it did, a
@@ -1848,7 +1902,7 @@ impl Chokepoint {
                 .bucket
                 .get_or_insert_with(|| TokenBucket::full(allowed.max_event_rate, now));
             let walk = match req.kind {
-                UseKind::ObserveTree { .. } => state.walks.check(now),
+                UseKind::ObserveTree { .. } | UseKind::RequestRows(_) => state.walks.check(now),
                 _ => Ok(()),
             };
             let token = if let Err(retry_after_ms) = walk {
@@ -2352,6 +2406,15 @@ impl Chokepoint {
                     }
                 }
             }
+            // P2.5.7: there is nothing to deliver yet. Whether there is
+            // anything to ask the app, and the asking, are the runtime's:
+            // neither is a judgement.
+            UseKind::RequestRows(ask) => Ok(UseOutcome::Asking {
+                grant: allowed.grant_id,
+                rows: ask.id,
+                node: allowed.node,
+                spent_once,
+            }),
             // P2.7.3 (issue #197). An app's connection is held by the proxy
             // that asked, so telling it is the whole answer. A principal's
             // is made by the proxy now, and its terminal follows.
@@ -2514,13 +2577,15 @@ impl Chokepoint {
         })
     }
 
-    /// Refuse a connection that was admitted and then could not be handed over
-    /// (P2.7.3): its grant died while the proxy was connecting (`revoked`,
-    /// `expired`), or the proxy did (`internal`). Never coalesced: it is that
-    /// request's one terminal.
-    pub fn refuse_admitted_connection<F>(
+    /// Refuse a use that was admitted and then could not be carried out: a
+    /// connection (P2.7.3) whose grant died while the proxy was connecting
+    /// (`revoked`, `expired`), or whose proxy did (`internal`), or rows whose
+    /// grant died while the app was asked (P2.5.7). Never coalesced: it is
+    /// that request's one terminal.
+    pub fn refuse_admitted<F>(
         &mut self,
         grant_wire_id: u32,
+        verb: Verb,
         code: Refusal,
         now: Instant,
         send: &mut F,
@@ -2529,8 +2594,85 @@ impl Chokepoint {
         F: FnMut(&[u8], Option<BorrowedFd<'_>>) -> Result<(), TransportError>,
     {
         let refuse = Refuse::code(code);
-        self.voice_refusal(grant_wire_id, Verb::EGRESS, refuse, false, now, send)
+        self.voice_refusal(grant_wire_id, verb, refuse, false, now, send)
             .map(drop)
+    }
+
+    /// Give an admitted `request_rows` its terminal (P2.5.7).
+    ///
+    /// **The use is judged at its two ends.** The app had time to answer, so
+    /// what it hands over is delivered only if the grant still stands
+    /// (`standing`, read now) and still reaches the container in the tree the
+    /// view has now (`tree`, `None` once the view lost its surface). An answer
+    /// that says the app hands nothing over is about that container too, so it
+    /// gives way to `gone` in the same way.
+    ///
+    /// The one site that builds a `rows_ready`, as [`Self::enforce_use`] is the
+    /// one that lets a tree out.
+    pub fn settle_rows(
+        &mut self,
+        asked: &AskedRows,
+        end: RowsEnd,
+        standing: ConnectionStanding,
+        tree: Option<&semantic::TreeSlot>,
+        now: Instant,
+    ) -> SettledRows {
+        let end = match (standing, end) {
+            (_, RowsEnd::Denied(code)) => RowsEnd::Denied(code),
+            (ConnectionStanding::Expired, _) => RowsEnd::Denied(Refusal::Expired),
+            (ConnectionStanding::Revoked, _) => RowsEnd::Denied(Refusal::Revoked),
+            (
+                ConnectionStanding::Stands { .. },
+                RowsEnd::Ready(_) | RowsEnd::Unavailable(RowsFailure::NotOffered),
+            ) if !tree.is_some_and(|slot| slot.reaches(asked.scope, asked.range.node)) => {
+                RowsEnd::Unavailable(RowsFailure::Gone)
+            }
+            (ConnectionStanding::Stands { .. }, end) => end,
+        };
+        let outcome = end.label();
+        let cookie = asked.cookie;
+        let mut settled = SettledRows {
+            frame: Vec::new(),
+            fd: None,
+            outcome,
+            delivered: None,
+        };
+        match end {
+            RowsEnd::Ready(rows) => {
+                if let Some(state) = self.states.get_mut(&asked.grant_wire_id) {
+                    state.walks.charge(rows.cost as usize, now);
+                }
+                let version = tree.map_or(0, semantic::TreeSlot::epoch);
+                let tree = ObservedTree {
+                    bytes: u64::from(rows.size),
+                    version,
+                    base_version: None,
+                    digest: rows.digest,
+                };
+                settled.delivered = Some((rows.rows, tree));
+                let ready = view::events::RowsReady {
+                    cookie,
+                    fd: rows.fd,
+                    size: rows.size,
+                    version,
+                };
+                settled.frame = ready.encode(asked.facet_id);
+                settled.fd = Some(ready.fd);
+            }
+            RowsEnd::Unavailable(reason) => {
+                settled.frame =
+                    view::events::RowsUnavailable { cookie, reason }.encode(asked.facet_id);
+            }
+            RowsEnd::Denied(code) => {
+                let mut said = |frame: &[u8], _: Option<BorrowedFd<'_>>| {
+                    settled.frame = frame.to_vec();
+                    Ok(())
+                };
+                let verb = Verb::OBSERVE;
+                let _ = self.refuse_admitted(asked.grant_wire_id, verb, code, now, &mut said);
+            }
+        }
+        settled
     }
 
     /// The single site where every `vitrin_grant.refused` is built and
@@ -2557,7 +2699,7 @@ impl Chokepoint {
     /// authority answer arrives through this one voice like every other.
     ///
     /// An egress or a designation refusal can also come after the admission
-    /// that owed its terminal ([`Self::refuse_admitted_connection`]), and it
+    /// that owed its terminal ([`Self::refuse_admitted`]), and it
     /// comes through here all the same.
     ///
     /// That count read **four** until issue #322 and **five** before that,
@@ -2846,7 +2988,7 @@ mod tests {
     /// for the name. A hand-written list alone would let a new variant slip
     /// in unclassified -- which is the shape of the defect these tests
     /// exist to catch.
-    const USE_KIND_NAMES: [&str; 12] = [
+    const USE_KIND_NAMES: [&str; 13] = [
         "Capture",
         "ObserveTree",
         "Pointer",
@@ -2859,6 +3001,7 @@ mod tests {
         "ClickNode",
         "TypeInto",
         "RevealNode",
+        "RequestRows",
     ];
 
     /// Name one variant. **No wildcard arm, deliberately.**
@@ -2876,7 +3019,20 @@ mod tests {
             UseKind::ClickNode(_) => USE_KIND_NAMES[9],
             UseKind::TypeInto(..) => USE_KIND_NAMES[10],
             UseKind::RevealNode(_) => USE_KIND_NAMES[11],
+            UseKind::RequestRows(_) => USE_KIND_NAMES[12],
         }
+    }
+
+    /// Three rows, from the sixth on, of `node`.
+    fn rows_ask(node: u32) -> UseKind {
+        UseKind::RequestRows(RowsAsk {
+            id: RowsId(1),
+            range: RowsRange {
+                node,
+                first: 5,
+                count: 3,
+            },
+        })
     }
 
     /// Which of the six classification predicates hold for `kind`, in one
@@ -2953,6 +3109,9 @@ mod tests {
                 UseKind::ObserveTree { since_version: 0 },
                 vec!["refused_by_a_vacant_realm"],
             ),
+            // Rows of that tree which the app has not drawn (P2.5.7): the
+            // same verb, and the same row again.
+            (rows_ask(1), vec!["refused_by_a_vacant_realm"]),
             (UseKind::Pointer(motion), actuation.to_vec()),
             (UseKind::Text(typed), actuation.to_vec()),
             // The node-addressed actuations (P2.3.2) are actuations: the
@@ -3367,6 +3526,9 @@ mod tests {
         // use, and a second caller would be a tree leaving this process
         // that nothing judged.
         let tree_entry = format!("render_{}", "tree");
+        // (4c) Rows an app handed over (P2.5.7) leave this process in one
+        // event, built at one site: where the grant is judged a second time.
+        let rows_event = format!("events::{}", "RowsReady");
         // (5) Emulated input is minted at exactly one site outside the
         // input module: the chokepoint, after admission.
         let emulated_ctor = format!("{}mulated", "e");
@@ -3424,6 +3586,13 @@ mod tests {
                 needle: &tree_entry,
                 excused: &[],
                 home: "semantic/mod.rs",
+                in_enforcement: 1,
+            },
+            Rule {
+                what: "handed-over rows event",
+                needle: &rows_event,
+                excused: &[],
+                home: "enforcement.rs",
                 in_enforcement: 1,
             },
             Rule {
@@ -4093,6 +4262,143 @@ mod tests {
             ResourceRef::Node(TreeSlot::default().target(selector))
         });
         refused_not_granted(&fx.use_(motion(12.0, 14.0)));
+    }
+
+    /// One `request_rows` of the fixture's grant, admitted: what the runtime
+    /// settles it with.
+    fn asked_rows(fx: &mut NodeFixture, node: u32) -> AskedRows {
+        let used = fx.use_(rows_ask(node));
+        let UseOutcome::Asking {
+            grant, node: scope, ..
+        } = used.outcome
+        else {
+            panic!("expected admission, got {:?}", used.outcome)
+        };
+        assert!(used.sent.is_empty(), "its terminal waits on the app");
+        AskedRows {
+            id: RowsId(1),
+            connection: crate::petitions::ConnectionId::from_u64_for_test(1),
+            facet_id: 20,
+            grant_wire_id: 10,
+            grant,
+            scope,
+            cookie: 77,
+            range: RowsRange {
+                node,
+                first: 5,
+                count: 3,
+            },
+        }
+    }
+
+    fn handed(cost: u32) -> RowsEnd {
+        RowsEnd::Ready(semantic::HandedRows {
+            fd: crate::capture::sealed_frame_memfd(b"rows").unwrap(),
+            size: 4,
+            rows: 3,
+            cost,
+            digest: crate::recorder::ObservationDigest::of(b"rows"),
+        })
+    }
+
+    const STANDS: ConnectionStanding = ConnectionStanding::Stands { until: None };
+
+    /// **Rows an app has not drawn are judged at both ends** (P2.5.7): the use
+    /// is admitted like any other of its verb and delivers nothing, and what
+    /// the app hands over is delivered only while the grant still stands and
+    /// still reaches the list.
+    #[test]
+    fn rows_are_delivered_only_while_the_grant_stands_and_reaches_the_list() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut fx = NodeFixture::new(None, NodeFixture::toolbar);
+        let toolbar = core_id(&fx.slot, "toolbar");
+        let asked = asked_rows(&mut fx, toolbar);
+        let settle = |fx: &mut NodeFixture, end, standing| {
+            let (point, slot) = (&mut fx.chokepoint, Some(&fx.slot));
+            point.settle_rows(&asked, end, standing, slot, Instant::now())
+        };
+
+        let settled = settle(&mut fx, handed(7), STANDS);
+        assert_eq!(settled.outcome, "ready");
+        let (to, ready) = view::events::RowsReady::decode(&settled.frame, settled.fd).unwrap();
+        assert_eq!((to, ready.cookie, ready.size), (20, 77, 4));
+        assert_eq!(ready.version, fx.slot.epoch());
+        let (rows, tree) = settled.delivered.unwrap();
+        assert_eq!((rows, tree.bytes, tree.version), (3, 4, ready.version));
+
+        for (standing, code) in [
+            (ConnectionStanding::Revoked, Refusal::Revoked),
+            (ConnectionStanding::Expired, Refusal::Expired),
+        ] {
+            let settled = settle(&mut fx, handed(7), standing);
+            assert!(settled.delivered.is_none());
+            let (to, refused) =
+                grant::events::Refused::decode(&settled.frame, settled.fd).expect("a refusal");
+            assert_eq!((to, refused.verb, refused.code), (10, Verb::OBSERVE, code));
+        }
+
+        let gone = |settled: SettledRows| {
+            assert!(settled.delivered.is_none());
+            let (_, end) =
+                view::events::RowsUnavailable::decode(&settled.frame, settled.fd).unwrap();
+            assert_eq!((end.cookie, end.reason), (77, RowsFailure::Gone));
+        };
+        fx.push(None, false);
+        gone(settle(&mut fx, handed(7), STANDS));
+        gone(settle(
+            &mut fx,
+            RowsEnd::Unavailable(RowsFailure::NotOffered),
+            STANDS,
+        ));
+        let none = fx
+            .chokepoint
+            .settle_rows(&asked, handed(7), STANDS, None, Instant::now());
+        gone(none);
+    }
+
+    /// Under a `node:` grant another list is refused, whether or not there is
+    /// one, and nobody without `observe` asks for rows at all.
+    #[test]
+    fn rows_outside_the_grant_are_refused_and_nothing_is_asked() {
+        let mut fx = NodeFixture::new(None, NodeFixture::toolbar);
+        let field = core_id(&fx.slot, "field");
+        for node in [field, 4_000] {
+            refused_not_granted(&fx.use_(rows_ask(node)));
+        }
+        let mut fx =
+            NodeFixture::with_verbs(None, |_| ResourceRef::WholeRealm, Verb::ACTUATE_POINTER);
+        let field = core_id(&fx.slot, "field");
+        refused_not_granted(&fx.use_(rows_ask(field)));
+    }
+
+    /// What reading an app's rows cost is the asking grant's to pay, from the
+    /// budget its trees are paid from.
+    #[test]
+    fn a_grant_pays_for_the_rows_it_was_handed() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut fx = NodeFixture::new(None, |_| ResourceRef::WholeRealm);
+        let field = core_id(&fx.slot, "field");
+        let asked = asked_rows(&mut fx, field);
+        let cost = vitrin_protocol::tree::MAX_NODES as u32;
+        for _ in 0..2 {
+            let slot = Some(&fx.slot);
+            fx.chokepoint
+                .settle_rows(&asked, handed(cost), STANDS, slot, Instant::now());
+        }
+        for kind in [rows_ask(field), UseKind::ObserveTree { since_version: 0 }] {
+            let used = fx.use_(kind);
+            assert!(
+                matches!(
+                    used.outcome,
+                    UseOutcome::Refused {
+                        code: Refusal::RateLimited,
+                        ..
+                    }
+                ),
+                "{:?}",
+                used.outcome
+            );
+        }
     }
 
     /// The same view under a whole-realm grant is not redacted at all: the

@@ -174,7 +174,7 @@ use super::delta::TreeHistory;
 use super::identity::{Identity, Tier};
 use super::naming::Naming;
 use super::runs::same_text;
-use super::scope::{same_places, TreeIndex};
+use super::scope::{same_places, NodeScope, TreeIndex};
 use super::{ReadTree, Tree, EMPTY_TREE};
 use crate::grants::{NodeSelector, NodeTarget, SeenNode};
 
@@ -992,6 +992,17 @@ impl TreeSlot {
             .as_ref()
             .and_then(|c| c.namings.get(&target.selector.id()));
         now.is_some() && now == target.seen.as_ref().map(|s| &s.naming)
+    }
+
+    /// Whether the tree holds `node` where a grant over `scope` reaches it: in
+    /// that node's subtree, while the same text names it, and anywhere for a
+    /// grant over the whole realm.
+    pub fn reaches(&self, scope: Option<NodeTarget>, node: u32) -> bool {
+        let Some(target) = scope else {
+            return self.tree().is_some_and(|t| t.nodes.contains_key(&node));
+        };
+        self.still_names(target)
+            && NodeScope::of(self.index(), target.selector, None, (0, 0)).holds(node)
     }
 
     /// The source key that names `node` to the shim that pushed the tree

@@ -129,6 +129,7 @@ use crate::recorder::ObservationDigest;
 mod delta;
 mod epoch;
 mod naming;
+mod runs;
 mod scope;
 pub(crate) mod worker;
 

@@ -101,6 +101,10 @@ rest of `vitrin_view.node_state` up to `invalid_spelling` 18, plus
 | `value` | 3 | UTF-8, at most 4096 bytes, no NUL |
 | `source_key` | `0x8001` | 1 to 255 opaque bytes: your own name for the node's object, the same for as long as the object lives, and unique in the payload |
 
+A text over 4096 bytes goes in `text_run` children instead of a `value`, as
+[page 12](12-semantic-nodes.md#a-text-over-4096-bytes) says: the core then
+compares all of it when an agent types into the node.
+
 **The tree.** Every record is reachable from `root` through child lists, each
 record is the child of at most one record, and there is no cycle. At most
 65 536 records and 16 MiB in all.

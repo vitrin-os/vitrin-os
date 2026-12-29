@@ -2080,8 +2080,8 @@ second for each realm, after a burst of one tree at the format's bound (65,536
 nodes), and never more than one tree per presented frame. An app over the rate
 is slowed and nobody else waits for it, but the work it can cause up to the
 rate is real, and with sixteen realms it is sixteen times that. An app whose
-interface is very large, tens of thousands of nodes, updates at most a few
-times a second: a commit that carries a tree waits for the tree, so its pixels
+interface is very large, tens of thousands of nodes or megabytes of text,
+updates at most a few times a second: a commit that carries a tree waits for the tree, so its pixels
 wait too.
 
 **An agent can be sure of a button only by what names it.** An app may keep a
@@ -2107,6 +2107,15 @@ calls it, so an element hidden under the edge of an area the tree calls a plain
 container counts as in view. And only elements in the tree can be named: a row a
 long list has not drawn has none
 ([#415](https://github.com/vitrin-os/vitrin-os/issues/415)).
+
+**An agent sees at most the first mebibyte of one text.** An app's text is
+served whole up to 1 MiB (1,048,576 bytes), less when an interface as a whole
+is over the format's 16 MiB, and never less than its first 4096 bytes. A longer
+one says that it goes on, so an agent can tell that it holds the start and not
+all of it. The core compares what it was sent: an edit past that point leaves
+the text field as it was, and an agent that types into it is not refused for
+that edit. The name and the description of an element are cut at 4096 bytes,
+and nothing says so.
 
 **An agent that may see one element does not see what was just drawn on it.**
 Most apps do not say when an element moves, so after every frame the sandbox

@@ -85,6 +85,9 @@ struct vitrin_a11y_node {
 	char *name, *desc;
 	bool text_iface; /* implements org.a11y.atspi.Text */
 	char *text;      /* NULL when !text_iface */
+	bool text_cut;   /* the app's text goes on after `text` (TEXT PAST THE MIRROR) */
+	bool text_new;   /* `text` or `text_cut` changed since `runs` was made of them */
+	struct vitrin_text_runs runs; /* a long text's cuts, kept from push to push */
 	bool component;  /* implements org.a11y.atspi.Component */
 	bool extents_ok; /* GetExtents answered: implements Component, no error */
 	int32_t ext[4];  /* x, y, width, height in window coordinates */
@@ -176,6 +179,7 @@ static void free_node(struct vitrin_a11y *a, struct vitrin_a11y_node *n) {
 	free(n->name);
 	free(n->desc);
 	free(n->text);
+	vitrin_text_runs_clear(&n->runs);
 	free_refs(n->kids, n->n_kids);
 	free(n);
 }
@@ -995,8 +999,14 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 	case R_TEXT: {
 		const char *v = NULL;
 		r = sd_bus_message_read(m, "s", &v);
-		if (r > 0 && set_string(a, &n->text, v)) {
-			a->gen++;
+		if (r > 0) {
+			bool cut = strlen(v) > VITRIN_A11Y_MAX_STRING;
+			bool set = set_string(a, &n->text, v);
+			if (set || cut != n->text_cut) {
+				n->text_cut = cut;
+				n->text_new = true;
+				a->gen++;
+			}
 		}
 		n->have |= HAVE_TEXT;
 		break;
@@ -1191,12 +1201,13 @@ static int32_t utf8_length(const char *s) {
 
 /* Apply text-changed to `n->text`. False when the payload does not fit the
  * mirror (an offset past the end, a deleted run that is not what the
- * mirror holds there): the caller then re-reads the text instead. */
+ * mirror holds there, any edit of a text the mirror holds the start of):
+ * the caller then re-reads the text instead. */
 static bool apply_text(struct vitrin_a11y *a, struct vitrin_a11y_node *n, bool insert,
 		int32_t offset, int32_t length, const char *chunk) {
 	const char *cur = n->text != NULL ? n->text : "";
 	size_t at = utf8_offset(cur, offset);
-	if (at == (size_t)-1 || utf8_length(chunk) != length) {
+	if (n->text_cut || at == (size_t)-1 || utf8_length(chunk) != length) {
 		return false;
 	}
 	size_t cur_len = strlen(cur), chunk_len = strlen(chunk);
@@ -1225,6 +1236,7 @@ static bool apply_text(struct vitrin_a11y *a, struct vitrin_a11y_node *n, bool i
 	}
 	free(n->text);
 	n->text = next;
+	n->text_new = true;
 	(void)a;
 	return true;
 }
@@ -1687,6 +1699,7 @@ struct snap {
 	struct vitrin_atspi_node *nodes;
 	uint32_t *kids;
 	size_t n, kp;
+	bool failed; /* memory ran out cutting a text into runs */
 };
 
 static uint32_t snap_visit(struct snap *sn, struct vitrin_a11y_node *m, int depth) {
@@ -1698,7 +1711,15 @@ static uint32_t snap_visit(struct snap *sn, struct vitrin_a11y_node *m, int dept
 	out->states[1] = m->states[1];
 	out->name = m->name;
 	out->desc = m->desc;
-	out->text = m->text_iface ? (m->text != NULL ? m->text : "") : NULL;
+	if (m->text_iface) {
+		out->text = m->text != NULL ? m->text : "";
+		if (m->text_new && !vitrin_text_runs_update(&m->runs, m->text, m->text_cut)) {
+			sn->failed = true;
+		} else {
+			m->text_new = false;
+		}
+		out->runs = &m->runs;
+	}
 	out->has_extents = m->extents_ok;
 	memcpy(out->extents, m->ext, sizeof(out->extents));
 	out->in_transition = m->moving && m->extents_ok;
@@ -1786,7 +1807,7 @@ static void push_tree(struct vitrin_shim *s) {
 		snap_visit(&sn, lookup(a, roots[0].bus_name, roots[0].path), 0);
 	}
 	uint64_t layout = ok ? layout_digest(&sn) : 0;
-	ok = ok && vitrin_a11y_serialize(sn.nodes, sn.n, &payload, &len, &kept);
+	ok = ok && !sn.failed && vitrin_a11y_serialize(sn.nodes, sn.n, &payload, &len, &kept);
 	free(sn.nodes);
 	free(sn.kids);
 	if (!ok) {

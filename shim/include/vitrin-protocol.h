@@ -1302,7 +1302,7 @@ typedef enum {
     VITRIN_VIEW_NODE_PROPERTY_NAME = 1,
     /* the node's accessible description, UTF-8 */
     VITRIN_VIEW_NODE_PROPERTY_DESCRIPTION = 2,
-    /* the node's text value, UTF-8 */
+    /* the node's text value, UTF-8; a text over 4096 bytes is in text_run children instead */
     VITRIN_VIEW_NODE_PROPERTY_VALUE = 3,
     /* reserved for E2.4: inference confidence of a synthetic node, one byte */
     VITRIN_VIEW_NODE_PROPERTY_CONFIDENCE = 32768,

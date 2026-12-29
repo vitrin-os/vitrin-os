@@ -20,8 +20,10 @@
  *   a11y-normalize DUMP OUT        normalize one dump into OUT
  *   a11y-normalize --check DIR     every DIR/NAME.atspi must normalize
  *                                  byte-identically to DIR/NAME.vtree; also
- *                                  checks the two worked examples of
- *                                  docs/protocol/12-semantic-nodes.md
+ *                                  checks the worked examples of
+ *                                  docs/protocol/12-semantic-nodes.md and
+ *                                  what src/a11y_runs.c promises of a text
+ *                                  over 4096 bytes
  *
  * With VITRIN_REGEN_GOLDEN=1 set, --check REWRITES each .vtree before
  * comparing. That variable is set by `cargo xtask bless` and by nothing
@@ -46,6 +48,7 @@ struct pnode {
 	int depth;
 	struct vitrin_atspi_node n;
 	char *name, *desc, *text;
+	struct vitrin_text_runs runs;
 	uint32_t *kids;
 	size_t n_kids, cap_kids;
 };
@@ -244,6 +247,10 @@ static bool normalize_file(const char *dump, uint8_t **payload, size_t *len) {
 		nodes[i + off] = v[i].n;
 		nodes[i + off].kids = v[i].kids;
 		nodes[i + off].n_kids = v[i].n_kids;
+		if (!vitrin_text_runs_update(&v[i].runs, v[i].text, false)) {
+			die("out of memory", dump);
+		}
+		nodes[i + off].runs = &v[i].runs;
 	}
 	size_t kept = 0;
 	bool ok = vitrin_a11y_serialize(nodes, n + off, payload, len, &kept);
@@ -253,6 +260,7 @@ static bool normalize_file(const char *dump, uint8_t **payload, size_t *len) {
 		free(v[i].name);
 		free(v[i].desc);
 		free(v[i].text);
+		vitrin_text_runs_clear(&v[i].runs);
 		free(v[i].kids);
 	}
 	free(synth.kids);
@@ -462,6 +470,535 @@ static int check_bounds(void) {
 	return bad;
 }
 
+/* ---- a text over 4096 bytes (P2.2.9; a11y_runs.h, and the schema page's "A
+ * text over 4096 bytes") ---- */
+
+static uint32_t rd32(const uint8_t *q) {
+	return (uint32_t)q[0] | (uint32_t)q[1] << 8 | (uint32_t)q[2] << 16 | (uint32_t)q[3] << 24;
+}
+
+/* One record of a payload, as far as these checks read it. */
+struct rec {
+	uint32_t id, role, flags, n_kids, n_props, n_states;
+	const uint8_t *kids, *value, *key;
+	uint32_t value_len, key_len;
+};
+
+/* Read the record at `*off` and move past it. */
+static struct rec read_rec(const uint8_t *p, size_t *off) {
+	const uint8_t *q = p + *off;
+	*off += 4 + rd32(q);
+	struct rec r = {.id = rd32(q + 4), .role = rd32(q + 8), .flags = rd32(q + 12)};
+	r.n_states = rd32(q + 32);
+	q += 36 + 4 * r.n_states;
+	r.n_kids = rd32(q);
+	r.kids = q + 4;
+	q += 4 + 4 * r.n_kids;
+	r.n_props = rd32(q);
+	q += 4;
+	for (uint32_t i = 0; i < r.n_props; i++) {
+		uint32_t id = rd32(q), len = rd32(q + 4);
+		if (id == VITRIN_VIEW_NODE_PROPERTY_VALUE) {
+			r.value = q + 8;
+			r.value_len = len;
+		} else if (id == VITRIN_VIEW_NODE_PROPERTY_SOURCE_KEY) {
+			r.key = q + 8;
+			r.key_len = len;
+		}
+		q += 8 + len;
+	}
+	return r;
+}
+
+static int fail(const char *what) {
+	fprintf(stderr, "FAIL: %s\n", what);
+	return 1;
+}
+
+/* The text the page's rule reads from a payload: the `value` of the record at
+ * `*off`, else its runs' joined, which are the records right after it. In
+ * `*cut`, whether the last run says the text goes on. */
+static char *read_text(const uint8_t *p, size_t *off, uint32_t *runs, bool *cut) {
+	struct rec r = read_rec(p, off);
+	size_t n = r.value_len;
+	char *text = malloc(n + 1);
+	memcpy(text, n > 0 ? r.value : (const uint8_t *)"", n);
+	*runs = 0;
+	*cut = false;
+	for (uint32_t k = 0; k < r.n_kids; k++) {
+		size_t at = *off;
+		struct rec c = read_rec(p, &at);
+		if (*cut || c.id != rd32(r.kids + 4 * k) || c.role != VITRIN_VIEW_NODE_ROLE_TEXT_RUN ||
+				c.flags != 0 || c.n_states != 0 || c.n_kids != 0 || r.value != NULL ||
+				c.n_props != (uint32_t)(c.value != NULL) + (c.key != NULL)) {
+			break; /* not a run: the node's other children */
+		}
+		*off = at;
+		text = realloc(text, n + c.value_len + 1);
+		memcpy(text + n, c.value != NULL ? c.value : (const uint8_t *)"", c.value_len);
+		n += c.value_len;
+		*cut = c.value == NULL;
+		*runs += c.value != NULL;
+	}
+	text[n] = '\0';
+	return text;
+}
+
+/* A text input as the collector's snapshot holds one. */
+static struct vitrin_atspi_node text_node(const char *text, struct vitrin_text_runs *t, bool cut) {
+	if (!vitrin_text_runs_update(t, text, cut)) {
+		die("out of memory", "vitrin_text_runs_update");
+	}
+	return (struct vitrin_atspi_node){
+		.role = 61 /* text */,
+		.states = {1u << 8 | 1u << 17 | 1u << 30, 0}, /* enabled multi-line visible */
+		.text = text,
+		.runs = t,
+		.bus = ":1.2",
+		.path = "/n",
+	};
+}
+
+static uint8_t *encode(const struct vitrin_atspi_node *nodes, size_t n, size_t *len, size_t *kept) {
+	uint8_t *p = NULL;
+	if (!vitrin_a11y_serialize(nodes, n, &p, len, kept)) {
+		die("out of memory", "vitrin_a11y_serialize");
+	}
+	return p;
+}
+
+/* The schema page's third worked example, byte for byte: a text of 4,095 'a',
+ * a line break and "b", one byte more than a `value` holds. And the text one
+ * byte shorter, which is a `value` and no more, as it always was. */
+static int check_two_runs(void) {
+	static const uint8_t field[] = {
+		0x56, 0x54, 0x52, 0x45, 1, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, /* 3 nodes, root 1 */
+		63, 0, 0, 0, 1, 0, 0, 0, 31, 0, 0, 0, 0, 0, 0, 0, /* id 1, multiline_text_input */
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,   /* no bounds */
+		0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0,   /* no states, children 2 and 3 */
+		1, 0, 0, 0, 0x01, 0x80, 0, 0, 7, 0, 0, 0,         /* source_key, 7 bytes */
+		':', '1', '.', '2', 0, '/', 'n',
+	};
+	static const uint8_t run1[] = {
+		0x41, 0x10, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, /* 4161 bytes, id 2, text_run */
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,       /* no bounds */
+		0, 0, 0, 0, 0, 0, 0, 0,                               /* no states, no children */
+		2, 0, 0, 0, 3, 0, 0, 0, 0, 0x10, 0, 0,                /* value, 4096 bytes */
+	};
+	static const uint8_t key1[] = {
+		0x01, 0x80, 0, 0, 9, 0, 0, 0, ':', '1', '.', '2', 0, '/', 'n', 0, '1',
+	};
+	static const uint8_t run2[] = {
+		66, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, /* id 3, text_run */
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		0, 0, 0, 0, 0, 0, 0, 0,
+		2, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 'b', /* value, 1 byte */
+		0x01, 0x80, 0, 0, 9, 0, 0, 0, ':', '1', '.', '2', 0, '/', 'n', 0, '2',
+	};
+	char text[4098];
+	memset(text, 'a', 4095);
+	strcpy(text + 4095, "\nb");
+	uint8_t want[sizeof(field) + sizeof(run1) + 4096 + sizeof(key1) + sizeof(run2)], *w = want;
+	w = mempcpy(w, field, sizeof(field));
+	w = mempcpy(w, run1, sizeof(run1));
+	w = mempcpy(w, text, 4096);
+	w = mempcpy(w, key1, sizeof(key1));
+	memcpy(w, run2, sizeof(run2));
+
+	int bad = 0;
+	struct vitrin_text_runs t = {0};
+	struct vitrin_atspi_node n = text_node(text, &t, false);
+	size_t len = 0, kept = 0;
+	uint8_t *p = encode(&n, 1, &len, &kept);
+	if (sizeof(want) != 4318 || len != sizeof(want) || memcmp(p, want, len) != 0) {
+		bad += fail("a text of 4097 bytes is not the schema page's two runs");
+	}
+	free(p);
+	text[4096] = '\0';
+	n = text_node(text, &t, false);
+	p = encode(&n, 1, &len, &kept);
+	size_t off = VITRIN_TREE_HEADER_LEN;
+	struct rec r = read_rec(p, &off);
+	if (off != len || r.n_kids != 0 || r.value_len != 4096 || memcmp(r.value, text, 4096) != 0) {
+		bad += fail("a text of 4096 bytes is not one `value`");
+	}
+	free(p);
+	vitrin_text_runs_clear(&t);
+	if (bad == 0) {
+		printf("ok: the schema page's two-run text, byte for byte; one byte less is a value\n");
+	}
+	return bad;
+}
+
+/* The runs of one text at two times. How many differ: were taken out, put in,
+ * or hold other bytes. */
+static size_t runs_changed(const struct vitrin_text_runs *a, const struct vitrin_text_runs *b) {
+	size_t same = 0, gone = 0, at = 0;
+	for (size_t i = 0; i < a->n; at += a->runs[i++].len) {
+		size_t bt = 0, k = 0;
+		while (k < b->n && b->runs[k].id != a->runs[i].id) {
+			bt += b->runs[k++].len;
+		}
+		gone += k == b->n;
+		same += k < b->n && b->runs[k].len == a->runs[i].len &&
+			memcmp(a->text + at, b->text + bt, a->runs[i].len) == 0;
+	}
+	return gone + b->n - same;
+}
+
+static struct vitrin_text_runs copy_runs(const struct vitrin_text_runs *t) {
+	struct vitrin_text_runs c = *t;
+	c.text = t->text != NULL ? strndup(t->text, t->len) : NULL;
+	c.runs = calloc(t->n + 1, sizeof(*c.runs));
+	for (size_t i = 0; i < t->n; i++) {
+		c.runs[i] = t->runs[i];
+	}
+	return c;
+}
+
+/* What every update must leave: the text whole, in runs of whole characters
+ * and legal sizes, each with an id of its own, not many more than it needs,
+ * and in a text of short `lines` each beginning one. */
+static const char *runs_wrong(const struct vitrin_text_runs *t, const char *text, bool lines) {
+	size_t len = strlen(text), at = 0;
+	if (len <= VITRIN_TREE_MAX_STRING) {
+		return t->n == 0 ? NULL : "a text a `value` holds has runs";
+	}
+	if (t->len != len || memcmp(t->text, text, len) != 0) {
+		return "the table holds another text";
+	}
+	for (size_t i = 0; i < t->n; at += t->runs[i++].len) {
+		if (t->runs[i].len == 0 || t->runs[i].len > VITRIN_TREE_MAX_STRING ||
+				((unsigned char)text[at] & 0xC0) == 0x80) {
+			return "a run is empty, over 4096 bytes, or begins inside a character";
+		}
+		if (lines && at > 0 && text[at - 1] != '\n') {
+			return "a run begins inside a short line";
+		}
+		for (size_t k = 0; k < i; k++) {
+			if (t->runs[k].id == t->runs[i].id) {
+				return "two runs have one id";
+			}
+		}
+	}
+	if (t->n > len / 512 + 2) {
+		return "the text is in far more runs than it needs";
+	}
+	return at == len ? NULL : "the runs are not the whole text";
+}
+
+static uint32_t rnd(uint32_t *seed, uint32_t below) {
+	*seed = *seed * 1664525u + 1013904223u;
+	return (uint32_t)(((uint64_t)(*seed >> 8) * below) >> 24);
+}
+
+/* A random piece of text: words, some not ASCII, and now and then a line break
+ * when `lines`. */
+static size_t put_words(char *out, size_t bytes, bool lines, uint32_t *seed) {
+	static const char *const words[] = {"a", "kiwi ", "plum, ", "\xC3\xA9", "\xE4\xB8\x96",
+		"\xF0\x9F\x8D\x8E", " ", "0123456789", "\t"};
+	size_t n = 0;
+	while (n < bytes) {
+		const char *w = lines && rnd(seed, 12) == 0 ? (rnd(seed, 4) == 0 ? "\r\n" : "\n")
+			: words[rnd(seed, sizeof(words) / sizeof(words[0]))];
+		n = (size_t)(stpcpy(out + n, w) - out);
+	}
+	return n;
+}
+
+/* Back to the first byte of the character at `at`. */
+static size_t whole(const char *s, size_t at) {
+	while (at > 0 && ((unsigned char)s[at] & 0xC0) == 0x80) {
+		at--;
+	}
+	return at;
+}
+
+#define EDIT_CAP (1u << 20)
+
+/* Replace `del` bytes at `at` by `ins`. */
+static void splice(char *s, size_t at, size_t del, const char *ins) {
+	size_t len = strlen(s), n = strlen(ins);
+	if (len - del + n < EDIT_CAP) {
+		memmove(s + at + n, s + at + del, len - at - del + 1);
+		memcpy(s + at, ins, n);
+	}
+}
+
+/* Random edits of random texts, each pushed. What a11y_runs.h promises must
+ * hold after each: the text whole; for a change within one line, two runs at
+ * most, or three in a text that is one long line; and for one edit of any
+ * kind, every run that begins on a later line than the edit ends on is the run
+ * it was. */
+static int check_run_edits(void) {
+	char *s = malloc(EDIT_CAP), *ins = malloc(64 * 1024);
+	size_t updates = 0, one_line = 0, most = 0, many = 0;
+	const char *wrong = NULL;
+	uint32_t seed = 1;
+	for (int round = 0; round < 40 && wrong == NULL; round++) {
+		struct vitrin_text_runs t = {0};
+		bool lines = round % 4 != 3; /* every fourth text is one long line */
+		put_words(s, 3000 + rnd(&seed, 60000), lines, &seed);
+		if (!vitrin_text_runs_update(&t, s, false)) {
+			die("out of memory", "check_run_edits");
+		}
+		wrong = runs_wrong(&t, s, lines);
+		for (int step = 0; step < 150 && wrong == NULL; step++) {
+			struct vitrin_text_runs was = copy_runs(&t);
+			size_t len = strlen(s), at = whole(s, rnd(&seed, (uint32_t)len + 1));
+			uint32_t kind = rnd(&seed, 10);
+			ins[0] = '\0';
+			size_t del = 0;
+			bool in_line = kind < 6;
+			if (in_line) { /* type, delete or replace within one line */
+				size_t eol = strcspn(s + at, "\n");
+				del = rnd(&seed, 3) == 0 ? 0 : rnd(&seed, eol < 90 ? (uint32_t)eol + 1 : 90);
+				del = whole(s, at + del) - at;
+				if (rnd(&seed, 3) != 0) {
+					put_words(ins, 1 + rnd(&seed, 60), false, &seed);
+				}
+			} else { /* paste, cut, or both */
+				del = whole(s, at + rnd(&seed, (uint32_t)(len - at) / (1 + rnd(&seed, 9)) + 1)) - at;
+				if (kind < 9) {
+					put_words(ins, 1 + rnd(&seed, 12000), true, &seed);
+				}
+			}
+			splice(s, at, del, ins);
+			bool twice = kind == 9 && strlen(s) > 0;
+			if (twice) { /* a second place, before the same push */
+				splice(s, whole(s, rnd(&seed, (uint32_t)strlen(s))), 0, "!");
+			}
+			if (!vitrin_text_runs_update(&t, s, false)) {
+				die("out of memory", "check_run_edits");
+			}
+			updates++;
+			wrong = runs_wrong(&t, s, lines);
+			if (was.n > 0 && t.n > 0 && wrong == NULL) {
+				size_t changed = runs_changed(&was, &t);
+				if (in_line) {
+					one_line++;
+					most = changed > most ? changed : most;
+					many += changed > (lines ? 2 : 3);
+				}
+				const char *eol = strchr(was.text + at + del, '\n');
+				size_t from = eol != NULL ? (size_t)(eol - was.text) + 1 : was.len, off = 0;
+				for (size_t i = 0; i < was.n && !twice; off += was.runs[i++].len) {
+					size_t back = was.n - i; /* its place from the end */
+					if (off >= from && (back > t.n || memcmp(&t.runs[t.n - back],
+							&was.runs[i], sizeof(was.runs[i])) != 0)) {
+						wrong = "an edit changed a run after it";
+					}
+				}
+			}
+			vitrin_text_runs_clear(&was);
+		}
+		vitrin_text_runs_clear(&t);
+	}
+	free(s);
+	free(ins);
+	if (wrong == NULL && many > 0) {
+		wrong = "a change within one line changed more runs than it may";
+	}
+	if (wrong != NULL) {
+		fprintf(stderr, "FAIL: %s (update %zu; %zu runs changed at most)\n", wrong, updates, most);
+		return 1;
+	}
+	printf("ok: %zu random edits keep the runs whole and in place; %zu within one line change "
+	       "at most %zu runs\n", updates, one_line, most);
+	return 0;
+}
+
+/* A document typed at its end, a letter a push, and a log that grows at its
+ * top, a line a push. */
+static int check_growing(void) {
+	char *s = calloc(1, EDIT_CAP);
+	const char *wrong = NULL;
+	for (int top = 0; top < 2 && wrong == NULL; top++) {
+		struct vitrin_text_runs t = {0};
+		s[0] = '\0';
+		for (int i = 0; i < 12000 && wrong == NULL; i++) {
+			char add[2] = {i % 60 == 59 ? '\n' : (char)('a' + i % 26), '\0'};
+			splice(s, top ? 0 : strlen(s), 0, top ? (i % 2 ? "b\n" : "a\n") : add);
+			if (!vitrin_text_runs_update(&t, s, false)) {
+				die("out of memory", "check_growing");
+			}
+			wrong = runs_wrong(&t, s, true);
+		}
+		vitrin_text_runs_clear(&t);
+	}
+	free(s);
+	if (wrong != NULL) {
+		return fail(wrong);
+	}
+	printf("ok: text typed at an end of a document fills runs that begin at lines\n");
+	return 0;
+}
+
+/* Byte offset of the word after the number on line `i`. */
+static size_t line_at(const char *text, int i) {
+	const char *p = text;
+	for (; i > 0; i--) {
+		p = strchr(p, '\n') + 1;
+	}
+	return (size_t)(p - text) + 6;
+}
+
+/* A 437 KB document through the whole encoder, the size the issue names: its
+ * runs joined are the text, and so they are after a line of it changed, a line
+ * grew, and eight lines far apart grew before one push, which change at most
+ * two runs a line. */
+static int check_document(void) {
+	enum { LINES = 7300 };
+	char *text = malloc(LINES * 64 + 64), *end = text;
+	for (int i = 0; i < LINES; i++) {
+		end += sprintf(end, "%05d The quick brown fox jumps over the lazy dog. \xC3\xA9\xC3\xA7 abc\n", i);
+	}
+	size_t len = (size_t)(end - text);
+	int bad = 0;
+	struct vitrin_text_runs t = {0};
+	for (int step = 0; step < 4; step++) {
+		struct vitrin_text_runs was = copy_runs(&t);
+		if (step == 1) {
+			memcpy(text + line_at(text, 3500), "Fox", 3); /* one line, past byte 4096 */
+		} else if (step == 2) {
+			splice(text, line_at(text, 3500), 0, "typed ");
+		} else if (step == 3) {
+			for (int i = 100; i < LINES; i += 1000) {
+				splice(text, line_at(text, i), 0, "every match ");
+			}
+		}
+		struct vitrin_atspi_node n = text_node(text, &t, false);
+		size_t bytes = 0, kept = 0, off = VITRIN_TREE_HEADER_LEN;
+		uint8_t *p = encode(&n, 1, &bytes, &kept);
+		uint32_t runs = 0;
+		bool cut = false;
+		char *got = read_text(p, &off, &runs, &cut);
+		if (strcmp(got, text) != 0 || cut || off != bytes || runs != t.n || rd32(p + 8) != runs + 1) {
+			bad += fail("a 437 KB text is not its runs, joined");
+		}
+		size_t changed = runs_changed(&was, &t), most = step == 3 ? 16 : 2;
+		if (step > 0 && (changed == 0 || changed > most)) {
+			fprintf(stderr, "FAIL: step %d of the document changed %zu runs, not 1 to %zu\n",
+				step, changed, most);
+			bad++;
+		}
+		free(got);
+		free(p);
+		vitrin_text_runs_clear(&was);
+	}
+	size_t runs = t.n;
+	vitrin_text_runs_clear(&t);
+	free(text);
+	if (bad == 0) {
+		printf("ok: a %zu-byte text is served whole in %zu runs; a changed line changes at most 2\n",
+			len, runs);
+	}
+	return bad;
+}
+
+/* A text the payload or the mirror does not hold whole says so, and a long
+ * text costs the tree no element. */
+static int check_text_cut(void) {
+	enum { TEXTS = 20, ELEMENTS = 40000 };
+	int bad = 0;
+	struct vitrin_text_runs t = {0};
+	size_t len = 0, kept = 0;
+	uint32_t runs = 0;
+	bool cut = false;
+	/* The mirror's cut, on a long text and on one a `value` would hold. */
+	char *big = malloc((1u << 20) + 1);
+	memset(big, 'x', 1u << 20);
+	for (int i = 0; i < 2; i++) {
+		big[i == 0 ? 10000 : 3] = '\0';
+		struct vitrin_atspi_node n = text_node(big, &t, true);
+		uint8_t *p = encode(&n, 1, &len, &kept);
+		size_t off = VITRIN_TREE_HEADER_LEN;
+		char *got = read_text(p, &off, &runs, &cut);
+		if (!cut || strcmp(got, big) != 0 || off != len) {
+			bad += fail("a text the mirror cut does not say that it goes on");
+		}
+		free(got);
+		free(p);
+	}
+	vitrin_text_runs_clear(&t);
+
+	/* 20 MiB of text in 20 nodes, then 40,000 elements: every element is
+	 * there, the first texts are whole, and every other says it goes on. */
+	memset(big, 'x', 1u << 20);
+	big[1u << 20] = '\0';
+	size_t total = 1 + TEXTS + ELEMENTS;
+	struct vitrin_atspi_node *nodes = calloc(total, sizeof(*nodes));
+	uint32_t *kids = calloc(total, sizeof(*kids));
+	struct vitrin_atspi_node text = text_node(big, &t, false);
+	for (size_t i = 1; i < total; i++) {
+		kids[i - 1] = (uint32_t)i;
+		nodes[i] = i <= TEXTS ? text : (struct vitrin_atspi_node){.role = 43 /* button */};
+	}
+	nodes[0].role = 23; /* frame */
+	nodes[0].kids = kids;
+	nodes[0].n_kids = total - 1;
+	uint8_t *p = encode(nodes, total, &len, &kept);
+	size_t off = VITRIN_TREE_HEADER_LEN, whole_texts = 0, part = 0, records = 1;
+	(void)read_rec(p, &off);
+	bool ended = false;
+	for (int i = 0; i < TEXTS; i++) {
+		char *got = read_text(p, &off, &runs, &cut);
+		size_t n = strlen(got);
+		records += 1 + runs + cut;
+		whole_texts += !cut && n == 1u << 20 && !ended;
+		part += cut && n < 1u << 20 && strncmp(got, big, n) == 0;
+		ended |= cut;
+		free(got);
+	}
+	for (int i = 0; i < ELEMENTS; i++) {
+		records += read_rec(p, &off).role == VITRIN_VIEW_NODE_ROLE_BUTTON;
+	}
+	if (kept != total || len > VITRIN_TREE_MAX_BYTES || off != len || records != rd32(p + 8) ||
+			whole_texts < 10 || whole_texts + part != TEXTS) {
+		fprintf(stderr, "FAIL: 20 MiB of text: %zu of %zu nodes, %zu bytes, %zu texts whole, %zu cut\n",
+			kept, total, len, whole_texts, part);
+		bad++;
+	}
+	free(p);
+
+	/* A field after 17 MiB of other text, and an edit in its first 4096
+	 * bytes: the core has to see it, or it would let through an act aimed at
+	 * the text before. */
+	char *note = malloc(5001);
+	memset(note, 'n', 5000);
+	note[5000] = '\0';
+	struct vitrin_text_runs nt = {0};
+	size_t seen = 0, at[] = {0, 2600, 4095};
+	uint8_t *before = NULL;
+	size_t before_len = 0;
+	for (size_t k = 0; k < 4; k++) {
+		if (k > 0) {
+			note[at[k - 1]] = 'N';
+		}
+		nodes[18] = text_node(note, &nt, false);
+		uint8_t *q = encode(nodes, 19, &len, &kept);
+		seen += k > 0 && kept == 19 && (len != before_len || memcmp(q, before, len) != 0);
+		free(before);
+		before = q;
+		before_len = len;
+	}
+	free(before);
+	free(note);
+	vitrin_text_runs_clear(&nt);
+	if (seen != 3) {
+		bad += fail("an edit in the first 4096 bytes of a text is not in a full payload");
+	}
+	free(nodes);
+	free(kids);
+	free(big);
+	vitrin_text_runs_clear(&t);
+	if (bad == 0) {
+		printf("ok: a text that is cut says so; 20 MiB of text costs no element (%zu texts whole, "
+		       "%zu cut)\n", whole_texts, part);
+	}
+	return bad;
+}
+
 static int cmp_str(const void *a, const void *b) {
 	return strcmp(*(char *const *)a, *(char *const *)b);
 }
@@ -469,7 +1006,8 @@ static int cmp_str(const void *a, const void *b) {
 static int check_dir(const char *dir) {
 	bool regen = getenv("VITRIN_REGEN_GOLDEN") != NULL &&
 		     strcmp(getenv("VITRIN_REGEN_GOLDEN"), "1") == 0;
-	int bad = check_worked_examples() + check_edges() + check_bounds();
+	int bad = check_worked_examples() + check_edges() + check_bounds() + check_two_runs() +
+		  check_run_edits() + check_growing() + check_document() + check_text_cut();
 	DIR *d = opendir(dir);
 	if (d == NULL) {
 		die("cannot open the fixture directory", dir);

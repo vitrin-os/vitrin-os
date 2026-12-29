@@ -70,6 +70,8 @@ use crate::capture::ViewRect;
 use crate::grants::NodeSelector;
 use crate::scene::DamageRect;
 
+use super::runs::is_run;
+
 /// Where a realm's surface sits in its view: the view pixel its buffer's
 /// `(0, 0)` lands on, and its size in buffer pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,12 +158,6 @@ impl TreeIndex {
         }
     }
 
-    /// Whether every node of either tree is in the other, nested alike and
-    /// with the same bounds. Focus is no part of it.
-    pub fn same_places(&self, other: &Self) -> bool {
-        self.bounds == other.bounds && self.subtrees == other.subtrees
-    }
-
     /// The tree's one focused node. No focused node, or more than one (a tree
     /// that states focus twice states it nowhere the core can trust), is
     /// `None`.
@@ -174,6 +170,25 @@ impl TreeIndex {
     pub fn shares_its_key(&self, node: u32) -> bool {
         self.shared_keys.contains(&node)
     }
+}
+
+/// Whether every node of either tree is in the other, nested alike and with
+/// the same bounds: whether every `node:` grant covers in `new` what it covered
+/// in `old`. Focus is no part of it, and neither is a run of a long text
+/// ([`is_run`]), which covers nothing: typing splits one now and then, and that
+/// moves no element.
+pub(super) fn same_places(old: &Tree, new: &Tree) -> bool {
+    fn places(tree: &Tree) -> impl Iterator<Item = (u32, Option<Bounds>, Vec<u32>)> + '_ {
+        let element = |id: &u32| tree.nodes.get(id).is_some_and(|n| !is_run(n));
+        tree.nodes
+            .iter()
+            .filter(|(_, n)| !is_run(n))
+            .map(move |(&id, n)| {
+                let children = n.children.iter().copied().filter(element);
+                (id, n.bounds, children.collect())
+            })
+    }
+    old.root == new.root && places(old).eq(places(new))
 }
 
 /// One `node:` grant's reach in one view, at one use.
@@ -405,6 +420,64 @@ mod tests {
             !scope.covers_point(99.9, 60.0),
             "left of the surface is the letterbox"
         );
+    }
+
+    /// Whether the tree puts any element elsewhere, which ends what the pixels
+    /// are described by. A run of a long text (P2.2.9) is no element.
+    #[test]
+    fn a_run_that_comes_or_goes_moves_no_place() {
+        let with_runs = |texts: &[&str]| {
+            let mut t = window(None);
+            for (id, text) in (5..).zip(texts) {
+                t.nodes
+                    .insert(id, crate::semantic::runs::tests::run(Some(text)));
+                t.nodes.get_mut(&4).unwrap().children.push(id);
+            }
+            t
+        };
+        let plain = window(None);
+        assert!(same_places(&plain, &window(Some(4))), "focus is no place");
+        assert!(same_places(&plain, &with_runs(&["one", "two"])));
+        assert!(same_places(&with_runs(&["one"]), &with_runs(&["o", "ne"])));
+
+        let mut lined = with_runs(&["one"]);
+        lined.nodes.get_mut(&5).unwrap().bounds = Some(Bounds {
+            x: 0,
+            y: 40,
+            width: 9,
+            height: 9,
+        });
+        assert!(
+            !same_places(&with_runs(&["one"]), &lined),
+            "a line the app gives bounds is an element"
+        );
+        let mut moved = with_runs(&["one"]);
+        moved.nodes.get_mut(&4).unwrap().bounds.as_mut().unwrap().y += 1;
+        assert!(!same_places(&with_runs(&["one"]), &moved));
+        let mut nested = plain.clone();
+        nested.nodes.get_mut(&1).unwrap().children = vec![2];
+        nested.nodes.get_mut(&2).unwrap().children = vec![3, 4];
+        assert!(!same_places(&plain, &nested));
+        let mut gone = plain.clone();
+        gone.nodes.get_mut(&1).unwrap().children = vec![2];
+        gone.nodes.remove(&4);
+        assert!(!same_places(&plain, &gone) && !same_places(&gone, &plain));
+        assert!(same_places(&Tree::empty(), &Tree::empty()));
+    }
+
+    /// A `node:` grant on a text field holds the runs of its text, and they
+    /// widen it by nothing.
+    #[test]
+    fn a_run_is_in_its_fields_subtree_and_covers_nothing() {
+        let mut t = window(None);
+        t.nodes
+            .insert(5, crate::semantic::runs::tests::run(Some("one")));
+        t.nodes.get_mut(&4).unwrap().children.push(5);
+        let index = TreeIndex::of(&t);
+        let on = |id| NodeScope::of(Some(&index), sel(id), Some(AT), (400, 216));
+        assert!(on(4).holds(5) && !on(3).holds(5));
+        assert_eq!(on(4).rects().len(), 1);
+        assert!(on(5).rects().is_empty());
     }
 
     #[test]

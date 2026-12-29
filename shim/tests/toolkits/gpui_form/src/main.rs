@@ -26,12 +26,19 @@
 //! coverage matrix (tests/integration/test_semantic_coverage.py) reads the
 //! time back out of the tree to measure how long a change takes to reach
 //! an agent. Unset, nothing changes and a walk settles.
+//!
+//! `VITRIN_A11Y_NOTES=PATH` puts the text of the file at PATH in "Notes",
+//! focuses it, and shows each later change of the file: P2.2.9's long texts
+//! (tests/integration/test_real_long_text.py). The text is exported the way a GPUI editor
+//! exports its own, one AccessKit `TextRun` a line, which is what makes
+//! AccessKit's adapter serve it over AT-SPI's Text interface. Unset, "Notes"
+//! has the plain value it always had.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    App, Bounds, Context, FontWeight, Role, SharedString, Stateful, Toggled, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, rgb, size, text,
+    A11ySubtreeBuilder, App, Bounds, Context, FocusHandle, FontWeight, Role, SharedString,
+    Stateful, Toggled, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size, text,
 };
 
 /// The window's title, as every column's app names it.
@@ -39,10 +46,12 @@ const TITLE: &str = "Vitrin form";
 
 struct Form {
     heading: SharedString,
+    /// The text of `VITRIN_A11Y_NOTES`'s file, and the handle that focuses it.
+    notes: Option<(SharedString, FocusHandle)>,
 }
 
 impl Form {
-    fn new(cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let tick = std::env::var("VITRIN_A11Y_TICK_MS").ok().and_then(|v| v.parse().ok());
         if let Some(ms) = tick.filter(|&ms: &u64| ms > 0) {
             cx.spawn(async move |this, cx| {
@@ -60,7 +69,31 @@ impl Form {
             })
             .detach();
         }
-        Self { heading: "Sign in".into() }
+        let notes = std::env::var("VITRIN_A11Y_NOTES").ok().map(|path| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            let text = std::fs::read_to_string(&path).unwrap_or_default().into();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(100)).await;
+                    let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                    let updated = this.update(cx, |form, cx| {
+                        if let Some((held, _)) = &mut form.notes
+                            && **held != *text
+                        {
+                            *held = text.into();
+                            cx.notify();
+                        }
+                    });
+                    if updated.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            (text, focus)
+        });
+        Self { heading: "Sign in".into(), notes }
     }
 }
 
@@ -89,8 +122,33 @@ fn control(id: &'static str, role: Role, name: &'static str) -> Stateful<gpui::D
         .border_color(rgb(0x888888))
 }
 
+/// `text` as an editor's node carries it: one `TextRun` child a line, its line
+/// break at its end.
+fn text_runs(text: &str, notes: &mut A11ySubtreeBuilder) {
+    /// GPUI names no `accesskit::Node`, but it hands one out.
+    fn blank<T: Default>(_like: &T) -> T {
+        T::default()
+    }
+    for (i, line) in text.split_inclusive('\n').enumerate() {
+        let mut run = blank(notes.parent_node());
+        run.set_role(Role::TextRun);
+        run.set_value(line);
+        run.set_character_lengths(line.chars().map(|c| c.len_utf8() as u8).collect::<Vec<_>>());
+        let id = notes.synthetic_node_id(i);
+        notes.push_child(id, run);
+    }
+}
+
 impl Render for Form {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let notes = control("notes", Role::MultilineTextInput, "Notes");
+        let notes = match self.notes.clone() {
+            None => notes.aria_value("a\nb").child("a b"),
+            Some((text, focus)) => notes
+                .track_focus(&focus)
+                .child(text.lines().next().unwrap_or_default().to_owned())
+                .a11y_synthetic_children(move |notes| text_runs(&text, notes)),
+        };
         div()
             .id("main")
             .role(Role::Main)
@@ -179,12 +237,7 @@ impl Render for Form {
                             .aria_expanded(false)
                             .child("DE"),
                     ))
-                    .child(row(
-                        "Notes",
-                        control("notes", Role::MultilineTextInput, "Notes")
-                            .aria_value("a\nb")
-                            .child("a b"),
-                    ))
+                    .child(row("Notes", notes))
                     .child(
                         control("bold", Role::Button, "Bold")
                             .aria_toggled(Toggled::True)
@@ -241,7 +294,7 @@ fn main() {
                 app_id: Some("vitrin-gpui-form".into()),
                 ..Default::default()
             },
-            |_window, cx| cx.new(Form::new),
+            |window, cx| cx.new(|cx| Form::new(window, cx)),
         );
         // A window that does not open leaves no tree to walk: say why on
         // stderr (the shim's log) and exit, rather than idle until the

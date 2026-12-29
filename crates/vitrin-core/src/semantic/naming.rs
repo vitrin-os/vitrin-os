@@ -28,7 +28,9 @@
 //! A node's text is its name and its value, and its children's. The value of
 //! a node that takes typed text is left out, since it is what the user put
 //! there, and so is a range's (a progress bar's, a slider's), which is a
-//! reading and names nothing. The names of the application, its windows and
+//! reading and names nothing. A value too long for one record is in runs
+//! ([`super::runs`]): they are left out with it, and they are no children a
+//! container is told by, since their number follows the text's length. The names of the application, its windows and
 //! its documents are left out of 1 and 2: a title counts unread mail or
 //! names the current tab, and it would make every node in the view stale.
 //!
@@ -46,6 +48,7 @@ use vitrin_protocol::generated::vitrin_view::{NodeProperty, NodeRole};
 use vitrin_protocol::tree::{Node, Tree};
 
 use super::epoch::is_text_target;
+use super::runs::{in_runs, is_run};
 
 /// Roles of a node that is one of several alike, or a unit of its own.
 fn is_item(role: u32) -> bool {
@@ -136,7 +139,8 @@ impl<'a> Namings<'a> {
         let mut text: HashMap<u32, u32> = HashMap::with_capacity(order.len());
         for &(id, _) in order.iter().rev() {
             let node = &tree.nodes[&id];
-            let value = if is_text_target(node.role) || is_range(node.role) {
+            let names_nothing = is_text_target(node.role) || is_range(node.role);
+            let value = if names_nothing {
                 &[]
             } else {
                 property(node, NodeProperty::Value)
@@ -145,6 +149,7 @@ impl<'a> Namings<'a> {
             let kids: Vec<u32> = node
                 .children
                 .iter()
+                .filter(|c| !(names_nothing && is_run(&tree.nodes[c])))
                 .map(|c| text[c])
                 .filter(|&t| t != 0)
                 .collect();
@@ -160,10 +165,15 @@ impl<'a> Namings<'a> {
 
         // Containers that repeat: more than one child of a parent with this
         // role and these children's roles.
+        let elements = |id: &u32| {
+            let node = &tree.nodes[id];
+            let in_runs = in_runs(tree, node);
+            let kids = node.children.iter().map(|c| &tree.nodes[c]);
+            kids.filter(move |n| !(in_runs && is_run(n)))
+        };
         let shape = |id: u32| {
-            let node = &tree.nodes[&id];
-            let kids: Vec<u32> = node.children.iter().map(|c| tree.nodes[c].role).collect();
-            (node.role, kids)
+            let kids: Vec<u32> = elements(&id).map(|n| n.role).collect();
+            (tree.nodes[&id].role, kids)
         };
         let mut repeats: HashMap<u32, bool> = HashMap::new();
         for node in tree.nodes.values() {
@@ -171,7 +181,7 @@ impl<'a> Namings<'a> {
             let containers = || {
                 node.children
                     .iter()
-                    .filter(|c| !tree.nodes[c].children.is_empty())
+                    .filter(|c| elements(c).next().is_some())
             };
             for &c in containers() {
                 *count.entry(shape(c)).or_default() += 1;
@@ -363,6 +373,66 @@ mod tests {
         assert!(!renamed(&page, &with(&page, 1, "Inbox (4)", ""), 3));
         assert!(!renamed(&page, &with(&page, 5, "Note", "ab"), 7));
         assert!(!renamed(&page, &with(&page, 6, "Upload", "11"), 7));
+    }
+
+    /// P2.2.9: a text too long for a `value` is in runs, and names what the
+    /// `value` would have: nothing in a text field, its row anywhere else.
+    #[test]
+    fn a_long_text_names_what_a_short_one_does() {
+        let form: Spec = vec![
+            (0, ListItem, "", ""),
+            (1, TextInput, "Note", ""),
+            (2, TextRun, "", "one"),
+            (2, TextRun, "", "two"),
+            (1, Button, "Save", ""),
+        ];
+        assert!(!renamed(&form, &with(&form, 3, "", "three"), 4), "typed");
+        let mut row = form.clone();
+        row[1] = (1, Paragraph, "", "");
+        assert!(renamed(&row, &with(&row, 3, "", "three"), 4), "the row's");
+    }
+
+    #[test]
+    fn a_long_text_makes_no_container_of_its_node() {
+        // Two long paragraphs side by side are no list of alike containers...
+        let long: &str = "x".repeat(4096).leak();
+        let page: Spec = vec![
+            (0, Section, "", ""),
+            (1, Paragraph, "", ""),
+            (2, TextRun, "", long),
+            (2, TextRun, "", "one"),
+            (1, Paragraph, "", ""),
+            (2, TextRun, "", long),
+            (2, TextRun, "", "two"),
+        ];
+        assert!(!renamed(&page, &with(&page, 3, "", "three"), 1));
+        // ...and a list whose rows' texts differ in length is still one.
+        let list: Spec = vec![
+            (0, Window, "w", ""),
+            (1, Group, "", ""),
+            (2, TextRun, "", long),
+            (2, TextRun, "", "one"),
+            (2, TextRun, "", "more"),
+            (2, Button, "Delete", ""),
+            (1, Group, "", ""),
+            (2, TextRun, "", long),
+            (2, TextRun, "", "two"),
+            (2, Button, "Delete", ""),
+        ];
+        assert!(renamed(&list, &with(&list, 8, "", "three"), 9));
+    }
+
+    #[test]
+    fn a_row_that_is_one_plain_text_run_is_a_row() {
+        let list: Spec = vec![
+            (0, List, "", ""),
+            (1, Group, "", ""),
+            (2, TextRun, "", "Alice"),
+            (1, Group, "", ""),
+            (2, TextRun, "", "Carol"),
+        ];
+        assert!(renamed(&list, &with(&list, 2, "", "Bob"), 1));
+        assert!(!renamed(&list, &with(&list, 2, "", "Bob"), 3));
     }
 
     #[test]

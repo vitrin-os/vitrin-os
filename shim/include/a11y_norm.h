@@ -33,9 +33,12 @@
  *     and so on), and the two that AT-SPI expresses by absence (disabled,
  *     hidden).
  *   - properties: Name to `name`, Description to `description`, and the
- *     Text interface's content to `value`. Each is valid UTF-8 cut to at
- *     most 4096 bytes at a character boundary, with U+FFFC (AT-SPI's
- *     embedded-object placeholder) removed; an empty string is absent.
+ *     Text interface's content to `value`. Each is valid UTF-8 of at most
+ *     4096 bytes, with U+FFFC (AT-SPI's embedded-object placeholder)
+ *     removed; an empty string is absent. A name or a description is cut
+ *     there, at a character boundary. A text is not (P2.2.9): a longer one is
+ *     carried whole as `text_run` children, cut where a11y_runs.h keeps the
+ *     cuts, and the node has no `value`.
  *     And `source_key` (P2.2.1): the bus name, one NUL and the object
  *     path, the pair the mirror keys the node by, as opaque bytes the core
  *     only compares. It is what lets the core tell that two trees' records
@@ -60,6 +63,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "a11y_runs.h"
+
 /* The payload's bounds (docs/protocol/12-semantic-nodes.md). */
 #define VITRIN_TREE_MAX_BYTES (16u * 1024u * 1024u)
 #define VITRIN_TREE_MAX_NODES 65536u
@@ -77,6 +82,9 @@ struct vitrin_atspi_node {
 	const char *name;     /* NULL or "" when the node has none */
 	const char *desc;
 	const char *text;     /* NULL when the node has no Text interface */
+	/* The runs of `text`, up to date with it (vitrin_text_runs_update). NULL
+	 * only for a text known to fit a `value`: a longer one is cut to it. */
+	const struct vitrin_text_runs *runs;
 	bool has_extents;     /* GetExtents answered (the node implements Component) */
 	int32_t extents[4];   /* x, y, width, height in window coordinates */
 	/* The collector's own reading, not the app's: the node moved between two
@@ -131,23 +139,33 @@ uint32_t vitrin_a11y_map_role(uint32_t atspi_role, const uint32_t atspi_states[2
 size_t vitrin_a11y_map_states(uint32_t atspi_role, const uint32_t atspi_states[2],
 	uint32_t states[VITRIN_TREE_MAX_STATES]);
 
-/* Copy `in` into `out` (VITRIN_TREE_MAX_STRING + 1 bytes) the way a
- * property is carried: U+FFFC removed, cut at the first invalid UTF-8
- * sequence and at VITRIN_TREE_MAX_STRING bytes on a character boundary.
- * Returns the length; 0 means the property is absent. */
+/* Copy `in` into `out` (`max` + 1 bytes) the way a property is carried:
+ * U+FFFC removed, cut at the first invalid UTF-8 sequence and at `max` bytes
+ * on a character boundary. Returns the length. */
+size_t vitrin_a11y_clean(const char *in, char *out, size_t max);
+/* The same for a property's VITRIN_TREE_MAX_STRING bytes; 0 means the
+ * property is absent. */
 size_t vitrin_a11y_clean_string(const char *in, char out[VITRIN_TREE_MAX_STRING + 1]);
 
 /* Normalize and serialize a whole tree.
  *
  * `nodes` is in DEPTH-FIRST PREORDER: nodes[0] is the root, and every other
- * node appears in exactly one `kids` list, after its parent. The id of
- * nodes[i] is i + 1, so ids ascend in record order and the encoding is the
- * one canonical encoding of this tree. `n` = 0 is the empty tree.
+ * node appears in exactly one `kids` list, after its parent. A node's runs
+ * come before its other children. Ids count the records from 1 in preorder,
+ * runs included, so they ascend in record order and the encoding is the one
+ * canonical encoding of this tree. `n` = 0 is the empty tree.
  *
  * The payload is held within the schema's bounds by keeping a PREORDER
  * PREFIX of the nodes: a prefix of a preorder is always a tree containing
  * the root, so cutting it costs the tail of the document and never its
- * shape. The cut is reported in `*kept`.
+ * shape. The cut is reported in `*kept`. A node whose text is in runs is there
+ * with the runs that hold its first 4096 bytes, what a `value` holds, or not at
+ * all: the core compares what it is sent, and an edit it is sent nothing of
+ * would leave an act aimed at the old text good. The runs after those get what
+ * room the kept nodes leave, in document order, so a long text takes less room
+ * from the elements after it than two full `value`s would. A text whose runs do
+ * not all fit, like one the app's own goes on after (`runs->cut`), ends in a
+ * run with no `value`, which says so.
  *
  * Returns a malloc'd payload in `*out` and its length in `*len`, or false
  * when memory ran out (nothing is returned then). */

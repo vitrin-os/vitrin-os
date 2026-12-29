@@ -497,6 +497,7 @@ shim_exe = executable(
     'src/a11y_bus.c',
     'src/a11y.c',
     'src/a11y_norm.c',
+    'src/a11y_runs.c',
     'src/semantic.c',
   ),
   protocol_sources,
@@ -621,6 +622,7 @@ if wlcs_opt.enabled() or (wlcs_opt.auto() and wlcs_dep.found())
       'src/a11y_bus.c',
       'src/a11y.c',
       'src/a11y_norm.c',
+      'src/a11y_runs.c',
       'src/semantic.c',
     ),
     protocol_sources,
@@ -658,7 +660,7 @@ test('header-compiles', header_test)
 # regenerate the .vtree files: it runs this test with VITRIN_REGEN_GOLDEN=1.
 a11y_normalize = executable(
   'a11y-normalize',
-  files('tests/a11y_normalize.c', 'src/a11y_norm.c'),
+  files('tests/a11y_normalize.c', 'src/a11y_norm.c', 'src/a11y_runs.c'),
   include_directories: inc,
 )
 test(

@@ -160,7 +160,9 @@ Four decisions this task settled (issue #35 listed the first two as open):
   always protocol-legal, and a frame is closed after *every* drain, so a
   group is never left unterminated. Both halves are asserted (acceptance
   check **K**): the same two scrolls share one frame when they arrive
-  together and take one each when they do not. `mock_core.c` writes
+  together and take one each when they do not. With one cut, which GTK 4 needs:
+  a scroll and any other pointer event never share a frame, because GDK drops
+  the scroll of a frame that also has a motion (`seat.h`). `mock_core.c` writes
   consecutive script events in one socket write so "arrived together" is a
   fact in the test rather than a race with the scheduler.
 - **What the generated keymap suppresses, and what `text` refuses to send.**
@@ -535,7 +537,11 @@ replaced at its index with only the new one announced, an embedded child
 leaving a hypertext with only its U+FFFC deleted, and in the same change a
 label and a description under a sibling with no signal at all (`SILENT
 REMOVALS` in [`include/a11y.h`](include/a11y.h)) -- and requires the mirror to
-converge to a fresh walk after each, with the drops counted. It is a replay and
+converge to a fresh walk after each, with the drops counted. It replays two more
+things Firefox does without a word the same way: nodes that move, and a focus
+that leaves a node (P2.3.10). Until the app has answered for that node, the tree
+has to show both as focused, and 300 nodes that all claim the focus may cost a
+few reads each. It is a replay and
 not the GTK 3 fixture because GTK's newly added children signal before their
 add, which starts a climb that re-reads the list anyway: a collector without
 the re-reads passes that, and fails this. Also a component test; it reports
@@ -615,7 +621,9 @@ fixtures. Each one runs the same form
 ([`tests/a11y_gtk4_app.py`](tests/a11y_gtk4_app.py),
 [`tests/toolkits/qt6_app.py`](tests/toolkits/qt6_app.py),
 [`tests/toolkits/gpui_form/src/main.rs`](tests/toolkits/gpui_form/src/main.rs),
-and the Firefox fixtures' `a11y-form.html` for Chromium) as the real shim's
+and the Firefox fixtures' `a11y-form.html` for Chromium; given a long text and
+a row count, the form also has a long document and long lists, which only the
+tests in [`tests/integration`](../tests/integration/README.md) use) as the real shim's
 app under the mock core, with the toolkit's accessibility switched on. Each fixture has to pass
 four checks:
 

@@ -481,7 +481,8 @@ if found.row and not found.read.stopped:
 A web list has rows in the tree that are drawn past the edge of its box, and the
 tree does not say where that edge is: a click on one lands on what is below the
 list. So with `put_back=False` the wheel is turned until the match is near the
-middle of the rows, also when it was in the tree from the start.
+middle of the rows, also when it was in the tree from the start, and then the app
+is asked to show it (`reveal_node`): a box can show less than half of the rows.
 
 No match means that there is no such row only when `found.read.state` is
 `complete`.

@@ -755,6 +755,15 @@ static struct wlr_surface *surface_at(struct vitrin_shim *s, double lx, double l
 	return scene_surface != NULL ? scene_surface->surface : NULL;
 }
 
+/* Before a pointer event goes out: end the frame that is open if this one may
+ * not join it, as a scroll and any other kind may not (seat.h, "with one cut"). */
+static void frame_for(struct vitrin_seat_replay *r, bool scroll) {
+	if (r->frame_scrolls != scroll) {
+		vitrin_seat_frame_boundary(r->shim);
+	}
+	r->frame_scrolls = scroll;
+}
+
 static void replay_motion(struct vitrin_seat_replay *r, struct vitrin_origin origin,
 		double vx, double vy) {
 	struct vitrin_shim *s = r->shim;
@@ -766,6 +775,7 @@ static void replay_motion(struct vitrin_seat_replay *r, struct vitrin_origin ori
 	}
 
 	struct wlr_surface *focused = s->seat->pointer_state.focused_surface;
+	frame_for(r, false); /* also before an enter or a leave: wlroots ends those */
 
 	/* Implicit grab: while a press the app has seen is still outstanding,
 	 * the pointer stays on the surface that received it and the coordinates
@@ -868,6 +878,7 @@ static void replay_button(struct vitrin_seat_replay *r, struct vitrin_origin ori
 		return;
 	}
 
+	frame_for(r, false);
 	wlr_seat_pointer_notify_button(s->seat, now_msec(), button,
 		pressed ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
 	r->frame_pending = true;
@@ -895,6 +906,7 @@ static void replay_scroll(struct vitrin_seat_replay *r, struct vitrin_origin ori
 	 * the continuous equivalent for one that does not. wlroots derives the
 	 * legacy `discrete` steps from `value_discrete` itself. */
 	double value = (double)value120 * VITRIN_SCROLL_PIXELS_PER_NOTCH / 120.0;
+	frame_for(r, true);
 	wlr_seat_pointer_notify_axis(s->seat, now_msec(), orientation, value, value120,
 		WL_POINTER_AXIS_SOURCE_WHEEL, WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL);
 	r->frame_pending = true;

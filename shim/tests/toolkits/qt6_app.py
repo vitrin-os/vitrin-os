@@ -16,6 +16,14 @@ every N ms, as every column's app does under that variable: the coverage
 matrix (tests/integration/test_semantic_coverage.py) reads the time back out
 of the tree to measure how long a change takes to reach an agent. Unset,
 nothing changes.
+
+VITRIN_A11Y_NOTES=PATH puts the text of the file at PATH in "Notes", and
+VITRIN_A11Y_ROWS=N puts a list of N rows, "Messages", beside the form: the
+matrix's rows on long texts and on what is off screen (P2.3.10). Qt Widgets'
+own list has every row in its accessible tree, so the virtualized list is
+another app's, qt6_list.py. The list is over the middle of the window: nothing
+in the tree says that it scrolls, and there the SDK turns the wheel.
+Unset, neither is there.
 """
 import os
 import sys
@@ -29,8 +37,10 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QFormLayout,
     QGroupBox,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
     QPlainTextEdit,
     QPushButton,
     QRadioButton,
@@ -44,7 +54,17 @@ def main():
     app.setApplicationName("Vitrin form")
     win = QWidget()
     win.setWindowTitle("Vitrin form")
-    box = QVBoxLayout(win)
+    box = QVBoxLayout()
+    rows = int(os.environ.get("VITRIN_A11Y_ROWS") or 0)
+    if rows > 0:
+        both = QHBoxLayout(win)
+        both.addLayout(box, 1)
+        messages = QListWidget()
+        messages.setAccessibleName("Messages")
+        messages.addItems(["Message %d" % (i + 1) for i in range(rows)])
+        both.addWidget(messages, 2)
+    else:
+        win.setLayout(box)
     head = QLabel("Sign in")
     box.addWidget(head)
     tick_ms = int(os.environ.get("VITRIN_A11Y_TICK_MS") or 0)
@@ -91,6 +111,9 @@ def main():
     country.setCurrentIndex(1)
     lower.addRow("Country", country)
     notes = QPlainTextEdit("a\nb")
+    if os.environ.get("VITRIN_A11Y_NOTES"):
+        with open(os.environ["VITRIN_A11Y_NOTES"], encoding="utf-8", newline="") as f:
+            notes.setPlainText(f.read())
     lower.addRow("Notes", notes)
     box.addLayout(lower)
 

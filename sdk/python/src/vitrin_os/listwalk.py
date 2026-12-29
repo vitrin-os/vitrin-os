@@ -50,7 +50,8 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, TypeVar
 
-from .errors import NodeInvalidated, Preempted, RateLimited
+from .actions import reveal
+from .errors import NodeInvalidated, Preempted, RateLimited, StaleEpoch
 from .protocol import (
     MAX_ROW_END,
     MAX_ROWS_PER_REQUEST,
@@ -601,7 +602,7 @@ class _Walk:
         try:
             self._begin()
             if self._match is None and self._wanted() is not None:
-                self._ask()
+                self._ask_app()
             if self._wanted() is not None:
                 self._walk()
         except _End as end:
@@ -627,7 +628,7 @@ class _Walk:
         if leaves:
             self.put_back = self._turned == -math.inf
 
-    def _ask(self) -> None:
+    def _ask_app(self) -> None:
         """Ask the app for the rows the tree lacks, and keep those it hands
         over. What is wanted after that is walked for."""
         tree_only = self._top, self._total, self._bottom, self._cut, self._seen, self._rows
@@ -1134,6 +1135,8 @@ class _Walk:
                 events = max(1, min(_BURST, int(distance / self._most)))
                 distance = min(distance, 1.5 * self._most)
             units = max(1, min(round(distance / self._rate), _JUMP))
+            if dead:
+                units = max(units, _NOTCH)  # as in _step
             self._turn(before, towards * units, events)
             window = self._still(before)
             if window is None:
@@ -1149,6 +1152,15 @@ class _Walk:
             went = abs(window.lo - before.lo) * before.pitch()
             if events == 1 and went < min(distance, units * self._rate) / 2:
                 self._most = max(went, before.pitch(), self._most or 0)
+            # The first turn says too little when the list's end cut it short,
+            # and with that this would pass the row forever, up and down. What
+            # is learned here is at most what the rows moved by: too quick a
+            # pace would make every turn after it too small.
+            moved = abs(self._moved(before, window))
+            if not moved:
+                least = min(before.pitch(), window.pitch())
+                moved = abs(window.lo - before.lo) * least
+            self._rate = max(self._rate, moved / (events * units))
             left = abs(wanted - (window.lo + window.hi) / 2)
             worse = worse + 1 if left >= abs(off) else 0
             if worse >= _LOST:
@@ -1228,7 +1240,8 @@ class _Walk:
         A tree does not always say where the box ends that a web list is seen
         in, and the rows past its edge are in the tree too: a click on one
         lands on what is drawn there. Then the match is brought near the
-        middle of the rows, or as near as the list goes.
+        middle of the rows, or as near as the list goes, and the app is asked
+        for the rest: only it knows of a box that shows less than half of them.
         """
         at = self._found
         assert at is not None
@@ -1255,6 +1268,7 @@ class _Walk:
             box = window.run[at - window.lo].box
             off = box.y + box.height // 2 - (top + end) // 2
             if abs(off) <= (end - top) // 10:
+                self._ask_reveal(at)
                 return
             towards = 1 if off > 0 else -1
             units = max(1, min(round(abs(off) / self._rate), _JUMP)) if self._rate else _NOTCH
@@ -1271,6 +1285,7 @@ class _Walk:
                     # At an end, the rows on this side of the middle are seen.
                     at_top, at_bottom = self._edges(window)
                     if at_top if towards < 0 else at_bottom:
+                        self._ask_reveal(at)
                         return
                     raise _End(Stopped.NOT_FOLLOWED)
                 continue
@@ -1279,6 +1294,26 @@ class _Walk:
             dead = 0
             if not self._now.lo <= at <= self._now.hi:
                 self._seek(at)
+        raise _End(Stopped.NOT_FOLLOWED)
+
+    def _ask_reveal(self, at: int) -> None:
+        """Ask the app to show the match (``reveal_node``), until that moves
+        nothing: it is in view then, or the app does not answer. A list that
+        moves can draw the row in another element, which is asked for anew."""
+        for _ in range(_LOST):
+            window = self._now
+            node = window.run[at - window.lo].node
+            ask = partial(self._grant.actuate, reveal(node.id), expected_epoch=window.epoch)
+            try:
+                self._act(ask)
+            except StaleEpoch:
+                raise _End(Stopped.CHANGED) from None
+            after = self._still(window)
+            if after is window:
+                return
+            self._turned = time.monotonic()
+            if after is None or not after.lo <= at <= after.hi:
+                break
         raise _End(Stopped.NOT_FOLLOWED)
 
     # -- back to where it was -------------------------------------------------

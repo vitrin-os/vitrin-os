@@ -53,7 +53,8 @@
 #         (J) a key the human is physically holding and the same character
 #             in an agent payload do not collide on one keycode.
 #         (K) pointer events that arrive in one wire batch share one
-#             `wl_pointer.frame`; ones that do not, do not.
+#             `wl_pointer.frame`; ones that do not, do not. A scroll shares
+#             one with scrolls only.
 #
 # Requires: vitrin-shim, mock-core, input-echo-client (all built by
 # `meson compile -C build`); gtk-entry-probe for (C), which is built only
@@ -735,6 +736,27 @@ summary="$(grep '^SUMMARY ' "$APP_LOG")"
 [[ "$(field frame)" == 3 ]] \
 	|| fail "[k2] two scrolls in separate wire batches produced $(field frame) frames, expected 3: $summary"
 ok "the same two scrolls share one frame when batched and take one each when not"
+
+# A scroll in one frame with a motion is lost in GTK 4 (seat.h), and an agent
+# sends a move and a scroll one right after the other.
+cat >"$RUNTIME_DIR/k3.script" <<EOF
+delay 400
+motion 100 100 emulated
+delay 200
+motion 120 120 emulated
+scroll vertical -120 emulated
+scroll horizontal 240 emulated
+motion 140 140 emulated
+button 272 pressed emulated
+button 272 released emulated
+delay 400
+EOF
+run_scenario k3 "$RUNTIME_DIR/k3.script" timeout 12 "$ECHO_CLIENT" --run-ms 3000 --inset "$INSET"
+groups="$(sed -n 's/^IN pointer_\(motion\|axis\|button\|frame\)\( .*\)\{0,1\}$/\1/p' "$APP_LOG" | tr '\n' ' ')"
+want="motion frame axis axis frame motion button button frame "
+[[ "$groups" == *"$want" ]] \
+	|| fail "[k3] a move, two scrolls, a move and a click in one wire batch came as: $groups"
+ok "in one batch, scrolls and other pointer events take a frame each"
 
 echo
 echo "PASS: all P1.6.3 seat-input-replay acceptance checks green"

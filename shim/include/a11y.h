@@ -237,6 +237,22 @@
  * column moved from run to run; with it, the mirror's nodes equal a fresh
  * walk's on both pages (tests/a11y_silent.py replays the three shapes).
  *
+ * FOCUS LEFT WITHOUT A WORD. Firefox ESR 140.12 says which node the focus came
+ * to and never which one it left: measured 2026-12-29 on the coverage matrix's
+ * page, five clicks from field to field sent one state-changed:focused each,
+ * with detail1 1, and none with 0. The page and every field once clicked
+ * stayed focused in the mirror, and the core types into a node (type_into)
+ * only while it is the tree's one focused node, so it never did in a Firefox
+ * page. So when a node has gained focus, by a signal or by a read of its states
+ * (a field that is added with the focus in it), and the mirror holds more than
+ * one focused at the end of the round, each of them is asked for its states
+ * again. It asks and does not clear: whether an app has one focus or one a
+ * window is the app's to say. Quiet: until the answers are in, the core's tree
+ * has both focused, and the core types into neither. With the push held back
+ * it would have the old one alone, and a text for that would land in the new
+ * one. A gain while those reads are out is looked at once all of them have
+ * come back, so there is one a node at most.
+ *
  * What stays silent at the source, and no push model sees: a first name or
  * description (ATK, above); a removal no signal and no drop leads to --
  * GTK 3's packed child above, until its parent's next add or a climb; and
@@ -450,7 +466,9 @@ struct vitrin_a11y {
 	unsigned climbs;    /* climbs under way: at most VITRIN_A11Y_MAX_CLIMBS */
 	bool climb_cap_logged;
 	uint64_t refreshes; /* nodes a climb re-read whole */
-	uint64_t rechecks;  /* quiet re-reads for SILENT REMOVALS */
+	bool focus_came;     /* since the focused were last asked (FOCUS LEFT WITHOUT A WORD) */
+	unsigned refocusing; /* those reads not yet freed */
+	uint64_t rechecks;  /* quiet re-reads for SILENT REMOVALS, and of the focused */
 	uint64_t silent_drops; /* children a re-read found gone, never announced */
 	unsigned reveals;   /* ScrollTo calls not yet answered: at most VITRIN_A11Y_MAX_REVEALS */
 };

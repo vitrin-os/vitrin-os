@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `vitrin-native-demo`: an egui form that describes itself to Vitrin.
+//! `vitrin-native-demo`: an egui app that describes itself to Vitrin.
 //!
 //! P2.5.4. A three-field form and a submit button, drawn by egui and shown
 //! as a plain Wayland client of its shim: `wl_shm` buffers, one
@@ -16,6 +16,12 @@
 //! bytes change), and it is what a toolkit that rebuilds its tree each frame
 //! does.
 //!
+//! With `--rows N` it shows a list of N rows instead of the form, and draws
+//! those in view. It binds version 2 of the manager, so the shim can ask it
+//! for rows it has not drawn (P2.5.7, `src/list.rs`). `--mute` makes it an
+//! app that never answers such an ask, for the gate that holds the core and
+//! the SDK to what they promise of one; it is otherwise as alive as before.
+//!
 //! Lines on stdout, one fact each, for the launcher and the gates to read:
 //!
 //! - `TREE frame=N size=S nodes=K digest=HEX16`: a tree whose bytes differ
@@ -28,7 +34,11 @@
 //!   commits after the first with no content change, and how many of their
 //!   trees differed from the first's bytes. Then the app exits.
 //! - `SUBMITTED name=... email=... city=...`: the submit button was pressed.
+//! - `ROWS first=F count=C sent=K`: the app was asked for C rows from F on and
+//!   handed over K; `sent=none` when the ask named no list of the app's, and
+//!   `sent=nothing` when it did not answer (`--mute`).
 
+mod list;
 mod render;
 mod tree;
 mod xkb;
@@ -40,7 +50,9 @@ use std::os::unix::fs::FileExt;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, ViewportId};
+use egui::{
+    Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput, Rect, TouchPhase, ViewportId,
+};
 use rustix::fs::{MemfdFlags, SealFlags};
 use vitrin_protocol::tree::Tree;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
@@ -83,12 +95,16 @@ const FONT: &[u8] =
 struct Options {
     repaints: Option<u32>,
     receipt: Option<String>,
+    rows: Option<u32>,
+    mute: bool,
 }
 
 fn parse_args() -> Result<Options, String> {
     let mut opts = Options {
         repaints: None,
         receipt: None,
+        rows: None,
+        mute: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -101,8 +117,15 @@ fn parse_args() -> Result<Options, String> {
                 );
             }
             "--receipt" => opts.receipt = Some(args.next().ok_or("--receipt needs a path")?),
+            "--rows" => {
+                let n = args.next().ok_or("--rows needs a count")?;
+                opts.rows = Some(n.parse().map_err(|_| format!("--rows {n}: not a count"))?);
+            }
+            "--mute" => opts.mute = true,
             "-h" | "--help" => {
-                return Err("usage: vitrin-native-demo [--repaints N] [--receipt PATH]".into())
+                return Err("usage: vitrin-native-demo [--repaints N] [--receipt PATH] \
+                            [--rows N [--mute]]"
+                    .into())
             }
             other => return Err(format!("unknown argument {other}")),
         }
@@ -167,6 +190,12 @@ impl Form {
     }
 }
 
+/// What the window shows.
+enum Page {
+    Form(Form),
+    List(list::List),
+}
+
 struct Buffer {
     buffer: wl_buffer::WlBuffer,
     file: File,
@@ -188,7 +217,7 @@ struct App {
 
     ctx: egui::Context,
     painter: render::Painter,
-    form: Form,
+    page: Page,
     started: Instant,
     events: Vec<Event>,
     modifiers: Modifiers,
@@ -305,8 +334,11 @@ impl App {
             ..RawInput::default()
         };
         let mut submitted = None;
-        let form = &mut self.form;
-        let output = self.ctx.run_ui(input, |ui| submitted = form.ui(ui));
+        let page = &mut self.page;
+        let output = self.ctx.run_ui(input, |ui| match page {
+            Page::Form(form) => submitted = form.ui(ui),
+            Page::List(list) => list.ui(ui),
+        });
         if let Some(line) = submitted {
             say(&format!("SUBMITTED {line}"));
             if let Some(path) = &self.opts.receipt {
@@ -381,6 +413,44 @@ impl App {
         };
     }
 
+    /// Answers one `rows_requested` from the list's data. No pass runs and
+    /// nothing is committed: the window is not touched because it was asked.
+    fn hand_over(
+        &self,
+        semantic: &VitrinSemanticSurfaceV1,
+        serial: u32,
+        container: &[u8],
+        first: u32,
+        count: u32,
+    ) {
+        let ask = format!("ROWS first={first} count={count}");
+        if self.opts.mute {
+            say(&format!("{ask} sent=nothing"));
+            return;
+        }
+        let tree = match &self.page {
+            Page::List(list) => list.answer(container, first, count),
+            Page::Form(_) => list::nothing(),
+        };
+        let bytes = tree.encode();
+        match sealed_memfd(&bytes) {
+            Ok(fd) => semantic.set_rows(
+                serial,
+                fd.as_fd(),
+                bytes.len() as u32,
+                vitrin_semantic_surface_v1::Format::CanonicalV1,
+            ),
+            Err(e) => {
+                eprintln!("vitrin-native-demo: cannot seal the rows' memfd: {e}");
+                return;
+            }
+        }
+        match tree.nodes.get(&tree.root) {
+            Some(list) => say(&format!("{ask} sent={}", list.children.len())),
+            None => say(&format!("{ask} sent=none")),
+        }
+    }
+
     /// The stdout lines about the tree this frame set.
     fn account(&mut self, payload: Option<Vec<u8>>) {
         let Some(bytes) = payload else { return };
@@ -396,7 +466,9 @@ impl App {
             ));
         }
         if self.first_tree.is_none() {
-            say(&controls_line(&bytes));
+            if matches!(self.page, Page::Form(_)) {
+                say(&controls_line(&bytes));
+            }
             self.first_tree = Some(bytes.clone());
         } else if self.opts.repaints.is_some_and(|n| self.repaints_done < n) {
             self.repaints_done += 1;
@@ -507,7 +579,9 @@ fn run(opts: Options) -> Result<(), String> {
         .bind(&qh, 1..=6, ())
         .map_err(|e| format!("xdg_wm_base: {e}"))?;
     let _seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=7, ()).ok();
-    let manager: Option<VitrinSemanticManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
+    // Version 2 is the offer to hand rows over; a shim that has only version 1
+    // gets the same window and never asks.
+    let manager: Option<VitrinSemanticManagerV1> = globals.bind(&qh, 1..=2, ()).ok();
     if manager.is_none() {
         eprintln!(
             "vitrin-native-demo: the compositor does not offer vitrin_semantic_manager_v1; \
@@ -554,7 +628,10 @@ fn run(opts: Options) -> Result<(), String> {
         frame_pending: None,
         ctx,
         painter: render::Painter::default(),
-        form: Form::default(),
+        page: match opts.rows {
+            Some(total) => Page::List(list::List::new(total)),
+            None => Page::Form(Form::default()),
+        },
         started: Instant::now(),
         events: Vec::new(),
         modifiers: Modifiers::default(),
@@ -634,7 +711,25 @@ delegate_noop!(App: ignore wl_surface::WlSurface);
 delegate_noop!(App: ignore wl_shm::WlShm);
 delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(App: ignore VitrinSemanticManagerV1);
-delegate_noop!(App: ignore VitrinSemanticSurfaceV1);
+
+impl Dispatch<VitrinSemanticSurfaceV1, ()> for App {
+    fn event(
+        app: &mut Self,
+        semantic: &VitrinSemanticSurfaceV1,
+        event: vitrin_semantic_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let vitrin_semantic_surface_v1::Event::RowsRequested {
+            serial,
+            container,
+            first,
+            count,
+        } = event;
+        app.hand_over(semantic, serial, &container, first, count);
+    }
+}
 
 impl Dispatch<wl_buffer::WlBuffer, ()> for App {
     fn event(
@@ -786,6 +881,17 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                     modifiers: app.modifiers,
                 });
             }
+            wl_pointer::Event::Axis {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                value,
+                ..
+            } => app.events.push(Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                // Wayland's is the way the view goes, egui's the content's.
+                delta: egui::vec2(0.0, -value as f32),
+                phase: TouchPhase::Move,
+                modifiers: app.modifiers,
+            }),
             _ => return,
         }
         app.dirty = true;

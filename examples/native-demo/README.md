@@ -19,6 +19,9 @@ With `--no-upstream` the shim talks to no core: it is the app's only
 counterpart, and its ledger is the only account of what the app sent.
 ★P2.5.5's gate runs the same binary under the shipped `vitrind`.
 
+With `--rows N` the window shows a list of N contacts instead of the form
+([below](#the-list-and-the-rows-it-has-not-drawn)).
+
 ## What the tree is
 
 egui keeps an AccessKit tree of every widget it draws, and hands over the
@@ -62,13 +65,36 @@ holds two accounts of the run to each other:
 The digest is FNV-1a 64, which the shim computes itself from the bytes it
 reads off the app's memfd, so the two columns are independent accounts.
 
+## The list, and the rows it has not drawn
+
+`--rows 10000` is a virtualized list, as every toolkit draws a long one: egui
+builds widgets for the rows in view, some 17 of 10,000, and the wheel moves the
+view. The tree has nodes for those. The list says how many rows there are
+(`size_of_set`), and each row its place (`position_in_set`, from 0).
+
+The app binds version 2 of `vitrin_semantic_manager_v1`, so it can be asked for
+the others (P2.5.7,
+[page 15](../../docs/protocol/15-vitrin-semantic-v1.md#rows_requested)).
+[`src/list.rs`](src/list.rs) answers `rows_requested` from the data the list is
+drawn from: a tree with the list as its root, the rows as its children, and no
+bounds on any of them. No egui pass runs, and nothing is committed. What an app
+has to get right is that a row has the same `source_key` there as on screen. Here
+both are the row's egui id, which is made of its place alone. The form answers
+every ask with the empty tree: it has no list.
+
+`--mute` leaves every ask unanswered, for
+[`test_real_native_rows.py`](../../tests/integration/test_real_native_rows.py),
+which holds the core and the SDK to what they promise of such an app.
+
 ## Lines it prints
 
 `TREE frame=N size=S nodes=K digest=HEX16` whenever the tree's bytes change,
 `CONTROLS ...` once, `REPAINTS ...` with `--repaints`, and
 `SUBMITTED name=... email=... city=...` when Submit is pressed (spaces in a
 value are written `\s`). `--receipt PATH` writes the submission's line to
-`PATH` as well.
+`PATH` as well. `ROWS first=F count=C sent=K` for each time it was asked for rows:
+`sent=none` when it has no such list, and `sent=nothing` with `--mute`. The list
+prints no `CONTROLS`.
 
 ## How it is built, and why
 

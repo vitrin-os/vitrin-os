@@ -243,7 +243,7 @@ The delivery half of [`vitrin_view.request_rows`](06-vitrin_view.md#request_rows
 
 The container is named by its `source_key`, in the spelling [`vitrin_shim_seat.reveal_node`](11-vitrin_shim_seat.md#reveal_node) uses and for the same reason: the key is the shim's own name for the node, handed back unread, so the shim needs no memory of which tree an id came from.
 
-The shim owes the answer for as long as its app does, and sets no time of its own, because the core stops waiting by itself. The core MUST NOT have more than **16** of these unanswered on one surface, and MUST NOT send another while one that it stopped waiting for is unanswered.
+The shim owes the answer for as long as its app does, and sets no time of its own, because the core stops waiting by itself. The core MUST NOT have more than **16** of these unanswered on one surface, and MUST NOT send another while one whose time ran out is unanswered.
 
 **Served status.** Served since P2.5.7. The reference shim asks the front toplevel's app if it bound [`vitrin-semantic-v1`](15-vitrin-semantic-v1.md) at version 2 and set the tree, and otherwise declines. A tree its accessibility bridge wrote is declined too, so the rows of such an app are read by scrolling.
 

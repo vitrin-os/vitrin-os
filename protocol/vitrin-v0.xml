@@ -1928,7 +1928,7 @@
         the app nothing. An app that let one ask run out is asked nothing
         more until it has answered that one, and until then every
         request_rows on its view is answered timed_out at once. The
-        reference core waits 5 seconds, and lets a connection have 4
+        reference core gives an app 5 seconds, and lets a connection have 4
         unanswered and a view 16.
 
         node_id 0, a count that is not 1 to 4096, and a first and count
@@ -3690,7 +3690,7 @@
         The shim owes the answer for as long as its app does, and sets no
         time of its own: the core stops waiting by itself. The core MUST NOT
         have more than 16 of these unanswered on one surface, and MUST NOT
-        send another while one that it stopped waiting for is unanswered.
+        send another while one whose time ran out is unanswered.
       </description>
       <arg name="serial" type="uint" summary="names this ask; strictly increasing on one connection"/>
       <arg name="source_key" type="string" summary="the container's source_key, in lowercase hex (max 510 bytes)"/>

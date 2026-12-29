@@ -130,7 +130,7 @@ Asks the app for a range of a list's rows, drawn or not (P2.5.7). A tree holds t
 
 **Fatal and recoverable.** `node_id` `0`, a `count` that is not 1 to 4096, and a `first` and `count` whose sum is over `0xffffffff` are fatal `invalid_argument`: a client could have known. A `node_id` that the view's tree does not hold is not, because the tree moves on under a client. It is answered `gone`.
 
-**Served status.** Served since P2.5.7. The reference core waits **5 seconds** for an app, lets one connection have **4** unanswered and one view **16**. It reads an answer off the thread that serves everyone, and charges its nodes to the grant that asked, against the 131 072 a second that [`observe_tree`](#observe_tree-since-2) states for the nodes compared: a grant past it is refused `rate_limited` with the time to wait. The flight recorder journals the use as it does an `observe_tree`, and then how it ended: the digest and the row count of what was served, or the reason there was nothing.
+**Served status.** Served since P2.5.7. The reference core gives an app **5 seconds** (and may notice up to a second late that they are over), lets one connection have **4** unanswered and one view **16**. It reads an answer off the thread that serves everyone, and charges its nodes to the grant that asked, against the 131 072 a second that [`observe_tree`](#observe_tree-since-2) states for the nodes compared: a grant past it is refused `rate_limited` with the time to wait. The flight recorder journals the use as it does an `observe_tree`, and then how it ended: the digest and the row count of what was served, or the reason there was nothing.
 
 ## Events
 

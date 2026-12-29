@@ -1888,7 +1888,8 @@ static int on_scroll_to_reply(sd_bus_message *m, void *userdata, sd_bus_error *r
 
 const char *vitrin_a11y_reveal(struct vitrin_shim *s, const char *hex, size_t len) {
 	/* The key is the bus name, a NUL and the path (a11y_norm.c), so with one
-	 * more NUL it is two C strings. */
+	 * more NUL it is two C strings. The key of a long text's run goes on after
+	 * the path: a run is no object of the app's, and no_such_node below. */
 	char key[VITRIN_TREE_MAX_SOURCE_KEY + 1];
 	size_t n = len / 2;
 	if (len % 2 != 0 || n > VITRIN_TREE_MAX_SOURCE_KEY) {

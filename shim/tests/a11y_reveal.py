@@ -9,8 +9,9 @@ which writes down every ScrollTo it is called with, and checks both halves:
   asked      a node with the Component interface, named by its key, gets one
              ScrollTo with type 6 (ANYWHERE);
   not asked  a node without Component, a key no node of the mirror has (the
-             app's own object by a path it never listed, and a native tree's
-             key with no NUL in it), and a key that is not hex. The shim calls
+             app's own object by a path it never listed, a run of a node's
+             text, and a native tree's key with no NUL in it), and a key that
+             is not hex. The shim calls
              nothing and carries on: a good key works again after them;
   not flooded  a button that never answers ScrollTo is asked MAX_REVEALS times
              and no more, also after the shim's own calls would have timed out
@@ -74,6 +75,8 @@ def main():
          lambda bus, n: b"%s\0%s" % (bus, n["Not Secure"])),
         ("an object the app never listed", "no_such_node",
          lambda bus, n: b"%s\0%s" % (bus, silent.PREFIX.encode() + b"unlisted")),
+        ("a run of a long text", "no_such_node",
+         lambda bus, n: b"%s\0%s\0001" % (bus, n["Reload"])),
         ("a native tree's key", "no_such_node", lambda bus, n: b"save-button"),
         ("a key that is not hex", "malformed_key", lambda bus, n: None),
         ("another toolbar button", "ok", lambda bus, n: b"%s\0%s" % (bus, n["Back"])),

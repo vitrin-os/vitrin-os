@@ -783,9 +783,23 @@ authority it cannot narrow: arranging, focusing or launching the realm,
 designating a file to it and opening a connection all act on the realm, not on
 an element of it.
 
-**Admission does not look the id up.** Whether the node exists is not asked at
-admission, so a petition is no probe of the tree, and the answer would be stale
-by the first use in any case.
+**Admission does not answer whether the id exists.** A petition is no probe of
+the tree: one for a node that no tree of the view holds is admitted, prompted
+and resolved like any other, and the grant covers nothing, ever. What the core
+does keep, silently, is the text that named the node when the petition arrived
+(next).
+
+**The grant is for the node as it was named.** An app may keep a toolkit object
+and draw another element into it: a list that recycles its rows draws row 4
+into the objects of row 5, and "Delete" keeps its id. So a `node:` grant covers
+its node only while the text that names it is the text that named it when the
+petition arrived. That text is what [`click_node`](07-vitrin_actuator_pointer.md#click_node-since-2)
+judges a changed name by: the node's own name, its ancestors' names, the
+headings in them, and all the text of the row, item or dialog it is or is in.
+While it differs, the grant covers what a grant over a node that is gone
+covers: nothing. When it is the same again, so is the coverage. The text is
+taken when the petition arrives and not at approval, so a change made behind the
+prompt leaves a grant that covers nothing, never one over the new element.
 
 **What the node covers is read at each use**, from the tree the view holds
 then, never fixed at the grant: the node and its descendants, each at its
@@ -847,12 +861,14 @@ Consequences worth stating rather than deriving:
   is redacted down to them; one whose bounds overstate it uncovers pixels the
   app drew there itself. Nothing an app states reaches past its own surface:
   not the trusted band, not the letterbox, never another realm.
-- **A node is a toolkit object, not a row of data.** An app may draw another
-  row into the same objects. The core cannot see that the object now stands for
-  something else, so the node, and a grant on it, stay. An act at the epoch
-  observed before is `stale`; one at a fresh epoch is judged against the
-  element that is there now. A grant meant for one row of a list that recycles
-  its rows covers whatever row is drawn there.
+- **A grant can lapse while its element is still there.** A button that turns
+  from "Play" to "Pause", or a row that gains a badge, is named by other text,
+  and the grant covers nothing until the old text is back. An agent that needs
+  the element under its new name asks for a new grant. A grant over a container
+  that is no item (a toolbar, a list) is not touched by what its children say.
+- **A change the text does not show is not seen.** Two rows with the same text,
+  or an element told apart only by plain text beside it outside any row, item or
+  dialog, are one element to this rule, as they are to `click_node`'s.
 - **Rectangles, not masks.** Another element the app draws inside the granted
   rectangles (a popup, an overlapping sibling) is visible there, and a pointer
   there reaches it.
@@ -867,10 +883,12 @@ Consequences worth stating rather than deriving:
 - **Return acts on the focused element, and may reach past it.** A closing
   newline is delivered, and in many apps it submits the form around the field.
   `actuate_text` over a field is authority to do that.
-- **The consent card does not name the node.** It names the principal, the
-  realm and the verbs, so what the human approves reads as the whole realm and
-  the grant is narrower than the card: the safe direction, and still a card
-  that says less than the grant means.
+- **The consent card says that it is for one element, and not which by name.**
+  It shows the node's id and, for the common roles, the role the app gives it,
+  as the app's claim: "node 42 and everything inside it. The app says it is a
+  button". The element's text is the app's own and is not on the card, so a human
+  who has to know which button it is does not learn it there. A node the view
+  does not hold is said to be absent.
 
 #### Defined but unserved
 

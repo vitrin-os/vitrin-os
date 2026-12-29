@@ -33,7 +33,9 @@ A row in the core's grant table:
   element contains (`node:ID`, served since P2.2.6): outside the element a
   capture is blacked out, the tree stops at it, and a click or keystroke is
   refused. What the app has just drawn is black too, and after an element moved
-  the whole capture is, until its shim has checked where the element is now. Text for that element may not contain a
+  the whole capture is, until its shim has checked where the element is now. The grant is for the element
+  as it was named when asked for: while an app draws another row into it, the
+  grant covers nothing. Text for that element may not contain a
   Tab, which would carry the rest of it into the next one.
 <!-- vitrin-verb-set: unserved-verbs = observe_cursor | count: one -->
 - **verbs** — which actions. `observe`, `actuate.pointer`, `actuate.text`, the

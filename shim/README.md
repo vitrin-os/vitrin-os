@@ -540,7 +540,7 @@ SKIP without `python3-gi`.
 replayed app under a mock core that answers every frame late. It fails if the
 bridge says its tree describes the frame (`mark_described`) while the shim
 still holds the frame callback the app waits for to draw what it has laid out,
-and if it never says so to an app that keeps asking for callbacks.
+if it takes a button for settled meanwhile, and if it never says so to an app that keeps asking for callbacks.
 
 `a11y-reveal-node` (P2.3.9) is [`tests/a11y_reveal.py`](tests/a11y_reveal.py):
 the same replayed app, asked through the mock core's `reveal_node` event to

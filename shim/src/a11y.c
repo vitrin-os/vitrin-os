@@ -736,6 +736,9 @@ static int on_relayout_timer(void *data) {
 	a->settle_at = 0;
 	a->swept_at = now_ms();
 	a->sweep_clean = true;
+	/* IN TRANSITION: only a sweep the app could have moved before counts. */
+	a->sweep_counts = a->freed || !vitrin_upstream_app_held(s);
+	a->freed = false;
 	a->relayouts++;
 	for (size_t i = 0; i < a->cap; i++) {
 		struct vitrin_a11y_node *n = a->slots[i];
@@ -974,14 +977,16 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 		bool marked = false;
 		if (c->sweep && r > 0) {
 			/* IN TRANSITION (a11y.h): marked by a move, settled by
-			 * VITRIN_A11Y_SETTLE_READS still reads in a row. */
+			 * VITRIN_A11Y_SETTLE_READS still reads in a row, of the ones
+			 * the app was free to draw before. */
 			if (moved) {
 				n->still = 0;
 				if (!n->moving) {
 					n->moving = marked = true;
 					a->transitions++;
 				}
-			} else if (n->moving && ++n->still >= VITRIN_A11Y_SETTLE_READS) {
+			} else if (n->moving && a->sweep_counts &&
+					++n->still >= VITRIN_A11Y_SETTLE_READS) {
 				n->moving = false;
 				n->still = 0;
 				marked = true;
@@ -1992,6 +1997,7 @@ void vitrin_a11y_frame_drawn(struct vitrin_shim *s, bool changed) {
 }
 
 void vitrin_a11y_frame_relayed(struct vitrin_shim *s) {
+	s->a11y.freed = true;
 	if (s->a11y.free_at == 0) {
 		s->a11y.free_at = now_ms();
 	}

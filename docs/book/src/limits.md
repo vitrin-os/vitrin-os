@@ -2106,9 +2106,23 @@ aimed at the button as it was observed, when the change is in the button's own
 name, in the name or a heading of something it is inside, or anywhere in the
 row, list item or dialog it is in. It does not see a change in plain text
 beside the button anywhere else, because a clock beside a button looks the same
-and would leave the button refused for as long as it runs. And a `node:` grant
-stays on the button through such a change: a grant given for one row of a list
-that recycles its rows covers whichever row is drawn there next.
+and would leave the button refused for as long as it runs. A `node:` grant is
+held to the same text: it covers its element only while that text is what it was
+when the grant was asked for, so a grant for one row of a list does not pass to
+the next row drawn there. It has the same blind spot, and a price: a button that
+turns from "Play" to "Pause" is out of the grant until it says "Play" again.
+
+**The consent card does not say which button.** A request for one element shows
+that it is for one, its number, and what kind of element the app says it is. The
+words on the element are the app's, and are kept off the card so that no app can
+write on it. Two requests for two different buttons differ on the card only by
+the number.
+
+**A slow app can look still.** An element is taken to have stopped moving when
+two readings in a row, a tenth of a second or more apart, find it in place, and
+the app was free to draw before each. An app that stalls for longer than that in
+the middle of an animation, with nothing holding it back, looks the same as one
+that has finished, and a click aimed at the element then can miss it.
 
 **Bringing an element into view is a request the app may ignore.** An agent can
 name an element that is not on screen and ask for it to be scrolled into view

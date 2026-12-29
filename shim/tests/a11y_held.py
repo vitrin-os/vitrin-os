@@ -15,6 +15,10 @@ settle a move take. Right after a commit, so with the whole hold ahead, the
 app's buttons move and its surface is told to draw. From the commit that brings
 the moved tree on, no commit may carry the mark until the drawing has gone up.
 
+Nor may a button count as settled before the app has had that callback (a11y.h,
+IN TRANSITION): it stands still for the same reason, and an act aimed at it would
+be performed.
+
 Then the mark must come, though the app never stops asking for callbacks: a
 bridge that never says it would pass the first check and serve nobody.
 
@@ -60,6 +64,16 @@ def wait(ctx, start, want, what, timeout=15.0):
         time.sleep(0.01)
 
 
+def answered(ctx):
+    """How many frames the core has answered."""
+    with open(os.path.join(ctx["rt"], "core.log"), "rb") as f:
+        return f.read().count(b"EV frame_done ")
+
+
+def header(ctx):
+    return conv.read_mirror(ctx["mirror"])[0]
+
+
 def drew(name, ev):
     return name == "commit" and int(ev["damage_area"]) > 0
 
@@ -98,8 +112,23 @@ def main():
             # commit just now means the callback after it is HOLD_MS away.
             seen = len(events(ctx))
             wait(ctx, seen, lambda name, ev: name == "commit", "the app's next commit")
+            before = header(ctx)["settled"]
             silent.send(ctx, "move draw", state)
             tree = wait(ctx, seen, lambda name, ev: name == "push_tree", "the moved tree")
+            # Nothing may settle until the core has answered a frame once more
+            # and the app has had its callback. The count is read first, so a
+            # button settled just after that is no failure.
+            released, deadline = answered(ctx), time.monotonic() + 15.0
+            while True:
+                settled = header(ctx)["settled"] - before
+                if answered(ctx) > released:
+                    break
+                if settled:
+                    conv.fail("round %d: %d node(s) settled while the shim held the app's "
+                              "frame callback" % (n, settled), ctx)
+                if time.monotonic() > deadline:
+                    conv.fail("round %d: the core never answered the frame" % n, ctx)
+                time.sleep(0.01)
             drawn = wait(ctx, tree, drew, "the drawing of the move")
             early = [ev for name, ev in events(ctx)[tree:drawn + 1] if marked(name, ev)]
             if early:

@@ -401,6 +401,8 @@ class RealNodeStability(FirefoxRealm):
         core.terminate()
 
     def test_a_redrawn_rows_button_is_stale_at_the_observed_epoch(self):
+        import vitrin_os
+
         core, conn, grant, obs = self._traps()
 
         def remove_of(row):
@@ -413,6 +415,14 @@ class RealNodeStability(FirefoxRealm):
 
         held = remove_of("Row 2")(obs.tree)
         self.assertIsNotNone(held, "no Remove beside Row 2")
+        # A grant for that one button, asked for while the row says "Row 2".
+        scoped = conn.request_grant(
+            realm="realm-0",
+            resource=f"node:{held.id}",
+            verbs=vitrin_os.Verb.OBSERVE | vitrin_os.Verb.ACTUATE_POINTER,
+            persistence=vitrin_os.Persistence.WHILE_RUNNING,
+        ).await_consent()
+        self.assertEqual(scoped.observe_tree().tree.root.id, held.id)
         self.click(grant, obs.tree, obs.tree.find("button", "Redraw rows"))
         now = self.settle(grant, lambda t: remove_of("New mail")(t) is not None, QUIET_S, STEP_S,
                           "the redrawn rows")
@@ -424,6 +434,12 @@ class RealNodeStability(FirefoxRealm):
               f"Remove of Row 1 at {now.version}", flush=True)
         with self.assertRaises(StaleEpoch):
             grant.actuate(click(held.id), expected_epoch=obs.version)
+        # The grant for Row 2's button is none for Row 1's, however freshly
+        # its holder looks.
+        with self.assertRaises(errors.NotGranted):
+            scoped.actuate(click(held.id), expected_epoch=now.version)
+        self.assertEqual(len(scoped.observe_tree().tree.nodes), 0,
+                         "a grant for Row 2's Remove shows Row 1's")
         time.sleep(QUIET_S)
         self.assertIsNotNone(text_of(grant.observe_tree().tree, "receipt:0:"),
                              "an act aimed at Row 2's Remove reached the page")

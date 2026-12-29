@@ -99,6 +99,30 @@ What the numbers say:
   for two reads to agree, the mark cleared too early in 11 of 100 slides,
   and in one of them the act the core then performed landed off Mover. The
   page's receipt caught it. Two reads in a row is the rule that passed.
+- **A read counts only if the app was free to draw before it** (since
+  2026-12-29). Two reads were still not enough on an overloaded machine; the
+  next section has the numbers.
+
+## On an overloaded machine
+
+Measured on 2026-12-29 on a laptop (Firefox ESR 140.12.0esr, software
+rendering, debug `vitrind`): twelve runs at once on two CPUs, so six realms to a
+CPU, of the same test with fewer trials.
+
+| Measure | Two still reads | ... each with the app free to draw before it |
+|---|---|---|
+| Slides | 288 | 124 |
+| Never seen marked by the watcher | 270 | 4 |
+| Acts performed on Mover | 18 | 120 |
+| ... of them landed off it | **17** | **0** |
+
+The shim's log says why. Firefox steps an animation at its
+`wl_surface.frame` callbacks. The core answered so late that the shim held the
+callback for a quarter of a second at a time, and both reads fell inside one
+hold, so Mover was "settled" at nearly every step of its slide. That stillness
+was the shim's own doing. A still read now counts only if the shim answered a
+callback since the sweep before it, or holds none. Two of them then have a whole
+frame of the app's between them.
 
 ## What this does not cover
 

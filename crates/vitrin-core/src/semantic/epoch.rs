@@ -172,10 +172,11 @@ use vitrin_protocol::tree::Node;
 
 use super::delta::TreeHistory;
 use super::identity::{Identity, Tier};
-use super::naming::Namings;
+use super::naming::Naming;
 use super::runs::same_text;
 use super::scope::{same_places, TreeIndex};
 use super::{ReadTree, Tree, EMPTY_TREE};
+use crate::grants::{NodeSelector, NodeTarget, SeenNode};
 
 /// What moved a view's epoch. Carried to the trace log only: every cause
 /// moves the same counter by the same step.
@@ -489,6 +490,7 @@ fn parents(tree: &Tree) -> HashMap<u32, u32> {
 fn node_epochs(
     prev: Option<&Current>,
     new: &Tree,
+    new_namings: &HashMap<u32, Naming>,
     counts: &mut InvalidationCounts,
 ) -> BTreeMap<u32, NodeEpoch> {
     let inserted = NodeEpoch {
@@ -502,9 +504,6 @@ fn node_epochs(
     };
     let old_tree = &prev.tree.tree;
     let old_parents = parents(old_tree);
-    let mut namings = Namings::default();
-    let old_naming = namings.of(old_tree);
-    let new_naming = namings.of(new);
     let mut out = BTreeMap::new();
     for (&id, node) in &new.nodes {
         let epoch = match (old_tree.nodes.get(&id), prev.node_epochs.get(&id)) {
@@ -514,7 +513,7 @@ fn node_epochs(
                     old_parents.get(&id).copied(),
                     node,
                     new_parents.get(&id).copied(),
-                    old_naming.get(&id) != new_naming.get(&id),
+                    prev.namings.get(&id) != new_namings.get(&id),
                     is_text_target(node.role) && !same_text(old_tree, old, new, node),
                 );
                 if classes.is_empty() {
@@ -599,6 +598,8 @@ struct Current {
     /// The span, in epochs, of the last transition of every other node that
     /// has had one, by core id.
     spans: BTreeMap<u32, u32>,
+    /// What names every node, by core id ([`super::naming`]).
+    namings: HashMap<u32, Naming>,
     /// What judging a use reads of `tree`.
     index: TreeIndex,
 }
@@ -745,7 +746,8 @@ impl LatchBase {
             invalidated = rebound.invalidated.len(),
             "node identity"
         );
-        let node_epochs = node_epochs(prev.as_deref(), &rebound.tree, &mut counts);
+        let namings = Naming::of(&rebound.tree);
+        let node_epochs = node_epochs(prev.as_deref(), &rebound.tree, &namings, &mut counts);
         let (transitions, settled) = transitions(prev.as_deref(), &rebound.tree, &mut counts);
         let spans = prev
             .iter()
@@ -774,6 +776,7 @@ impl LatchBase {
                 transitions,
                 settled,
                 spans,
+                namings,
             }),
             counts,
         }
@@ -961,6 +964,34 @@ impl TreeSlot {
     /// loop, and dropped with it, so a use never pays for the tree's size.
     pub fn index(&self) -> Option<&TreeIndex> {
         self.current.as_ref().map(|c| &c.index)
+    }
+
+    /// Node `node` as the tree has it now, for a petition over it: a target
+    /// that is good for as long as the same text names the node. One the tree
+    /// does not hold gives a target that covers nothing.
+    pub fn target(&self, node: NodeSelector) -> NodeTarget {
+        let current = self.current.as_ref();
+        let seen = current.and_then(|c| {
+            Some(SeenNode {
+                role: c.tree.tree.nodes.get(&node.id())?.role,
+                naming: *c.namings.get(&node.id())?,
+            })
+        });
+        NodeTarget {
+            selector: node,
+            seen,
+        }
+    }
+
+    /// Whether what `target` names is still what it was asked for as: in the
+    /// tree, and named by the text that named it then. While it is not, a
+    /// grant over it covers nothing.
+    pub fn still_names(&self, target: NodeTarget) -> bool {
+        let now = self
+            .current
+            .as_ref()
+            .and_then(|c| c.namings.get(&target.selector.id()));
+        now.is_some() && now == target.seen.as_ref().map(|s| &s.naming)
     }
 
     /// The source key that names `node` to the shim that pushed the tree

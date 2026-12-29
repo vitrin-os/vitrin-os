@@ -50,6 +50,9 @@ ROWS = 10_000
 APP_DEADLINE_S = 5.0
 #: A capture that had waited for the app would have taken most of those 5 s.
 RESPONSIVE_S = APP_DEADLINE_S / 2
+#: A window that has just mapped still repaints. After this long without a change
+#: it is at rest, and what changes later is a test's own doing.
+AT_REST_S = 1.0
 
 
 def request_rows_entries(core) -> list[tuple[str, int | None]]:
@@ -59,17 +62,23 @@ def request_rows_entries(core) -> list[tuple[str, int | None]]:
 
 class RealNativeRows(native.NativeRealm):
     def boot_list(self, *args: str):
-        """The list in a realm, a grant to observe it, and the list's node."""
+        """The list in a realm, a grant to observe it, and the list's node, once
+        the view is at rest."""
         core = self.boot("--rows", str(ROWS), *args)
         grant = whole_realm_grant(core.connect(), verbs=("observe",))
         capture_when_ready(grant, timeout=native.FIRST_TREE_S)
-        deadline = time.monotonic() + native.FIRST_TREE_S
-        while True:
-            listed = grant.observe().tree.find(role="list", name="Contacts")
-            if listed is not None:
-                break
-            self.assertLess(time.monotonic(), deadline, "the app's list never reached the core")
+        since = time.monotonic()
+        deadline = since + native.FIRST_TREE_S
+        listed = epoch = None
+        while listed is None or time.monotonic() - since < AT_REST_S:
+            self.assertLess(
+                time.monotonic(), deadline, f"no list at rest in the core: {listed}, epoch {epoch}"
+            )
             time.sleep(0.1)
+            view = grant.observe()
+            listed = view.tree.find(role="list", name="Contacts")
+            if view.epoch != epoch:
+                epoch, since = view.epoch, time.monotonic()
         self.assertEqual(listed.rows.total, ROWS)
         self.assertLess(listed.rows.present, 60, "every row is in the tree: nothing is shown")
         return core, grant, listed

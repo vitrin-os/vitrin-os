@@ -411,7 +411,7 @@ jobs:
         # test here; what a second itemised census would add is a block
         # readers learn to scroll past.
         #
-        # The THIRTEEN steps in this workflow that DO name a filter each carry
+        # The FOURTEEN steps in this workflow that DO name a filter each carry
         # their own floor, because for them "matched nothing" and "passed"
         # print the same exit code:
         #
@@ -450,6 +450,9 @@ jobs:
         #   * `integration`'s reveal gate (P2.3.9), which filters
         #     `unittest discover` to `test_real_reveal_node.py` and asserts
         #     `Ran N` with N >= 3, its three apps, for the same reason.
+        #   * `integration`'s whole-list gate (P2.2.11), which filters
+        #     `unittest discover` to `test_real_rows.py` and asserts `Ran N`
+        #     with N >= 8 the same way, for the same reason.
         #   * `integration`'s epoch/CAS gate (★P2.3.7), which filters
         #     `unittest discover` to `test_real_epoch_cas.py` and asserts
         #     `Ran N` with N >= 1 the same way, for the same reason.
@@ -1444,7 +1447,8 @@ jobs:
     # Qt 6, GPUI) each in a realm under the shipped vitrind and the real
     # shim, renders the page from what it measured, and diffs it against the
     # published copy: any drift fails. test_real_long_text.py (P2.2.9, #408)
-    # runs here too, on the GTK 4 and GPUI apps. The job runs in the image the
+    # runs here too, on the GTK 4 and GPUI apps, and so does the Qt Quick list
+    # of test_real_rows.py (P2.2.11, #415). The job runs in the image the
     # toolkit pins name (VITRIN_TOOLKITS_RUNNER), and the container is allowed
     # to make the namespaces a realm is.
     name: semantic-coverage (the five-toolkit matrix, regenerated and diffed)
@@ -1548,7 +1552,8 @@ jobs:
           # container, they would take DNS from every step after this one.
           unshare --mount --propagation private sh -c '
             umount /etc/hosts /etc/hostname /etc/resolv.conf || true
-            exec python3 -m unittest -v test_semantic_coverage test_real_long_text'
+            exec python3 -m unittest -v test_semantic_coverage test_real_long_text \
+              test_real_rows.RowsInQtQuick'
 
       - name: The published page is the regenerated page
         run: diff -u docs/book/src/semantic-coverage.md "${RUNNER_TEMP}/semantic-coverage.md"
@@ -1977,7 +1982,7 @@ jobs:
           # check on a file no one had claimed to write. The extraction below
           # is anchored to array ENTRIES (two-space indent, then the name) so
           # a comment can never nominate a gate.
-          for gate in test_real_trust_band.py test_two_realms.py test_layout.py test_input_switch.py test_attention.py test_real_clipboard.py test_screenshot.py test_real_gestures.py test_real_confinement.py test_launch.py test_shell.py test_real_seccomp.py test_real_powerbox.py test_real_grants_panel.py test_real_egress.py test_real_egress_pin.py test_real_egress_prompts.py test_real_node_text.py test_real_node_capture.py test_real_in_transition.py test_real_list_rows.py test_real_reveal_node.py test_nested_window.py test_real_a11y_confinement.py; do
+          for gate in test_real_trust_band.py test_two_realms.py test_layout.py test_input_switch.py test_attention.py test_real_clipboard.py test_screenshot.py test_real_gestures.py test_real_confinement.py test_launch.py test_shell.py test_real_seccomp.py test_real_powerbox.py test_real_grants_panel.py test_real_egress.py test_real_egress_pin.py test_real_egress_prompts.py test_real_node_text.py test_real_node_capture.py test_real_in_transition.py test_real_list_rows.py test_real_reveal_node.py test_real_rows.py test_nested_window.py test_real_a11y_confinement.py; do
             if [ ! -f "tests/integration/$gate" ]; then
               echo "::error::named property gate tests/integration/$gate is missing -- unittest discover would not collect it and this job would stay green with that property's evidence contributing nothing. Restore it, or retire it from run.sh's PROPERTY_GATES, this list, and tests/integration/README.md's gate table together."
               missing=1
@@ -1999,7 +2004,7 @@ jobs:
             test_real_confinement.py test_launch.py test_shell.py \
             test_real_seccomp.py test_real_powerbox.py test_real_grants_panel.py test_real_egress.py \
             test_real_egress_pin.py test_real_egress_prompts.py test_real_node_text.py test_real_node_capture.py \
-            test_real_in_transition.py test_real_list_rows.py test_real_reveal_node.py test_nested_window.py \
+            test_real_in_transition.py test_real_list_rows.py test_real_reveal_node.py test_real_rows.py test_nested_window.py \
             test_real_a11y_confinement.py \
             | sort -u)
           if [ "$runsh_gates" != "$ci_gates" ]; then
@@ -2545,7 +2550,7 @@ jobs:
           fi
           echo "List gate: ${ran} test(s) actually ran"
 
-      - name: Install GTK 4 for the reveal gate
+      - name: Install GTK 4 for the reveal gate and the whole-list gate
         # The distribution's own GTK 4 and its introspection data; the Python
         # bindings came with the shim's build dependencies.
         if: hashFiles('tests/integration/run.sh') != ''
@@ -2579,6 +2584,37 @@ jobs:
             exit 1
           fi
           echo "Reveal gate: ${ran} test(s) actually ran"
+
+      - name: "Every row of a virtualized list, P2.2.11 (real vitrind -> real vitrin-shim -> Firefox, GTK 4 -> SDK rows)"
+        # tests/integration/test_real_rows.py: one SDK call returns all 500
+        # rows of a list that has 20 to 40 of them in the tree, in order, and
+        # leaves the list where it was; sends nothing without
+        # `actuate_pointer`; ends with what it has when a hand is on the
+        # input; and says `partial` of a list that takes no wheel. A property
+        # gate, not a milestone gate. Same browser and GTK 4, same
+        # FAIL-not-skip rule as the steps above, and `Ran N >= 8`: its Qt Quick
+        # test is collected here, skips, and runs in `semantic-coverage`. Three
+        # reads of each kind of list, about 40 s each in Firefox and 15 s in
+        # GTK 4: some seven minutes.
+        if: hashFiles('tests/integration/run.sh') != ''
+        timeout-minutes: 15
+        env:
+          VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
+          VITRIN_ROWS_RUNS: "3"
+        run: |
+          log="${RUNNER_TEMP}/rows.log"
+          PYTHONPATH="$PWD/sdk/python/src" VITRIN_REPO="$PWD" \
+            python3 -m unittest discover -s tests/integration -p 'test_real_rows.py' -v \
+            2>&1 | tee "$log"
+          status="${PIPESTATUS[0]}"
+          { echo "## Every row of a virtualized list"; echo ""; grep '\[rows\]' "$log" | sed 's/^.*\[rows\]/-/' || true; } >> "$GITHUB_STEP_SUMMARY"
+          [ "$status" -eq 0 ] || exit "$status"
+          ran="$(sed -n 's/^Ran \([0-9][0-9]*\) test.*/\1/p' "$log" | tail -1)"
+          if [ -z "$ran" ] || [ "$ran" -lt 8 ]; then
+            echo "::error::the whole-list gate collected ${ran:-no} test(s), not its eight: the name filter matched too little, so this step held less than it says. Restore tests/integration/test_real_rows.py under that name, or retire this step in the same commit."
+            exit 1
+          fi
+          echo "Whole-list gate: ${ran} test(s) actually ran"
 
       - name: Keep the transition measurement
         if: always() && hashFiles('tests/integration/run.sh') != ''

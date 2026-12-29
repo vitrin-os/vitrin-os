@@ -398,6 +398,81 @@ has no id.
 `actuate(reveal(node.id), expected_epoch=...)` is the bare request, for a caller
 that wants to wait and look for itself.
 
+### A list longer than its tree: `rows` and `find_row`
+
+A virtualized list has nodes only for the rows near the view, 20 or 30 of 500.
+`grant.rows` returns them all, or the page of them that is asked for:
+
+```python
+contacts = grant.observe_tree().tree.find("list", "Contacts")
+page = grant.rows(contacts, first=0, count=200)
+for row in page.rows:
+    print(row.index, row.text)
+print(page.state, page.total)    # partial 500: a page of a list is not the list
+```
+
+Rows that are in the tree are taken from it, and nothing is sent. For others the
+SDK turns the wheel over the list, a little less than what is shown each time,
+and joins what it sees by the rows two windows share. **That scrolls what the
+person sees, and an endless feed may load more.** The steps are ordinary `move`
+and `scroll` uses of `actuate_pointer`, recorded as what they are. A grant
+without that verb gets what the tree holds. 500 rows took 14 s in GTK 4 and 36 s
+in Firefox. Afterwards the list is put back where it was.
+
+What a result says:
+
+| | |
+|---|---|
+| `rows` | each with `index` (from 0), `text`, `node`, `nodes` (the row and all in it) and `epoch`, the version it was read at and the one to act on it at |
+| `state` | of the **list**. `complete`: these are all of its rows, by the app's own total. `unknown`: it was read from end to end, and the app gives no total to check that with. `partial`: it has, or may have, others |
+| `missing` | the rows that were asked for and not read, as `Gap(first, end)` |
+| `next` | the `first` to go on with, `None` when nothing is left. A loop over the pages also ends at a `stopped` read, whose `next` is the first row that is missing |
+| `stopped` | why a read ended early: `no_pointer`, `physical_input`, `timeout`, `not_followed` (the rows do not follow the wheel), `not_joined`, `changed`, `out_of_view`, `gone` |
+| `put_back` | whether the list is known to stand where it stood |
+
+When nothing says where the rows belong, as with `observe` alone on a list that
+gives no positions, `index` is `None`, `missing` is one `Gap(None, None)`, and
+`rows` are the first `count` that were read, wherever `first` is.
+
+A person comes first. The core refuses an act for half a second after a hand was
+on the realm's input. The read ends at that refusal with the rows it has, and
+leaves the list to them. So that a short touch is not missed, the pointer is put
+where it already is some twice a second while the SDK waits, and the record shows
+those `move`s. A grant with less than some three uses a second, or a tree that
+takes over half a second to read, can still miss one: the core refuses what is
+sent during it, and the read goes on after.
+
+`grant.find_row(contacts, "Ada Lovelace")` stops at the first row that says so.
+`match` is the whole text of the row or of a node in it, or a callable that gets
+the `Row`. To act on the row, leave the list there:
+
+```python
+found = grant.find_row(contacts, "Ada Lovelace", put_back=False)
+if found.row and not found.read.stopped:
+    grant.click(found.row.node, expected_epoch=found.row.epoch)
+```
+
+A web list has rows in the tree that are drawn past the edge of its box, and the
+tree does not say where that edge is: a click on one lands on what is below the
+list. So with `put_back=False` the wheel is turned until the match is near the
+middle of the rows, also when it was in the tree from the start.
+
+No match means that there is no such row only when `found.read.state` is
+`complete`.
+
+- A list out of view gives `out_of_view`: `reveal` one of its rows first.
+- Qt Quick's `ListView` does not tell the accessibility bus of the rows a scroll
+  brings, so it reads as `partial`, `not_followed`.
+- A GTK 4 before 4.22 and many web lists give no total. Each end is then found by
+  turning the wheel against it, which takes some 5 s an end.
+- A short list that gives no total, fills its box and scrolls nowhere is
+  `partial`, `not_followed`: one whose tree does not follow looks the same.
+- In a list that gives no positions, windows are joined by what the rows say.
+  Where all the rows two windows share say one and the same thing, the read
+  goes back for a better place to join them, and ends as `not_joined` without one.
+- Refusals are raised as themselves, but for `RateLimited`, which is waited out,
+  and `Preempted`, which is `physical_input`. The list then stays where it is.
+
 **The PRD's lines are running code.** `examples/prd-18/steps_4_5.py` carries
 §18 steps 4 and 5 verbatim. `tests/test_prd_18.py` cuts the same lines out
 of `docs/PRD.md` and fails if the two differ in either direction, and runs

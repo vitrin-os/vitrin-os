@@ -309,6 +309,17 @@ PROPERTY_GATES=(
                                 # clicked. Needs the pinned Firefox and GTK 4's
                                 # Python bindings, so it runs in CI's own step
                                 # (skips here with VITRIN_SKIP_FIREFOX_GATE=1).
+  test_real_rows.py             # P2.2.11 (#415): one SDK call reads all 500 rows
+                                # of a virtualized list, in Firefox (new and
+                                # reused elements) and GTK 4, and puts the list
+                                # back. Without `actuate_pointer` nothing is
+                                # sent, a hand on the input ends the read with
+                                # what it has, and a list that cannot be read
+                                # whole is `partial`. Needs the pinned Firefox
+                                # and GTK 4, so it runs in CI's own step (skips
+                                # here with VITRIN_SKIP_FIREFOX_GATE=1); its Qt
+                                # Quick case needs the toolkit pins and runs in
+                                # the semantic-coverage job.
   test_nested_window.py         # GHSA-f7q5-r4r3-36xq: the shipped `--nested`
                                 # binary in a real X11 window (Xvfb, software
                                 # EGL), judged by the X screen's own pixels: a

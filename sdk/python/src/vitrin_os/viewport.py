@@ -46,7 +46,7 @@ from __future__ import annotations
 
 import hashlib
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from functools import partial
 from itertools import takewhile
 from typing import TYPE_CHECKING, TypeVar
@@ -407,7 +407,9 @@ _SPOTS = sorted(
 )
 
 
-def _spots(tree: Tree, node: Node, region: Bounds) -> list[tuple[int, int]]:
+def _spots(
+    tree: Tree, node: Node, region: Bounds, spots: Sequence[tuple[float, float]] = tuple(_SPOTS)
+) -> list[tuple[int, int]]:
     """Points of ``region`` to turn the wheel at, the best first: none over a
     widget whose value the wheel can change, and last those over another
     scrolling widget."""
@@ -429,7 +431,7 @@ def _spots(tree: Tree, node: Node, region: Bounds) -> list[tuple[int, int]]:
         )
 
     points = [
-        (region.x + int(region.width * x), region.y + int(region.height * y)) for x, y in _SPOTS
+        (region.x + int(region.width * x), region.y + int(region.height * y)) for x, y in spots
     ]
     safe = [point for point in dict.fromkeys(points) if not over(point, _TAKES_VALUE)]
     return sorted(safe, key=lambda point: over(point, _TAKES_WHEEL))
@@ -479,6 +481,20 @@ def plan_step(
 # ---------------------------------------------------------------------------
 # The whole of it.
 # ---------------------------------------------------------------------------
+
+
+def patiently(use: Callable[[], _T], deadline: float) -> _T:
+    """One use of a grant, waited for while the grant is out of budget: a
+    rate-limited use was not performed, and its error says when to repeat it.
+    One that cannot be repeated before ``deadline`` is raised."""
+    while True:
+        try:
+            return use()
+        except RateLimited as limited:
+            wait = max(limited.retry_after_ms, 1) / 1000
+            if time.monotonic() + wait >= deadline:
+                raise
+            time.sleep(wait)
 
 
 class _Reveal:
@@ -608,17 +624,9 @@ class _Reveal:
         return self._grant.observe_tree(accept_synthetic=cache.accept_synthetic)
 
     def _patiently(self, use: Callable[[], _T]) -> _T:
-        """One use of the grant, waited for while the grant is out of budget:
-        a rate-limited use was not performed, and its error says when to
-        repeat it. Every other refusal ends the reveal."""
-        while True:
-            try:
-                return use()
-            except RateLimited as limited:
-                wait = max(limited.retry_after_ms, 1) / 1000
-                if time.monotonic() + wait >= self._deadline:
-                    raise
-                time.sleep(wait)
+        """One use of the grant, waited for until the deadline. Every refusal
+        but a rate-limited one ends the reveal."""
+        return patiently(use, self._deadline)
 
     def _stale(self, version: int) -> StaleEpoch:
         return StaleEpoch(

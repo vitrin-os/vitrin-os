@@ -2084,6 +2084,21 @@ interface is very large, tens of thousands of nodes or megabytes of text,
 updates at most a few times a second: a commit that carries a tree waits for the tree, so its pixels
 wait too.
 
+**An agent that watches a very large interface change can take part of the core's
+one loop.** What changed between two trees is worked out there, when the agent
+asks, and at the format's bound one such answer takes 0.3 seconds (measured 28
+December 2026 on a busy server, with every other node changed; 4 milliseconds at
+2,000 nodes). Each grant is held to 131,072 nodes compared a second, which is one
+such answer; past that the agent is told to wait. So one grant can take about a
+third of the loop's time, with an app that is built for it, and several grants
+that much each.
+
+**Somebody who can reach the core's socket can keep new agents out for a while.**
+A connection that ends is closed on a thread of its own, because what its peer
+sent may take as long to close as the peer likes. At 128 such threads the core
+accepts nobody until one is done, or a peer that kept reconnecting could use up
+your user's threads. Agents already connected, realms and your own input go on.
+
 **An agent can be sure of a button only by what names it.** An app may keep a
 button and change what it is for: a list that draws another row into the same
 elements, a dialog that changes its question in place. The core refuses an act
@@ -3057,7 +3072,9 @@ until they time out, that identity waits 5 seconds for its next one, and twice a
 long after each further refusal, up to 10 minutes (GHSA-grcc-x9f6-j95q). Several registered
 agents each have their own wait. The dead-man chord ends it for all of them: it
 takes down whatever card is up, and no new one is shown for the rest of the
-session. **No issue tracks this**: an agent that may ask must be able to interrupt.
+session. File pickers follow the same schedule, on a count of their own: from
+the second one in a row that you cancel or leave, the agent that asked waits, and
+choosing a file starts its count over. **No issue tracks this**: an agent that may ask must be able to interrupt.
 
 **A designation reaches only a powerbox-aware app, and a legacy application
 that expects a path gets nothing.** What the picker delivers to a realm is a
@@ -3075,6 +3092,15 @@ connects to that socket at startup and **holds the connection for its
 lifetime, because there is no signal a designation is coming** — no
 environment variable, no Wayland event, no wakeup; the socket is announced by
 nothing and found by the same convention that finds `wayland-0`.
+
+**A file you hand over to be read can still have its permissions and dates
+changed.** The descriptor is opened for reading, so the app cannot change what is
+in the file. But Linux lets a file's owner change its mode and its dates through
+any descriptor, and an app in a realm runs as you. So it can make the one file
+you picked readable by everybody, or unreadable to you, until you change that
+back. The card says so, and `tests/integration/test_real_ransomware.py` measures
+it from inside a realm. A system call filter could refuse the two calls, though
+not for this file only: every program changes the modes of its own files.
 
 **A directory you pick reaches the asking agent only; the app in the realm gets
 nothing.** A descriptor of a host directory is a way out of the realm: its holder

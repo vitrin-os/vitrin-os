@@ -793,7 +793,7 @@ pub(crate) struct PetitionRegistry {
     pending: BTreeMap<PetitionId, PendingPetition>,
     /// Identities a human refused, and until when they may not have a card.
     /// Bounded by the configured identities: only a verified one petitions.
-    refused: BTreeMap<PrincipalIdentity, CoolDown>,
+    refused: CoolDowns,
     /// The dead-man switch fired: every petition from here on is `denied`.
     sealed: bool,
     next_petition_id: u64,
@@ -807,13 +807,50 @@ struct CoolDown {
     until: Instant,
 }
 
+/// Who had a card refused, and until when each may not have another
+/// ([`COOL_DOWN_FIRST`]). Consent cards and file pickers each keep one of
+/// these: a no to one kind says nothing about the other.
+#[derive(Debug, Default)]
+pub(crate) struct CoolDowns(BTreeMap<PrincipalIdentity, CoolDown>);
+
+impl CoolDowns {
+    pub fn cooling(&self, identity: &PrincipalIdentity, now: Instant) -> bool {
+        self.0.get(identity).is_some_and(|r| now < r.until)
+    }
+
+    /// Start, or lengthen, this identity's cool-down.
+    pub fn refused(&mut self, identity: &PrincipalIdentity, now: Instant) {
+        let in_a_row = match self.0.get(identity) {
+            Some(r) if now.saturating_duration_since(r.until) < COOL_DOWN_FORGOTTEN => {
+                r.in_a_row.saturating_add(1)
+            }
+            _ => 1,
+        };
+        let wait = match in_a_row {
+            1 => Duration::ZERO,
+            n => COOL_DOWN_FIRST
+                .saturating_mul(1 << (n - 2).min(16))
+                .min(COOL_DOWN_MOST),
+        };
+        tracing::info!(%identity, in_a_row, ?wait, "a card was refused; this identity waits");
+        let until = now + wait;
+        self.0
+            .insert(identity.clone(), CoolDown { in_a_row, until });
+    }
+
+    /// The human said yes: the count starts over.
+    pub fn accepted(&mut self, identity: &PrincipalIdentity) {
+        self.0.remove(identity);
+    }
+}
+
 impl PetitionRegistry {
     pub fn new(policy: ConsentPolicy, config: PetitionConfig) -> Self {
         Self {
             policy,
             config,
             pending: BTreeMap::new(),
-            refused: BTreeMap::new(),
+            refused: CoolDowns::default(),
             sealed: false,
             next_petition_id: 1,
             next_connection_id: 1,
@@ -964,7 +1001,7 @@ impl PetitionRegistry {
         // and the global prompt ceiling; and the cool-down after a refused
         // card. Excess resolves busy -- the consent-fatigue valve -- and
         // consumes nothing.
-        if self.cooling(&req.identity, now)
+        if self.refused.cooling(&req.identity, now)
             || self.pending_for_identity(&req.identity) >= self.config.max_pending_per_identity
             || self.pending.len() >= self.config.max_pending_global
         {
@@ -1120,7 +1157,7 @@ impl PetitionRegistry {
                 // Only a card the human had in front of them: a petition that
                 // waited its whole life in the queue cost them nothing.
                 if p.prompt_shown {
-                    self.cool_down(&p.identity, now);
+                    self.refused.refused(&p.identity, now);
                 }
                 Resolution {
                     connection: p.connection,
@@ -1151,7 +1188,7 @@ impl PetitionRegistry {
             .find(|p| p.connection == connection && p.prompt_shown)
             .map(|p| p.identity.clone());
         if let Some(identity) = shown {
-            self.cool_down(&identity, now);
+            self.refused.refused(&identity, now);
         }
         let before = self.pending.len();
         self.pending.retain(|_, p| p.connection != connection);
@@ -1246,32 +1283,8 @@ impl PetitionRegistry {
     pub fn next_to_show(&self, now: Instant) -> Option<PetitionId> {
         self.pending
             .iter()
-            .find(|(_, p)| !self.cooling(&p.identity, now) && p.is_looked_up())
+            .find(|(_, p)| !self.refused.cooling(&p.identity, now) && p.is_looked_up())
             .map(|(&id, _)| id)
-    }
-
-    fn cooling(&self, identity: &PrincipalIdentity, now: Instant) -> bool {
-        self.refused.get(identity).is_some_and(|r| now < r.until)
-    }
-
-    /// Start, or lengthen, this identity's cool-down ([`COOL_DOWN_FIRST`]).
-    fn cool_down(&mut self, identity: &PrincipalIdentity, now: Instant) {
-        let in_a_row = match self.refused.get(identity) {
-            Some(r) if now.saturating_duration_since(r.until) < COOL_DOWN_FORGOTTEN => {
-                r.in_a_row.saturating_add(1)
-            }
-            _ => 1,
-        };
-        let wait = match in_a_row {
-            1 => Duration::ZERO,
-            n => COOL_DOWN_FIRST
-                .saturating_mul(1 << (n - 2).min(16))
-                .min(COOL_DOWN_MOST),
-        };
-        tracing::info!(%identity, in_a_row, ?wait, "a card was refused; this identity waits");
-        let until = now + wait;
-        self.refused
-            .insert(identity.clone(), CoolDown { in_a_row, until });
     }
 
     /// Deny everything from here on: the dead-man switch, for petitions.
@@ -1433,9 +1446,9 @@ impl PetitionRegistry {
         );
         let identity = pending.identity.clone();
         if approved.is_some() {
-            self.refused.remove(&identity);
+            self.refused.accepted(&identity);
         } else {
-            self.cool_down(&identity, now);
+            self.refused.refused(&identity, now);
         }
         Ok(self.finish(petition, approved, Issuer::HumanConsent))
     }
@@ -2829,7 +2842,7 @@ mod tests {
             at += quiet;
             let card = card_up(&mut reg, DEMO, at).expect("the count started over");
             reg.resolve_human(card, Choice::Deny, at).unwrap();
-            assert!(!reg.cooling(&identity(DEMO), at));
+            assert!(!reg.refused.cooling(&identity(DEMO), at));
         }
     }
 

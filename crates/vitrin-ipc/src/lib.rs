@@ -227,9 +227,24 @@ pub const MAX_UNCLAIMED_FDS: usize = 8;
 /// run the closing thread.
 ///
 /// The bound is per connection. A peer that is dropped and may connect again
-/// starts a new count while its old fds are still closing.
+/// starts a new count while its old fds are still closing, which is what
+/// `MAX_CLOSING_THREADS` is for.
 #[cfg(feature = "client")]
 pub const MAX_DEFERRED_CLOSES: usize = 32;
+
+/// Closing threads, over all connections, at which a [`ListenerSource`] stops
+/// accepting: **128**. It looks again every [`ACCEPT_RETRY_DELAY`].
+///
+/// Dropping a connection starts one of these threads, and what the peer left
+/// in the socket decides how long it stays. So a peer that kept reconnecting
+/// used to leave one behind each time, up to the user's own thread limit.
+/// Nothing is accepted and then refused: that would drop a connection too.
+///
+/// An honest close takes microseconds, so 128 at once is every principal the
+/// core will hold hanging up in the same instant, and costs the next caller
+/// one delay. The connections already open can still add a thread each.
+#[cfg(feature = "server")]
+pub const MAX_CLOSING_THREADS: usize = 128;
 
 /// Cap on the bytes a [`Connection`]'s non-blocking send path will park for
 /// a peer that is not reading ([`Connection::send_or_queue`]): **256 KiB**,

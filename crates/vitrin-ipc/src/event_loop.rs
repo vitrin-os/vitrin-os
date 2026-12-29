@@ -112,7 +112,8 @@ use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventSource, Interest, Mode, Poll, PostAction, Readiness, Token, TokenFactory};
 
 use crate::error::PeerViolation;
-use crate::{Connection, Listener, Message, PeerCred, TransportError};
+use crate::received_fd::closing_threads;
+use crate::{Connection, Listener, Message, PeerCred, TransportError, MAX_CLOSING_THREADS};
 
 /// How many frames one dispatch of a [`ConnectionSource`] delivers before it
 /// returns to the loop.
@@ -1022,6 +1023,11 @@ pub enum ListenerEvent {
     /// again after [`ACCEPT_RETRY_DELAY`]; this is surfaced so the core can
     /// log it, at most once per delay.
     AcceptError(io::Error),
+    /// Nobody is accepted for the next [`ACCEPT_RETRY_DELAY`], because
+    /// [`MAX_CLOSING_THREADS`](crate::MAX_CLOSING_THREADS) threads are still
+    /// closing what earlier peers sent. Whoever is waiting stays in the
+    /// kernel's backlog. Surfaced once per delay, for the log.
+    Held,
 }
 
 /// A [`Listener`] wired into a calloop loop as a read-readiness source.
@@ -1030,7 +1036,8 @@ pub enum ListenerEvent {
 /// core registers a [`ConnectionSource`] for the new connection.
 pub struct ListenerSource {
     inner: Generic<Listener>,
-    /// Present while the listener rests after a failed accept.
+    /// Present while the listener rests: after a failed accept, or while too
+    /// many threads are closing.
     retry: Option<Timer>,
 }
 
@@ -1074,7 +1081,7 @@ impl EventSource for ListenerSource {
             self.inner.interest = Interest::READ;
             return Ok(PostAction::Reregister);
         }
-        let mut failed = false;
+        let mut rest = false;
         let post = self
             .inner
             .process_events(readiness, token, |_readiness, listener| {
@@ -1082,6 +1089,11 @@ impl EventSource for ListenerSource {
                 // per call) and mutates no per-connection state, so the shared
                 // `&Listener` NoIoDrop derefs to is enough -- no unsafe here.
                 for _ in 0..MAX_ACCEPTS_PER_DISPATCH {
+                    if closing_threads() >= MAX_CLOSING_THREADS {
+                        callback(ListenerEvent::Held, &mut ());
+                        rest = true;
+                        break;
+                    }
                     match listener.accept() {
                         Ok(conn) => callback(ListenerEvent::Incoming(conn), &mut ()),
                         // Backlog drained: wait for the next readiness.
@@ -1091,14 +1103,14 @@ impl EventSource for ListenerSource {
                             // (which calloop propagates out of dispatch,
                             // tearing down the loop).
                             callback(ListenerEvent::AcceptError(e), &mut ());
-                            failed = true;
+                            rest = true;
                             break;
                         }
                     }
                 }
                 Ok(PostAction::Continue)
             })?;
-        if failed {
+        if rest {
             // Registered with no interest rather than removed: the slot and
             // the token stay, and only the timer can wake this source.
             self.inner.interest = Interest::EMPTY;

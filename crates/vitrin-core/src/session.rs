@@ -1450,6 +1450,15 @@ where
             ListenerEvent::AcceptError(err) => {
                 tracing::warn!(%err, "accept failed; listening again shortly");
             }
+            ListenerEvent::Held => {
+                if let Some(unlogged) = host.runtime().refusal_log.admit(Instant::now()) {
+                    tracing::warn!(
+                        unlogged,
+                        "too many descriptors sent by earlier connections are still being \
+                         closed; accepting nobody until some are"
+                    );
+                }
+            }
         },
     )?;
     tracing::info!(socket = %socket.display(), "listening for principal connections");
@@ -2754,6 +2763,10 @@ pub(crate) fn service_picker_round<H: PreemptionHook>(
         match outcome {
             SettleOutcome::Confirmed => settle_designation(runtime, id, chosen, now),
             SettleOutcome::Cancelled => {
+                if let Some(ticket) = runtime.kernel.designations.peek(id) {
+                    let who = ticket.principal().clone();
+                    runtime.kernel.designations.dismissed(&who, now);
+                }
                 settle_refused(runtime, id, SettleFailure::Cancelled, now);
             }
         }
@@ -3040,6 +3053,7 @@ fn raise_picker_for<H: PreemptionHook>(
         return Err(SettleFailure::Unresolvable);
     }
     runtime.kernel.picker = Some(session);
+    runtime.kernel.designations.mark_shown(id);
     Ok(())
 }
 
@@ -3105,6 +3119,8 @@ fn settle_designation<H: PreemptionHook>(
         voice_powerbox_refusal(runtime, &ticket, SettleFailure::Unresolvable);
         return;
     };
+
+    runtime.kernel.designations.chosen(ticket.principal());
 
     // 2. Both receivers, before the open.
     let agent_alive = runtime.conns.contains_key(&ticket.connection());
@@ -4148,7 +4164,11 @@ fn close_principal<H: RuntimeHost>(host: &mut H, id: ConnectionId, cause: CloseC
     // never received is exactly the silence the record exists to prevent. No
     // wire answer is attempted -- the connection this would address is the
     // one that just went away.
-    for ticket in runtime.kernel.designations.withdraw_connection(id) {
+    for ticket in runtime
+        .kernel
+        .designations
+        .withdraw_connection(id, Instant::now())
+    {
         let designation = ticket.id();
         journal_designation(
             runtime,
@@ -8672,24 +8692,31 @@ mod tests {
         grant: GrantId,
         deadline: Instant,
     ) -> DesignationId {
-        let connection = rig.host.runtime.kernel.petitions.register_connection();
-        rig.host
-            .runtime
-            .kernel
-            .designations
-            .open(
-                connection,
-                20,
-                10,
-                grant,
-                principal,
-                &RealmId::new(crate::realm::WELL_KNOWN_REALM_ID),
-                AskedFor::File { write: false },
-                false,
-                deadline,
-                Instant::now(),
-            )
+        ask_designation(rig, principal, grant, deadline, Instant::now())
             .expect("the ledger admits this ask")
+    }
+
+    /// The same at `now`, for an ask the ledger may refuse.
+    fn ask_designation(
+        rig: &mut Rig,
+        principal: &PrincipalIdentity,
+        grant: GrantId,
+        deadline: Instant,
+        now: Instant,
+    ) -> Result<DesignationId, crate::designation::OpenRefusal> {
+        let connection = rig.host.runtime.kernel.petitions.register_connection();
+        rig.host.runtime.kernel.designations.open(
+            connection,
+            20,
+            10,
+            grant,
+            principal,
+            &RealmId::new(crate::realm::WELL_KNOWN_REALM_ID),
+            AskedFor::File { write: false },
+            false,
+            deadline,
+            now,
+        )
     }
 
     /// What the picker would hand the funnel for a row directly under
@@ -9274,12 +9301,14 @@ mod tests {
                 locked_at = Some(s);
                 break;
             }
-            // each agent asks again as soon as its previous ask was answered; nobody is at the machine
+            // each agent asks again as soon as its previous ask was answered; nobody is at the machine.
+            // Refused `busy` while it cools down from the pickers nobody answered, and asking again.
             for (i, w) in who.iter().enumerate() {
                 if (i == 1 && (!two || s < 45)) || rig.host.runtime.kernel.designations.owes(w) {
                     continue;
                 }
-                open_designation(&mut rig, w, grants[i], now + Duration::from_secs(90));
+                let _busy =
+                    ask_designation(&mut rig, w, grants[i], now + Duration::from_secs(90), now);
             }
         }
         std::fs::remove_dir_all(&dir).ok();

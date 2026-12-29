@@ -32,7 +32,10 @@
 //!
 //! What a peer can pile up this way is bounded by
 //! [`MAX_DEFERRED_CLOSES`](crate::MAX_DEFERRED_CLOSES): the connection is
-//! refused further descriptors, and so dies, once that many are waiting.
+//! refused further descriptors, and so dies, once that many are waiting. What
+//! it can pile up by connecting again is bounded by
+//! `MAX_CLOSING_THREADS`: a listener accepts nobody new while that many threads
+//! are at it.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -48,6 +51,15 @@ static PENDING: AtomicUsize = AtomicUsize::new(0);
 /// or it counts these too.
 pub fn pending_closes() -> usize {
     PENDING.load(Ordering::Acquire)
+}
+
+/// How many [`Closer`] threads are running.
+static THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many threads this process has closing descriptors, over all
+/// connections: what `MAX_CLOSING_THREADS` bounds.
+pub fn closing_threads() -> usize {
+    THREADS.load(Ordering::Acquire)
 }
 
 /// Where one connection's received descriptors go to be closed. Clones share
@@ -97,7 +109,11 @@ impl Closer {
             .name("vitrin-close".into())
             .spawn(move || shared.run());
         match spawned {
-            Ok(_detached) => state.running = true,
+            // Before the lock is let go, so before the thread can take it off.
+            Ok(_detached) => {
+                state.running = true;
+                THREADS.fetch_add(1, Ordering::Release);
+            }
             Err(_) => {
                 // No thread to be had. Closing here could block, so the
                 // descriptor leaks instead. It stays counted, which makes
@@ -120,6 +136,7 @@ impl Closer {
             PENDING.fetch_sub(1, Ordering::Release);
         }
         state.running = false;
+        THREADS.fetch_sub(1, Ordering::Release);
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

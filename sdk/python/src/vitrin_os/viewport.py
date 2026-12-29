@@ -48,11 +48,12 @@ import hashlib
 import time
 from collections.abc import Callable, Iterator
 from functools import partial
+from itertools import takewhile
 from typing import TYPE_CHECKING, TypeVar
 
 from .actions import click, reveal
 from .errors import RateLimited, RevealFailed, StaleEpoch
-from .protocol import Axis, NodeRole, NodeState, Verb
+from .protocol import MAX_NODE_STRING_BYTES, Axis, NodeRole, NodeState, Verb
 from .tree import Bounds, Node, Tree
 
 if TYPE_CHECKING:
@@ -272,6 +273,40 @@ def clickable(tree: Tree, node: Node, size: tuple[int, int]) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _is_run(node: Node) -> bool:
+    """Whether ``node`` is a run of its parent's text, which carries a piece
+    of a text no ``value`` holds, and not an element the app put there."""
+    return (
+        node.role == NodeRole.TEXT_RUN
+        and node.name is None
+        and node.bounds is None
+        and not node.states
+        and not node.children
+    )
+
+
+def _elements(tree: Tree, node: Node) -> list[Node]:
+    """``node``'s children without the runs of its text. Runs that hold less
+    than a ``value`` could are lines the app described itself, and stay."""
+    children = tree.children(node)
+    held = 0
+    for child in takewhile(_is_run, children):
+        held += len((child.value or "").encode())
+        if held >= MAX_NODE_STRING_BYTES:
+            return [other for other in children if not _is_run(other)]
+    return list(children)
+
+
+def _typed(tree: Tree, node: Node) -> tuple[object, ...]:
+    """The text of a text target: its ``value``, its ``text_run`` children's
+    joined, wherever they are cut, and whether it goes on past them."""
+    runs = [child for child in tree.children(node) if child.role == NodeRole.TEXT_RUN]
+    text = hashlib.blake2b(digest_size=16)
+    for run in runs:
+        text.update((run.value or "").encode())
+    return node.value, text.digest(), any(_is_run(run) and run.value is None for run in runs)
+
+
 def _digest(name: str, value: str, below: list[bytes]) -> bytes:
     """One short value for a node's own text and its children's."""
     digest = hashlib.blake2b(digest_size=16)
@@ -299,8 +334,13 @@ def _text(tree: Tree, node: Node, known: dict[int, bytes]) -> bytes:
             waiting.extend(tree.children(at))
     for at in reversed(order):
         name = at.name or ""
-        value = "" if at.role in _TEXT_TARGETS or at.role in _RANGES else at.value or ""
-        below = [text for text in (known[child] for child in at.children) if text]
+        names_nothing = at.role in _TEXT_TARGETS or at.role in _RANGES
+        value = "" if names_nothing else at.value or ""
+        below = [
+            known[child.id]
+            for child in tree.children(at)
+            if known[child.id] and not (names_nothing and _is_run(child))
+        ]
         # A node with no text of its own is its children's, so a wrapper that
         # comes or goes around one changes nothing.
         if name or value or len(below) > 1:
@@ -314,13 +354,13 @@ def _repeats(tree: Tree, node: Node) -> bool:
     """Whether ``node`` is a container with a sibling built like it: a row of
     a list that is made of plain containers."""
     parent = tree.parent(node)
-    if parent is None or not node.children:
+    shape = [child.role for child in _elements(tree, node)]
+    if parent is None or not shape:
         return False
-    shape = [child.role for child in tree.children(node)]
     return any(
         other.id != node.id
         and other.role == node.role
-        and [child.role for child in tree.children(other)] == shape
+        and [child.role for child in _elements(tree, other)] == shape
         for other in tree.children(parent)
     )
 
@@ -328,7 +368,7 @@ def _repeats(tree: Tree, node: Node) -> bool:
 def _told(tree: Tree, node: Node) -> tuple[object, ...]:
     """What the core holds ``node`` stale over, except where it is.
 
-    Its role, whether it is disabled, a text target's value, its parent, and
+    Its role, whether it is disabled, a text target's text, its parent, and
     what names it: its own name, its ancestors' names and headings, and the
     text of the row, list item or dialog it is in.
     """
@@ -350,7 +390,7 @@ def _told(tree: Tree, node: Node) -> tuple[object, ...]:
     return (
         node.role,
         NodeState.DISABLED in node.states,
-        node.value if node.role in _TEXT_TARGETS else None,
+        _typed(tree, node) if node.role in _TEXT_TARGETS else None,
         None if parent is None else parent.id,
         tuple(names),
     )

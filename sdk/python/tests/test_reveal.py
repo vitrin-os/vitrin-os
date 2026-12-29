@@ -167,7 +167,8 @@ BUTTON_IDS = 200
 
 
 def _tree(specs: list[tuple], root: int) -> Tree:
-    """``(id, role, bounds, name, children[, states])`` per node, in order."""
+    """``(id, role, bounds, name, children[, states[, value]])`` per node, in
+    order."""
     nodes = {
         spec[0]: Node(
             id=spec[0],
@@ -176,6 +177,7 @@ def _tree(specs: list[tuple], root: int) -> Tree:
             bounds=spec[2],
             children=tuple(spec[4]),
             name=spec[3],
+            value=spec[6] if len(spec) > 6 else None,
         )
         for spec in specs
     }
@@ -749,6 +751,94 @@ def test_an_unnamed_wrapper_renames_nothing() -> None:
 
     empty = (4, NodeRole.GENERIC_CONTAINER, BOX, None, [])
     assert _told(item(), 3) == _told(item(empty), 3)
+
+
+FULL = "x" * 4096
+
+
+def _spec(node_id: int, role: NodeRole, name=None, kids=(), value=None, bounds=BOX) -> tuple:
+    return (node_id, role, bounds, name, list(kids), (), value)
+
+
+def _run(node_id: int, value: str | None) -> tuple:
+    """A piece of its parent's text (docs/protocol/12, "A text over 4096 bytes")."""
+    return _spec(node_id, NodeRole.TEXT_RUN, value=value, bounds=None)
+
+
+def test_an_edit_in_any_run_of_a_text_field_is_told_and_a_new_cut_is_not() -> None:
+    def field(*texts: str | None) -> tuple:
+        runs = [_run(n, text) for n, text in enumerate(texts, 2)]
+        spec = _spec(1, NodeRole.MULTILINE_TEXT_INPUT, "Notes", [run[0] for run in runs])
+        return _told([spec, *runs], 1)
+
+    was = field(FULL, "Dear Ann")
+    assert field(FULL, "Dear ", "Ann") == was, "the same text, cut elsewhere"
+    assert field(FULL, "Dear Bob") != was
+    assert field(FULL, "Dear Ann", None) != was, "a text that goes on"
+
+
+def test_a_long_text_names_what_a_short_one_does() -> None:
+    # What a user typed names nothing, in runs as in a `value`; a paragraph's
+    # text names the row it is in.
+    def save(role: NodeRole, tail: str) -> tuple:
+        return _told(
+            [
+                _spec(1, NodeRole.LIST_ITEM, kids=[2, 5]),
+                _spec(2, role, kids=[3, 4]),
+                _run(3, FULL),
+                _run(4, tail),
+                _spec(5, NodeRole.BUTTON, "Save"),
+            ],
+            5,
+        )
+
+    assert save(NodeRole.TEXT_INPUT, "two") == save(NodeRole.TEXT_INPUT, "three")
+    assert save(NodeRole.PARAGRAPH, "two") != save(NodeRole.PARAGRAPH, "three")
+
+
+def test_a_long_text_makes_no_container_of_its_node() -> None:
+    # Two long paragraphs side by side are no list of alike containers, and
+    # rows whose texts differ in length are still one.
+    def beside(tail: str) -> tuple:
+        page = [
+            _spec(1, NodeRole.SECTION, kids=[2, 5]),
+            _spec(2, NodeRole.PARAGRAPH, kids=[3, 4]),
+            _run(3, FULL),
+            _run(4, tail),
+            _spec(5, NodeRole.PARAGRAPH, kids=[6, 7]),
+            _run(6, FULL),
+            _run(7, "two"),
+        ]
+        return _told(page, 2)
+
+    def row(tail: str) -> tuple:
+        rows = [
+            _spec(1, NodeRole.WINDOW, kids=[2, 7]),
+            _spec(2, NodeRole.GROUP, kids=[3, 4, 5, 6]),
+            _run(3, FULL),
+            _run(4, "one"),
+            _run(5, "more"),
+            _spec(6, NodeRole.BUTTON, "Delete"),
+            _spec(7, NodeRole.GROUP, kids=[8, 9, 10]),
+            _run(8, FULL),
+            _run(9, tail),
+            _spec(10, NodeRole.BUTTON, "Delete"),
+        ]
+        return _told(rows, 10)
+
+    def line(first: str) -> tuple:
+        plain = [
+            _spec(1, NodeRole.LIST, kids=[2, 4]),
+            _spec(2, NodeRole.GROUP, kids=[3]),
+            _run(3, first),
+            _spec(4, NodeRole.GROUP, kids=[5]),
+            _run(5, "Carol"),
+        ]
+        return _told(plain, 2)
+
+    assert beside("one") == beside("three")
+    assert row("two") != row("three")
+    assert line("Alice") != line("Bob"), "a row that is one plain text_run is a row"
 
 
 def test_disabled_and_moved_to_another_parent_are_told_apart() -> None:

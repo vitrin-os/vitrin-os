@@ -160,7 +160,9 @@ Four decisions this task settled (issue #35 listed the first two as open):
   always protocol-legal, and a frame is closed after *every* drain, so a
   group is never left unterminated. Both halves are asserted (acceptance
   check **K**): the same two scrolls share one frame when they arrive
-  together and take one each when they do not. `mock_core.c` writes
+  together and take one each when they do not. With one cut, which GTK 4 needs:
+  a scroll and any other pointer event never share a frame, because GDK drops
+  the scroll of a frame that also has a motion (`seat.h`). `mock_core.c` writes
   consecutive script events in one socket write so "arrived together" is a
   fact in the test rather than a race with the scheduler.
 - **What the generated keymap suppresses, and what `text` refuses to send.**

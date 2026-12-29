@@ -878,9 +878,9 @@ class Grant(_Proxy):
         on: ``grant.click(found.row.node, expected_epoch=found.row.epoch)``.
         When the tree does not say which part of the list is seen, as on the
         web, that takes a turn of the wheel also for a row that was in the tree
-        from the start. ``found.read.stopped`` is ``None`` if it worked. With
-        the list put back, a row that was not in the tree before is not in it
-        any more.
+        from the start, and one ``reveal_node`` or more. ``found.read.stopped``
+        is ``None`` if it worked. With the list put back, a row that was not in
+        the tree before is not in it any more.
 
         Raises what :meth:`rows` raises, and whatever ``match`` raises.
         """

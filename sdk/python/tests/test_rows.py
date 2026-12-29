@@ -31,7 +31,9 @@ from vitrin_os import (
     NodeRole,
     Preempted,
     RateLimited,
+    Reveal,
     Revoked,
+    StaleEpoch,
     Stopped,
     Tree,
     TreeObservation,
@@ -69,7 +71,10 @@ class App:
         #: What the app says of its rows.
         self.places = how.get("places", True)
         self.total = how.get("total", True)
-        self.over = how.get("over", 2)  # rows drawn past each edge
+        over = how.get("over", 2)  # rows drawn past each edge, or past (top, bottom)
+        self.over = over if isinstance(over, tuple) else (over, over)
+        #: Shows a row when it is asked to, as Firefox does. Else it says nothing.
+        self.answers = how.get("answers", False)
         #: The same elements for other rows, as a list that reuses them.
         self.reuses = how.get("reuses", False)
         #: The list's own node is all of its rows high, as on the web, and
@@ -96,6 +101,7 @@ class App:
         self.scoped = how.get("scoped", False)
         self.effective_verbs = how.get("verbs", Verb.OBSERVE | Verb.ACTUATE_POINTER)
         self.at_step = how.get("at_step")  # called after each wheel event
+        self.stale = how.get("stale", False)  # whatever is asked of a node
 
         self.now = 0.0
         self.start = float(how.get("start", 0))
@@ -145,8 +151,8 @@ class App:
         self.moves.append((self.now, max(0.0, min(offset, end))))
 
     def _drawn(self, offset: float) -> range:
-        first = bisect.bisect_right(self.tops, offset) - 1 - self.over
-        last = bisect.bisect_left(self.tops, offset + LIST.height) + self.over
+        first = bisect.bisect_right(self.tops, offset) - 1 - self.over[0]
+        last = bisect.bisect_left(self.tops, offset + LIST.height) + self.over[1]
         return range(max(0, first), min(len(self.texts), last))
 
     def _specs(self) -> list[tuple]:
@@ -283,6 +289,26 @@ class App:
             self.scroll_to(self.offset + px)
         if self.at_step:
             self.at_step(self)
+
+    def actuate(self, action: Reveal, *, expected_epoch: int) -> None:
+        assert isinstance(action, Reveal), "the walk clicks and types nothing"
+        self._judge(("reveal", action.node_id))
+        assert self._last is not None and expected_epoch <= self.version
+        node = self._last.nodes[action.node_id]
+        if self.stale or node.name != self._build().nodes[action.node_id].name:
+            raise StaleEpoch(
+                verb=Verb.ACTUATE_POINTER,
+                node_id=node.id,
+                expected_epoch=expected_epoch,
+                current_epoch=self.version,
+                retry_after_epoch=0,
+            )
+        if self.answers:
+            assert node.bounds is not None
+            above = LIST.y - node.bounds.y
+            below = node.bounds.y + node.bounds.height - LIST.y - LIST.height
+            if above > 0 or below > 0:
+                self.scroll_to(self.offset + (below if below > 0 else -above))
 
     # -- what a test reads --------------------------------------------------
 
@@ -806,7 +832,17 @@ def test_find_row_leaves_the_match_in_the_tree_from_any_start(monkeypatch, start
 
 
 @pytest.mark.parametrize(
-    "how", [{"over": 2}, {"over": 6, "reuses": True}, {"over": 6, "places": False, "total": False}]
+    "how",
+    [
+        {"over": 2},
+        {"over": 6, "reuses": True},
+        {"over": 6, "places": False, "total": False},
+        # A box that shows half of what is drawn, and all the rest is below it:
+        # its edge is where the middle of the rows is.
+        {"over": (0, 9), "answers": True},
+        {"over": (0, 9), "answers": True, "reuses": True, "late_places": 0.4},
+        {"over": (0, 9), "answers": True, "places": False, "total": False},
+    ],
 )
 def test_find_row_leaves_the_match_where_a_click_lands_on_it(monkeypatch, how) -> None:
     # The tree has rows that are past the edge of the box, and nothing in it
@@ -828,6 +864,23 @@ def test_find_row_says_when_the_match_could_not_be_brought_into_view(monkeypatch
     assert found.row.text == "Row 44" and found.read.stopped is Stopped.PHYSICAL_INPUT
 
 
+def test_find_row_says_when_the_match_changed_as_the_app_was_asked_for_it(monkeypatch) -> None:
+    app = App(monkeypatch, web=True, over=6, start=600, stale=True)
+    found = app.find_row(app.listed(), "Row 44", put_back=False)
+    assert found.row.text == "Row 44" and found.read.stopped is Stopped.CHANGED
+
+
+def test_the_app_is_asked_only_where_the_tree_does_not_say_what_is_seen(monkeypatch) -> None:
+    for how, asked in (({"web": True, "over": 6}, 1), ({}, 0)):
+        app = App(monkeypatch, start=600, **how)
+        found = app.find_row(app.listed(), "Row 90", put_back=False)
+        assert found.read.stopped is None
+        assert [entry[1] for entry in app.log].count("reveal") == asked
+    app = App(monkeypatch, web=True, over=6, start=600, answers=True)
+    app.find_row(app.listed(), "Row 44")
+    assert "reveal" not in {entry[1] for entry in app.log}, "it was put back"
+
+
 def test_a_match_is_given_the_index_and_each_row_once(monkeypatch) -> None:
     app = App(monkeypatch, 8, places=False)
     assert app.find_row(app.listed(), lambda row: row.index == 5).row.text == "Row 5"
@@ -844,6 +897,15 @@ def test_find_row_puts_the_list_back_when_nothing_matched(monkeypatch) -> None:
     found = app.find_row(app.listed(), "Row 500", put_back=False)
     assert found.row is None and found.read.state is Completeness.COMPLETE
     assert found.read.put_back and _is_back(app)
+
+
+def test_a_first_turn_that_the_top_cut_short_does_not_set_the_pace(monkeypatch) -> None:
+    # It moves the rows by 37 pixels where 77 were turned, and a row that is
+    # 12 rows off was then passed by 13, down and up again until the timeout.
+    app = App(monkeypatch, web=True, over=(0, 9), start=37)
+    found = app.find_row(app.listed(), "Row 21")
+    assert found.row.index == 21 and found.read.put_back and _is_back(app)
+    assert len(app.turns()) < 15
 
 
 def test_find_row_from_the_middle_of_a_list_without_places(monkeypatch) -> None:

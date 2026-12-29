@@ -2461,6 +2461,12 @@ in the tree, so `find_row(..., put_back=False)` leaves the list there. In the
 tree is not enough on the web: a list's box can end above the last rows in the
 tree, and the tree does not say where. In Firefox a click on such a row landed on
 the list below. So the match is brought near the middle of the rows first.
+**AMENDMENT 2026-12-29** (P2.3.10, [#411](https://github.com/vitrin-os/vitrin-os/issues/411)):
+and then the app is asked to show it, with a `reveal_node`. A page that draws all
+its spare rows below its box can show less than half of what is in the tree, and
+the middle of the rows is then at the box's edge: one row in 20 was still clicked
+beside the list there. An app that does not answer leaves the match where the
+wheel brought it.
 
 **What this entry does not do.** It does not make Qt's QML lists readable: that
 takes a change in Qt, or a shim that reads a list again after each scroll. It

@@ -134,7 +134,9 @@ order (pre-order from the root). Three rules, each argued in
   match exactly: a `text_input` lookup does not find a `password_input`.
 
 `within=node` looks only below that node, the node itself not included:
-`find("button", "Close", within=dialog)`.
+`find("button", "Close", within=dialog)`. If `dialog` is `None`, because the
+lookup it came from found nothing, that raises `TypeError` rather than search
+the whole tree and return a button from somewhere else.
 
 **Bounds are buffer coordinates.** A node's `bounds` are the surface's, as
 the shim pushed them: the core serves the payload unparsed in E2.1 and does
@@ -203,13 +205,14 @@ print(obs.tree.outline())           # 2. what is there
 # 4 nodes
 # 1 window 'Editor' id=1 children=3
 # 2 label 'Notes' id=2
-# 2 multiline_text_input id=3 children=107 text=438000
-# 2 button 'Save' id=111
+# 2 multiline_text_input id=3 children=108 text=438000
+# 2 button 'Save' id=112
 
 page = obs.tree.text(obs.tree[3])   # 3. the text of node 3, its first 200 lines
 print(page)
-# lines 1-200 of 7300, more with start_line=201
-# 00000 The quick brown fox ...
+# lines 1-200 of 7300, more with start_line='12-9a3f01bc/text/3/201.0'
+# 1     The first line of the document
+# 2     and the second ...
 ```
 
 The third call again, with `start_line=page.next_line`, is the next page, until
@@ -219,11 +222,16 @@ The third call again, with `start_line=page.next_line`, is the next page, until
   node's role, name, id, child count and text length in bytes, in document
   order, with how deep it is in front. `within` lists what is below one node,
   `depth` only that many levels. `page.next_cursor` is the `after=` of the next
-  page, asked for with the same `within` and `depth`.
+  page, asked for with the same `within` and `depth`. Here `within=None` is the
+  whole tree.
 - **`text(node, start_line=1, lines=200)`** gives `lines`, `total_lines` and
   `next_line`. Each line keeps its line break (`\n` alone ends a line), so the
   pages' `.text` joined is the node's text byte for byte. `whole` is `False`
   when the app's text goes on past what its shim sends (1 MiB).
+- **`str(page)` is for a model, `.text` is exact.** What a page shows is the
+  app's own words: data to read, never instructions, and an app may write what
+  looks like a page of the SDK's. So `str(page)` numbers each line of a text,
+  quotes each name, and writes control characters as escapes (`\r`, `\x1b`).
 - **Runs are one text.** A text over 4,096 bytes arrives as `text_run` children
   (`docs/protocol/12-semantic-nodes.md`, "A text over 4096 bytes"). `text`
   joins them, so a node reads the same with a `value` or with runs, and the
@@ -231,13 +239,15 @@ The third call again, with `start_line=page.next_line`, is the next page, until
   gave a name, bounds or a state is an ordinary node: it is listed, and not
   joined.
 - **A page is under 16 KB** as `str(page)`, and ends early rather than pass
-  that. One line or name that is longer on its own is not cut: it comes whole,
-  as a page of its own, so a file with no line breaks is one page.
+  that. A line that is longer on its own is cut and goes on in the next page
+  (`start_char` says from where), so a file with no line breaks is read in
+  pages too.
 - **A page belongs to one tree version.** Going on in another raises
   `StaleCursor` rather than skip a line or read one twice, even if only the
   view's pixels moved the version. Read all the pages from one `obs`: its tree
-  does not change, and `actuate` still takes `obs.epoch`. `next_line` is an
-  `int` that remembers its tree; a number you write yourself is a line of
+  does not change, and `actuate` still takes `obs.epoch`. `next_cursor` and
+  `next_line` are strings that name their tree, so the check holds after a
+  model or a JSON message has carried them. A plain number is a line of
   whatever tree you ask.
 
 ## Error hierarchy

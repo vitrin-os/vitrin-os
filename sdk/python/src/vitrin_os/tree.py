@@ -60,6 +60,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from itertools import islice
 from types import MappingProxyType
+from typing import Any
 
 from . import protocol
 from .errors import AmbiguousMatch, MalformedTree, NodeInvalidated, StaleCursor
@@ -91,12 +92,19 @@ _STRING_PROPERTIES = {
 }
 _ROLES_BY_NAME = {member.name.lower(): member for member in NodeRole}
 
-# What a page holds at most, in UTF-8 bytes: 16 KB with room for the line that
-# heads it. A page ends early rather than pass it, and never holds nothing: a
-# row or a line that is longer on its own is a page of its own.
+# What a page shows at most, in UTF-8 bytes: 16 KB with room for the line that
+# heads it. A page ends early rather than pass it, and a line that is longer on
+# its own is cut. A row is not: it is at most a name of 4096 bytes, escaped.
 _PAGE_BYTES = 16_000
-# Tree key, scope, rows already listed: what Tree.outline writes, and all it reads.
-_CURSOR = re.compile(r"([0-9]+-[0-9a-f]{8})/([0-9]+/[0-9]+)/([0-9]+)")
+# Where the next page starts: the tree's key, what was being read, and the
+# place in it. A string, so that it still says so after a model wrote it back.
+_CURSOR = re.compile(r"([0-9]+-[0-9a-f]{8})/(.+)/([0-9]+)\.([0-9]+)")
+# What in a line of text could pass for another line, or act on a terminal:
+# the controls but tab, the line separators, the bidi overrides and isolates.
+_UNSEEN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]")
+# `within` where it is not given. Not None, which is what a `find` that found
+# nothing returns: a lookup inside that must not become one of the whole tree.
+_WHOLE_TREE: Any = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,45 +200,47 @@ class TextPage:
 
     ``lines`` are the lines from ``start_line`` on, each with its line break,
     so the pages' :attr:`text` joined is the node's text byte for byte.
-    ``total_lines`` counts the whole text's lines. ``next_line`` is the
-    ``start_line`` of the next page, ``None`` on the last. ``whole`` is
-    ``False`` when these ``total_lines`` are only the start of the app's text:
-    the reference shim sends at most the first 1 MiB of one
-    (docs/protocol/12-semantic-nodes.md, "A text that is cut says so").
+    ``start_char`` is 0, or how much of the first of them the pages before
+    held: a line too long for one page goes on in the next. ``total_lines``
+    counts the whole text's lines. ``next_line`` is the ``start_line`` of the
+    next page, ``None`` on the last: a string, which names the tree and the
+    node beside the line. ``whole`` is ``False`` when these ``total_lines``
+    are only the start of the app's text: the reference shim sends at most
+    the first 1 MiB of one (docs/protocol/12-semantic-nodes.md, "A text that
+    is cut says so").
+
+    ``str(page)`` numbers each line and writes control characters as escapes,
+    so that no text of an app's can pass for a line the SDK wrote.
     """
 
     lines: tuple[str, ...]
     start_line: int
+    start_char: int
     total_lines: int
-    next_line: int | None
+    next_line: str | None
     whole: bool
 
     @property
     def text(self) -> str:
-        """The page's lines as one string."""
+        """The page's lines as one string, exactly as the app has them."""
         return "".join(self.lines)
 
     def __str__(self) -> str:
+        last = self.start_line + len(self.lines) - 1
         if self.lines:
-            last = self.start_line + len(self.lines) - 1
             head = f"lines {self.start_line}-{last} of {self.total_lines}"
         else:
             head = f"no line {self.start_line}, of {self.total_lines}"
         if self.next_line is not None:
-            head += f", more with start_line={self.next_line}"
+            head += f", more with start_line={self.next_line!r}"
+        if self.start_char:
+            head += f"; line {self.start_line} from its character {self.start_char + 1} on"
+        if self.next_line is not None and not self.lines[-1].endswith("\n"):
+            head += f"; line {last} goes on"
         if not self.whole:
             head += "; this is only the start of the app's text"
-        return f"{head}\n{self.text}"
-
-
-class _NextLine(int):
-    """A line number that knows the tree it was counted in: ``next_line``.
-
-    It is an ``int`` in every other way. A line number a caller writes itself
-    is a plain one, and means that line of whatever tree it is asked of.
-    """
-
-    tree_key: str
+        numbered = (_shown(n, line) for n, line in enumerate(self.lines, self.start_line))
+        return f"{head}\n{''.join(numbered)}"
 
 
 class Tree:
@@ -303,7 +313,7 @@ class Tree:
         role: NodeRole | str | None = None,
         name: str | None = None,
         *,
-        within: Node | None = None,
+        within: Node = _WHOLE_TREE,
     ) -> list[Node]:
         """Every node matching ``role`` and ``name``, in document order.
 
@@ -315,8 +325,16 @@ class Tree:
         nothing is not a lookup. No match is an empty list.
 
         ``within`` looks only below that node of this tree, the node itself
-        not included: what is inside a dialog is never the dialog.
+        not included: what is inside a dialog is never the dialog. ``None``
+        raises :class:`TypeError`: it is what the lookup of a dialog that is
+        not there returns, and an agent that asked for the button in it must
+        not be handed one from somewhere else.
         """
+        if within is None:
+            raise TypeError(
+                "within is None: the lookup it came from found nothing, so there is nothing "
+                "to look in. Leave within= out to look in the whole tree"
+            )
         wanted_role = _resolve_role(role) if role is not None else None
         if wanted_role is None and name is None:
             raise TypeError("find needs a role, a name, or both")
@@ -335,7 +353,7 @@ class Tree:
         name: str | None = None,
         *,
         nth: int | None = None,
-        within: Node | None = None,
+        within: Node = _WHOLE_TREE,
     ) -> Node | None:
         """The one node matching ``role`` and ``name``, or ``None``.
 
@@ -381,8 +399,9 @@ class Tree:
         :meth:`text` reads. A ``text_run`` the app described itself, with a
         name or bounds, is a node like any other.
 
-        ``within`` lists only what is below that node, ``depth`` only that
-        many levels: ``outline(depth=2)`` is the root and its children, and
+        ``within`` lists only what is below that node (``None``, unlike
+        :meth:`find`'s, is the whole tree), ``depth`` only that many levels:
+        ``outline(depth=2)`` is the root and its children, and
         ``outline(within=node, depth=1)`` is ``node``'s children.
 
         A page has at most ``limit`` rows and stays under 16 KB as text.
@@ -393,8 +412,8 @@ class Tree:
         _check_positive("limit", limit)
         if depth is not None:
             _check_positive("depth", depth)
-        scope = f"{within.id if within is not None else 0}/{depth or 0}"
-        listed = self._listed(after, scope) if after is not None else 0
+        scope = f"outline/{within.id if within is not None else 0}/{depth or 0}"
+        listed = self._resume(after, scope)[0] if after is not None else 0
 
         rows: list[OutlineRow] = []
         size = 0
@@ -410,11 +429,11 @@ class Tree:
             )
             size += len(str(row).encode()) + 1
             if len(rows) == limit or (rows and size > _PAGE_BYTES):
-                return OutlinePage(tuple(rows), f"{self._key}/{scope}/{listed + len(rows)}")
+                return OutlinePage(tuple(rows), f"{self._key}/{scope}/{listed + len(rows)}.0")
             rows.append(row)
         return OutlinePage(tuple(rows), None)
 
-    def text(self, node: Node, start_line: int = 1, lines: int = 200) -> TextPage:
+    def text(self, node: Node, start_line: int | str = 1, lines: int = 200) -> TextPage:
         """``node``'s text from line ``start_line`` on, at most ``lines`` lines.
 
         The text is the node's ``value``, or the runs a text too long for one
@@ -423,36 +442,48 @@ class Tree:
         which it keeps. ``start_line`` past the last line is an empty page,
         and ``page.total_lines`` says how many there are.
 
-        A page stays under 16 KB and may so have fewer lines than asked for;
-        a single line that is longer comes whole, as a page of its own.
+        A page stays under 16 KB as text and may so have fewer lines than
+        asked for. A line longer than that is cut, and goes on in the next.
         ``page.next_line`` is the ``start_line`` of the next page. Used on
         another tree version it raises :class:`~vitrin_os.errors.StaleCursor`,
-        whichever tree ``node`` is of. A number you write yourself carries no
-        version: it is that line of the tree you ask.
+        whichever tree ``node`` is of. A plain number carries no version: it
+        is that line of the tree you ask.
         """
-        _check_positive("start_line", start_line)
         _check_positive("lines", lines)
-        if isinstance(start_line, _NextLine):
-            self._check_key(start_line.tree_key)
+        start_char = 0
+        if isinstance(start_line, str):
+            start_line, start_char = self._resume(start_line, f"text/{node.id}")
+        _check_positive("start_line", start_line)
         text, whole = self._text(self._own(node))
         # Not str.splitlines: it also breaks lines at \\r, \\f and U+2028.
         every = re.findall(r"[^\n]*\n|[^\n]+", text)
         page: list[str] = []
         size = 0
-        for line in every[start_line - 1 : start_line - 1 + lines]:
-            size += len(line.encode())
-            if page and size > _PAGE_BYTES:
-                break
-            page.append(line)
-        next_line = None
-        if page and start_line - 1 + len(page) < len(every):
-            next_line = _NextLine(start_line + len(page))
-            next_line.tree_key = self._key
-        return TextPage(tuple(page), int(start_line), len(every), next_line, whole)
+        number, char = start_line, start_char  # what the page after this one starts at
+        while len(page) < lines and number <= len(every):
+            line = every[number - 1][char:]
+            size += len(_shown(number, line).encode())
+            if size <= _PAGE_BYTES:
+                page.append(line)
+                number, char = number + 1, 0
+                continue
+            if not page:
+                page.append(_start_of(number, line))
+                char += len(page[0])
+            break
+        more = number <= len(every)
+        return TextPage(
+            lines=tuple(page),
+            start_line=start_line,
+            start_char=start_char,
+            total_lines=len(every),
+            next_line=f"{self._key}/text/{node.id}/{number}.{char}" if page and more else None,
+            whole=whole,
+        )
 
-    def _below(self, within: Node | None) -> Iterator[Node]:
-        """The nodes below ``within`` in document order; for ``None``, all."""
-        if within is None:
+    def _below(self, within: Node) -> Iterator[Node]:
+        """The nodes below ``within`` in document order."""
+        if within is _WHOLE_TREE:
             yield from self._order
             return
         stack = list(reversed(self._own(within).children))
@@ -504,26 +535,24 @@ class Tree:
             return node.value or "", True
         return "".join(run.value or "" for run in runs), runs[-1].value is not None
 
-    def _listed(self, after: str, scope: str) -> int:
-        """How many rows the pages up to the cursor ``after`` listed."""
-        cursor = _CURSOR.fullmatch(after)
-        if cursor is None:
-            raise ValueError(f"{after!r} is not a page's next_cursor")
-        self._check_key(cursor[1])
-        if cursor[2] != scope:
-            raise ValueError(
-                f"{after!r} is a cursor of an outline with another within= or depth=: "
-                "ask for its next page with the same ones"
-            )
-        return int(cursor[3])
-
-    def _check_key(self, key: str) -> None:
-        if key != self._key:
+    def _resume(self, cursor: str, scope: str) -> tuple[int, int]:
+        """The place a page's cursor names, if it is of this tree and of the
+        same read: ``scope`` says which."""
+        parts = _CURSOR.fullmatch(cursor)
+        if parts is None:
+            raise ValueError(f"{cursor!r} is not what a page gave to go on with")
+        if parts[1] != self._key:
             raise StaleCursor(
-                f"this page was read in tree {key} and the next one is asked of tree "
+                f"this page was read in tree {parts[1]} and the next one is asked of tree "
                 f"{self._key or 'none'} (version-checksum): start again at the first page, "
                 "or keep to the tree the first page came from"
             )
+        if parts[2] != scope:
+            raise ValueError(
+                f"{cursor!r} goes on with {parts[2]}, not with {scope}: ask for the next "
+                "page with the same node, or the same within= and depth="
+            )
+        return int(parts[3]), int(parts[4])
 
     def _own(self, node: Node) -> Node:
         mine = self._nodes.get(node.id)
@@ -533,6 +562,25 @@ class Tree:
 
     def __repr__(self) -> str:
         return f"<Tree {len(self)} nodes>"
+
+
+def _visible(text: str) -> str:
+    return _UNSEEN.sub(lambda unseen: repr(unseen[0])[1:-1], text)
+
+
+def _shown(number: int, line: str) -> str:
+    """A line of an app's text as ``str(page)`` shows it."""
+    return f"{number}\t{_visible(line)}"
+
+
+def _start_of(number: int, line: str) -> str:
+    """As much of the start of ``line`` as one page shows."""
+    room = _PAGE_BYTES - len(_shown(number, "").encode())
+    for at, char in enumerate(line):
+        room -= len(_visible(char).encode())
+        if room < 0:
+            return line[:at]
+    return line
 
 
 def _check_positive(what: str, value: int) -> None:

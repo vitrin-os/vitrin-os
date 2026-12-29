@@ -1358,7 +1358,9 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 				   "not parse (%s)",
 			c->bus, c->path, strerror(-r));
 	}
-	late_arm(s, n);
+	if (c->kind != R_KIDS) { /* read_kids may have freed `n` */
+		late_arm(s, n);
+	}
 	a->dirty = true;
 }
 

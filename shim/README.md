@@ -294,7 +294,7 @@ log line it came from):
 | `zwp_pointer_constraints_v1` | `vitrin_constraint_create` (`src/constraint.c`) — **WS-E.4.2**, relays the app's pointer lock/confinement ask to the core and the core's verdict back; see `include/constraint.h` |
 | `zwp_idle_inhibit_manager_v1` | `vitrin_idle_create` (`src/idle.c`) — **D-042** (#306), relays "do not blank the screen" to the core as one bit per realm. No verdict comes back, because `zwp_idle_inhibitor_v1` defines no events; see `include/idle.h` |
 | `zxdg_decoration_manager_v1` | `wlr_xdg_decoration_manager_v1_create` (declines SSD) |
-| `vitrin_semantic_manager_v1` | `vitrin_semantic_create` (`src/semantic.c`) — **P2.5.2**, Vitrin's own Wayland protocol ([`protocol/vitrin-semantic-v1.xml`](../protocol/vitrin-semantic-v1.xml)): an app hands the shim its own semantic tree beside its buffer, and the shim checks it and relays the same bytes as `push_tree`; see `include/semantic.h` and [page 15](../docs/protocol/15-vitrin-semantic-v1.md) |
+| `vitrin_semantic_manager_v1` | `vitrin_semantic_create` (`src/semantic.c`) — **P2.5.2**, Vitrin's own Wayland protocol ([`protocol/vitrin-semantic-v1.xml`](../protocol/vitrin-semantic-v1.xml)): an app hands the shim its own semantic tree beside its buffer, and the shim checks it and relays the same bytes as `push_tree`. Version 2 (**P2.5.7**) also asks the app for rows of a list it has not drawn, and relays its answer as `push_rows`; see `include/semantic.h` and [page 15](../docs/protocol/15-vitrin-semantic-v1.md) |
 | `zwp_linux_dmabuf_v1` | `wlr_linux_dmabuf_v1_create_with_renderer` — **only with `--dmabuf`** |
 
 This table is also asserted at runtime: the ledger cross-checks the list in
@@ -492,9 +492,13 @@ reads exactly one `push_tree` per commit whose tree changed and none for one
 that did not, each after its frame's attach and damage and right before its
 commit, a 65536-deep chain whole, and the empty tree after a destroy; and each
 of 27 malformed requests is a protocol error on the app's connection with
-nothing relayed. It is a component test; E2.5's gate is P2.5.5's. The test
-`native-tree-minimal` (P2.5.6) runs the same script, unchanged, with `CLIENT`
-set to [`tests/native_tree_minimal.c`](tests/native_tree_minimal.c), the
+nothing relayed. It then has the mock core ask for rows the client has not drawn
+(P2.5.7): they arrive as the client's bytes under the ask's serial, with no
+commit; an ask the client cannot be put, or cannot answer any more, is one
+`decline_rows`; and each of 13 bad answers is a protocol error on the app's
+connection, with nothing relayed. It is a component test; E2.5's gate is
+P2.5.5's. The test `native-tree-minimal` (P2.5.6) runs the script's first two
+parts, a version 1 client's, with `CLIENT` set to [`tests/native_tree_minimal.c`](tests/native_tree_minimal.c), the
 spec's reference client: written only from the XML and
 [the conformance page](../docs/protocol/15-vitrin-semantic-v1-conformance.md),
 sharing no code with `semantic_client.c`, and held to 300 lines by

@@ -29,6 +29,24 @@
  *                (`GOOD digest=...`, `EMPTY digest=...`), which is what says
  *                the shim survived every one of them.
  *
+ *   --rows       version 2 (P2.5.7): one toplevel with a list that draws 5 of
+ *                its 10000 rows, asked by the mock core for (in this order)
+ *                rows 5 to 7, rows of a node it does not have, the list's
+ *                last two, and rows it never gives while its window is in
+ *                front. It answers the first three last to first, maps a
+ *                second toplevel over the first, and only then answers the
+ *                fourth. Then, on a second connection asked the same, it
+ *                destroys the object and answers none. Prints `ASKED serial=N key=K first=N count=N` for
+ *                each, `ROWS serial=N digest=HEX` or `NONE serial=N` for each
+ *                answer, and `LATE serial=N`.
+ *
+ *   --rows-bad   version 2: one fresh connection per refused set_rows, or
+ *                set_tree with one of version 2's properties, asked for rows
+ *                5 to 7 of its list first. `BAD` lines as --bad's, then one
+ *                good answer on one more connection (`ROWS ...`).
+ *
+ * --sequence binds version 1, whose apps are never asked, and --bad version 2.
+ *
  * Each step waits for its frame callback, so one step is one upstream commit
  * at most and the script can count push_trees per step.
  */
@@ -132,10 +150,15 @@ struct node {
 #define ROLE_WINDOW 133
 #define ROLE_BUTTON 18
 #define ROLE_LABEL 3
+#define ROLE_LIST_ITEM 7
+#define ROLE_LIST 24
 #define PROP_NAME 1
 #define PROP_VALUE 3
+#define PROP_POSITION_IN_SET 4
+#define PROP_SIZE_OF_SET 5
 #define PROP_CONFIDENCE 0x8000u
 #define PROP_SOURCE_KEY 0x8001u
+#define PROP_CHILDREN_OMITTED 0x8002u
 #define STATE_FOCUSED 0
 #define STATE_CHECKABLE 9
 #define STATE_SYNTHETIC 0x8001u
@@ -231,8 +254,17 @@ static int memfd_with(const uint8_t *p, size_t len, bool seal) {
 
 /* ==== the Wayland side =============================================== */
 
+/* One rows_requested, as it arrived. */
+struct asked {
+	uint32_t serial, first, count;
+	char key[256];
+};
+
 struct app {
 	struct wl_display *display;
+	uint32_t version; /* of vitrin_semantic_manager_v1, to bind */
+	struct asked asked[8];
+	int n_asked;
 	struct wl_compositor *compositor;
 	struct wl_shm *shm;
 	struct xdg_wm_base *wm_base;
@@ -258,7 +290,8 @@ static void registry_global(void *data, struct wl_registry *reg, uint32_t name,
 	} else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
 		a->wm_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, 1);
 	} else if (strcmp(iface, vitrin_semantic_manager_v1_interface.name) == 0) {
-		a->manager = wl_registry_bind(reg, name, &vitrin_semantic_manager_v1_interface, 1);
+		a->manager = wl_registry_bind(reg, name, &vitrin_semantic_manager_v1_interface,
+			version < a->version ? version : a->version);
 	}
 }
 
@@ -392,8 +425,40 @@ static struct wl_buffer *new_buffer(struct app *a) {
 	return b;
 }
 
-static bool connect_app(struct app *a) {
+static void rows_requested(void *data, struct vitrin_semantic_surface_v1 *semantic,
+		uint32_t serial, struct wl_array *container, uint32_t first, uint32_t count) {
+	(void)semantic;
+	struct app *a = data;
+	if (a->n_asked == (int)(sizeof(a->asked) / sizeof(a->asked[0])) || container->size > 255) {
+		fprintf(stderr, "semantic-client: an ask this test does not expect\n");
+		exit(2);
+	}
+	struct asked *k = &a->asked[a->n_asked++];
+	*k = (struct asked){.serial = serial, .first = first, .count = count};
+	memcpy(k->key, container->data, container->size);
+}
+
+static const struct vitrin_semantic_surface_v1_listener semantic_listener = {
+	.rows_requested = rows_requested,
+};
+
+static void get_semantic(struct app *a) {
+	a->semantic = vitrin_semantic_manager_v1_get_semantic_surface(a->manager, a->surface);
+	vitrin_semantic_surface_v1_add_listener(a->semantic, &semantic_listener, a);
+}
+
+static void make_window(struct app *a) {
+	a->surface = wl_compositor_create_surface(a->compositor);
+	a->xdg_surface = xdg_wm_base_get_xdg_surface(a->wm_base, a->surface);
+	xdg_surface_add_listener(a->xdg_surface, &xdg_surface_listener, a);
+	a->toplevel = xdg_surface_get_toplevel(a->xdg_surface);
+	xdg_toplevel_add_listener(a->toplevel, &toplevel_listener, a);
+	xdg_toplevel_set_title(a->toplevel, "semantic-client");
+}
+
+static bool connect_app(struct app *a, uint32_t version) {
 	memset(a, 0, sizeof(*a));
+	a->version = version;
 	a->color = 0xff204060u;
 	a->width = 400;
 	a->height = 300;
@@ -414,12 +479,7 @@ static bool connect_app(struct app *a) {
 		return false;
 	}
 	xdg_wm_base_add_listener(a->wm_base, &wm_listener, a);
-	a->surface = wl_compositor_create_surface(a->compositor);
-	a->xdg_surface = xdg_wm_base_get_xdg_surface(a->wm_base, a->surface);
-	xdg_surface_add_listener(a->xdg_surface, &xdg_surface_listener, a);
-	a->toplevel = xdg_surface_get_toplevel(a->xdg_surface);
-	xdg_toplevel_add_listener(a->toplevel, &toplevel_listener, a);
-	xdg_toplevel_set_title(a->toplevel, "semantic-client");
+	make_window(a);
 	return true;
 }
 
@@ -467,10 +527,10 @@ static const uint8_t empty_tree[16] = {'V', 'T', 'R', 'E', 1, 0, 0, 0, 0, 0, 0, 
 
 static int run_sequence(void) {
 	struct app a;
-	if (!connect_app(&a)) {
+	if (!connect_app(&a, 1)) {
 		return 1;
 	}
-	a.semantic = vitrin_semantic_manager_v1_get_semantic_surface(a.manager, a.surface);
+	get_semantic(&a);
 	if (!configure_app(&a)) {
 		return 1;
 	}
@@ -677,11 +737,30 @@ static void bad_payload(const char *name, struct tb *t) {
 	}
 }
 
-/* One case on a connection of its own. True when the shim answered with the
- * protocol error the case wants. */
+/* The bad request is sent: true when the shim answered with the protocol error
+ * the case wants. Ends the connection. */
+static bool refused(struct app *a, const char *name, const char *want_iface, uint32_t want_code) {
+	wl_display_roundtrip(a->display);
+	const struct wl_interface *iface = NULL;
+	uint32_t id = 0;
+	uint32_t code = 0;
+	int err = wl_display_get_error(a->display);
+	if (err == EPROTO) {
+		code = wl_display_get_protocol_error(a->display, &iface, &id);
+	}
+	const char *got = iface != NULL ? iface->name : (err ? "connection_error" : "none");
+	bool ok = err == EPROTO && iface != NULL && strcmp(iface->name, want_iface) == 0 &&
+		code == want_code;
+	say("BAD name=%s want=%s:%u got=%s:%u result=%s", name, want_iface, want_code, got, code,
+		ok ? "ok" : "wrong");
+	wl_display_disconnect(a->display);
+	return ok;
+}
+
+/* One case on a connection of its own. */
 static bool run_bad(const struct bad_case *c) {
 	struct app a;
-	if (!connect_app(&a) || !configure_app(&a)) {
+	if (!connect_app(&a, 2) || !configure_app(&a)) {
 		say("BAD name=%s result=wrong got=no_connection", c->name);
 		return false;
 	}
@@ -693,7 +772,7 @@ static bool run_bad(const struct bad_case *c) {
 		say("BAD name=%s result=wrong got=error_before_request", c->name);
 		return false;
 	}
-	a.semantic = vitrin_semantic_manager_v1_get_semantic_surface(a.manager, a.surface);
+	get_semantic(&a);
 	struct tb t = {0};
 	int fd = -1;
 	uint32_t size = 0, format = VITRIN_SEMANTIC_SURFACE_V1_FORMAT_CANONICAL_V1;
@@ -745,32 +824,17 @@ static bool run_bad(const struct bad_case *c) {
 	}
 	free(t.p);
 	wl_surface_commit(a.surface);
-	wl_display_roundtrip(a.display);
-
-	const struct wl_interface *iface = NULL;
-	uint32_t id = 0;
-	uint32_t code = 0;
-	int err = wl_display_get_error(a.display);
-	if (err == EPROTO) {
-		code = wl_display_get_protocol_error(a.display, &iface, &id);
-	}
-	const char *got = iface != NULL ? iface->name : (err ? "connection_error" : "none");
-	bool ok = err == EPROTO && iface != NULL && strcmp(iface->name, c->want_iface) == 0 &&
-		code == c->want_code;
-	say("BAD name=%s want=%s:%u got=%s:%u result=%s", c->name, c->want_iface, c->want_code, got,
-		code, ok ? "ok" : "wrong");
-	wl_display_disconnect(a.display);
-	return ok;
+	return refused(&a, c->name, c->want_iface, c->want_code);
 }
 
 /* After every bad case: a good tree, then its destroy. That the shim relays
  * these is the evidence that it outlived every refusal before it. */
 static int run_good_after(void) {
 	struct app a;
-	if (!connect_app(&a)) {
+	if (!connect_app(&a, 2)) {
 		return 1;
 	}
-	a.semantic = vitrin_semantic_manager_v1_get_semantic_surface(a.manager, a.surface);
+	get_semantic(&a);
 	if (!configure_app(&a)) {
 		return 1;
 	}
@@ -806,29 +870,320 @@ static int run_bad_all(void) {
 	return rc == 0 && ok == n ? 0 : 1;
 }
 
-int main(int argc, char **argv) {
-	const char *mode = NULL;
-	const char *out = NULL;
-	for (int i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "--sequence") == 0 || strcmp(argv[i], "--bad") == 0) {
-			mode = argv[i];
-		} else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
-			out = argv[++i];
-		} else {
-			fprintf(stderr, "usage: semantic-client --sequence|--bad [--out FILE]\n");
-			return 2;
+/* ==== --rows and --rows-bad (P2.5.7) ================================= */
+
+#define LIST_ROWS 10000u
+#define ROWS_DRAWN 5u
+
+/* A u32 property's value, in a buffer of its own that lives to the end. */
+static struct prop u32_prop(uint32_t id, uint32_t v, char bytes[4]) {
+	for (int i = 0; i < 4; i++) {
+		bytes[i] = (char)(v >> (8 * i) & 0xff);
+	}
+	return (struct prop){id, bytes, 4};
+}
+
+/* The list `key` as node `id`, its `n` rows from `first` on as the nodes after
+ * it. Drawn rows have bounds, and handed-over ones have none. */
+static void tb_list(struct tb *t, uint32_t id, const char *key, uint32_t first, uint32_t n,
+		bool drawn) {
+	uint32_t kids[16];
+	char total[4];
+	for (uint32_t i = 0; i < n; i++) {
+		kids[i] = id + 1 + i;
+	}
+	const struct prop list_props[] = {u32_prop(PROP_SIZE_OF_SET, LIST_ROWS, total),
+		{PROP_SOURCE_KEY, key, 0}};
+	tb_node(t, &(struct node){.id = id, .role = ROLE_LIST, .flags = drawn, .w = drawn ? 400 : 0,
+			   .h = drawn ? 300 : 0, .n_kids = n, .kids = kids, .n_props = 2,
+			   .props = list_props});
+	for (uint32_t i = 0; i < n; i++) {
+		char name[32], row_key[32], position[4];
+		snprintf(name, sizeof(name), "Row %u", first + i);
+		snprintf(row_key, sizeof(row_key), "row-%u", first + i);
+		const struct prop row_props[] = {{PROP_NAME, name, 0},
+			u32_prop(PROP_POSITION_IN_SET, first + i, position),
+			{PROP_SOURCE_KEY, row_key, 0}};
+		tb_node(t, &(struct node){.id = id + 1 + i, .role = ROLE_LIST_ITEM, .flags = drawn,
+				   .y = drawn ? (int32_t)(20 * i) : 0, .w = drawn ? 400 : 0,
+				   .h = drawn ? 20 : 0, .n_props = 3, .props = row_props});
+	}
+}
+
+/* The window's own tree: a list that draws its first rows. */
+static void tree_with_list(struct tb *t) {
+	static const uint32_t list[] = {2};
+	tb_header(t, 1, 2 + ROWS_DRAWN, 1);
+	tb_node(t, &(struct node){.id = 1, .role = ROLE_WINDOW, .flags = 1, .w = 400, .h = 300,
+			   .n_kids = 1, .kids = list});
+	tb_list(t, 2, "list", 0, ROWS_DRAWN, true);
+}
+
+/* A good answer: rows `first` to `first + n - 1` of the list. */
+static void tree_of_rows(struct tb *t, uint32_t first, uint32_t n) {
+	tb_header(t, 1, 1 + n, 1);
+	tb_list(t, 1, "list", first, n, false);
+}
+
+static void set_rows(struct app *a, uint32_t serial, const uint8_t *p, size_t len) {
+	int fd = memfd_with(p, len, true);
+	vitrin_semantic_surface_v1_set_rows(a->semantic, serial, fd, (uint32_t)len,
+		VITRIN_SEMANTIC_SURFACE_V1_FORMAT_CANONICAL_V1);
+	close(fd);
+}
+
+/* Map a window whose tree has the list, and wait until `n` asks are in. */
+static bool map_list_and_wait(struct app *a, int n) {
+	if (!connect_app(a, 2)) {
+		return false;
+	}
+	get_semantic(a);
+	if (!configure_app(a)) {
+		return false;
+	}
+	struct tb t = {0};
+	tree_with_list(&t);
+	set_tree(a, &t);
+	free(t.p);
+	attach_new(a);
+	if (!commit_and_wait(a)) {
+		return false;
+	}
+	for (int64_t end = now_ms() + FRAME_TIMEOUT_MS; a->n_asked < n && now_ms() < end;) {
+		if (!dispatch_until(a, NULL, 20)) {
+			return false;
 		}
 	}
-	if (mode == NULL) {
-		fprintf(stderr, "usage: semantic-client --sequence|--bad [--out FILE]\n");
-		return 2;
+	for (int i = 0; i < a->n_asked; i++) {
+		say("ASKED serial=%u key=%s first=%u count=%u", a->asked[i].serial, a->asked[i].key,
+			a->asked[i].first, a->asked[i].count);
+	}
+	return a->n_asked == n;
+}
+
+static void answer(struct app *a, const struct asked *k, uint32_t n) {
+	struct tb t = {0};
+	tree_of_rows(&t, k->first, n);
+	set_rows(a, k->serial, t.p, t.len);
+	say("ROWS serial=%u digest=%016llx", k->serial, (unsigned long long)fnv1a(t.p, t.len));
+	free(t.p);
+}
+
+static int run_rows(void) {
+	struct app a;
+	if (!map_list_and_wait(&a, 4)) {
+		say("FAIL rows: %d asks arrived, connection error %d", a.n_asked,
+			a.display != NULL ? wl_display_get_error(a.display) : -1);
+		return 1;
+	}
+	/* Nothing on screen moves for any of this: no buffer, no commit. */
+	answer(&a, &a.asked[2], 2); /* the list ends before the fifth */
+	set_rows(&a, a.asked[1].serial, empty_tree, sizeof(empty_tree));
+	say("NONE serial=%u", a.asked[1].serial);
+	answer(&a, &a.asked[0], 3);
+	if (!dispatch_until(&a, NULL, SETTLE_MS)) {
+		say("FAIL rows: a good answer was refused: %d", wl_display_get_error(a.display));
+		return 1;
+	}
+
+	/* A second window comes to the front, with the fourth ask still open. */
+	struct app b = a;
+	b.semantic = NULL;
+	b.configured = false;
+	make_window(&b);
+	if (!configure_app(&b)) {
+		return 1;
+	}
+	attach_new(&b);
+	if (!commit_and_wait(&b)) {
+		return 1;
+	}
+	answer(&a, &a.asked[3], 1);
+	say("LATE serial=%u", a.asked[3].serial);
+	if (wl_display_roundtrip(a.display) < 0) {
+		say("FAIL rows: a late answer was refused: %d", wl_display_get_error(a.display));
+		return 1;
+	}
+	wl_display_disconnect(a.display);
+
+	/* An object destroyed with its asks open owes nothing. */
+	if (!map_list_and_wait(&a, 4)) {
+		return 1;
+	}
+	vitrin_semantic_surface_v1_destroy(a.semantic);
+	if (!commit_and_wait(&a)) {
+		say("FAIL rows: the destroy was refused: %d", wl_display_get_error(a.display));
+		return 1;
+	}
+	say("SUMMARY status=done");
+	wl_display_disconnect(a.display);
+	return 0;
+}
+
+/* docs/protocol/15-vitrin-semantic-v1-conformance.md's cases 28 to 35 by their
+ * names there, then more of the same rules. All of the surface's errors. */
+static const struct {
+	const char *name;
+	uint32_t want_code;
+} bad_rows[] = {
+	{"rows-unasked", VITRIN_SEMANTIC_SURFACE_V1_ERROR_INVALID_SERIAL},
+	{"rows-twice", VITRIN_SEMANTIC_SURFACE_V1_ERROR_INVALID_SERIAL},
+	{"rows-bounds", E_TREE},
+	{"rows-too-many", E_TREE},
+	{"rows-gap", E_TREE},
+	{"rows-wrong-root", E_TREE},
+	{"rows-not-a-row", E_TREE},
+	{"rows-over-16mib", E_TREE},
+	{"rows-format", E_FORMAT},
+	{"rows-unsealed", E_FD},
+	{"rows-no-position", E_TREE},
+	{"tree-position-short", E_TREE},
+	{"tree-omitted-zero", E_TREE},
+};
+
+/* The answer of case `name`, for rows 5 to 7 of the list. */
+static void bad_answer(struct tb *t, const char *name) {
+	static const uint32_t two[] = {2}, two_three[] = {2, 3};
+	char five[4], seven[4], zero[4];
+	const struct prop key[] = {{PROP_SOURCE_KEY, "list", 0}};
+	const struct prop at5[] = {u32_prop(PROP_POSITION_IN_SET, 5, five)};
+	const struct prop at7[] = {u32_prop(PROP_POSITION_IN_SET, 7, seven)};
+	const struct prop short_position[] = {{PROP_POSITION_IN_SET, five, 3}};
+	const struct prop none_omitted[] = {u32_prop(PROP_CHILDREN_OMITTED, 0, zero)};
+	const struct node list = {.id = 1, .role = ROLE_LIST, .n_kids = 1, .kids = two,
+		.n_props = 1, .props = key};
+	const struct node row = {.id = 2, .role = ROLE_LIST_ITEM, .n_props = 1, .props = at5};
+	struct node root = list, kid = row;
+	if (strcmp(name, "rows-too-many") == 0) {
+		tree_of_rows(t, 5, 4);
+		return;
+	}
+	if (strcmp(name, "rows-wrong-root") == 0) {
+		tb_header(t, 1, 4, 1);
+		tb_list(t, 1, "other", 5, 3, false);
+		return;
+	}
+	if (strcmp(name, "rows-gap") == 0) {
+		root.n_kids = 2;
+		root.kids = two_three;
+		tb_header(t, 1, 3, 1);
+		tb_node(t, &root);
+		tb_node(t, &kid);
+		tb_node(t, &(struct node){.id = 3, .role = ROLE_LIST_ITEM, .n_props = 1, .props = at7});
+		return;
+	}
+	if (strcmp(name, "rows-bounds") == 0) {
+		kid.flags = 1;
+		kid.w = 400;
+		kid.h = 20;
+	} else if (strcmp(name, "rows-not-a-row") == 0) {
+		kid.role = ROLE_BUTTON;
+	} else if (strcmp(name, "rows-no-position") == 0) {
+		kid.n_props = 0;
+	} else if (strcmp(name, "tree-position-short") == 0) {
+		kid.props = short_position;
+	} else if (strcmp(name, "tree-omitted-zero") == 0) {
+		kid.props = none_omitted;
+	} else {
+		tree_of_rows(t, 5, 3);
+		if (strcmp(name, "rows-over-16mib") == 0) {
+			static uint8_t zeros[16u * 1024u * 1024u + 1u];
+			tb_put(t, zeros, sizeof(zeros) - t->len);
+		}
+		return;
+	}
+	tb_header(t, 1, 2, 1);
+	tb_node(t, &root);
+	tb_node(t, &kid);
+}
+
+static bool run_bad_rows(const char *name, uint32_t want_code) {
+	struct app a;
+	if (!map_list_and_wait(&a, 1)) {
+		say("BAD name=%s result=wrong got=not_asked", name);
+		return false;
+	}
+	uint32_t serial = a.asked[0].serial;
+	struct tb t = {0};
+	bad_answer(&t, name);
+	if (strncmp(name, "tree-", 5) == 0) {
+		set_tree(&a, &t);
+	} else if (strcmp(name, "rows-unsealed") == 0 || strcmp(name, "rows-format") == 0) {
+		bool sealed = strcmp(name, "rows-format") == 0;
+		int fd = memfd_with(t.p, t.len, sealed);
+		vitrin_semantic_surface_v1_set_rows(a.semantic, serial, fd, (uint32_t)t.len,
+			sealed ? 2 : VITRIN_SEMANTIC_SURFACE_V1_FORMAT_CANONICAL_V1);
+		close(fd);
+	} else {
+		if (strcmp(name, "rows-twice") == 0) {
+			set_rows(&a, serial, t.p, t.len);
+		}
+		set_rows(&a, strcmp(name, "rows-unasked") == 0 ? serial + 1 : serial, t.p, t.len);
+	}
+	free(t.p);
+	return refused(&a, name, SURF, want_code);
+}
+
+static int run_rows_bad(void) {
+	size_t n = sizeof(bad_rows) / sizeof(bad_rows[0]);
+	size_t ok = 0;
+	for (size_t i = 0; i < n; i++) {
+		ok += run_bad_rows(bad_rows[i].name, bad_rows[i].want_code);
+	}
+	struct app a;
+	bool survived = map_list_and_wait(&a, 1);
+	if (survived) {
+		answer(&a, &a.asked[0], a.asked[0].count);
+		survived = dispatch_until(&a, NULL, SETTLE_MS);
+		wl_display_disconnect(a.display);
+	}
+	say("SUMMARY status=%s bad_cases=%zu refused_as_wanted=%zu",
+		survived && ok == n ? "done" : "wrong", n, ok);
+	return survived && ok == n ? 0 : 1;
+}
+
+static const struct {
+	const char *name;
+	int (*run)(void);
+} modes[] = {
+	{"--sequence", run_sequence},
+	{"--bad", run_bad_all},
+	{"--rows", run_rows},
+	{"--rows-bad", run_rows_bad},
+};
+#define N_MODES (sizeof(modes) / sizeof(modes[0]))
+
+static int usage(void) {
+	fprintf(stderr, "usage: semantic-client --sequence|--bad|--rows|--rows-bad [--out FILE]\n");
+	return 2;
+}
+
+int main(int argc, char **argv) {
+	int (*run)(void) = NULL;
+	const char *out = NULL;
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
+			out = argv[++i];
+			continue;
+		}
+		size_t m = 0;
+		while (m < N_MODES && strcmp(argv[i], modes[m].name) != 0) {
+			m++;
+		}
+		if (m == N_MODES) {
+			return usage();
+		}
+		run = modes[m].run;
+	}
+	if (run == NULL) {
+		return usage();
 	}
 	g_out = out != NULL ? fopen(out, "w") : stdout;
 	if (g_out == NULL) {
 		perror(out);
 		return 2;
 	}
-	int rc = strcmp(mode, "--sequence") == 0 ? run_sequence() : run_bad_all();
+	int rc = run();
 	if (g_out != stdout) {
 		fclose(g_out);
 	}

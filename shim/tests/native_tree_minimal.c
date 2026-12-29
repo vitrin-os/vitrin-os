@@ -4,7 +4,7 @@
  * or tests/semantic_client.c, and meson holds it to at most 300 lines.
  * SPDX-License-Identifier: MPL-2.0
  * Contract (tests/acceptance/native_tree.sh's header): --sequence --out FILE runs
- * seven commits; --bad --out FILE runs the page's 27 refusal cases (section 3),
+ * seven commits; --bad --out FILE runs the page's 27 set_tree cases (section 3),
  * then a good tree and its destroy. Digests: FNV-1a 64 of the payload. */
 #define _GNU_SOURCE
 #include <errno.h>

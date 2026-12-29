@@ -151,6 +151,12 @@ void vitrin_tree_put(struct vitrin_tree_buf *b, const struct vitrin_tree_node *n
 /* Bytes `vitrin_tree_put` appends for `n`, its record_len field included. */
 size_t vitrin_tree_record_size(const struct vitrin_tree_node *n);
 
+/* A `source_key` as the core names a node by it: lowercase hex, two digits a
+ * byte. Writes the key and returns its length, or 0 for a string that spells
+ * none: an odd or empty one, one too long, another character. */
+size_t vitrin_tree_key_from_hex(const char *hex, size_t len,
+	uint8_t key[VITRIN_TREE_MAX_SOURCE_KEY]);
+
 /* The role and the states of one AT-SPI node in the schema's terms.
  * `states` receives at most VITRIN_TREE_MAX_STATES values, ascending; the
  * count is returned. */

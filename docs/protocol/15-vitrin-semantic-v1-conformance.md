@@ -9,9 +9,11 @@ tree to a Vitrin shim. That is a claim with evidence:
 [`shim/tests/native_tree_minimal.c`](../../shim/tests/native_tree_minimal.c), a
 client of at most 300 lines written from this page and the XML only (P2.5.6). It
 shares no code with `examples/native-demo/`, and it passes the shim's native-tree
-acceptance test, `shim/tests/acceptance/native_tree.sh`, unchanged: `meson test
+acceptance test, `shim/tests/acceptance/native_tree.sh`: `meson test
 native-tree-minimal` runs that script with this client in place of its own, and
-`native-tree-minimal-size` holds the file to its 300 lines. Where this page
+`native-tree-minimal-size` holds the file to its 300 lines. It binds version 1.
+The rows of version 2 (§1 step 8, and cases 28 to 35) are run by the script's own
+client, `shim/tests/semantic_client.c`. Where this page
 and page 15 disagree, **page 15 wins**, and where page 15 and the XML disagree,
 **the XML wins**. This page restates; it does not add rules.
 

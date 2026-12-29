@@ -2321,10 +2321,6 @@ void vitrin_a11y_round_end(struct vitrin_shim *s) {
 
 /* ---- part 6: the reveal --------------------------------------------------- */
 
-static int hex_digit(char c) {
-	return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
-}
-
 static int on_scroll_to_reply(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
 	(void)ret_error;
 	struct vitrin_shim *s = userdata;
@@ -2346,16 +2342,9 @@ const char *vitrin_a11y_reveal(struct vitrin_shim *s, const char *hex, size_t le
 	 * more NUL it is two C strings. The key of a long text's run goes on after
 	 * the path: a run is no object of the app's, and no_such_node below. */
 	char key[VITRIN_TREE_MAX_SOURCE_KEY + 1];
-	size_t n = len / 2;
-	if (len % 2 != 0 || n > VITRIN_TREE_MAX_SOURCE_KEY) {
+	size_t n = vitrin_tree_key_from_hex(hex, len, (uint8_t *)key);
+	if (n == 0) {
 		return "malformed_key";
-	}
-	for (size_t i = 0; i < n; i++) {
-		int hi = hex_digit(hex[2 * i]), lo = hex_digit(hex[2 * i + 1]);
-		if (hi < 0 || lo < 0) {
-			return "malformed_key";
-		}
-		key[i] = (char)(hi << 4 | lo);
 	}
 	key[n] = '\0';
 	size_t bus_len = strlen(key);

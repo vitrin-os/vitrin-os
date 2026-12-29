@@ -57,6 +57,26 @@ void vitrin_tree_begin(struct vitrin_tree_buf *b, uint32_t node_count, uint32_t 
 	put_u32(b, root);
 }
 
+static int hex_digit(char c) {
+	return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+}
+
+size_t vitrin_tree_key_from_hex(const char *hex, size_t len,
+		uint8_t key[VITRIN_TREE_MAX_SOURCE_KEY]) {
+	size_t n = len / 2;
+	if (len % 2 != 0 || n > VITRIN_TREE_MAX_SOURCE_KEY) {
+		return 0;
+	}
+	for (size_t i = 0; i < n; i++) {
+		int hi = hex_digit(hex[2 * i]), lo = hex_digit(hex[2 * i + 1]);
+		if (hi < 0 || lo < 0) {
+			return 0;
+		}
+		key[i] = (uint8_t)(hi << 4 | lo);
+	}
+	return n;
+}
+
 /* A u32 property: its id, its length and its value. */
 #define COUNT_PROP_SIZE 12u
 

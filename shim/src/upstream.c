@@ -392,6 +392,58 @@ static bool send_tree(struct vitrin_shim *s) {
 	return ok;
 }
 
+/* ---- rows the app has not drawn (P2.5.7) ----------------------------- */
+
+bool vitrin_upstream_push_rows(struct vitrin_shim *s, uint32_t serial, const uint8_t *bytes,
+		uint32_t len) {
+	int fd = vitrin_upstream_tree_memfd(bytes, len);
+	if (fd < 0) {
+		wlr_log(WLR_ERROR, "push_rows: cannot put the app's rows in a sealed memfd: %s",
+			strerror(errno));
+		return false;
+	}
+	uint8_t frame[VITRIN_ENCODE_BUF];
+	vitrin_shim_surface_req_push_rows_t req = {
+		.serial = serial,
+		.fd = fd,
+		.size = len,
+		.format = VITRIN_VIEW_TREE_FORMAT_CANONICAL_V1,
+	};
+	int32_t n = vitrin_shim_surface_req_push_rows_encode(&req, VITRIN_SURFACE_ID, frame,
+		sizeof(frame));
+	send_frame(s, frame, n, fd);
+	close(fd);
+	return true;
+}
+
+void vitrin_upstream_decline_rows(struct vitrin_shim *s, uint32_t serial) {
+	uint8_t frame[VITRIN_ENCODE_BUF];
+	vitrin_shim_surface_req_decline_rows_t req = {.serial = serial};
+	int32_t n = vitrin_shim_surface_req_decline_rows_encode(&req, VITRIN_SURFACE_ID, frame,
+		sizeof(frame));
+	send_frame(s, frame, n, -1);
+}
+
+static void handle_request_rows(struct vitrin_shim *s, const uint8_t *frame, size_t len) {
+	uint32_t object_id = 0;
+	vitrin_shim_surface_evt_request_rows_t ev;
+	vitrin_decode_status_t st =
+		vitrin_shim_surface_evt_request_rows_decode(frame, len, -1, &object_id, &ev);
+	if (st != VITRIN_DECODE_OK) {
+		wlr_log(WLR_ERROR, "malformed request_rows: %s", vitrin_decode_status_string(st));
+		return;
+	}
+	struct vitrin_rows_range range = {.first = ev.first, .count = ev.count};
+	range.key_len = (uint32_t)vitrin_tree_key_from_hex((const char *)ev.source_key.data,
+		ev.source_key.len, range.key);
+	if (range.key_len == 0) {
+		wlr_log(WLR_ERROR, "request_rows %u names no source_key", ev.serial);
+		vitrin_upstream_decline_rows(s, ev.serial);
+		return;
+	}
+	vitrin_semantic_request_rows(s, ev.serial, &range);
+}
+
 /* `mark_described`, if the tree the core holds after this commit describes
  * its pixels: always for a native tree, which the app set with the commit
  * those pixels came from; for the bridge's, when the bridge says so. */
@@ -993,6 +1045,8 @@ static bool upstream_message(void *data, const uint8_t *frame, size_t len, int *
 			handle_frame_done(s, frame, len);
 		} else if (hdr.opcode == VITRIN_SHIM_SURFACE_EVT_BUFFER_DONE_OPCODE) {
 			handle_buffer_done(s, frame, len);
+		} else if (hdr.opcode == VITRIN_SHIM_SURFACE_EVT_REQUEST_ROWS_OPCODE) {
+			handle_request_rows(s, frame, len);
 		} else {
 			wlr_log(WLR_ERROR, "unknown surface event opcode %u", hdr.opcode);
 		}

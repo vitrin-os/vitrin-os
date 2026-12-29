@@ -10,6 +10,11 @@
  *   check     the payload against the core reader's rules and set_tree's
  *   hold      double-buffered per wl_surface, through wlr_surface_synced
  *   relay     the front toplevel's current tree, unless it is unchanged
+ *
+ * and a fourth beside them, for the rows an app has not drawn (P2.5.7):
+ *
+ *   ask       the core's request_rows, put to the front toplevel's app, and
+ *             the one answer each of them is owed
  */
 #define _GNU_SOURCE
 
@@ -34,12 +39,18 @@
 #include "vitrin-protocol.h"
 #include "vitrin-semantic-v1-protocol.h"
 
-#define SEMANTIC_VERSION 1
+#define SEMANTIC_VERSION 2
+
+/* What an interface version adds, by the version that added it. */
+#define ROW_PROPERTIES_SINCE VITRIN_SEMANTIC_SURFACE_V1_SET_ROWS_SINCE_VERSION
+
+/* How many asks one object has open at most (the XML, rows_requested). */
+#define MAX_OPEN_ASKS 16
 
 /* At most 64 properties a node (docs/protocol/12-semantic-nodes.md); the
  * other bounds come from a11y_norm.h, which the bridge's encoder obeys. */
 /* The page's bound on a whole tree's properties, eight a node, needs no check
- * here: check_body lets a node have only the four an app may set. */
+ * here: check_body lets a node have only the eight an app may set. */
 #define VITRIN_TREE_MAX_PROPERTIES 64u
 #define TREE_HAS_BOUNDS 1u
 
@@ -79,6 +90,11 @@ const char *vitrin_semantic_check_name(enum vitrin_semantic_check c) {
 	case VITRIN_SEMANTIC_PARENTAGE: return "parentage";
 	case VITRIN_SEMANTIC_UNREACHABLE: return "unreachable";
 	case VITRIN_SEMANTIC_NO_MEMORY: return "no_memory";
+	case VITRIN_SEMANTIC_ROWS_CONTAINER: return "rows_wrong_container";
+	case VITRIN_SEMANTIC_ROWS_BOUNDS: return "rows_with_bounds";
+	case VITRIN_SEMANTIC_ROWS_TOO_MANY: return "rows_too_many";
+	case VITRIN_SEMANTIC_ROWS_ROLE: return "rows_not_a_row";
+	case VITRIN_SEMANTIC_ROWS_POSITION: return "rows_position";
 	}
 	return "unknown";
 }
@@ -161,11 +177,21 @@ static bool valid_text(const uint8_t *s, size_t n) {
 
 /* One node's place in the payload, kept from the first pass for the shape
  * checks: its id, where its child list starts and how long it is, and its
- * source_key if it has one. */
+ * source_key if it has one. The rest is what the check of an app's rows
+ * asks of a node. */
 struct node_ref {
 	uint32_t id;
 	uint32_t kids_at, n_kids;
 	uint32_t key_at, key_len; /* key_len 0: no source_key */
+	uint32_t role;
+	uint32_t position; /* position_in_set, if has_position */
+	bool has_position, has_bounds;
+};
+
+/* A payload that passed: a record per node, in the payload's order. */
+struct tree_refs {
+	struct node_ref *nodes;
+	uint32_t n, root;
 };
 
 static int cmp_key(const void *a, const void *b, void *ctx) {
@@ -198,8 +224,10 @@ static uint32_t le32_at(const uint8_t *p, size_t at) {
 }
 
 /* One record's body after its id: role, bounds, states, children,
- * properties. */
-static enum vitrin_semantic_check check_body(struct rd *r, struct node_ref *ref) {
+ * properties. `version` is the object's, which says what properties an app
+ * may set. */
+static enum vitrin_semantic_check check_body(struct rd *r, uint32_t version,
+		struct node_ref *ref) {
 	uint32_t role, flags, x, y, w, h, n;
 	if (!rd_u32(r, &role)) {
 		return VITRIN_SEMANTIC_TRUNCATED;
@@ -214,6 +242,8 @@ static enum vitrin_semantic_check check_body(struct rd *r, struct node_ref *ref)
 	if (flags != TREE_HAS_BOUNDS && !(flags == 0 && x == 0 && y == 0 && w == 0 && h == 0)) {
 		return VITRIN_SEMANTIC_RECORD_FLAGS;
 	}
+	ref->role = role;
+	ref->has_bounds = flags == TREE_HAS_BOUNDS;
 
 	if (!rd_u32(r, &n)) {
 		return VITRIN_SEMANTIC_TRUNCATED;
@@ -277,6 +307,24 @@ static enum vitrin_semantic_check check_body(struct rd *r, struct node_ref *ref)
 			}
 			ref->key_at = (uint32_t)r->at;
 			ref->key_len = len;
+			break;
+		case VITRIN_VIEW_NODE_PROPERTY_POSITION_IN_SET:
+		case VITRIN_VIEW_NODE_PROPERTY_SIZE_OF_SET:
+		case VITRIN_VIEW_NODE_PROPERTY_ROW_COUNT:
+		case VITRIN_VIEW_NODE_PROPERTY_CHILDREN_OMITTED:
+			if (version < ROW_PROPERTIES_SINCE) {
+				return VITRIN_SEMANTIC_PROPERTY;
+			}
+			/* A node that leaves nothing out does not say so (the payload
+			 * page), and the core's reader refuses one that does. */
+			if (len != 4 || (id == VITRIN_VIEW_NODE_PROPERTY_CHILDREN_OMITTED &&
+					le32_at(v, 0) == 0)) {
+				return VITRIN_SEMANTIC_BAD_PROPERTIES;
+			}
+			if (id == VITRIN_VIEW_NODE_PROPERTY_POSITION_IN_SET) {
+				ref->position = le32_at(v, 0);
+				ref->has_position = true;
+			}
 			break;
 		default:
 			/* confidence, and every id this version does not allocate:
@@ -386,8 +434,11 @@ static enum vitrin_semantic_check check_keys(const uint8_t *p, const struct node
 	return out;
 }
 
-enum vitrin_semantic_check vitrin_semantic_check_payload(const uint8_t *p, size_t len,
-		uint32_t *nodes) {
+/* The whole check of a payload. `out->nodes` is the caller's to free,
+ * whatever this returns. */
+static enum vitrin_semantic_check check_tree(const uint8_t *p, size_t len, uint32_t version,
+		struct tree_refs *tree) {
+	*tree = (struct tree_refs){0};
 	if (len > VITRIN_TREE_MAX_BYTES) {
 		return VITRIN_SEMANTIC_TOO_LARGE;
 	}
@@ -425,6 +476,7 @@ enum vitrin_semantic_check vitrin_semantic_check_payload(const uint8_t *p, size_
 	if (n > 0 && refs == NULL) {
 		return VITRIN_SEMANTIC_NO_MEMORY;
 	}
+	*tree = (struct tree_refs){.nodes = refs, .n = n, .root = root};
 	enum vitrin_semantic_check out = VITRIN_SEMANTIC_OK;
 	uint32_t last = 0;
 	for (uint32_t i = 0; i < n && out == VITRIN_SEMANTIC_OK; i++) {
@@ -444,7 +496,7 @@ enum vitrin_semantic_check vitrin_semantic_check_payload(const uint8_t *p, size_
 		}
 		last = id;
 		refs[i].id = id;
-		out = check_body(&r, &refs[i]);
+		out = check_body(&r, version, &refs[i]);
 		if (out == VITRIN_SEMANTIC_OK && r.at - start != record_len) {
 			out = VITRIN_SEMANTIC_LENGTH;
 		}
@@ -458,9 +510,69 @@ enum vitrin_semantic_check vitrin_semantic_check_payload(const uint8_t *p, size_
 	if (out == VITRIN_SEMANTIC_OK) {
 		out = check_keys(p, refs, n);
 	}
-	free(refs);
+	return out;
+}
+
+enum vitrin_semantic_check vitrin_semantic_check_payload(const uint8_t *p, size_t len,
+		uint32_t version, uint32_t *nodes) {
+	struct tree_refs tree;
+	enum vitrin_semantic_check out = check_tree(p, len, version, &tree);
+	free(tree.nodes);
 	if (out == VITRIN_SEMANTIC_OK && nodes != NULL) {
-		*nodes = n;
+		*nodes = tree.n;
+	}
+	return out;
+}
+
+/* The roles a row has (docs/protocol/12-semantic-nodes.md). */
+static bool is_row(uint32_t role) {
+	return role == VITRIN_VIEW_NODE_ROLE_ROW || role == VITRIN_VIEW_NODE_ROLE_LIST_ITEM ||
+		role == VITRIN_VIEW_NODE_ROLE_LIST_BOX_OPTION ||
+		role == VITRIN_VIEW_NODE_ROLE_TREE_ITEM;
+}
+
+/* What makes a tree that is not empty the rows that were asked for (the XML,
+ * set_rows; the core holds an answer to the same rules, and closes the shim's
+ * connection for one that breaks them). */
+static enum vitrin_semantic_check check_is_rows(const uint8_t *p, const struct tree_refs *tree,
+		const struct vitrin_rows_range *asked) {
+	/* check_tree found the root and every child, so find_id does. */
+	const struct node_ref *root = &tree->nodes[find_id(tree->nodes, tree->n, tree->root)];
+	if (root->key_len != asked->key_len ||
+			memcmp(p + root->key_at, asked->key, asked->key_len) != 0) {
+		return VITRIN_SEMANTIC_ROWS_CONTAINER;
+	}
+	for (uint32_t i = 0; i < tree->n; i++) {
+		if (tree->nodes[i].has_bounds) {
+			return VITRIN_SEMANTIC_ROWS_BOUNDS;
+		}
+	}
+	if (root->n_kids > asked->count) {
+		return VITRIN_SEMANTIC_ROWS_TOO_MANY;
+	}
+	for (uint32_t k = 0; k < root->n_kids; k++) {
+		uint32_t child = le32_at(p, root->kids_at + (size_t)k * 4);
+		const struct node_ref *row = &tree->nodes[find_id(tree->nodes, tree->n, child)];
+		if (!is_row(row->role)) {
+			return VITRIN_SEMANTIC_ROWS_ROLE;
+		}
+		if (!row->has_position || row->position != asked->first + k) {
+			return VITRIN_SEMANTIC_ROWS_POSITION;
+		}
+	}
+	return VITRIN_SEMANTIC_OK;
+}
+
+enum vitrin_semantic_check vitrin_semantic_check_rows(const uint8_t *p, size_t len,
+		uint32_t version, const struct vitrin_rows_range *asked, uint32_t *nodes) {
+	struct tree_refs tree;
+	enum vitrin_semantic_check out = check_tree(p, len, version, &tree);
+	if (out == VITRIN_SEMANTIC_OK && tree.n > 0) {
+		out = check_is_rows(p, &tree, asked);
+	}
+	free(tree.nodes);
+	if (out == VITRIN_SEMANTIC_OK) {
+		*nodes = tree.n;
 	}
 	return out;
 }
@@ -480,6 +592,16 @@ struct tree_state {
 	uint64_t digest;
 };
 
+/* One rows_requested the app has not answered. */
+struct rows_ask {
+	bool open;
+	/* The core still waits for this one. Not once the shim has declined it,
+	 * which leaves the app's answer to come and to be dropped. */
+	bool owed;
+	uint32_t serial; /* the core's, carried through */
+	struct vitrin_rows_range range;
+};
+
 /* One wl_surface that has, or had, a vitrin_semantic_surface_v1. Lives as
  * long as the wl_surface, not as long as the object: a destroyed object's
  * surface still owes the commit that clears its tree, and a second
@@ -491,6 +613,7 @@ struct semantic_surface {
 	struct wlr_addon addon;
 	struct wlr_surface_synced synced;
 	struct tree_state pending, current;
+	struct rows_ask *asks; /* MAX_OPEN_ASKS of them, or NULL: never asked */
 };
 
 static const struct vitrin_semantic_surface_v1_interface surface_impl;
@@ -534,10 +657,13 @@ static struct semantic_surface *record_for(struct wlr_surface *surface) {
 	return addon != NULL ? wl_container_of(addon, rec, addon) : NULL;
 }
 
+static void drop_asks(struct semantic_surface *rec, const char *why);
+
 static void record_destroy(struct semantic_surface *rec) {
 	if (rec->resource != NULL) {
 		wl_resource_set_user_data(rec->resource, NULL);
 	}
+	drop_asks(rec, "surface_destroyed");
 	wlr_surface_synced_finish(&rec->synced);
 	wlr_addon_finish(&rec->addon);
 	free(rec);
@@ -669,9 +795,95 @@ static void synced_commit(struct wlr_surface_synced *synced) {
 	settle(s);
 }
 
+/* ==== ask ============================================================ */
+
+/* Tell the core that it gets no rows for `serial`. */
+static void decline(struct vitrin_shim *s, uint32_t serial, const char *why) {
+	if (!upstream_live(s)) {
+		return; /* teardown: nobody waits any more */
+	}
+	vitrin_upstream_decline_rows(s, serial);
+	vitrin_ledger_rows_declined(s, serial, why);
+}
+
+/* Answer the core for every ask of `rec` it still waits for. The asks stay
+ * open: the app owes each its set_rows, which is then nobody's and dropped. */
+static void decline_owed(struct semantic_surface *rec, const char *why) {
+	for (int i = 0; rec->asks != NULL && i < MAX_OPEN_ASKS; i++) {
+		if (rec->asks[i].open && rec->asks[i].owed) {
+			rec->asks[i].owed = false;
+			decline(rec->shim, rec->asks[i].serial, why);
+		}
+	}
+	if (rec->shim->semantic.asked == rec) {
+		rec->shim->semantic.asked = NULL;
+	}
+}
+
+/* The object, or its surface, is gone, and its asks with it. */
+static void drop_asks(struct semantic_surface *rec, const char *why) {
+	decline_owed(rec, why);
+	free(rec->asks);
+	rec->asks = NULL;
+}
+
+/* The open ask of `rec` that `serial` names, or NULL. */
+static struct rows_ask *find_ask(const struct semantic_surface *rec, uint32_t serial) {
+	for (int i = 0; rec->asks != NULL && i < MAX_OPEN_ASKS; i++) {
+		if (rec->asks[i].open && rec->asks[i].serial == serial) {
+			return &rec->asks[i];
+		}
+	}
+	return NULL;
+}
+
+/* A place for one more ask, or NULL: the app has left MAX_OPEN_ASKS open, or
+ * there is no memory for the first. */
+static struct rows_ask *new_ask(struct semantic_surface *rec) {
+	if (rec->asks == NULL) {
+		rec->asks = calloc(MAX_OPEN_ASKS, sizeof(*rec->asks));
+	}
+	for (int i = 0; rec->asks != NULL && i < MAX_OPEN_ASKS; i++) {
+		if (!rec->asks[i].open) {
+			return &rec->asks[i];
+		}
+	}
+	return NULL;
+}
+
+void vitrin_semantic_request_rows(struct vitrin_shim *s, uint32_t serial,
+		const struct vitrin_rows_range *range) {
+	struct semantic_surface *rec = front_record(s);
+	if (rec == NULL || rec->resource == NULL || !rec->current.native) {
+		decline(s, serial, "no_native_tree");
+		return;
+	}
+	if (wl_resource_get_version(rec->resource) <
+			VITRIN_SEMANTIC_SURFACE_V1_ROWS_REQUESTED_SINCE_VERSION) {
+		decline(s, serial, "not_offered");
+		return;
+	}
+	struct rows_ask *ask = new_ask(rec);
+	if (ask == NULL) {
+		decline(s, serial, "too_many_open");
+		return;
+	}
+	*ask = (struct rows_ask){.open = true, .owed = true, .serial = serial, .range = *range};
+	s->semantic.asked = rec;
+	struct wl_array container = {.size = range->key_len, .data = ask->range.key};
+	vitrin_semantic_surface_v1_send_rows_requested(rec->resource, serial, &container,
+		range->first, range->count);
+}
+
 void vitrin_semantic_front_changed(struct vitrin_shim *s) {
 	if (s->semantic.global == NULL) {
 		return;
+	}
+	/* The core asked about the window that was in front, and only one that
+	 * was has asks it waits for. */
+	struct semantic_surface *asked = s->semantic.asked;
+	if (asked != NULL && asked != front_record(s)) {
+		decline_owed(asked, "not_in_front");
 	}
 	settle(s);
 }
@@ -682,11 +894,16 @@ static struct semantic_surface *surface_from_resource(struct wl_resource *resour
 	return wl_resource_get_user_data(resource);
 }
 
-static void post_refusal(struct wl_resource *resource, uint32_t code, const char *error,
-		const char *rule, uint32_t size) {
+/* The two requests that carry a payload. */
+enum payload_of { SET_TREE, SET_ROWS };
+
+static void post_refusal(struct wl_resource *resource, enum payload_of request, uint32_t code,
+		const char *error, const char *rule, uint32_t size) {
 	struct semantic_surface *rec = surface_from_resource(resource);
-	if (rec != NULL) {
+	if (rec != NULL && request == SET_TREE) {
 		vitrin_ledger_semantic_refused(rec->shim, error, rule, size);
+	} else if (rec != NULL) {
+		vitrin_ledger_rows_refused(rec->shim, error, rule, size);
 	}
 	wl_resource_post_error(resource, code, "%s: %s", error, rule);
 }
@@ -724,54 +941,81 @@ static bool read_sealed(int fd, uint32_t size, uint8_t *out, const char **why) {
 	return true;
 }
 
-static void surface_handle_set_tree(struct wl_client *client, struct wl_resource *resource,
-		int32_t fd, uint32_t size, uint32_t format) {
-	(void)client;
-	struct semantic_surface *rec = surface_from_resource(resource);
-	if (rec == NULL) {
-		close(fd);
-		wl_resource_post_error(resource, VITRIN_SEMANTIC_SURFACE_V1_ERROR_NO_SURFACE,
-			"the wl_surface was destroyed");
-		return;
-	}
+/* A payload's bytes, or NULL with the app's error posted. The checks that come
+ * before the payload's own, the same for both requests and in the order page
+ * 15 states: the format, the size, the fd, which this closes. */
+static uint8_t *take_payload(struct wl_resource *resource, enum payload_of request, int fd,
+		uint32_t size, uint32_t format) {
 	if (format != VITRIN_SEMANTIC_SURFACE_V1_FORMAT_CANONICAL_V1) {
 		close(fd);
-		post_refusal(resource, VITRIN_SEMANTIC_SURFACE_V1_ERROR_INVALID_FORMAT,
+		post_refusal(resource, request, VITRIN_SEMANTIC_SURFACE_V1_ERROR_INVALID_FORMAT,
 			"invalid_format", "not_a_format_entry", size);
-		return;
+		return NULL;
 	}
 	if (size > VITRIN_TREE_MAX_BYTES) {
 		close(fd);
-		post_refusal(resource, VITRIN_SEMANTIC_SURFACE_V1_ERROR_INVALID_TREE, "invalid_tree",
-			vitrin_semantic_check_name(VITRIN_SEMANTIC_TOO_LARGE), size);
-		return;
+		post_refusal(resource, request, VITRIN_SEMANTIC_SURFACE_V1_ERROR_INVALID_TREE,
+			"invalid_tree", vitrin_semantic_check_name(VITRIN_SEMANTIC_TOO_LARGE), size);
+		return NULL;
 	}
 	uint8_t *bytes = malloc(size > 0 ? size : 1);
 	if (bytes == NULL) {
 		close(fd);
 		wl_resource_post_no_memory(resource);
-		return;
+		return NULL;
 	}
 	const char *why = NULL;
 	bool read = read_sealed(fd, size, bytes, &why);
 	close(fd);
 	if (!read) {
 		free(bytes);
-		post_refusal(resource, VITRIN_SEMANTIC_SURFACE_V1_ERROR_INVALID_FD, "invalid_fd", why,
-			size);
+		post_refusal(resource, request, VITRIN_SEMANTIC_SURFACE_V1_ERROR_INVALID_FD,
+			"invalid_fd", why, size);
+		return NULL;
+	}
+	return bytes;
+}
+
+/* True if the payload passed `c`; otherwise the app's error is posted. */
+static bool payload_passed(struct wl_resource *resource, enum payload_of request,
+		enum vitrin_semantic_check c, uint32_t size) {
+	if (c == VITRIN_SEMANTIC_NO_MEMORY) {
+		wl_resource_post_no_memory(resource);
+	} else if (c != VITRIN_SEMANTIC_OK) {
+		post_refusal(resource, request, VITRIN_SEMANTIC_SURFACE_V1_ERROR_INVALID_TREE,
+			"invalid_tree", vitrin_semantic_check_name(c), size);
+	}
+	return c == VITRIN_SEMANTIC_OK;
+}
+
+/* The record of an object whose wl_surface still exists, or NULL with the
+ * app's error posted. */
+static struct semantic_surface *live_record(struct wl_resource *resource) {
+	struct semantic_surface *rec = surface_from_resource(resource);
+	if (rec == NULL) {
+		wl_resource_post_error(resource, VITRIN_SEMANTIC_SURFACE_V1_ERROR_NO_SURFACE,
+			"the wl_surface was destroyed");
+	}
+	return rec;
+}
+
+static void surface_handle_set_tree(struct wl_client *client, struct wl_resource *resource,
+		int32_t fd, uint32_t size, uint32_t format) {
+	(void)client;
+	struct semantic_surface *rec = live_record(resource);
+	if (rec == NULL) {
+		close(fd);
+		return;
+	}
+	uint8_t *bytes = take_payload(resource, SET_TREE, fd, size, format);
+	if (bytes == NULL) {
 		return;
 	}
 	uint32_t nodes = 0;
-	enum vitrin_semantic_check c = vitrin_semantic_check_payload(bytes, size, &nodes);
-	if (c == VITRIN_SEMANTIC_NO_MEMORY) {
+	enum vitrin_semantic_check c = vitrin_semantic_check_payload(bytes, size,
+		(uint32_t)wl_resource_get_version(resource), &nodes);
+	if (!payload_passed(resource, SET_TREE, c, size)) {
 		free(bytes);
-		wl_resource_post_no_memory(resource);
-		return;
-	}
-	if (c != VITRIN_SEMANTIC_OK) {
-		free(bytes);
-		post_refusal(resource, VITRIN_SEMANTIC_SURFACE_V1_ERROR_INVALID_TREE, "invalid_tree",
-			vitrin_semantic_check_name(c), size);
 		return;
 	}
 	free(rec->pending.bytes);
@@ -785,6 +1029,48 @@ static void surface_handle_set_tree(struct wl_client *client, struct wl_resource
 	};
 }
 
+/* The app's answer to one rows_requested. Not surface state: it goes up at
+ * once, or not at all. */
+static void surface_handle_set_rows(struct wl_client *client, struct wl_resource *resource,
+		uint32_t serial, int32_t fd, uint32_t size, uint32_t format) {
+	(void)client;
+	struct semantic_surface *rec = live_record(resource);
+	if (rec == NULL) {
+		close(fd);
+		return;
+	}
+	struct rows_ask *ask = find_ask(rec, serial);
+	if (ask == NULL) {
+		close(fd);
+		post_refusal(resource, SET_ROWS, VITRIN_SEMANTIC_SURFACE_V1_ERROR_INVALID_SERIAL,
+			"invalid_serial", "not_an_open_ask", size);
+		return;
+	}
+	uint8_t *bytes = take_payload(resource, SET_ROWS, fd, size, format);
+	if (bytes == NULL) {
+		return;
+	}
+	uint32_t nodes = 0;
+	enum vitrin_semantic_check c = vitrin_semantic_check_rows(bytes, size,
+		(uint32_t)wl_resource_get_version(resource), &ask->range, &nodes);
+	if (!payload_passed(resource, SET_ROWS, c, size)) {
+		free(bytes);
+		return;
+	}
+	ask->open = false;
+	if (!ask->owed) {
+		/* Declined for the app while it was still at it: nobody waits. */
+	} else if (nodes == 0) {
+		decline(rec->shim, serial, "app_has_none");
+	} else if (!vitrin_upstream_push_rows(rec->shim, serial, bytes, size)) {
+		decline(rec->shim, serial, "memfd");
+	} else {
+		vitrin_ledger_rows_relayed(rec->shim, serial, size, nodes,
+			vitrin_semantic_digest(bytes, size));
+	}
+	free(bytes);
+}
+
 static void surface_handle_destroy(struct wl_client *client, struct wl_resource *resource) {
 	(void)client;
 	wl_resource_destroy(resource);
@@ -793,6 +1079,7 @@ static void surface_handle_destroy(struct wl_client *client, struct wl_resource 
 static const struct vitrin_semantic_surface_v1_interface surface_impl = {
 	.destroy = surface_handle_destroy,
 	.set_tree = surface_handle_set_tree,
+	.set_rows = surface_handle_set_rows,
 };
 
 /* The object is gone (its destroy request, or its client). The record stays
@@ -804,6 +1091,7 @@ static void surface_resource_destroy(struct wl_resource *resource) {
 		return;
 	}
 	rec->resource = NULL;
+	drop_asks(rec, "object_destroyed");
 	free(rec->pending.bytes);
 	rec->pending = (struct tree_state){.changed = true, .native = false};
 }

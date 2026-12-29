@@ -482,9 +482,10 @@ The spec's reference client is P2.5.6's
 [`shim/tests/native_tree_minimal.c`](../../shim/tests/native_tree_minimal.c): at
 most 300 lines of C written only from the XML and the
 [conformance page](15-vitrin-semantic-v1-conformance.md), sharing no code with
-the demo. `native_tree.sh` passes against it unchanged (`meson test
-native-tree-minimal`), which is the evidence that the page and the XML are
-enough to write a client. The questions writing it raised are answered in that
+the demo. `native_tree.sh` passes against it (`meson test native-tree-minimal`),
+which is the evidence that the page and the XML are enough to write a client. It
+binds version 1, so it is also the evidence that such a client works as it did
+before version 2. The questions writing it raised are answered in that
 page's §5.
 
 The mock-free gate is ★P2.5.5's

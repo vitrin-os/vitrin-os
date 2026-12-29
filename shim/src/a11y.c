@@ -296,11 +296,13 @@ static void sweep(struct vitrin_shim *s) {
 enum read_kind {
 	R_ROLE, R_STATES, R_NAME, R_DESC, R_IFACES, R_TEXT, R_KIDS, R_PARENT, R_EXTENTS,
 	R_ATTRS, R_NROWS, R_COUNT, R_ROW,
+	R_FOCUS, /* the states again (a11y.h, FOCUS LEFT WITHOUT A WORD); quiet */
 };
 
 static const char *const read_names[] = {
 	"GetRole", "GetState", "Name", "Description", "GetInterfaces", "GetText", "GetChildren",
 	"Parent", "GetExtents", "GetAttributes", "NRows", "ChildCount", "GetChildAtIndex",
+	"GetState",
 };
 
 struct a11y_read {
@@ -331,6 +333,9 @@ static void read_call_free(void *userdata) {
 	if (c->sweep && c->s->a11y.sweeping > 0 && --c->s->a11y.sweeping == 0) {
 		sweep_ended(c->s);
 	}
+	if (c->kind == R_FOCUS && c->s->a11y.refocusing > 0) {
+		c->s->a11y.refocusing--;
+	}
 	free(c->bus);
 	free(c->path);
 	free(c);
@@ -352,6 +357,7 @@ static void send_read(struct vitrin_shim *s, struct a11y_read *c) {
 		r = sd_bus_message_new_method_call(conn, &m, bus, path, ATSPI_IFACE_ACCESSIBLE, "GetRole");
 		break;
 	case R_STATES:
+	case R_FOCUS:
 		r = sd_bus_message_new_method_call(conn, &m, bus, path, ATSPI_IFACE_ACCESSIBLE, "GetState");
 		break;
 	case R_IFACES:
@@ -490,6 +496,9 @@ static void enqueue_read(struct vitrin_shim *s, const char *bus, const char *pat
 	if (sweep) {
 		a->sweeping++;
 	}
+	if (kind == R_FOCUS) {
+		a->refocusing++;
+	}
 	struct a11y_queue *q = kind == R_ROW ? &a->row_queue : &a->queue;
 	if (q->tail != NULL) {
 		q->tail->next = c;
@@ -627,15 +636,28 @@ static void refetch(struct vitrin_shim *s, struct vitrin_a11y_node *n, enum read
 	issue(s, n->bus, n->path, kind);
 }
 
-/* `n` has the focus now: ask each other node the mirror holds focused whether
- * it still is (a11y.h, FOCUS LEFT WITHOUT A WORD). */
-static void focus_came(struct vitrin_shim *s, const struct vitrin_a11y_node *n) {
+/* The focus came to a node since the last call: if the mirror holds more than
+ * one focused, ask each whether it still is (a11y.h, FOCUS LEFT WITHOUT A
+ * WORD). Not while the last such reads are out, so an app has one of them a
+ * node to answer, however often it says that the focus came. */
+static void ask_focused(struct vitrin_shim *s) {
 	struct vitrin_a11y *a = &s->a11y;
-	for (size_t i = 0; i < a->cap; i++) {
-		struct vitrin_a11y_node *e = a->slots[i];
-		if (e != NULL && e != TOMB && e != n && (e->have & HAVE_STATES) &&
-				(e->states[0] & 1u << STATE_FOCUSED) != 0) {
-			refetch(s, e, R_STATES);
+	if (!a->focus_came || a->refocusing > 0) {
+		return;
+	}
+	a->focus_came = false;
+	size_t held = 0;
+	for (int ask = 0; ask < 2 && (ask == 0 || held > 1); ask++) {
+		for (size_t i = 0; i < a->cap; i++) {
+			struct vitrin_a11y_node *e = a->slots[i];
+			if (e == NULL || e == TOMB || (e->states[0] & 1u << STATE_FOCUSED) == 0) {
+				continue;
+			}
+			if (ask) {
+				reread(s, e, R_FOCUS);
+			} else {
+				held++;
+			}
 		}
 	}
 }
@@ -1243,7 +1265,8 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 			n->have |= HAVE_DESC;
 			break;
 		case R_PARENT:
-			break; /* climb_reply's, never here */
+		case R_FOCUS:
+			break; /* climb_reply's, and quiet: never here */
 		}
 		late_arm(s, n);
 		a->dirty = true;
@@ -1321,20 +1344,23 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 		row_reply(s, n, c->steps, r > 0 ? bus : "", r > 0 ? path : ATSPI_NULL_PATH);
 		return;
 	}
-	case R_STATES: {
+	case R_STATES:
+	case R_FOCUS: {
 		const void *data = NULL;
 		size_t size = 0;
 		uint32_t st[2] = {0, 0};
 		r = sd_bus_message_read_array(m, 'u', &data, &size);
 		if (r >= 0) {
 			memcpy(st, data, size < sizeof(st) ? size : sizeof(st));
-			bool came = (st[0] & ~n->states[0] & 1u << STATE_FOCUSED) != 0;
+			/* An answer to R_FOCUS asks for no other: one that changes each
+			 * time it is asked would never end. */
+			a->focus_came |= c->kind == R_STATES &&
+				(st[0] & ~n->states[0] & 1u << STATE_FOCUSED) != 0;
 			if (!(n->have & HAVE_STATES) || memcmp(st, n->states, sizeof(st)) != 0) {
 				memcpy(n->states, st, sizeof(st));
 				a->gen++;
-			}
-			if (came) {
-				focus_came(s, n);
+			} else if (c->kind == R_FOCUS) {
+				return; /* still focused: nothing new costs no push */
 			}
 		}
 		n->have |= HAVE_STATES;
@@ -1844,9 +1870,7 @@ static int on_event(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) 
 			uint32_t *word = &n->states[idx / 32];
 			*word = d1 != 0 ? (*word | bit) : (*word & ~bit);
 			applied = true;
-			if (idx == STATE_FOCUSED && d1 != 0) {
-				focus_came(s, n);
-			}
+			a->focus_came |= idx == STATE_FOCUSED && d1 != 0;
 		}
 	} else if (strcmp(member, "TextChanged") == 0) {
 		if (!(n->have & HAVE_TEXT) || !n->text_iface) {
@@ -2321,6 +2345,7 @@ static void push_tree(struct vitrin_shim *s) {
 void vitrin_a11y_round_end(struct vitrin_shim *s) {
 	struct vitrin_a11y *a = &s->a11y;
 	note_free(s); /* a read of this round may have found a node moved */
+	ask_focused(s);
 	if (a->pending > 0) {
 		return;
 	}

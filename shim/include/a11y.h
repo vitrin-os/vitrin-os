@@ -243,11 +243,15 @@
  * with detail1 1, and none with 0. The page and every field once clicked
  * stayed focused in the mirror, and the core types into a node (type_into)
  * only while it is the tree's one focused node, so it never did in a Firefox
- * page. So a node that gains focus, by a signal or by a read of its states (a
- * field that is added with the focus in it), owes one re-read of the states of
- * each other node the mirror holds focused. It asks and does not clear:
- * whether an app has one focus or one a window is the app's to say. Not
- * quiet, unlike the re-reads above: a push between the two would show both.
+ * page. So when a node has gained focus, by a signal or by a read of its states
+ * (a field that is added with the focus in it), and the mirror holds more than
+ * one focused at the end of the round, each of them is asked for its states
+ * again. It asks and does not clear: whether an app has one focus or one a
+ * window is the app's to say. Quiet: until the answers are in, the core's tree
+ * has both focused, and the core types into neither. With the push held back
+ * it would have the old one alone, and a text for that would land in the new
+ * one. A gain while those reads are out is looked at once all of them have
+ * come back, so there is one a node at most.
  *
  * What stays silent at the source, and no push model sees: a first name or
  * description (ATK, above); a removal no signal and no drop leads to --
@@ -462,7 +466,9 @@ struct vitrin_a11y {
 	unsigned climbs;    /* climbs under way: at most VITRIN_A11Y_MAX_CLIMBS */
 	bool climb_cap_logged;
 	uint64_t refreshes; /* nodes a climb re-read whole */
-	uint64_t rechecks;  /* quiet re-reads for SILENT REMOVALS */
+	bool focus_came;     /* since the focused were last asked (FOCUS LEFT WITHOUT A WORD) */
+	unsigned refocusing; /* those reads not yet freed */
+	uint64_t rechecks;  /* quiet re-reads for SILENT REMOVALS, and of the focused */
 	uint64_t silent_drops; /* children a re-read found gone, never announced */
 	unsigned reveals;   /* ScrollTo calls not yet answered: at most VITRIN_A11Y_MAX_REVEALS */
 };

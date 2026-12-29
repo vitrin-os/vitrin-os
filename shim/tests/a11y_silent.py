@@ -28,7 +28,11 @@ And a fifth, measured on 2026-12-29 (a11y.h, FOCUS LEFT WITHOUT A WORD):
   focus  a node says that the focus came to it, and the one it left says
          nothing: only its GetState tells;
   arrive a node is added with the focus in it: the add is announced, and the
-         focus only on the node the collector does not know yet.
+         focus only on the node the collector does not know yet;
+  hold   as `focus`, and the app is slow to say what became of the node the
+         focus left, until `answer`;
+  crowd  CROWD nodes are added and each says that it is focused, which no
+         toolkit does and a hostile app can.
 
 The replayed chrome also has a paragraph whose first GetText is answered
 with "" and every later one with its text, and nothing is sent between:
@@ -60,6 +64,7 @@ usage: a11y_silent.py SHIM MOCK_CORE SOLID_CLIENT
 """
 
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -79,6 +84,8 @@ except ImportError as e:  # python3-gi missing
 PREFIX = "/org/a11y/atspi/accessible/"
 ROOT = PREFIX + "root"
 OBJ = "\ufffc"
+FOCUSED = 1 << 12  # AT-SPI's state, in GetState's first word
+CROWD = 300
 
 INTROSPECTION = Gio.DBusNodeInfo.new_for_xml("""<node>
 <interface name="org.a11y.atspi.Accessible">
@@ -120,7 +127,8 @@ NULL = ("", "/org/a11y/atspi/null")
 class App:
     """The replayed chrome: a toolbar of buttons and a hypertext box."""
 
-    VERBS = ("swap", "embed", "move", "move draw", "focus", "arrive")
+    VERBS = ("swap", "embed", "move", "move draw", "focus", "arrive", "hold", "answer",
+             "crowd")
 
     def __init__(self, conn):
         self.conn = conn
@@ -129,6 +137,8 @@ class App:
         self.regs = {}
         self.serial = 0
         self.focused = None
+        self.slow, self.owed = None, []  # `hold`: whose GetState waits, and the calls
+        self.crowded = set()
         self.on_scroll_to = lambda path, kind: True  # whether to answer it
         self.late, self.late_told = None, False
         root = self.add(None, "root", 75, "replay")
@@ -187,7 +197,10 @@ class App:
         if method == "GetRole":
             inv.return_value(GLib.Variant("(u)", (n["role"],)))
         elif method == "GetState":
-            focused = 1 << 12 if path == self.focused else 0
+            if path == self.slow:
+                self.owed.append(inv)
+                return
+            focused = FOCUSED if path == self.focused or path in self.crowded else 0
             inv.return_value(GLib.Variant("(au)", ([0x43080100 | focused, 0],)))
         elif method == "GetInterfaces":
             ifaces = ["org.a11y.atspi.Accessible"]
@@ -271,6 +284,27 @@ class App:
         kids = self.nodes[self.bar]["kids"]
         self.focused = kids[(kids.index(self.focused) + 1) % len(kids) if self.focused else 0]
         self.emit(self.focused, "StateChanged", "focused", 1, 0, GLib.Variant("i", 0))
+
+    def hold(self):
+        """As `focus`, but the button it leaves does not answer yet."""
+        self.slow = self.focused
+        self.focus()
+
+    def answer(self):
+        self.slow, owed, self.owed = None, self.owed, []
+        for inv in owed:
+            inv.return_value(GLib.Variant("(au)", ([0x43080100, 0],)))
+
+    def crowd(self):
+        """Fields that all say they have the focus, and go on saying it."""
+        for i in range(CROWD):
+            new = self.add(self.frame, None, 79, "field %d" % i)
+            self.crowded.add(new)
+            self.emit(self.frame, "ChildrenChanged", "add/system",
+                      len(self.nodes[self.frame]["kids"]) - 1, 0,
+                      GLib.Variant("(so)", (self.me, new)))
+        for new in self.crowded:
+            self.emit(new, "StateChanged", "focused", 1, 0, GLib.Variant("i", 0))
 
     def arrive(self):
         """A field is added at the end of the window with the focus in it."""
@@ -433,11 +467,30 @@ def main():
         # no other.
         def focus(verb, what):
             send(ctx, verb, state)
-            conv.converge(ctx, conn, what)
+            header, _ = conv.converge(ctx, conn, what)
             print("OK: %s: converged" % what)
+            return header
+
+        def focused():
+            _, mirror = conv.read_mirror(ctx["mirror"])
+            words = [re.search(rb" states=([0-9a-f]{8})", line) for line in mirror]
+            return sum(1 for w in words if w and int(w[1], 16) & FOCUSED)
 
         focus("focus", "a button focused")
         focus("focus", "the next one focused, the first saying nothing")
+
+        # While the app has not said that the focus left the first, the core
+        # must hold both as focused, and so type into neither. The first alone
+        # would take a text that the app gives to the second.
+        send(ctx, "hold", state)
+        deadline = time.monotonic() + 5
+        while focused() != 2:
+            if time.monotonic() > deadline:
+                conv.fail("%d node(s) focused while the app has not answered for the one "
+                          "the focus left, not 2" % focused(), ctx)
+            time.sleep(0.02)
+        print("OK: both focused until the app answers for the first")
+        focus("answer", "the app's late answer")
 
         # A sweep that finds nothing moved changes nothing and costs no push.
         # The dump is written at a push and only then, so an unchanged file
@@ -449,7 +502,16 @@ def main():
             if f.read() != still:
                 conv.fail("the tree was pushed again with nothing changed", ctx)
         print("OK: 2 s with nothing moved: no push")
-        focus("arrive", "a field added with the focus in it")
+        header = focus("arrive", "a field added with the focus in it")
+
+        # The work a crowd makes grows with the crowd and not with its square:
+        # one read for each other focused node at each gain would be 44,850.
+        pre = header["refetches"] + header["rechecks"]
+        header = focus("crowd", "%d nodes that all say they are focused" % CROWD)
+        cost = header["refetches"] + header["rechecks"] - pre
+        if cost > 20 * CROWD:
+            conv.fail("%d focused nodes cost %d re-reads" % (CROWD, cost), ctx)
+        print("OK: %d re-reads for them" % cost)
     finally:
         if core.poll() is None:
             core.send_signal(signal.SIGTERM)

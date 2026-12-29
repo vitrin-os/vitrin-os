@@ -535,7 +535,9 @@ label and a description under a sibling with no signal at all (`SILENT
 REMOVALS` in [`include/a11y.h`](include/a11y.h)) -- and requires the mirror to
 converge to a fresh walk after each, with the drops counted. It replays two more
 things Firefox does without a word the same way: nodes that move, and a focus
-that leaves a node (P2.3.10). It is a replay and
+that leaves a node (P2.3.10). Until the app has answered for that node, the tree
+has to show both as focused, and 300 nodes that all claim the focus may cost a
+few reads each. It is a replay and
 not the GTK 3 fixture because GTK's newly added children signal before their
 add, which starts a climb that re-reads the list anyway: a collector without
 the re-reads passes that, and fails this. Also a component test; it reports

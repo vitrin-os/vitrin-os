@@ -288,7 +288,9 @@
         stops waiting after some seconds (the reference core: 5), and is told
         that the app did not answer. An answer that comes later is still
         owed and is no error, but nobody receives it, and the client is asked
-        nothing more until it has come.
+        nothing more until it has come. The answer is owed in the same way
+        when an ask is given up for another reason, such as another window
+        coming to the front, but then there may be new asks before it.
       </description>
       <arg name="serial" type="uint" summary="names this ask; set_rows carries it back"/>
       <arg name="container" type="array" summary="the source_key of the container's node, 1 to 255 bytes"/>

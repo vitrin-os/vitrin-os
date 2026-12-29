@@ -1927,9 +1927,9 @@
         per view; past a bound it answers rows_unavailable(busy) and asks
         the app nothing. An app that let one ask run out is asked nothing
         more until it has answered that one, and until then every
-        request_rows on its view is answered timed_out at once. The
-        reference core gives an app 5 seconds, and lets a connection have 4
-        unanswered and a view 16.
+        request_rows on its view that it would be asked about is answered
+        timed_out at once. The reference core gives an app 5 seconds, and
+        lets a connection have 4 unanswered and a view 16.
 
         node_id 0, a count that is not 1 to 4096, and a first and count
         whose sum is over 0xffffffff are fatal invalid_argument: a client

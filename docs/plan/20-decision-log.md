@@ -2500,9 +2500,10 @@ tells whether the use was admitted. Everything that goes wrong later is
 
 **Decision 3: the core owns the deadline, and an overdue app is not asked
 again.** The core gives an app 5 seconds, says `timed_out`, and until the app has
-answered every further ask on that view is `timed_out` at once. Without that, a
-hung app would be sent more and more, and each agent would wait out the same
-silence. The shim has no clock of its own, and an SDK without one is safe.
+answered, whatever else it would be asked on that view is `timed_out` at once.
+Without that, a hung app would be sent more and more, and each agent would wait
+out the same silence. The shim has no clock of its own, and an SDK without one is
+safe.
 
 **Decision 4: the grant is judged twice.** The use is admitted when it is asked,
 and spends a `once` grant then. When the rows are there it is judged again, and a
@@ -2526,7 +2527,11 @@ app that says no is scrolled as before. An app that can be asked and does not
 answer raises `RowsTimedOut`: scrolling instead would move the person's screen
 for a caller that may have asked with that in mind, and the app is hung. A row is
 looked for to act on it, and for that it has to be on screen, so `find_row()`
-still turns the wheel.
+still turns the wheel. A list can change between the tree and an answer, or
+between two answers, and nothing on the wire says so. So `rows()` asks once more
+for the row it has at each seam, and stops as `changed` when another row stands
+there. Once a call has taken as much from an app as a tree may hold, it stops as
+`full`.
 
 **What this entry does not do.** It makes no toolkit hand its rows over: the one
 app that does is `examples/native-demo`. The accessibility bridge asks its apps

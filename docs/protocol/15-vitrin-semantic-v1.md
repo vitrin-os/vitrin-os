@@ -241,8 +241,10 @@ key it no longer holds with the empty tree.
 **The client owes the answer whenever it can give it.** Whoever asked stops
 waiting after some seconds (5 in the reference core) and is told that the app did
 not answer. An answer that comes later is still owed and is no error, but nobody
-receives it, and the client is asked nothing more until it has come. At most 16
-of these are unanswered on one object at a time.
+receives it, and the client is asked nothing more until it has come. The answer
+is owed in the same way when an ask is given up for another reason, such as
+another window coming to the front, but then there may be new asks before it. At
+most 16 of these are unanswered on one object at a time.
 
 ### set_rows
 

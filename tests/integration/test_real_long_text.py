@@ -12,7 +12,9 @@ applies what this test writes to the text's file as an edit
 
 1. **The text is served whole.** The field has no `value`; its `text_run`
    children's values, joined, are the file byte for byte, and each is at most
-   4096 bytes.
+   4096 bytes. Read as an agent reads it, in the SDK's pages (P2.2.10, #410),
+   it is the same file, and no page of the outline or of the text is over
+   16 KB.
 2. **An edit costs what it changed.** One line of the middle is rewritten.
    Until the agent is served the new text every reply is a delta of under
    16 KB, and at most two runs differ from before.
@@ -47,6 +49,7 @@ LINES = 7300
 EDITED = LINES // 2
 MIRROR_BYTES = 1 << 20
 DELTA_BYTES = 16 * 1024
+PAGE_BYTES = 16 * 1024
 #: From a change of the file to the agent's tree: the app looks every 100 ms.
 WAIT_S = 60.0
 #: No node has changed for this long: the window is laid out.
@@ -114,6 +117,27 @@ class LongText(coverage.Columns):
         self.fail(f"{what} within {WAIT_S:.0f} s; last seen: {notes}, {len(text)} characters, "
                   f"whole={whole}, states={sorted(notes.states) if notes else None}")
 
+    def read_in_pages(self, tree, node) -> str:
+        """`node` found in the outline, and its text read 200 lines at a time."""
+        rows, after = [], None
+        while True:
+            page = tree.outline(after=after)
+            self.assertLess(len(str(page).encode()), PAGE_BYTES)
+            rows += page.rows
+            after = page.next_cursor
+            if after is None:
+                break
+        row = next(row for row in rows if row.id == node.id)
+        self.assertEqual(row.child_count, len(node.children))
+        text, line = "", 1
+        while line is not None:
+            page = tree.text(tree[row.id], start_line=line)
+            self.assertLess(len(str(page).encode()), PAGE_BYTES)
+            text += page.text
+            line = page.next_line
+        self.assertEqual(row.text_bytes, len(text.encode()))
+        return text
+
     def check_app(self, key: str, echoes: bool) -> None:
         try:
             first = document()
@@ -154,6 +178,7 @@ class LongText(coverage.Columns):
         before = {r.id: r.value for r in runs_of(old.tree, notes)}
         self.assertGreater(len(before), 100)
         self.assertLessEqual(max(len(v.encode()) for v in before.values()), 4096)
+        self.assertEqual(self.read_in_pages(old.tree, notes), first)
 
         # 2. One line, far past byte 4096.
         lines = first.splitlines(keepends=True)
@@ -191,6 +216,7 @@ class LongText(coverage.Columns):
         self.assertFalse(whole)
         self.assertTrue(longer.startswith(start))
         self.assertGreater(len(start.encode()), MIRROR_BYTES - 4)
+        self.assertFalse(cut.tree.text(cut.tree[notes.id]).whole)
         write(first)
         self.until(grant, shows(first), f"{key}: the text was not whole again")
 

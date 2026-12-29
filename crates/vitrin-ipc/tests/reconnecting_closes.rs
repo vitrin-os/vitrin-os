@@ -5,6 +5,8 @@
 //!
 //! Alone in its file, because the count is the process's.
 
+#![cfg(feature = "server")]
+
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::fd::{AsFd, OwnedFd};

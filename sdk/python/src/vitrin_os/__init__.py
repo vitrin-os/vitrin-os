@@ -35,6 +35,7 @@ from .errors import (
     ObjectIdsExhausted,
     OperationFailed,
     Oversized,
+    PartialSearch,
     Preempted,
     PreHandshake,
     RateLimited,
@@ -76,7 +77,16 @@ from .protocol import (
     Refusal,
     Verb,
 )
-from .tree import Bounds, Node, NodeRef, Tree, TreeCache, decode_tree
+from .tree import (
+    Bounds,
+    Completeness,
+    Node,
+    NodeRef,
+    RowsInTree,
+    Tree,
+    TreeCache,
+    decode_tree,
+)
 
 __version__ = "0.1.0a0"
 
@@ -93,6 +103,9 @@ __all__ = [
     "NodeRef",
     "Node",
     "Bounds",
+    "RowsInTree",
+    "Completeness",
+    "PartialSearch",
     "decode_tree",
     "NodeRole",
     "NodeState",

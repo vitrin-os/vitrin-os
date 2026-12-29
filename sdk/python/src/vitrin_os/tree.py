@@ -28,6 +28,13 @@ order their parent lists them):
 * A role that is not in the vocabulary raises :class:`ValueError`: a typo is
   the caller's bug, and answering it with "no match" would hide it forever.
 
+**A tree may not hold every row.** Most toolkits make nodes only for the rows
+they have drawn, and a shim stops at a bound of its own. ``Node.rows`` says of a
+list how many of its rows are here, out of how many, and whether that is all of
+them; ``Tree.partial`` holds every node known to lack some. A lookup that finds
+nothing in such a tree says so: it warns with
+:class:`~vitrin_os.errors.PartialSearch`, which names the lists.
+
 **Bounds are in the surface's buffer coordinates**, exactly as the shim
 pushed them. The core serves the payload without parsing it in E2.1, so it
 does not translate them into the realm view's coordinates (the space of
@@ -45,16 +52,27 @@ released SDK.
 
 from __future__ import annotations
 
+import enum
 import struct
+import warnings
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from . import protocol
-from .errors import AmbiguousMatch, MalformedTree, NodeInvalidated
+from .errors import AmbiguousMatch, MalformedTree, NodeInvalidated, PartialSearch
 from .protocol import NodeProperty, NodeRole, NodeState
 
-__all__ = ["Bounds", "Node", "NodeRef", "Tree", "TreeCache", "decode_tree"]
+__all__ = [
+    "Bounds",
+    "Completeness",
+    "Node",
+    "NodeRef",
+    "RowsInTree",
+    "Tree",
+    "TreeCache",
+    "decode_tree",
+]
 
 _U32 = struct.Struct("<I")
 _HEADER = struct.Struct("<4sIII")  # magic, format, node_count, root
@@ -68,6 +86,18 @@ _STRING_PROPERTIES = {
     NodeProperty.DESCRIPTION: "description",
     NodeProperty.VALUE: "value",
 }
+# The properties that are one u32.
+_COUNT_PROPERTIES = {
+    NodeProperty.POSITION_IN_SET: "position_in_set",
+    NodeProperty.SIZE_OF_SET: "size_of_set",
+    NodeProperty.ROW_COUNT: "row_count",
+    NodeProperty.CHILDREN_OMITTED: "children_omitted",
+}
+# The page's "Rows that are not in the tree": what a row is, and what a list.
+_ROWS = frozenset({NodeRole.ROW, NodeRole.LIST_ITEM, NodeRole.LIST_BOX_OPTION, NodeRole.TREE_ITEM})
+_TABLES = frozenset({NodeRole.TABLE, NodeRole.GRID, NodeRole.TREE_GRID})
+_LISTS = _TABLES | {NodeRole.LIST, NodeRole.LIST_BOX, NodeRole.TREE}
+_CELLS = frozenset({NodeRole.CELL, NodeRole.GRID_CELL})
 _ROLES_BY_NAME = {member.name.lower(): member for member in NodeRole}
 
 
@@ -89,6 +119,34 @@ class Bounds:
         return (self.x + self.width // 2, self.y + self.height // 2)
 
 
+class Completeness(enum.StrEnum):
+    """Whether a tree holds every row of a list."""
+
+    #: The app says how many rows there are, and they are all here.
+    COMPLETE = "complete"
+    #: Rows are missing: the app says there are more, or the shim left some out.
+    PARTIAL = "partial"
+    #: Nothing says. Never to be taken for complete.
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class RowsInTree:
+    """How many of a list's rows the tree holds. ``str()`` is ``"20 of 500"``.
+
+    ``present`` counts the list's own rows that are in the tree, not the rows
+    under a row of a tree. ``total`` is how many the app says there are, or
+    ``None`` when it does not say.
+    """
+
+    present: int
+    total: int | None
+    state: Completeness
+
+    def __str__(self) -> str:
+        return f"{self.present} of {'unknown' if self.total is None else self.total}"
+
+
 @dataclass(frozen=True, slots=True)
 class Node:
     """One node of a semantic tree, as its record carried it.
@@ -101,6 +159,14 @@ class Node:
     ``description`` and ``value`` are ``None`` when the record has no such
     property, which is not the same as an empty string. ``confidence`` is
     the reserved E2.4 byte, present only on a synthetic node's record.
+
+    ``rows`` says whether a list's children are all of its rows
+    (:class:`RowsInTree`). It is there for a list, list box, tree, table, grid
+    or tree grid, and for a row that has rows of its own; ``None`` for any other
+    node. ``position_in_set`` is a row's place among all the rows of its list,
+    from 0, drawn or not. ``size_of_set`` and ``row_count`` are the totals as
+    the record carried them, and ``children_omitted`` how many of the node's
+    children the shim left out, 0 when none.
     """
 
     id: int
@@ -112,6 +178,11 @@ class Node:
     description: str | None = None
     value: str | None = None
     confidence: int | None = None
+    position_in_set: int | None = None
+    size_of_set: int | None = None
+    row_count: int | None = None
+    children_omitted: int = 0
+    rows: RowsInTree | None = None
 
     def __repr__(self) -> str:
         label = f" {self.name!r}" if self.name is not None else ""
@@ -128,7 +199,7 @@ class Tree:
     by its payload id.
     """
 
-    __slots__ = ("_nodes", "_order", "_parents", "_root", "accept_synthetic")
+    __slots__ = ("_nodes", "_order", "_parents", "_partial", "_root", "accept_synthetic")
 
     def __init__(
         self,
@@ -143,6 +214,12 @@ class Tree:
         self._order = order
         self._parents = MappingProxyType(dict(parents))
         self._root = root
+        self._partial = tuple(
+            node
+            for node in order
+            if node.children_omitted
+            or (node.rows is not None and node.rows.state is Completeness.PARTIAL)
+        )
         #: Whether this tree was decoded for an observer that accepts
         #: synthetic nodes. Without it no node of this tree is synthetic.
         self.accept_synthetic = accept_synthetic
@@ -151,6 +228,18 @@ class Tree:
     def root(self) -> Node | None:
         """The root node, or ``None`` for the empty tree."""
         return self._root
+
+    @property
+    def partial(self) -> tuple[Node, ...]:
+        """The nodes known to lack rows or children, in document order.
+
+        Not empty means that the tree does not hold all of the app's interface:
+        a list drew only some of its rows, or the shim cut the tree at a bound
+        of its own. Empty does not mean that it does. A list of which nothing
+        says how many rows it has is not here: its ``rows.state`` is
+        ``unknown``.
+        """
+        return self._partial
 
     @property
     def nodes(self) -> Mapping[int, Node]:
@@ -186,19 +275,38 @@ class Tree:
         that role exactly. ``name`` matches the node's ``name`` property
         exactly, case and whitespace included. Leaving one out means "any".
         At least one of the two is required, because a lookup that names
-        nothing is not a lookup. No match is an empty list.
+        nothing is not a lookup. No match is an empty list, with a
+        :class:`~vitrin_os.errors.PartialSearch` warning when the tree is known
+        to lack some of the app's rows (:attr:`partial`).
         """
+        return self._matches(role, name, 0)
+
+    def _matches(self, role: NodeRole | str | None, name: str | None, nth: int) -> list[Node]:
+        """Every match, and a warning when there are not more than ``nth`` and
+        the tree is partial. Called by the public lookups alone: the warning
+        points at their caller."""
         wanted_role = _resolve_role(role) if role is not None else None
         if wanted_role is None and name is None:
             raise TypeError("find needs a role, a name, or both")
         if name is not None and not isinstance(name, str):
             raise TypeError(f"name must be a str, not {type(name).__name__}")
-        return [
+        matches = [
             node
             for node in self._order
             if (wanted_role is None or node.role == wanted_role)
             and (name is None or node.name == name)
         ]
+        if len(matches) <= nth and self._partial:
+            warnings.warn(
+                PartialSearch(
+                    f"nothing matches {_describe(role, name)}, and the tree does not hold all of "
+                    + ", ".join(_lacking(node) for node in self._partial[:8])
+                    + (", ..." if len(self._partial) > 8 else ""),
+                    self._partial,
+                ),
+                stacklevel=3,
+            )
+        return matches
 
     def find(
         self,
@@ -211,7 +319,9 @@ class Tree:
 
         Matching is exactly :meth:`find_all`'s. Then:
 
-        * no match returns ``None``;
+        * no match returns ``None``, with a
+          :class:`~vitrin_os.errors.PartialSearch` warning that names the lists
+          known to lack rows, if there are any (:attr:`partial`);
         * one match returns it;
         * more than one raises :class:`~vitrin_os.errors.AmbiguousMatch`,
           unless ``nth`` is given: ``nth=0`` is the first match in document
@@ -220,7 +330,7 @@ class Tree:
         """
         if nth is not None and (isinstance(nth, bool) or not isinstance(nth, int) or nth < 0):
             raise ValueError(f"nth must be a non-negative int, not {nth!r}")
-        matches = self.find_all(role, name)
+        matches = self._matches(role, name, nth or 0)
         if nth is not None:
             return matches[nth] if nth < len(matches) else None
         if not matches:
@@ -270,6 +380,16 @@ def _describe(role: NodeRole | str | None, name: str | None) -> str:
     if name is not None:
         parts.append(f"name={name!r}")
     return " ".join(parts)
+
+
+def _lacking(node: Node) -> str:
+    """``node`` and what of it is missing, for a message. A name is the app's,
+    of up to 4096 bytes, and Python keeps the text of a warning it has shown."""
+    if node.name is not None and len(node.name) > 40:
+        node = replace(node, name=node.name[:40] + "...")
+    if node.rows is not None:
+        return f"{node!r} ({node.rows} rows)"
+    return f"{node!r} ({node.children_omitted} children left out)"
 
 
 class _Reader:
@@ -424,6 +544,7 @@ def _decode_record(reader: _Reader, index: int, accept_synthetic: bool) -> Node:
         )
     reader.properties = property_count
     strings: dict[str, str] = {}
+    counts: dict[str, int] = {}
     confidence: int | None = None
     previous_property = -1
     for _ in range(property_count):
@@ -437,6 +558,13 @@ def _decode_record(reader: _Reader, index: int, accept_synthetic: bool) -> Node:
             strings[_STRING_PROPERTIES[NodeProperty(property_id)]] = _decode_string(
                 raw, f"{where}'s {_STRING_PROPERTIES[NodeProperty(property_id)]}"
             )
+        elif property_id in _COUNT_PROPERTIES:
+            field = _COUNT_PROPERTIES[NodeProperty(property_id)]
+            if length != 4:
+                raise MalformedTree(f"{where}'s {field} is {length} bytes, not 4")
+            counts[field] = _U32.unpack(raw)[0]
+            if field == "children_omitted" and not counts[field]:
+                raise MalformedTree(f"{where} has a children_omitted of 0")
         elif property_id == NodeProperty.CONFIDENCE:
             if length != 1:
                 raise MalformedTree(f"{where}'s confidence is {length} bytes, not 1")
@@ -453,8 +581,14 @@ def _decode_record(reader: _Reader, index: int, accept_synthetic: bool) -> Node:
         states=frozenset(states),
         bounds=bounds,
         children=children,
+        name=strings.get("name"),
+        description=strings.get("description"),
+        value=strings.get("value"),
         confidence=confidence,
-        **strings,
+        position_in_set=counts.get("position_in_set"),
+        size_of_set=counts.get("size_of_set"),
+        row_count=counts.get("row_count"),
+        children_omitted=counts.get("children_omitted", 0),
     )
 
 
@@ -508,6 +642,7 @@ def _link(nodes: dict[int, Node], root_id: int, accept_synthetic: bool) -> Tree:
             f"{len(nodes) - len(order)} nodes are not reachable from the root: "
             "the records do not form one tree"
         )
+    _count_rows(nodes, order, parents)
     return Tree(
         nodes=nodes,
         order=tuple(order),
@@ -515,6 +650,45 @@ def _link(nodes: dict[int, Node], root_id: int, accept_synthetic: bool) -> Tree:
         root=nodes[root_id],
         accept_synthetic=accept_synthetic,
     )
+
+
+def _count_rows(nodes: dict[int, Node], order: list[Node], parents: Mapping[int, int]) -> None:
+    """Give every list its ``rows``, by the page's "Reading a list".
+
+    A row belongs to the nearest list or row above it, and so does a node that
+    is neither, with whatever the shim left out of it.
+    """
+    owners: dict[int, int] = {}  # a node's id -> the list or row it is, or is under
+    present: dict[int, int] = {}
+    cut: set[int] = set()
+    for node in order:
+        above = owners.get(parents.get(node.id, 0), 0)
+        is_row = node.role in _ROWS
+        if is_row and above:
+            present[above] = present.get(above, 0) + 1
+        owner = node.id if is_row or node.role in _LISTS else above
+        owners[node.id] = owner
+        if node.children_omitted and owner:
+            cut.add(owner)
+    for index, node in enumerate(order):
+        here = present.get(node.id, 0)
+        total = node.row_count if node.role in _TABLES else node.size_of_set
+        if node.role not in _LISTS and (node.role not in _ROWS or not (here or total)):
+            continue
+        if node.id in cut:
+            state = Completeness.PARTIAL
+        elif total is None or total < here:
+            state = Completeness.UNKNOWN
+        elif total == here:
+            state = Completeness.COMPLETE
+        elif not here and any(nodes[child].role in _CELLS for child in node.children):
+            # A table whose cells hang on it with no row between them, as GTK 3
+            # gives a tree view: its rows cannot be counted.
+            state = Completeness.UNKNOWN
+        else:
+            state = Completeness.PARTIAL
+        counted = replace(node, rows=RowsInTree(here, total, state))
+        order[index] = nodes[node.id] = counted
 
 
 # ---------------------------------------------------------------------------

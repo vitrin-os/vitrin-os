@@ -120,7 +120,7 @@ when no tree is stored yet), and owes no cleanup: the memfd was verified,
 read and closed before it returns.
 
 **`find(role, name)`** looks a node up by role, by name, or both, in document
-order (pre-order from the root). Three rules, each argued in
+order (pre-order from the root). Four rules, each argued in
 `vitrin_os/tree.py`:
 
 - **No match is a return value:** `find` returns `None`, `find_all` `[]`.
@@ -128,10 +128,29 @@ order (pre-order from the root). Three rules, each argued in
   `AmbiguousMatch` (carrying every candidate in `.matches`) unless `nth=`
   says which match is meant (`nth=0` is the first). An agent acting on the
   wrong element acts with the human's authority all the same.
+- **A miss in a tree that lacks rows says so.** `find` and `find_all` still
+  return `None` and `[]`, with a `PartialSearch` warning that names the lists
+  (`.lists` holds the nodes), so "there is no such row" and "the row is not in
+  the tree" do not look alike. `obs.tree.partial` is the same set, to check in
+  code.
 - **An unknown role is a bug, not a miss:** `find("buton")` raises
   `ValueError` rather than reading as "not there yet". Roles are the schema
   page's `snake_case` names (`"password_input"`) or `NodeRole` members, and
   match exactly: a `text_input` lookup does not find a `password_input`.
+
+**`node.rows` says whether a list is all there.** Most toolkits make nodes only
+for the rows they have drawn. On a list, list box, tree, table or grid, `rows`
+has `present` (its rows in the tree), `total` (how many the app says there are,
+or `None`) and `state`:
+
+- `complete`: the app says how many there are, and they are all here;
+- `partial`: there are more, or the shim left some out (`node.children_omitted`);
+- `unknown`: nothing says. Never take it for complete. A web page's list is
+  unknown unless rows are missing, because a browser's own count of what is
+  there looks like a page's declared total.
+
+`str(node.rows)` is `"20 of 500"`, and a row's `position_in_set` is its place
+among all of them, from 0.
 
 **Bounds are buffer coordinates.** A node's `bounds` are the surface's, as
 the shim pushed them: the core serves the payload unparsed in E2.1 and does

@@ -146,6 +146,25 @@ class AmbiguousMatch(VitrinError, LookupError):
         self.matches = matches
 
 
+class PartialSearch(UserWarning):
+    """A lookup matched nothing in a tree that does not hold everything.
+
+    A **warning**, not an error: ``find`` and ``find_all`` still return
+    ``None`` and ``[]``, and issue this through :mod:`warnings` when the tree
+    they searched is known to lack rows or nodes, so "there is no such row"
+    and "the row is not in the tree" do not look alike. ``lists`` holds the
+    nodes that lack some, in document order: what
+    :attr:`~vitrin_os.tree.Tree.partial` holds.
+
+    **What to do:** scroll one of the lists named and observe again, or read
+    ``tree.partial`` before taking ``None`` for an answer.
+    """
+
+    def __init__(self, message: str, lists: tuple[object, ...]) -> None:
+        super().__init__(message)
+        self.lists = lists
+
+
 class NodeInvalidated(VitrinError, LookupError):
     """A node an agent holds is not in the view's tree any more.
 

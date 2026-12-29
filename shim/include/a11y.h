@@ -112,7 +112,15 @@
  * slides, and in one of them the act the core then performed landed off the
  * button. Software-rendered Firefox stalls for longer than
  * VITRIN_A11Y_RELAYOUT_MS mid-animation, and two reads inside one stall
- * agree. So that no mark outlives its motion either, a sweep that ends with
+ * agree. A still read counts only if the app was free to draw at some moment
+ * since the sweep before it: if the shim answered a wl_surface.frame callback
+ * of its since then, or holds none. An animation steps at its frame callbacks,
+ * so while the shim holds one the node stands still for that reason alone.
+ * Measured 2026-12-29 with six realms to a CPU: the core answered so late that
+ * both reads fell inside one hold at almost every step of the slide, the mark
+ * was off for most of it, and acts landed off the button. Counted this way, two
+ * still reads have a whole frame of the app's between them, however slow the
+ * machine. So that no mark outlives its motion either, a sweep that ends with
  * any node in transition owes one more VITRIN_A11Y_RELAYOUT_MS later,
  * whether or not the app draws again and however many frames it draws
  * meanwhile (the settle clock): while a node moves the marked tree follows
@@ -321,8 +329,8 @@ struct a11y_read;        /* a11y.c */
  * first frame it waits for. */
 #define VITRIN_A11Y_RELAYOUT_MS 100
 #define VITRIN_A11Y_RELAYOUT_MAX_MS 500
-/* IN TRANSITION, above: sweeps in a row that must find a node in transition
- * where it was before it is settled. */
+/* IN TRANSITION, above: sweeps in a row, of those the app was free to draw
+ * before, that must find a node in transition where it was before it is settled. */
 #define VITRIN_A11Y_SETTLE_READS 2
 
 struct vitrin_a11y {
@@ -357,6 +365,8 @@ struct vitrin_a11y {
 	uint64_t relayout_first; /* CLOCK_MONOTONIC ms of the first frame it waits for; 0: none */
 	bool relayout_again; /* a frame came while a sweep was on the bus */
 	unsigned sweeping;   /* the sweep's reads not yet freed: one sweep at a time */
+	bool freed;          /* a frame callback was answered since the last sweep began */
+	bool sweep_counts;   /* the sweep's still reads count (IN TRANSITION) */
 	uint64_t settle_at;  /* CLOCK_MONOTONIC ms a node in transition is re-read by; 0: none */
 	/* DESCRIBED, above. */
 	uint64_t free_at;    /* CLOCK_MONOTONIC ms the app was first free to draw since the

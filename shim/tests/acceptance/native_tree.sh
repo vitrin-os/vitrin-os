@@ -48,7 +48,12 @@
 #       reaches the core, which is told `decline_rows` for each ask that the
 #       refusal left open.
 #
-# (C) and (D) run with ROWS=yes, the default. ROWS=no leaves them out, for a
+#   (E) THE OTHER WINDOW'S ROWS. A second window comes to the front, with a list
+#       of the same name, while a frame is in flight: the core still has the
+#       first window's tree. What it asks for then is declined, and the second
+#       window is asked only once the core has its tree.
+#
+# (C) to (E) run with ROWS=yes, the default. ROWS=no leaves them out, for a
 # client that speaks version 1 only.
 #
 # THE CLIENT CONTRACT, for P2.5.6, whose spec-only client must pass (A) and (B)
@@ -366,6 +371,33 @@ s="$(summary)"
 [[ "$(field "$s" refused) $(field "$s" rows_refused)" == "2 11" ]] \
 	|| fail "the ledger does not count 2 refused trees and 11 refused answers: $s"
 ok "the ledger agrees: $s"
+
+echo "== (E) a second window with a list of the same name comes to the front =="
+ASK=(--ask-rows "$LIST:5:3" --ask-again --frame-delay 400)
+run_scenario rows-front --rows-front
+grep -q '^SUMMARY status=done' "$APP_LOG" || fail "the client did not finish:
+$(dump)"
+# Ask 1 is of the first window, 2 is sent when the shim declines it, and 3 when
+# the core has the second window's tree.
+events="$(sed -n 's/^EV \(push_tree\|request_rows\|decline_rows\|push_rows\).*serial=\([0-9]*\).*/\1 \2/p;
+	s/^EV push_tree .*/push_tree/p;/^push_rows /q' "$CORE_LOG")"
+want="push_tree
+request_rows 1
+decline_rows 1
+request_rows 2
+decline_rows 2
+push_tree
+request_rows 3
+push_rows 3"
+[[ "$events" == "$want" ]] || fail "the core saw:
+$events
+expected:
+$want
+$(dump)"
+[[ "$(grep '^ASKED ' "$APP_LOG" | sed 's/ .*serial=\([0-9]*\).*/ \1/;s/ serial=\([0-9]*\).*/ \1/')" == \
+	"$(printf 'ASKED %s\n' 1 3)" ]] || fail "a window was asked for the other's rows:
+$(grep '^ASKED ' "$APP_LOG")"
+ok "nothing was asked of the second window until the core had its tree"
 
 fi
 

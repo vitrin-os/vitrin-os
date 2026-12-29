@@ -664,6 +664,9 @@ static void record_destroy(struct semantic_surface *rec) {
 		wl_resource_set_user_data(rec->resource, NULL);
 	}
 	drop_asks(rec, "surface_destroyed");
+	struct vitrin_semantic *m = &rec->shim->semantic;
+	m->staged = m->staged == rec ? NULL : m->staged;
+	m->served = m->served == rec ? NULL : m->served;
 	wlr_surface_synced_finish(&rec->synced);
 	wlr_addon_finish(&rec->addon);
 	free(rec);
@@ -706,13 +709,18 @@ static bool upstream_live(const struct vitrin_shim *s) {
 	return s->up.active;
 }
 
-/* Stage `len` bytes upstream unless they are the bytes this file staged
- * last and nothing has been staged since. */
-static void relay(struct vitrin_shim *s, const uint8_t *bytes, uint32_t len, uint32_t nodes) {
+/* Stage `len` bytes upstream, the tree of `rec`, unless they are the bytes this
+ * file staged last and nothing has been staged since. */
+static void relay(struct vitrin_shim *s, struct semantic_surface *rec, const uint8_t *bytes,
+		uint32_t len, uint32_t nodes) {
 	struct vitrin_semantic *m = &s->semantic;
 	uint64_t digest = vitrin_semantic_digest(bytes, len);
 	if (m->have_last && m->last_stage == s->up.trees_staged && m->last_len == len &&
 			memcmp(m->last, bytes, len) == 0) {
+		m->staged = rec;
+		if (s->up.tree_fd < 0) {
+			m->served = rec; /* the core has these bytes already */
+		}
 		vitrin_ledger_semantic_tree(s, VITRIN_LEDGER_SEMANTIC_UNCHANGED, len, nodes, digest,
 			upstream_live(s), NULL);
 		return;
@@ -729,6 +737,7 @@ static void relay(struct vitrin_shim *s, const uint8_t *bytes, uint32_t len, uin
 	}
 	memcpy(copy, bytes, len);
 	vitrin_upstream_stage_tree(s, fd, len, VITRIN_TREE_SOURCE_NATIVE);
+	m->staged = rec;
 	free(m->last);
 	m->last = copy;
 	m->last_len = len;
@@ -764,13 +773,13 @@ static void settle(struct vitrin_shim *s) {
 	if (record_owns(rec)) {
 		m->owned = true;
 		if (rec->current.native && rec->current.bytes != NULL) {
-			relay(s, rec->current.bytes, rec->current.len, rec->current.nodes);
+			relay(s, rec, rec->current.bytes, rec->current.len, rec->current.nodes);
 		} else {
-			relay(s, empty_tree, sizeof(empty_tree), 0);
+			relay(s, NULL, empty_tree, sizeof(empty_tree), 0);
 		}
 	} else if (m->owned) {
 		m->owned = false;
-		relay(s, empty_tree, sizeof(empty_tree), 0);
+		relay(s, NULL, empty_tree, sizeof(empty_tree), 0);
 	}
 }
 
@@ -793,6 +802,10 @@ static void synced_commit(struct wlr_surface_synced *synced) {
 		return;
 	}
 	settle(s);
+}
+
+void vitrin_semantic_tree_sent(struct vitrin_shim *s, bool native) {
+	s->semantic.served = native ? s->semantic.staged : NULL;
 }
 
 /* ==== ask ============================================================ */
@@ -856,6 +869,12 @@ void vitrin_semantic_request_rows(struct vitrin_shim *s, uint32_t serial,
 	struct semantic_surface *rec = front_record(s);
 	if (rec == NULL || rec->resource == NULL || !rec->current.native) {
 		decline(s, serial, "no_native_tree");
+		return;
+	}
+	if (s->semantic.served != rec) {
+		/* The core still has the tree of the window that was in front, and
+		 * two windows may give their lists one name. */
+		decline(s, serial, "not_in_front");
 		return;
 	}
 	if (wl_resource_get_version(rec->resource) <

@@ -910,13 +910,13 @@ static void tb_list(struct tb *t, uint32_t id, const char *key, uint32_t first, 
 	}
 }
 
-/* The window's own tree: a list that draws its first rows. */
-static void tree_with_list(struct tb *t) {
+/* The window's own tree: a list that draws its rows from `first` on. */
+static void tree_with_list(struct tb *t, uint32_t first) {
 	static const uint32_t list[] = {2};
 	tb_header(t, 1, 2 + ROWS_DRAWN, 1);
 	tb_node(t, &(struct node){.id = 1, .role = ROLE_WINDOW, .flags = 1, .w = 400, .h = 300,
 			   .n_kids = 1, .kids = list});
-	tb_list(t, 2, "list", 0, ROWS_DRAWN, true);
+	tb_list(t, 2, "list", first, ROWS_DRAWN, true);
 }
 
 /* A good answer: rows `first` to `first + n - 1` of the list. */
@@ -932,23 +932,8 @@ static void set_rows(struct app *a, uint32_t serial, const uint8_t *p, size_t le
 	close(fd);
 }
 
-/* Map a window whose tree has the list, and wait until `n` asks are in. */
-static bool map_list_and_wait(struct app *a, int n) {
-	if (!connect_app(a, 2)) {
-		return false;
-	}
-	get_semantic(a);
-	if (!configure_app(a)) {
-		return false;
-	}
-	struct tb t = {0};
-	tree_with_list(&t);
-	set_tree(a, &t);
-	free(t.p);
-	attach_new(a);
-	if (!commit_and_wait(a)) {
-		return false;
-	}
+/* Wait until `n` asks are in, and say what they are. */
+static bool wait_for_asks(struct app *a, int n) {
 	for (int64_t end = now_ms() + FRAME_TIMEOUT_MS; a->n_asked < n && now_ms() < end;) {
 		if (!dispatch_until(a, NULL, 20)) {
 			return false;
@@ -959,6 +944,23 @@ static bool map_list_and_wait(struct app *a, int n) {
 			a->asked[i].first, a->asked[i].count);
 	}
 	return a->n_asked == n;
+}
+
+/* Map a window whose tree has the list, and wait until `n` asks are in. */
+static bool map_list_and_wait(struct app *a, int n) {
+	if (!connect_app(a, 2)) {
+		return false;
+	}
+	get_semantic(a);
+	if (!configure_app(a)) {
+		return false;
+	}
+	struct tb t = {0};
+	tree_with_list(&t, 0);
+	set_tree(a, &t);
+	free(t.p);
+	attach_new(a);
+	return commit_and_wait(a) && wait_for_asks(a, n);
 }
 
 static void answer(struct app *a, const struct asked *k, uint32_t n) {
@@ -1013,6 +1015,45 @@ static int run_rows(void) {
 	vitrin_semantic_surface_v1_destroy(a.semantic);
 	if (!commit_and_wait(&a)) {
 		say("FAIL rows: the destroy was refused: %d", wl_display_get_error(a.display));
+		return 1;
+	}
+	say("SUMMARY status=done");
+	wl_display_disconnect(a.display);
+	return 0;
+}
+
+/* A second window, whose list has the same name, comes to the front while a
+ * frame of the first is still on its way: the core has the first one's tree. */
+static int run_rows_front(void) {
+	struct app a;
+	if (!map_list_and_wait(&a, 1)) {
+		return 1;
+	}
+	attach_new(&a);
+	wl_surface_commit(a.surface);
+	if (!dispatch_until(&a, NULL, SETTLE_MS)) {
+		return 1;
+	}
+	struct app b = a;
+	b.semantic = NULL;
+	b.configured = false;
+	b.n_asked = 0;
+	make_window(&b);
+	get_semantic(&b);
+	if (!configure_app(&b)) {
+		return 1;
+	}
+	struct tb t = {0};
+	tree_with_list(&t, 50);
+	set_tree(&b, &t);
+	free(t.p);
+	attach_new(&b);
+	if (!commit_and_wait(&b) || !wait_for_asks(&b, 1)) {
+		say("FAIL rows-front: %d asks of the second window", b.n_asked);
+		return 1;
+	}
+	answer(&b, &b.asked[0], b.asked[0].count);
+	if (!dispatch_until(&b, NULL, SETTLE_MS)) {
 		return 1;
 	}
 	say("SUMMARY status=done");
@@ -1149,12 +1190,14 @@ static const struct {
 	{"--sequence", run_sequence},
 	{"--bad", run_bad_all},
 	{"--rows", run_rows},
+	{"--rows-front", run_rows_front},
 	{"--rows-bad", run_rows_bad},
 };
 #define N_MODES (sizeof(modes) / sizeof(modes[0]))
 
 static int usage(void) {
-	fprintf(stderr, "usage: semantic-client --sequence|--bad|--rows|--rows-bad [--out FILE]\n");
+	fprintf(stderr, "usage: semantic-client --sequence|--bad|--rows|--rows-front|--rows-bad "
+		"[--out FILE]\n");
 	return 2;
 }
 

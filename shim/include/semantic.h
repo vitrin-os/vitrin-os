@@ -219,6 +219,10 @@ struct vitrin_semantic {
 	/* The one surface with asks the core still waits for: only the front one
 	 * is asked, and one that leaves the front has its asks declined. */
 	struct semantic_surface *asked;
+	/* Whose tree was staged last, and whose the core has: the one the last
+	 * commit carried. The core asks by the tree it has. NULL for a tree that
+	 * is no surface's (the empty one, or the bridge's). */
+	struct semantic_surface *staged, *served;
 };
 
 /* Advertise `vitrin_semantic_manager_v1` (globals.c). A failure is logged and
@@ -242,6 +246,10 @@ bool vitrin_semantic_owns_tree(const struct vitrin_shim *s);
  * GOES UP). Idempotent: called again with nothing changed, it relays nothing
  * new. */
 void vitrin_semantic_front_changed(struct vitrin_shim *s);
+
+/* A commit took the staged tree to the core (upstream.c). `native` says that
+ * it was this file's. */
+void vitrin_semantic_tree_sent(struct vitrin_shim *s, bool native);
 
 /* The core's request_rows (upstream.c). Asks the front toplevel's app, or
  * declines at once. Either way the core gets exactly one answer to `serial`,

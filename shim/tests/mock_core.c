@@ -343,6 +343,8 @@ struct core {
 	uint32_t rows_serial;
 	uint32_t rows_open[64];
 	int n_rows_open;
+	/* --ask-again: ask once more, the moment the shim first declines. */
+	bool ask_again;
 
 	/* accounting the acceptance script asserts on */
 	uint64_t commits;
@@ -1614,6 +1616,10 @@ static void handle_decline_rows(struct core *c, const uint8_t *f, size_t len) {
 	if (rows_answered(c, "decline_rows", req.serial)) {
 		trace("EV decline_rows serial=%u", req.serial);
 	}
+	if (c->ask_again) {
+		c->ask_again = false;
+		send_row_asks(c);
+	}
 }
 
 /* set_tree_source (P2.5.5): the producer of the next push_tree. Traced, and
@@ -1820,7 +1826,7 @@ static void usage(void) {
 		"                 [--frame-delay MS] [--defer-release]\n"
 		"                 [--input SCRIPT] [--input-after-commits N]\n"
 		"                 [--dump-frame N:PATH] [--tree-out PATH]\n"
-		"                 [--ask-rows HEXKEY:FIRST:COUNT]...\n"
+		"                 [--ask-rows HEXKEY:FIRST:COUNT]... [--ask-again]\n"
 		"                 [--designate PATH] [--designate-after-ms MS]\n"
 		"                 [--designate-count N] [--designate-interval-ms MS]\n"
 		"                 [--designate-mode read|read_write]\n"
@@ -1911,6 +1917,8 @@ int main(int argc, char **argv) {
 			smuggle_fd = true;
 		} else if (strcmp(argv[i], "--tree-out") == 0 && i + 1 < argc) {
 			g_core.tree_out = argv[++i];
+		} else if (strcmp(argv[i], "--ask-again") == 0) {
+			g_core.ask_again = true;
 		} else if (strcmp(argv[i], "--ask-rows") == 0 && i + 1 < argc) {
 			int n = g_core.n_asks;
 			if (n == MAX_ROW_ASKS || sscanf(argv[++i], "%510[0-9a-f]:%u:%u",

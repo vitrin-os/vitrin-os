@@ -387,6 +387,7 @@ static bool send_tree(struct vitrin_shim *s) {
 	up->tree_fd = -1;
 	if (ok) {
 		up->trees_sent++;
+		vitrin_semantic_tree_sent(s, up->tree_source == VITRIN_TREE_SOURCE_NATIVE);
 		wlr_log(WLR_DEBUG, "push_tree: version=%u size=%u", req.version, req.size);
 	}
 	return ok;

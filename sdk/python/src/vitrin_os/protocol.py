@@ -544,17 +544,23 @@ class NodeProperty(enum.IntEnum):
     """vitrin_view.node_property — the ids a node record's properties carry.
 
     A reader skips an id it does not know, which is how the set grows inside
-    ``canonical_v1``; the three strings and the reserved ``CONFIDENCE`` byte
-    are the ones this SDK decodes.
+    ``canonical_v1``; this SDK decodes every one of these but ``SOURCE_KEY``.
     """
 
     NAME = 1
     DESCRIPTION = 2
     VALUE = 3
+    #: How many rows a list has and which of them a row is, by the app's own
+    #: word (P2.1.12); see ``Node.rows``.
+    POSITION_IN_SET = 4
+    SIZE_OF_SET = 5
+    ROW_COUNT = 6
     CONFIDENCE = 0x8000
     #: The shim's opaque name for a node's source (P2.2.1), there for the
     #: core's node identity. An observer skips it and never uses it as an id.
     SOURCE_KEY = 0x8001
+    #: How many of a node's children the producer left out of the tree.
+    CHILDREN_OMITTED = 0x8002
 
 
 # The canonical_v1 bounds (docs/protocol/12-semantic-nodes.md, "Bounds that

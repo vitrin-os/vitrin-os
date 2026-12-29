@@ -341,7 +341,8 @@ meson test -C build          # header-compiles, loader-independence, idle-inhibi
                              # designation-receive, designation-relay, inventories,
                              # a11y-private-bus, a11y-mirror-convergence,
                              # a11y-silent-removals, a11y-held-frame, a11y-reveal-node,
-                             # a11y-normalize-golden, a11y-mirror-gtk4, a11y-toolkits
+                             # a11y-list-rows, a11y-normalize-golden, a11y-mirror-gtk4,
+                             # a11y-toolkits
 
 # Build the vendored wlroots from source (e.g. CI, or no system wlroots-0.19),
 # taking wlroots' own dependencies from the system:
@@ -548,6 +549,16 @@ bring one of its nodes into view. It requires `Component.ScrollTo` to be called
 on exactly the node the key names and on nothing else, a key that names no node
 or is malformed to ask nobody, and an app that never answers to be asked no more
 than a fixed number of times.
+
+`a11y-list-rows` (P2.1.12) is [`tests/a11y_rows.py`](tests/a11y_rows.py): the
+same replayed app with lists that say of their rows what GTK, Firefox and Qt were
+measured to say. It decodes the pushed tree with the Python SDK and requires 20 of
+500 rows to read as partial, a list that is all there as complete, and one the app
+says nothing of as unknown. A list too long for one call is read in parts while it
+changes, and must end up as the app has it; one past the mirror's node bound must
+be marked as cut, and read on once there is room. Its shim is built from the same
+sources with those two bounds and the depth bound lowered, so that an app can pass
+them in seconds.
 
 `a11y-mirror-gtk4` (P2.1.4) is
 [`tests/a11y_gtk4_converge.py`](tests/a11y_gtk4_converge.py): the same

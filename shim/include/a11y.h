@@ -258,6 +258,49 @@
  * re-read. An edit wholly past the bound changes nothing the mirror holds,
  * and so nothing the core sees.
  *
+ * HOW MANY ROWS (P2.1.12). Many toolkits make accessibles only for the rows
+ * they have drawn: of 10,000 rows GTK 4 gave 29, Firefox and Chromium 30, Qt's
+ * QML 39. Nothing here can invent the rest, but the app often says how many
+ * there are, and the push passes it on (a11y_norm.h). A node whose role is a
+ * list's or a row's has its GetAttributes read, for `posinset`, `setsize` and
+ * `child-item-count`, and a list with a Table its NRows. Only those roles: read
+ * for every node, it would be a call more for each. No signal tells of a change
+ * to any of them, so the relayout sweep reads them again where they said
+ * something before: scrolling or growing a list draws a frame. Of a web page's
+ * list it reads one row for them all, and the others while there are more rows
+ * than are drawn. The late re-read asks for them all once more: Firefox may
+ * answer at first with its own count of the rows that are there, and with what
+ * the page declares a moment later, and says nothing when that changes (measured
+ * 2026-12-29: 20, then 500 within 330 ms). A page that draws nothing more would
+ * keep the first answer otherwise. A browser's own count is as stale once a row
+ * has gone, and would read as a page's word that one is missing, so it is cut to
+ * the rows that remain until it is read again.
+ *
+ * What the shim leaves out itself is marked the same way. A child the app has
+ * and the mirror does not -- past VITRIN_A11Y_MAX_NODES, below the depth bound,
+ * not read yet, or in a very large list one the app would not name -- is counted
+ * on its parent, and goes up as `children_omitted`, so a cut tree is not taken
+ * for a whole one. When room comes free, the children that had none are read.
+ *
+ * A VERY LARGE LIST (P2.1.12). Not every toolkit gives only the rows it draws.
+ * Qt's widgets return a child for every row, and one GetChildren of 1,000,000
+ * took the app 9.8 s, in which it did nothing else. So a list is asked for its
+ * ChildCount first. Up to VITRIN_A11Y_PART children are read in one call, as any
+ * node's are. More are read by index, VITRIN_A11Y_ROWS_ASKED calls out at a
+ * time, and what is there is pushed after each part of VITRIN_A11Y_PART, with
+ * the rest marked as left out, until all are in or the mirror is full. When room
+ * comes free, the reading goes on.
+ *
+ * The list may change while it is read. By the ordering argument above, when an
+ * answer arrives the mirror has every change the app announced before it. So an
+ * answer for index i is the next row exactly if the mirror holds i of them; any
+ * other is dropped, and its index asked for again. A child added or removed past
+ * what has been read only changes how many are left. A signal that does not fit,
+ * or a ChildCount the mirror cannot account for, has the list read again from
+ * the start. Its old nodes stay in the mirror until then, and no push happens
+ * before it has been read as far as it was, so an agent never sees it shrink for
+ * having been read again.
+ *
  * COALESCING (D-019's argument, applied to the bus). Every change marks the
  * mirror dirty; the mirror is pushed at most ONCE per dispatch round of the
  * bus -- the point at which vitrin_a11y_bus_pump has drained everything the
@@ -288,12 +331,16 @@ struct vitrin_a11y_node; /* a11y.c */
 struct a11y_read;        /* a11y.c */
 
 /* An app controls everything it puts on its bus, so the mirror is bounded:
- * nodes past this many are not walked (and the refusal is logged once). */
+ * nodes past this many are not walked, the refusal is logged once, and their
+ * parents say so in the tree (HOW MANY ROWS). */
+#ifndef VITRIN_A11Y_MAX_NODES /* smaller in a11y-list-rows's shim (meson.build) */
 #define VITRIN_A11Y_MAX_NODES 65536
+#endif
 /* A name, description or text longer than this is cut at a character
  * boundary (logged once; TEXT PAST THE MIRROR). */
 #define VITRIN_A11Y_MAX_STRING (1u << 20)
-/* At most this many reads are on the bus at once; the rest wait in a FIFO.
+/* At most this many reads are on the bus at once; the rest wait in a FIFO,
+ * and those for the rows of a very large list in one that goes before it.
  * The private daemon (a11y_bus.c) sets no <limit>, so it keeps dbus's
  * compiled-in max_replies_per_connection, 128 -- a bound on the untrusted
  * app as much as on the shim, so it stays -- and answers a call past it with
@@ -324,6 +371,10 @@ struct a11y_read;        /* a11y.c */
 /* The late re-read's delay (LATE RE-READ, above), counted from the app's
  * first answer for a node. */
 #define VITRIN_A11Y_LATE_MS 500
+/* ... and the nodes due within this long of each other are re-read together.
+ * The rows of a long list are first answered for one after another, and a push
+ * for each few of them would send the core the whole tree every time. */
+#define VITRIN_A11Y_LATE_BATCH_MS 50
 /* The relayout sweep (MOVED WITHOUT A WORD, above): this long after the
  * app's last frame, and never more than VITRIN_A11Y_RELAYOUT_MAX_MS after the
  * first frame it waits for. */
@@ -332,6 +383,15 @@ struct a11y_read;        /* a11y.c */
 /* IN TRANSITION, above: sweeps in a row, of those the app was free to draw
  * before, that must find a node in transition where it was before it is settled. */
 #define VITRIN_A11Y_SETTLE_READS 2
+/* A VERY LARGE LIST, above: a list of more children than this is read in parts
+ * of as many. One GetChildren for them all keeps the app from anything else:
+ * at the 9.8 us a row that Qt took, 40 ms for this many. */
+#ifndef VITRIN_A11Y_PART /* likewise */
+#define VITRIN_A11Y_PART 4096
+#endif
+/* ... and this many GetChildAtIndex calls of one list are out at once, a
+ * quarter of what may be: the fields of the rows it has share the bus. */
+#define VITRIN_A11Y_ROWS_ASKED 16
 
 struct vitrin_a11y {
 	bool active;   /* the five signal matches are installed */
@@ -345,8 +405,12 @@ struct vitrin_a11y {
 	bool dirty;     /* changed since the last push */
 	unsigned pending;  /* reads queued or on the bus, not yet answered */
 	unsigned inflight; /* ... of them on the bus: at most VITRIN_A11Y_MAX_INFLIGHT */
-	struct a11y_read *queue_head, *queue_tail; /* the rest, oldest first */
+	struct a11y_queue {
+		struct a11y_read *head, *tail; /* the rest, oldest first */
+	} row_queue, queue; /* `row_queue` goes first: the rows of a very large list */
 	bool cap_logged, trunc_logged, tree_cut_logged;
+	bool parts_due; /* a very large list may have a part to read (A VERY LARGE LIST) */
+	bool refused;   /* a child had no room: it gets its node once there is some */
 
 	/* Counters, all in the dump's header line. */
 	uint64_t gen;       /* changes applied to the mirror, from any source */

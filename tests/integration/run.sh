@@ -293,6 +293,13 @@ PROPERTY_GATES=(
                                 # ★P2.3.7. Needs the pinned Firefox, so it runs
                                 # in CI's own step (skips here with
                                 # VITRIN_SKIP_FIREFOX_GATE=1).
+  test_real_list_rows.py        # P2.1.12 (#414): in real Firefox, a virtualized
+                                # list of 500 rows with 20 drawn reads as 20 of
+                                # 500, a find for a row that is not drawn names
+                                # the list, and a list the page says nothing of
+                                # reads as unknown. Needs the pinned Firefox, so
+                                # it runs in CI's own step (skips here with
+                                # VITRIN_SKIP_FIREFOX_GATE=1).
   test_real_reveal_node.py      # P2.3.9 (#409): one SDK call clicks a node that
                                 # is not on screen. In real Firefox through the
                                 # app's own scrolling, with no `scroll` request;

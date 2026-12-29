@@ -79,6 +79,11 @@ INTROSPECTION = Gio.DBusNodeInfo.new_for_xml("""<node>
   <method name="GetState"><arg direction="out" type="au"/></method>
   <method name="GetInterfaces"><arg direction="out" type="as"/></method>
   <method name="GetChildren"><arg direction="out" type="a(so)"/></method>
+  <method name="GetChildAtIndex">
+    <arg direction="in" type="i"/><arg direction="out" type="(so)"/>
+  </method>
+  <method name="GetAttributes"><arg direction="out" type="a{ss}"/></method>
+  <property name="ChildCount" type="i" access="read"/>
   <property name="Name" type="s" access="read"/>
   <property name="Description" type="s" access="read"/>
   <property name="Parent" type="(so)" access="read"/>
@@ -97,12 +102,18 @@ INTROSPECTION = Gio.DBusNodeInfo.new_for_xml("""<node>
     <arg direction="in" type="u"/><arg direction="out" type="b"/>
   </method>
 </interface>
+<interface name="org.a11y.atspi.Table">
+  <property name="NRows" type="i" access="read"/>
+</interface>
 </node>""")
-ACCESSIBLE, TEXT, COMPONENT = INTROSPECTION.interfaces
+ACCESSIBLE, TEXT, COMPONENT, TABLE = INTROSPECTION.interfaces
+NULL = ("", "/org/a11y/atspi/null")
 
 
 class App:
     """The replayed chrome: a toolbar of buttons and a hypertext box."""
+
+    VERBS = ("swap", "embed", "move", "move draw")
 
     def __init__(self, conn):
         self.conn = conn
@@ -111,8 +122,11 @@ class App:
         self.regs = {}
         self.serial = 0
         self.on_scroll_to = lambda path, kind: True  # whether to answer it
+        self.late, self.late_told = None, False
         root = self.add(None, "root", 75, "replay")
-        frame = self.add(root, None, 23, "Replay")
+        self.build(self.add(root, None, 23, "Replay"))
+
+    def build(self, frame):
         self.bar = self.add(frame, None, 63, "Navigation")
         for i, name in enumerate(("Back", "Reload", "Extensions")):
             self.add(self.bar, None, 43, name, ext=[8 + 90 * i, 8, 80, 32])
@@ -123,22 +137,26 @@ class App:
         self.add(self.site, None, 29, "Not Secure")
         self.add(self.box, None, 43, "Bookmark this page")
         self.late = self.add(frame, None, 73, "", text="browse:load:0")
-        self.late_told = False
 
-    def add(self, parent, name, role, label, text=None, desc="", ext=None):
+    def add(self, parent, name, role, label, text=None, desc="", ext=None, attrs=None,
+            n_rows=None, at=None):
         if name is None:
             self.serial += 1
             name = str(self.serial)
         path = PREFIX + name
         self.nodes[path] = {"role": role, "name": label, "desc": desc, "text": text,
-                            "kids": [], "parent": parent, "ext": ext}
+                            "kids": [], "parent": parent, "ext": ext,
+                            "attrs": attrs or {}, "n_rows": n_rows}
         if parent is not None:
-            self.nodes[parent]["kids"].append(path)
+            kids = self.nodes[parent]["kids"]
+            kids.insert(len(kids) if at is None else at, path)
         ids = [self.conn.register_object(path, ACCESSIBLE, self.call, self.prop, None)]
         if text is not None:
             ids.append(self.conn.register_object(path, TEXT, self.call, None, None))
         if ext is not None:
             ids.append(self.conn.register_object(path, COMPONENT, self.call, None, None))
+        if n_rows is not None:
+            ids.append(self.conn.register_object(path, TABLE, self.call, self.prop, None))
         self.regs[path] = ids
         return path
 
@@ -167,9 +185,17 @@ class App:
                 ifaces.append("org.a11y.atspi.Text")
             if n["ext"] is not None:
                 ifaces.append("org.a11y.atspi.Component")
+            if n["n_rows"] is not None:
+                ifaces.append("org.a11y.atspi.Table")
             inv.return_value(GLib.Variant("(as)", (ifaces,)))
         elif method == "GetChildren":
             inv.return_value(GLib.Variant("(a(so))", ([(self.me, k) for k in n["kids"]],)))
+        elif method == "GetChildAtIndex":
+            i, kids = params.unpack()[0], n["kids"]
+            ref = (self.me, kids[i]) if 0 <= i < len(kids) else NULL
+            inv.return_value(GLib.Variant("((so))", (ref,)))
+        elif method == "GetAttributes":
+            inv.return_value(GLib.Variant("(a{ss})", (n["attrs"],)))
         elif method == "GetText":
             text = n["text"]
             if path == self.late and not self.late_told:
@@ -190,6 +216,10 @@ class App:
             return GLib.Variant("s", n["name"])
         if prop == "Description":
             return GLib.Variant("s", n["desc"])
+        if prop == "ChildCount":
+            return GLib.Variant("i", len(n["kids"]))
+        if prop == "NRows":
+            return GLib.Variant("i", n["n_rows"])
         parent = n["parent"] or "/org/a11y/atspi/null"
         return GLib.Variant("(so)", (self.me, parent))
 
@@ -226,9 +256,9 @@ class App:
             self.nodes[k]["ext"][0] += 40
 
 
-def app(client, cmd_path, acks_path, *client_args):
+def app(client, cmd_path, acks_path, *client_args, cls=App):
     conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-    replay = App(conn)
+    replay = cls(conn)
 
     def scroll_to(path, kind):
         with open(acks_path, "a") as f:
@@ -239,12 +269,12 @@ def app(client, cmd_path, acks_path, *client_args):
     conn.call_sync("org.a11y.atspi.Registry", ROOT, "org.a11y.atspi.Socket", "Embed",
                    GLib.Variant("((so))", ((replay.me, ROOT),)), GLib.VariantType("((so))"),
                    Gio.DBusCallFlags.NONE, 5000, None)
-    surface = subprocess.Popen([client, "--run-ms", "600000", *client_args])
+    surface = replay.surface = subprocess.Popen([client, "--run-ms", "600000", *client_args])
     loop = GLib.MainLoop()
 
     def run(line, n):
         verb = line.strip()
-        ok = verb in ("swap", "embed", "move", "move draw")
+        ok = verb in replay.VERBS
         if ok:
             getattr(replay, verb.split()[0])()
             conn.flush_sync(None)

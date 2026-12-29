@@ -183,11 +183,15 @@ translated, and this page promises a client nothing about view coordinates.
 | `name` | `1` | UTF-8, at most 4096 bytes, no NUL | `label` |
 | `description` | `2` | UTF-8, at most 4096 bytes, no NUL | `description` |
 | `value` | `3` | UTF-8, at most 4096 bytes, no NUL; a longer text is in [runs](#a-text-over-4096-bytes) | `value` |
+| `position_in_set` | `4` | `u32`: a row's place in its list, counted from 0 ([rows that are not in the tree](#rows-that-are-not-in-the-tree)) | `position_in_set` |
+| `size_of_set` | `5` | `u32`, on a list or tree: how many rows it has | `size_of_set` |
+| `row_count` | `6` | `u32`, on a table or tree grid: how many rows it has | `row_count` |
 | `confidence` | `0x8000` | 1 byte, reserved for E2.4 | none: Vitrin extension |
 | `source_key` | `0x8001` | 1 to 255 opaque bytes (§ the source key) | none: Vitrin extension. AccessKit's nearest equivalent is its `NodeId`, which is the key of a tree update, not a property |
+| `children_omitted` | `0x8002` | `u32`, never 0: how many children of this node the producer left out | none: Vitrin extension |
 
-AccessKit carries far more properties than these three: text layout, table
-metrics, live-region settings and more. The rest are added by appending ids
+AccessKit carries far more properties than these: text layout, the rest of the
+table metrics, live-region settings and more. The rest are added by appending ids
 when a consumer needs one. A reader **skips** a property id it does not know,
 which is what lets the set grow inside `canonical_v1`.
 
@@ -243,6 +247,72 @@ all its `text_run` children, the app's own among them. An edit in any of them
 moves the epoch of the node, exactly as an edit of its `value` does, and other
 cuts of the same text move nothing. What the core is not sent it cannot compare:
 an edit wholly past the cut of a marked text moves no epoch.
+
+### Rows that are not in the tree
+
+Most toolkits make accessibility nodes only for the rows they have drawn. Of a
+list of 10,000 rows GTK 4 gave 29, Chromium and Firefox 30 and Qt QML 39
+(measured December 2026). No producer can invent the others, so an agent that
+finds nothing in such a list has to be able to tell "there is no such row" from
+"the row is not in the tree". Two things tell it (P2.1.12): how many rows the
+app says there are, and a mark where the producer itself left something out.
+
+**A row** is a node of role `row`, `list_item`, `list_box_option` or
+`tree_item`. **A list** here is a node of role `list`, `list_box` or `tree`
+(which carries `size_of_set`) or `table`, `grid` or `tree_grid` (which carries
+`row_count`). A row belongs to the nearest list or row above it, whatever plain
+nodes, such as a `group`, lie between. A row that has rows of its own, as in a
+tree, carries their total in a `size_of_set` of its own.
+
+- **`size_of_set` and `row_count`** are how many rows the app says the list has,
+  drawn or not. As in AccessKit they are on the list, where ARIA and AT-SPI2
+  repeat `setsize` on every row.
+- **`position_in_set`** is a row's place among all the rows of its list, counted
+  from **0**, as in AccessKit. ARIA and AT-SPI2 count from 1. A place in one of
+  several groups that each number their own rows is not one, and is not sent.
+
+**A total is what the app says, never a count of what is there.** A producer
+MUST NOT send a total that somebody made by counting the rows in the tree. Such
+a number equals the rows given by construction, so it would make every list with
+missing rows look whole. Browsers make one: for a list whose page declares no
+total, Firefox reports the number of elements in the page, in the same attribute
+and form as a declared one. So for a list of a web page the reference shim sends
+a total only when it is **larger** than the rows given, which no count can be,
+and sends the positions only with it. A web list that is whole therefore carries
+no total.
+
+**`children_omitted`** is the producer's own statement about its own cut: this
+node has so many children that are not in the payload. It is on every node that
+lost one, whatever its role, and a node that lost none does not have it. The
+reference shim sets it where its mirror stopped at 65 536 nodes or at 256 levels,
+where a payload reached its bounds, and on a very large list it is still reading.
+A child the app lists twice is in the tree once and is not omitted.
+
+**Reading a list.** With `n` the rows of the list that are in the tree:
+
+| The list | What an agent knows |
+|---|---|
+| has `children_omitted`, or a node under it does that belongs to no nearer list or row | **partial**: rows may be missing |
+| has cells as its own children and no row (GTK 3 gives a tree view so) | **unknown**: its rows cannot be counted |
+| has a total larger than `n` | **partial**: `n` of the total |
+| has a total equal to `n` | **complete** |
+| has no total, or one smaller than `n` | **unknown**: MUST NOT be taken for complete |
+
+A tree is a cut one if any node in it has `children_omitted`. Both numbers are
+the app's own words, read at one moment: a reader MUST NOT reject a payload in
+which a position is not below its list's total, and MUST NOT take a total for
+authority over anything. None of these properties is target-invalidating: a list
+that grows by a row leaves the epoch of every other row alone.
+
+**What the reference shim reads.** Over AT-SPI2, for these roles only: the
+object attributes `posinset`, `setsize` and `child-item-count`, and the Table
+interface's `NRows`. The total is the largest of them, except that a table
+row's `child-item-count` is not read: Firefox counts its cells there. Where the
+rows of one list disagree about it, as in a list of several groups that each
+number their own rows, it is sent only if it is larger than the rows given. It
+asks a list for `ChildCount` before its children, and reads one of over 4096 in
+parts, a tree going up after each part: one Qt call for the 1,000,000 rows of a
+list took 9.8 seconds, in which the app did nothing else.
 
 ### The source key
 
@@ -629,6 +699,7 @@ What it means for this schema in particular:
 | 2 | P2.1.1: `vitrin_view.node_role` (182 entries, AccessKit 0.25.2) and `vitrin_view.node_state` (19 derived entries, `in_transition` and `synthetic` reserved in the extension namespace); property id `0x8000` reserved for `confidence`. P2.1.2: the `canonical_v1` payload, `vitrin_view.node_property` (`name`, `description`, `value`, and `confidence` at `0x8000`) and `vitrin_view.tree_format`. P2.2.1: `node_property.source_key` (`0x8001`), the shim's opaque name for a node's source |
 | 2 | P2.2.2: [the delta payload](#the-delta-payload) (`VTRD`): splice, remove, insert and patch ops in canonical order, the rules a reader applies them under, and the four resync triggers `observe_tree` makes normative; `tree_flags` `delta` defined |
 | 2 | P2.2.9: [a text over 4096 bytes](#a-text-over-4096-bytes) is served whole, in `text_run` children, where the shim cut it to its first 4096 bytes and nothing said so. No value, bound or rule of the payload changed |
+| 2 | P2.1.12: `node_property` `position_in_set`, `size_of_set`, `row_count` and `children_omitted` (`0x8002`): [rows that are not in the tree](#rows-that-are-not-in-the-tree). A reader that does not know them skips them |
 
 ## License
 

@@ -333,6 +333,11 @@ fn check_property(id: u32, property: u32, value: &[u8]) -> Result<(), TreeError>
                 && !value.contains(&0)
                 && std::str::from_utf8(value).is_ok()
         }
+        Ok(NodeProperty::PositionInSet | NodeProperty::SizeOfSet | NodeProperty::RowCount) => {
+            value.len() == 4
+        }
+        // A node that leaves nothing out has no such property.
+        Ok(NodeProperty::ChildrenOmitted) => value.len() == 4 && value != [0; 4],
         Ok(NodeProperty::Confidence) => value.len() == 1,
         Ok(NodeProperty::SourceKey) => (1..=MAX_SOURCE_KEY_BYTES).contains(&value.len()),
         Err(_) => true,

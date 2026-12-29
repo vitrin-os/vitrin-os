@@ -44,6 +44,12 @@
  *     only compares. It is what lets the core tell that two trees' records
  *     came from one accessible, without a word of AT-SPI reaching it.
  *
+ *   - rows (P2.1.12): how many rows a list has, and which of them a row is,
+ *     from what the app said of the list and of each of its rows
+ *     (a11y_norm.c, "rows that are not in the tree"); and
+ *     `children_omitted`, how many children of a node the collector or the
+ *     payload's bounds left out.
+ *
  *   - bounds: the Component interface's GetExtents in ATSPI_COORD_TYPE_WINDOW,
  *     the toplevel window's own coordinates. The shim's one layout rule
  *     (xdg.c) is a single maximized toplevel at the origin, with no
@@ -91,6 +97,16 @@ struct vitrin_atspi_node {
 	 * reads while the app drew (a11y.h, IN TRANSITION). Carried as the
 	 * `in_transition` state, and only on a node with extents. */
 	bool in_transition;
+	/* What the app said of the rows of a list, on a node that is one or a row
+	 * of one (vitrin_a11y_is_list, _is_row); 0 where it said nothing. */
+	uint32_t pos_in_set; /* the attribute `posinset`, counted from 1 */
+	uint32_t set_size;   /* `setsize` */
+	uint32_t item_count; /* `child-item-count` */
+	uint32_t n_rows;     /* the Table interface's NRows */
+	/* An element of a web page, or a node that would not say. A browser whose
+	 * page declares no total answers with the number of elements there are. */
+	bool markup;
+	uint32_t omitted;     /* children of the app's that `kids` does not have */
 	const uint32_t *kids; /* indices into the same array */
 	size_t n_kids;
 	/* The accessible's key in the mirror, which the node's `source_key` is
@@ -113,6 +129,9 @@ struct vitrin_tree_node {
 	size_t n_kids;
 	const char *name, *description, *value;
 	size_t name_len, description_len, value_len;
+	bool has_position;
+	uint32_t position_in_set;                          /* counted from 0 */
+	uint32_t size_of_set, row_count, children_omitted; /* 0 means absent */
 	const uint8_t *source_key; /* opaque; NULL means absent */
 	size_t source_key_len;
 };
@@ -139,6 +158,12 @@ uint32_t vitrin_a11y_map_role(uint32_t atspi_role, const uint32_t atspi_states[2
 size_t vitrin_a11y_map_states(uint32_t atspi_role, const uint32_t atspi_states[2],
 	uint32_t states[VITRIN_TREE_MAX_STATES]);
 
+/* Whether an AtspiRole is a list, whose rows an app may give only some of, or a
+ * row of one. The attributes that say how many there are are read for these
+ * alone: one more read for every node is what that would cost otherwise. */
+bool vitrin_a11y_is_list(uint32_t atspi_role);
+bool vitrin_a11y_is_row(uint32_t atspi_role);
+
 /* Copy `in` into `out` (`max` + 1 bytes) the way a property is carried:
  * U+FFFC removed, cut at the first invalid UTF-8 sequence and at `max` bytes
  * on a character boundary. Returns the length. */
@@ -158,7 +183,8 @@ size_t vitrin_a11y_clean_string(const char *in, char out[VITRIN_TREE_MAX_STRING 
  * The payload is held within the schema's bounds by keeping a PREORDER
  * PREFIX of the nodes: a prefix of a preorder is always a tree containing
  * the root, so cutting it costs the tail of the document and never its
- * shape. The cut is reported in `*kept`. A node whose text is in runs is there
+ * shape. The cut is reported in `*kept`, and in the payload on every node that
+ * lost a child to it (`children_omitted`). A node whose text is in runs is there
  * with the runs that hold its first 4096 bytes, what a `value` holds, or not at
  * all: the core compares what it is sent, and an edit it is sent nothing of
  * would leave an act aimed at the old text good. The runs after those get what

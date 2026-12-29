@@ -1304,10 +1304,18 @@ typedef enum {
     VITRIN_VIEW_NODE_PROPERTY_DESCRIPTION = 2,
     /* the node's text value, UTF-8; a text over 4096 bytes is in text_run children instead */
     VITRIN_VIEW_NODE_PROPERTY_VALUE = 3,
+    /* a row's place among the rows of its list, u32, counted from 0 */
+    VITRIN_VIEW_NODE_PROPERTY_POSITION_IN_SET = 4,
+    /* on a list or tree: how many rows the app says it has, drawn or not, u32 */
+    VITRIN_VIEW_NODE_PROPERTY_SIZE_OF_SET = 5,
+    /* on a table or tree grid: how many rows the app says it has, drawn or not, u32 */
+    VITRIN_VIEW_NODE_PROPERTY_ROW_COUNT = 6,
     /* reserved for E2.4: inference confidence of a synthetic node, one byte */
     VITRIN_VIEW_NODE_PROPERTY_CONFIDENCE = 32768,
     /* opaque bytes naming the source node within one shim connection, compared only for equality */
     VITRIN_VIEW_NODE_PROPERTY_SOURCE_KEY = 32769,
+    /* how many children of this node the producer left out of the tree, u32, never 0 */
+    VITRIN_VIEW_NODE_PROPERTY_CHILDREN_OMITTED = 32770,
 } vitrin_view_node_property_t;
 
 /* Whole-value membership check for `vitrin_view_node_property_t` (decode a wire value by
@@ -1317,8 +1325,12 @@ static inline bool vitrin_view_node_property_is_valid(uint32_t v) {
         case VITRIN_VIEW_NODE_PROPERTY_NAME:
         case VITRIN_VIEW_NODE_PROPERTY_DESCRIPTION:
         case VITRIN_VIEW_NODE_PROPERTY_VALUE:
+        case VITRIN_VIEW_NODE_PROPERTY_POSITION_IN_SET:
+        case VITRIN_VIEW_NODE_PROPERTY_SIZE_OF_SET:
+        case VITRIN_VIEW_NODE_PROPERTY_ROW_COUNT:
         case VITRIN_VIEW_NODE_PROPERTY_CONFIDENCE:
         case VITRIN_VIEW_NODE_PROPERTY_SOURCE_KEY:
+        case VITRIN_VIEW_NODE_PROPERTY_CHILDREN_OMITTED:
             return true;
         default:
             return false;

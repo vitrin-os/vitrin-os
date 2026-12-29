@@ -1504,10 +1504,18 @@ pub enum NodeProperty {
     Description = 2,
     /// the node's text value, UTF-8; a text over 4096 bytes is in text_run children instead
     Value = 3,
+    /// a row's place among the rows of its list, u32, counted from 0
+    PositionInSet = 4,
+    /// on a list or tree: how many rows the app says it has, drawn or not, u32
+    SizeOfSet = 5,
+    /// on a table or tree grid: how many rows the app says it has, drawn or not, u32
+    RowCount = 6,
     /// reserved for E2.4: inference confidence of a synthetic node, one byte
     Confidence = 32768,
     /// opaque bytes naming the source node within one shim connection, compared only for equality
     SourceKey = 32769,
+    /// how many children of this node the producer left out of the tree, u32, never 0
+    ChildrenOmitted = 32770,
 }
 
 impl NodeProperty {
@@ -1518,8 +1526,12 @@ impl NodeProperty {
         NodeProperty::Name,
         NodeProperty::Description,
         NodeProperty::Value,
+        NodeProperty::PositionInSet,
+        NodeProperty::SizeOfSet,
+        NodeProperty::RowCount,
         NodeProperty::Confidence,
         NodeProperty::SourceKey,
+        NodeProperty::ChildrenOmitted,
     ];
 
     /// Decode a wire value, by whole-value membership in the defined entries.
@@ -1528,8 +1540,12 @@ impl NodeProperty {
             1 => Ok(NodeProperty::Name),
             2 => Ok(NodeProperty::Description),
             3 => Ok(NodeProperty::Value),
+            4 => Ok(NodeProperty::PositionInSet),
+            5 => Ok(NodeProperty::SizeOfSet),
+            6 => Ok(NodeProperty::RowCount),
             32768 => Ok(NodeProperty::Confidence),
             32769 => Ok(NodeProperty::SourceKey),
+            32770 => Ok(NodeProperty::ChildrenOmitted),
             _ => Err(crate::error::DecodeError::InvalidEnumValue {
                 interface: "vitrin_view",
                 enum_name: "node_property",

@@ -14,17 +14,28 @@ Three groups:
    payload well-formed" and per bound, each rejected whole. Payloads are
    built here with ``struct.pack`` from the page's tables, not with anything
    the SDK exports.
-3. **`accept_synthetic`**, defaulted off.
+3. **Rows that are not in the tree**: what a tree says of a list whose rows
+   it holds some of, and what a lookup that finds nothing says about it.
+4. **`accept_synthetic`**, defaulted off.
 """
 
 from __future__ import annotations
 
 import struct
+import warnings
 from pathlib import Path
 
 import pytest
 
-from vitrin_os import AmbiguousMatch, MalformedTree, NodeRole, NodeState, decode_tree
+from vitrin_os import (
+    AmbiguousMatch,
+    Completeness,
+    MalformedTree,
+    NodeRole,
+    NodeState,
+    PartialSearch,
+    decode_tree,
+)
 
 FIXTURES = Path(__file__).resolve().parents[3] / "tests" / "golden" / "a11y"
 
@@ -343,6 +354,18 @@ MALFORMED = {
         _payload([_record(1, props=[_prop(0x8000, b"\x01\x02")])], root=1),
         "confidence",
     ),
+    **{
+        f"property {pid:#x} of {len(raw)} bytes": (
+            _payload([_record(1, props=[_prop(pid, raw)])], root=1),
+            "bytes, not 4",
+        )
+        for pid in (4, 5, 6, 0x8002)
+        for raw in (b"", b"\x01", b"\x01\x00\x00\x00\x00")
+    },
+    "nothing omitted, said": (
+        _payload([_record(1, props=[_prop(0x8002, bytes(4))])], root=1),
+        "children_omitted of 0",
+    ),
     # the record's own fields
     "reserved record_flags bit": (
         _payload([_record(1, flags=2)], root=1),
@@ -414,7 +437,7 @@ def test_unknown_property_ids_are_skipped_not_rejected() -> None:
                 1,
                 props=[
                     _prop(1, b"Search"),
-                    _prop(4, b"anything"),
+                    _prop(0x7000, b"anything"),
                     _prop(0x8001, b"\x00" * 9),
                     _prop(0x10000, b""),
                 ],
@@ -458,7 +481,179 @@ def test_a_tree_is_immutable() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. accept_synthetic, defaulted off
+# 3. Rows that are not in the tree
+# ---------------------------------------------------------------------------
+
+_POSITION, _SIZE, _ROW_COUNT, _OMITTED = 4, 5, 6, 0x8002
+
+
+def _u32(pid: int, value: int | None) -> list[bytes]:
+    return [] if value is None else [_prop(pid, struct.pack("<I", value))]
+
+
+def _list(
+    present: int,
+    *,
+    size: int | None = None,
+    count: int | None = None,
+    omitted: int | None = None,
+    role: NodeRole = NodeRole.LIST,
+    row: NodeRole = NodeRole.LIST_ITEM,
+):
+    """A window (1) with one list (2) of `present` rows from place 100."""
+    rows = range(3, 3 + present)
+    props = _u32(_SIZE, size) + _u32(_ROW_COUNT, count) + _u32(_OMITTED, omitted)
+    records = [
+        _record(1, role=NodeRole.WINDOW, children=[2]),
+        _record(2, role=role, children=list(rows), props=[_prop(1, b"Contacts"), *props]),
+    ]
+    for place, node_id in enumerate(rows, 100):
+        name = _prop(1, b"Row %d" % place)
+        records.append(_record(node_id, role=row, props=[name, *_u32(_POSITION, place)]))
+    return decode_tree(_payload(records, root=1))
+
+
+def test_a_virtualized_list_says_20_of_500() -> None:
+    tree = _list(20, size=500)
+    rows = tree[2].rows
+    assert (rows.present, rows.total, str(rows)) == (20, 500, "20 of 500")
+    assert rows.state is Completeness.PARTIAL and rows.state == "partial"
+    assert [n.position_in_set for n in tree.children(tree[2])] == list(range(100, 120))
+    assert tree.partial == (tree[2],)
+    assert tree[1].rows is None and tree[3].rows is None
+
+
+def test_a_list_that_gives_every_row_is_complete() -> None:
+    tree = _list(20, size=20)
+    assert tree[2].rows.state is Completeness.COMPLETE
+    assert str(tree[2].rows) == "20 of 20" and tree.partial == ()
+
+
+@pytest.mark.parametrize("total", [None, 0, 19])
+def test_a_list_nothing_is_said_of_is_unknown_never_complete(total: int | None) -> None:
+    # No total, and a total under the rows that are there, which is none.
+    tree = _list(20, size=total)
+    assert tree[2].rows.state is Completeness.UNKNOWN and tree.partial == ()
+    assert _list(0).root is not None and _list(0)[2].rows.state is Completeness.UNKNOWN
+
+
+def test_a_table_takes_its_row_count_and_a_list_its_size() -> None:
+    table = {"role": NodeRole.TABLE, "row": NodeRole.ROW}
+    assert str(_list(4, count=60, **table)[2].rows) == "4 of 60"
+    assert _list(4, size=4, **table)[2].rows.state is Completeness.UNKNOWN
+    assert _list(4, count=4)[2].rows.state is Completeness.UNKNOWN
+
+
+def test_a_table_of_cells_with_no_rows_is_unknown() -> None:
+    # GTK 3 hangs a tree view's cells on the table itself.
+    tree = _list(120, count=60, role=NodeRole.TABLE, row=NodeRole.CELL)
+    assert tree[2].rows.state is Completeness.UNKNOWN and tree.partial == ()
+
+
+def test_a_tree_the_shim_cut_is_partial() -> None:
+    # A list the shim read the start of, whatever the app says of it...
+    for size in (None, 20, 500):
+        tree = _list(20, size=size, omitted=480)
+        assert tree[2].rows.state is Completeness.PARTIAL and tree.partial == (tree[2],)
+    # ...one a group of whose rows was cut, which cuts the list...
+    group = _payload(
+        [
+            _record(1, role=NodeRole.LIST, children=[2], props=_u32(_SIZE, 1)),
+            _record(2, role=NodeRole.GROUP, children=[3], props=_u32(_OMITTED, 7)),
+            _record(3, role=NodeRole.LIST_ITEM),
+        ],
+        root=1,
+    )
+    tree = decode_tree(group)
+    assert tree[1].rows.state is Completeness.PARTIAL and tree.partial == (tree[1], tree[2])
+    # ...and any other node: 65,536 nodes, and 4,465 the mirror had no room for.
+    kids = list(range(2, 65537))
+    records = [_record(1, role=NodeRole.WINDOW, children=kids, props=_u32(_OMITTED, 4465))]
+    tree = decode_tree(_payload(records + [_record(i) for i in kids], root=1))
+    assert len(tree) == 65536 and tree.partial == (tree.root,)
+    assert tree.root.children_omitted == 4465 and tree.root.rows is None
+
+
+def test_a_trees_rows_and_a_rows_own_rows_are_counted_apart() -> None:
+    tree = decode_tree(
+        _payload(
+            [
+                _record(1, role=NodeRole.TREE, children=[2, 6], props=_u32(_SIZE, 2)),
+                _record(2, role=NodeRole.TREE_ITEM, children=[3], props=_u32(_SIZE, 9)),
+                _record(3, role=NodeRole.GROUP, children=[4, 5]),
+                _record(4, role=NodeRole.TREE_ITEM),
+                _record(5, role=NodeRole.TREE_ITEM),
+                _record(6, role=NodeRole.TREE_ITEM),
+            ],
+            root=1,
+        )
+    )
+    assert (str(tree[1].rows), tree[1].rows.state) == ("2 of 2", "complete")
+    assert (str(tree[2].rows), tree[2].rows.state) == ("2 of 9", "partial")
+    assert tree[6].rows is None and tree.partial == (tree[2],)
+
+
+def test_a_lookup_that_finds_nothing_names_the_partial_lists() -> None:
+    tree = _list(20, size=500)
+    with pytest.warns(PartialSearch, match="name='Row 7'.*list 'Contacts'> .20 of 500") as said:
+        assert tree.find(name="Row 7") is None
+    assert said[0].message.lists == tree.partial
+    assert said[0].filename == __file__  # it points at the caller
+    with pytest.warns(PartialSearch):
+        assert tree.find_all("button") == []
+    with pytest.warns(PartialSearch):
+        assert tree.find("list_item", nth=20) is None
+    cut = _list(20, omitted=480)
+    with pytest.warns(PartialSearch, match="20 of unknown rows"):
+        assert cut.find(name="Row 7") is None
+
+
+def test_a_lookup_within_a_node_names_only_the_lists_it_looked_in() -> None:
+    cut = [*_u32(_OMITTED, 9)]
+    records = [
+        _record(1, children=[2, 4]),
+        _record(2, children=[3]),
+        _record(3, role=24, props=cut),
+        _record(4, children=[5]),
+        _record(5, role=24, props=cut),
+    ]
+    tree = decode_tree(_payload(records, root=1))
+    assert tree.partial == (tree[3], tree[5])
+    for within, lists in ((tree[2], (tree[3],)), (tree[5], (tree[5],)), (tree[1], tree.partial)):
+        with pytest.warns(PartialSearch) as said:
+            assert tree.find(name="Row 7", within=within) is None
+        assert said[0].message.lists == lists
+
+    whole = [_record(1, children=[2, 3]), _record(2, role=24, props=cut), _record(3)]
+    tree = decode_tree(_payload(whole, root=1))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert tree.find(name="Row 7", within=tree[3]) is None
+
+
+def test_a_long_list_name_is_cut_in_the_warning() -> None:
+    lists = [_record(2, role=24, props=[_prop(1, b"x" * 4096), *_u32(_OMITTED, 9)])]
+    tree = decode_tree(_payload([_record(1, children=[2]), *lists], root=1))
+    with pytest.warns(PartialSearch) as said:
+        tree.find(name="absent")
+    assert len(str(said[0].message)) < 250 and said[0].message.lists[0] is tree[2]
+
+
+def test_no_warning_for_a_match_or_for_a_tree_nothing_is_missing_from() -> None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        tree = _list(20, size=500)
+        assert tree.find(name="Row 119") is tree[22]
+        assert tree.find("list_item", nth=19) is tree[22]
+        assert len(tree.find_all("list_item")) == 20
+        # Unknown is not known to lack a row: naming every such list on every
+        # miss would say it of most lists there are. `rows.state` says it.
+        for whole in (_list(20, size=20), _list(20)):
+            assert whole.find(name="Row 7") is None and whole.find_all("button") == []
+
+
+# ---------------------------------------------------------------------------
+# 4. accept_synthetic, defaulted off
 # ---------------------------------------------------------------------------
 
 

@@ -49,7 +49,7 @@ conn.close()
 | `vitrin_os.messages` | per-message encoders (requests) and decoders (events) with opcode tables |
 | `vitrin_os.transport` | blocking Unix-socket transport: frame buffering, `recvmsg` + `SCM_RIGHTS` fd queue |
 | `vitrin_os.png` | minimal deterministic PNG encoder (pure stdlib; the XRGB→RGB boundary) |
-| `vitrin_os.tree` | the `canonical_v1` tree deserializer, written from `docs/protocol/12-semantic-nodes.md` alone, and `Tree.find`/`find_all` |
+| `vitrin_os.tree` | the `canonical_v1` tree deserializer, written from `docs/protocol/12-semantic-nodes.md` alone, `Tree.find`/`find_all`, and the paged reads `Tree.outline`/`text` |
 | `vitrin_os.actions` | the node-addressed acts `click(node_id)` and `type_into(node_id, text)`, as plain values for `Grant.actuate` |
 | `vitrin_os.client` | `connect()`, `Connection`, `Realm`, `Grant`, facets, `Frame`, `TreeObservation` — the blocking object API |
 
@@ -133,6 +133,9 @@ order (pre-order from the root). Three rules, each argued in
   page's `snake_case` names (`"password_input"`) or `NodeRole` members, and
   match exactly: a `text_input` lookup does not find a `password_input`.
 
+`within=node` looks only below that node, the node itself not included:
+`find("button", "Close", within=dialog)`.
+
 **Bounds are buffer coordinates.** A node's `bounds` are the surface's, as
 the shim pushed them: the core serves the payload unparsed in E2.1 and does
 not translate them into the view's coordinates, the space of `frame_ready`
@@ -185,6 +188,58 @@ pins `NodeRole`, `NodeState` and the other tree enums to the IDL the way
 `test_verb_parity.py` pins `Verb`, and both now demonstrate that they go red
 on an IDL that gained an entry the SDK does not mirror.
 
+## Reading a large document in pages: `outline` and `text`
+
+An agent that does not know a name yet would have to print the whole tree, and
+for a large document that is hundreds of kilobytes of a model's context.
+`tree.outline()` says what is there and `tree.text(node)` reads one node's
+text by lines. Both read the tree the SDK already holds: no request is sent
+and nothing has to be on screen. A 437 KB document, in three calls:
+
+```python
+obs = grant.observe_tree()          # 1. the whole tree, held here
+
+print(obs.tree.outline())           # 2. what is there
+# 4 nodes
+# 1 window 'Editor' id=1 children=3
+# 2 label 'Notes' id=2
+# 2 multiline_text_input id=3 children=107 text=438000
+# 2 button 'Save' id=111
+
+page = obs.tree.text(obs.tree[3])   # 3. the text of node 3, its first 200 lines
+print(page)
+# lines 1-200 of 7300, more with start_line=201
+# 00000 The quick brown fox ...
+```
+
+The third call again, with `start_line=page.next_line`, is the next page, until
+`next_line` is `None`. Any line can be asked for directly: `start_line=3650`.
+
+- **`outline(within=None, depth=None, after=None, limit=200)`** lists each
+  node's role, name, id, child count and text length in bytes, in document
+  order, with how deep it is in front. `within` lists what is below one node,
+  `depth` only that many levels. `page.next_cursor` is the `after=` of the next
+  page, asked for with the same `within` and `depth`.
+- **`text(node, start_line=1, lines=200)`** gives `lines`, `total_lines` and
+  `next_line`. Each line keeps its line break (`\n` alone ends a line), so the
+  pages' `.text` joined is the node's text byte for byte. `whole` is `False`
+  when the app's text goes on past what its shim sends (1 MiB).
+- **Runs are one text.** A text over 4,096 bytes arrives as `text_run` children
+  (`docs/protocol/12-semantic-nodes.md`, "A text over 4096 bytes"). `text`
+  joins them, so a node reads the same with a `value` or with runs, and the
+  outline counts them without listing them. A `text_run` that the app itself
+  gave a name, bounds or a state is an ordinary node: it is listed, and not
+  joined.
+- **A page is under 16 KB** as `str(page)`, and ends early rather than pass
+  that. One line or name that is longer on its own is not cut: it comes whole,
+  as a page of its own, so a file with no line breaks is one page.
+- **A page belongs to one tree version.** Going on in another raises
+  `StaleCursor` rather than skip a line or read one twice, even if only the
+  view's pixels moved the version. Read all the pages from one `obs`: its tree
+  does not change, and `actuate` still takes `obs.epoch`. `next_line` is an
+  `int` that remembers its tree; a number you write yourself is a line of
+  whatever tree you ask.
+
 ## Error hierarchy
 
 ```
@@ -196,6 +251,7 @@ VitrinError
 ├── MalformedTree               a tree or delta payload broke a canonical_v1 rule
 ├── AmbiguousMatch              find() matched more than one node, nth= not given
 ├── NodeInvalidated             a held node (obs.ref) is gone from the view's tree
+├── StaleCursor                 outline()/text(): the page before was of another tree version
 ├── StaleEpoch                  vitrin_grant.stale: the node changed since observed,
 │                               or is in transition; nothing was performed
 ├── FatalError                  vitrin_handshake.error received; connection dead

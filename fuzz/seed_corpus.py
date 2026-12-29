@@ -560,6 +560,8 @@ def verify_ipc_framing_seeds(seeds: dict[str, bytes]) -> None:
 
 ROLE_WINDOW, ROLE_BUTTON, ROLE_LABEL = 133, 18, 3
 PROP_NAME, PROP_SOURCE_KEY = 1, 0x8001
+#: An id node_property does not define: a reader skips it.
+PROP_UNKNOWN = 0x7000
 
 
 def tree_record(node_id: int, role: int, *, bounds=None, states=(), kids=(), props=()) -> bytes:
@@ -593,7 +595,7 @@ def tree_decode_seeds() -> dict[str, bytes]:
         tree_record(2, ROLE_LABEL, kids=(3,)),
         tree_record(3, ROLE_LABEL, kids=(2,)),
     ]
-    unknown = [tree_record(1, ROLE_WINDOW, props=((4, b"x"), (PROP_SOURCE_KEY, b"k")))]
+    unknown = [tree_record(1, ROLE_WINDOW, props=((PROP_UNKNOWN, b"x"), (PROP_SOURCE_KEY, b"k")))]
     return {
         "empty_tree": tree_payload(0, []),
         "window_three_nodes": tree_payload(1, window),

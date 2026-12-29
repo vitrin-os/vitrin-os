@@ -830,6 +830,32 @@ fn patches_change_present_base_nodes_only() {
         );
         assert_eq!(apply(&d), Err(TreeError::BadProperties { id: 3 }));
     }
+    // What says how many rows a list has is a u32, and a node that leaves
+    // no child out says nothing.
+    for property in [
+        NodeProperty::PositionInSet,
+        NodeProperty::SizeOfSet,
+        NodeProperty::RowCount,
+        NodeProperty::ChildrenOmitted,
+    ] {
+        let count = |v: Vec<u8>| {
+            let patch = Patch {
+                set: BTreeMap::from([(property.to_wire(), v)]),
+                ..Patch::default()
+            };
+            apply(&delta(1, vec![Op::Patch { id: 3, patch }]))
+        };
+        let refused = Err(TreeError::BadProperties { id: 3 });
+        assert!(count(500u32.to_le_bytes().to_vec()).is_ok());
+        for bad in [vec![], vec![1], vec![1; 3], vec![1; 5], vec![1; 8]] {
+            assert_eq!(count(bad), refused, "{property:?}");
+        }
+        if property == NodeProperty::ChildrenOmitted {
+            assert_eq!(count(vec![0; 4]), refused);
+        } else {
+            assert!(count(vec![0; 4]).is_ok(), "{property:?} may be 0");
+        }
+    }
     // A role that is not a node_role entry.
     let role = Patch {
         role: Some(0x7fff),

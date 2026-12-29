@@ -605,6 +605,10 @@ pub(crate) enum ActuationDetail {
     /// epoch the agent observed it at. The point it landed on is the core's
     /// own derivation from the tree, so it is not the request's to record.
     ClickNode { node: u32, expected_epoch: u32 },
+    /// `vitrin_actuator_pointer.reveal_node` (P2.3.9): the node and the
+    /// epoch, as [`Self::ClickNode`]. Whether the app scrolled is not known
+    /// here; the next tree's bounds say it.
+    RevealNode { node: u32, expected_epoch: u32 },
     /// `vitrin_actuator_text.type_into` (P2.3.2): the node, the epoch, and
     /// the text by shape only, exactly as [`Self::Text`].
     TypeInto {
@@ -656,6 +660,10 @@ impl ActuationDetail {
                 node: act.node,
                 expected_epoch: act.expected_epoch,
             }),
+            UseKind::RevealNode(act) => Some(Self::RevealNode {
+                node: act.node,
+                expected_epoch: act.expected_epoch,
+            }),
             UseKind::TypeInto(act, text) => Some(Self::TypeInto {
                 node: act.node,
                 expected_epoch: act.expected_epoch,
@@ -695,7 +703,9 @@ impl ActuationDetail {
                 // wildcard so that whoever adds the actuator half has to
                 // decide here what an audit entry may say about it, which is
                 // this function's whole reason for living in the recorder.
-                SeatInputKind::RelativeMotion { .. }
+                // A reveal is `UseKind::RevealNode`, summarized above.
+                SeatInputKind::RevealNode { .. }
+                | SeatInputKind::RelativeMotion { .. }
                 | SeatInputKind::GestureBegin { .. }
                 | SeatInputKind::GestureSwipeUpdate { .. }
                 | SeatInputKind::GesturePinchUpdate { .. }
@@ -786,6 +796,7 @@ fn write_input(out: &mut String, detail: Option<ActuationDetail>) {
         // The node and the epoch are in the entry's `epoch` object
         // (`write_epoch_reference`), the slot B1 kept for them.
         ActuationDetail::ClickNode { .. } => field_str(out, "action", "click_node"),
+        ActuationDetail::RevealNode { .. } => field_str(out, "action", "reveal_node"),
         ActuationDetail::TypeInto {
             chars,
             bytes,
@@ -2625,12 +2636,16 @@ fn write_spawn_origin(out: &mut String, origin: SpawnOrigin<'_>) {
 fn write_epoch_reference(out: &mut String, detail: Option<ActuationDetail>) {
     open_object(out, "epoch");
     field_null(out, "observed");
-    // P2.3.2 fills `expected` and `target` for the two node-addressed
+    // P2.3.2 fills `expected` and `target` for the node-addressed
     // actuations, the first uses that carry either; every other use still
     // cannot state them, and they stay null there.
     match detail {
         Some(
             ActuationDetail::ClickNode {
+                node,
+                expected_epoch,
+            }
+            | ActuationDetail::RevealNode {
                 node,
                 expected_epoch,
             }

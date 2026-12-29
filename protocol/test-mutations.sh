@@ -458,6 +458,23 @@ check_rejected stale-without-description \
 check_rejected stale-current-epoch-as-64-bit \
   's|<arg name="current_epoch" type="uint" |<arg name="current_epoch" type="uint64" |'
 
+# --- P2.3.9: reveal_node ------------------------------------------------------
+#
+# Two messages, both named reveal_node: the pointer facet's request and the
+# seat event that delivers it.
+
+# `since` names a protocol version, a positive integer.
+check_rejected reveal-node-since-zero \
+  's|<request name="reveal_node" since="2">|<request name="reveal_node" since="0">|'
+
+# A seat event without its origin tag (B2).
+check_rejected reveal-node-event-drops-origin \
+  '/<event name="reveal_node" since="2">/,/<\/event>/{/<arg name="origin"/d}'
+
+# The source key's bound is what the generated decoder in the shim enforces.
+check_rejected reveal-node-source-key-without-bound \
+  's|summary="the node.s source_key, in lowercase hex (max 510 bytes)"|summary="the source_key, in lowercase hex"|'
+
 # Every argument carries a summary. retry_after_epoch's carries its
 # reservation for nodes in transition (P2.3.4).
 check_rejected stale-retry-after-epoch-without-summary \

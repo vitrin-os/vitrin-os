@@ -293,6 +293,15 @@ PROPERTY_GATES=(
                                 # ★P2.3.7. Needs the pinned Firefox, so it runs
                                 # in CI's own step (skips here with
                                 # VITRIN_SKIP_FIREFOX_GATE=1).
+  test_real_reveal_node.py      # P2.3.9 (#409): one SDK call clicks a node that
+                                # is not on screen. In real Firefox through the
+                                # app's own scrolling, with no `scroll` request;
+                                # in a real GTK 4 list with the wheel; and an
+                                # app that takes neither is a typed error and
+                                # no click. Each app names the button it saw
+                                # clicked. Needs the pinned Firefox and GTK 4's
+                                # Python bindings, so it runs in CI's own step
+                                # (skips here with VITRIN_SKIP_FIREFOX_GATE=1).
   test_nested_window.py         # GHSA-f7q5-r4r3-36xq: the shipped `--nested`
                                 # binary in a real X11 window (Xvfb, software
                                 # EGL), judged by the X screen's own pixels: a

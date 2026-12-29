@@ -38,6 +38,7 @@
 #include <wlr/util/box.h>
 #include <wlr/util/log.h>
 
+#include "a11y.h"
 #include "seat.h"
 #include "server.h"
 #include "upstream.h"
@@ -53,11 +54,11 @@ _Static_assert(VITRIN_SHIM_SEAT_ORIGIN_PHYSICAL == 0,
 _Static_assert(VITRIN_ORIGIN_UNSET == 0,
 	"the unset tag must be the all-zeroes value");
 
-/* `delivered[]` is indexed by opcode and sized from gesture_end's, so every
+/* `delivered[]` is indexed by opcode and sized from reveal_node's, so every
  * opcode this file counts must fit. Spelled out per opcode rather than as one
  * `max()`: an opcode that outgrows the array fails at the line that names it,
  * instead of writing past the end of the struct at runtime. An opcode appended
- * AFTER gesture_end is caught by the message-count pin below.
+ * AFTER reveal_node is caught by the message-count pin below.
  *
  * This is the check that was missing when the array was a literal `5` -- the
  * version-2 append would have made the first replayed relative_motion
@@ -75,10 +76,11 @@ _Static_assert(VITRIN_SHIM_SEAT_EVT_GESTURE_SWIPE_UPDATE_OPCODE < VITRIN_SEAT_EV
 _Static_assert(VITRIN_SHIM_SEAT_EVT_GESTURE_PINCH_UPDATE_OPCODE < VITRIN_SEAT_EVENT_SLOTS,
 	"opcode fits");
 _Static_assert(VITRIN_SHIM_SEAT_EVT_GESTURE_END_OPCODE < VITRIN_SEAT_EVENT_SLOTS, "opcode fits");
+_Static_assert(VITRIN_SHIM_SEAT_EVT_REVEAL_NODE_OPCODE < VITRIN_SEAT_EVENT_SLOTS, "opcode fits");
 
 /* THE ASSERTS ABOVE COVER ONLY OPCODES THAT ALREADY EXIST, and the list is as
  * hand-maintained as the literal `5` it replaced. This is what catches an event
- * appended AFTER gesture_end.
+ * appended AFTER the last of them.
  *
  * The comments here used to claim the per-opcode asserts did that. THEY DID
  * NOT, and it was proved rather than reasoned about: a probe event appended
@@ -88,7 +90,7 @@ _Static_assert(VITRIN_SHIM_SEAT_EVT_GESTURE_END_OPCODE < VITRIN_SEAT_EVENT_SLOTS
  * exists is worse than no comment when the guard does not.
  *
  * The pin works because the generated header emits no per-interface event
- * count, so "is gesture_end still the last vitrin_shim_seat event" is not
+ * count, so "is reveal_node still the last vitrin_shim_seat event" is not
  * expressible here -- but ANY new message raises VITRIN_MESSAGE_COUNT, so this
  * fails first and sends the maintainer to the paragraph above.
  *
@@ -162,8 +164,14 @@ _Static_assert(VITRIN_SHIM_SEAT_EVT_GESTURE_END_OPCODE < VITRIN_SEAT_EVENT_SLOTS
  * `delivered[]` is untouched.
  *
  * 65 -> 66 for GHSA-mfwp-6fhv-hw52, the same answer: `vitrin_shim_surface.
- * mark_described` is a request on the shim surface, and touches no seat. */
-_Static_assert(VITRIN_MESSAGE_COUNT == 66,
+ * mark_described` is a request on the shim surface, and touches no seat.
+ *
+ * Re-pinned 66 -> 68 by P2.3.9, and this time the check's answer is YES:
+ * `vitrin_actuator_pointer.reveal_node` is a request on the principal
+ * connection, but `vitrin_shim_seat.reveal_node` IS a seat event, opcode 10,
+ * and that interface's last. So VITRIN_SEAT_EVENT_SLOTS is derived from it
+ * (now 11) and its assert is above. */
+_Static_assert(VITRIN_MESSAGE_COUNT == 68,
 	"a message was appended to the IDL -- read the paragraph above before touching "
 	"delivered[]");
 
@@ -1501,6 +1509,23 @@ bool vitrin_seat_keyboard_focus_is(struct vitrin_shim *s, struct wlr_surface *su
 	return s->seat->keyboard_state.focused_surface == surface;
 }
 
+/* ---- reveal_node ------------------------------------------------------ */
+
+/* The one seat event that is not input: the app is asked, on its own
+ * accessibility bus, to scroll a node into view (P2.3.9). Nothing here moves
+ * the pointer, so it owes no wl_pointer frame. */
+static void replay_reveal_node(struct vitrin_seat_replay *r, struct vitrin_origin origin,
+		const uint8_t *key, size_t len) {
+	const char *refused = vitrin_a11y_reveal(r->shim, (const char *)key, len);
+	if (refused != NULL) {
+		r->dropped++;
+	} else {
+		r->delivered[VITRIN_SHIM_SEAT_EVT_REVEAL_NODE_OPCODE]++;
+	}
+	trace(r, origin, "reveal_node", refused == NULL, refused != NULL ? refused : "ok",
+		"key_bytes=%zu", len / 2);
+}
+
 /* ---- the entry point -------------------------------------------------- */
 
 /* THE replay entry point (seat.h, B2 argument 1): the origin tag is
@@ -1647,6 +1672,19 @@ void vitrin_seat_handle_event(struct vitrin_shim *s, const uint8_t *frame, size_
 		replay_gesture_end(r, vitrin_origin_from_wire(ev.origin), ev.kind, ev.state);
 		break;
 	}
+	case VITRIN_SHIM_SEAT_EVT_REVEAL_NODE_OPCODE: {
+		vitrin_shim_seat_evt_reveal_node_t ev;
+		vitrin_decode_status_t st =
+			vitrin_shim_seat_evt_reveal_node_decode(frame, len, -1, &object_id, &ev);
+		if (st != VITRIN_DECODE_OK) {
+			wlr_log(WLR_ERROR, "malformed reveal_node: %s",
+				vitrin_decode_status_string(st));
+			return;
+		}
+		replay_reveal_node(r, vitrin_origin_from_wire(ev.origin), ev.source_key.data,
+			ev.source_key.len);
+		break;
+	}
 	default:
 		/* Version skew, not an attack -- the core is the TCB. Discard and
 		 * keep serving, as the conventions' tolerate-unknown-events posture
@@ -1765,7 +1803,7 @@ void vitrin_seat_finish(struct vitrin_shim *s) {
 		wlr_log(WLR_INFO,
 			"seat replay down: motion=%llu button=%llu scroll=%llu key=%llu text=%llu "
 			"relative_motion=%llu gesture_begin=%llu gesture_swipe_update=%llu "
-			"gesture_pinch_update=%llu gesture_end=%llu "
+			"gesture_pinch_update=%llu gesture_end=%llu reveal_node=%llu "
 			"dropped=%llu keys=%llu codepoints=%llu unmappable=%llu keymaps=%llu",
 			(unsigned long long)r->delivered[VITRIN_SHIM_SEAT_EVT_MOTION_OPCODE],
 			(unsigned long long)r->delivered[VITRIN_SHIM_SEAT_EVT_BUTTON_OPCODE],
@@ -1779,6 +1817,7 @@ void vitrin_seat_finish(struct vitrin_shim *s) {
 			(unsigned long long)
 				r->delivered[VITRIN_SHIM_SEAT_EVT_GESTURE_PINCH_UPDATE_OPCODE],
 			(unsigned long long)r->delivered[VITRIN_SHIM_SEAT_EVT_GESTURE_END_OPCODE],
+			(unsigned long long)r->delivered[VITRIN_SHIM_SEAT_EVT_REVEAL_NODE_OPCODE],
 			(unsigned long long)r->dropped, (unsigned long long)r->keys_synthesized,
 			(unsigned long long)r->codepoints_delivered,
 			(unsigned long long)r->codepoints_unmappable,

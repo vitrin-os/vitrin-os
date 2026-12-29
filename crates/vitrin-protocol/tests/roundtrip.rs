@@ -103,6 +103,7 @@ type PointerScroll = gen::vitrin_actuator_pointer::requests::Scroll;
 
 type TypeText = gen::vitrin_actuator_text::requests::Type;
 type ClickNode = gen::vitrin_actuator_pointer::requests::ClickNode;
+type RevealNode = gen::vitrin_actuator_pointer::requests::RevealNode;
 type TypeInto = gen::vitrin_actuator_text::requests::TypeInto;
 
 type CreateSurface = gen::vitrin_shim_session::requests::CreateSurface;
@@ -138,6 +139,7 @@ type SeatGestureBegin = gen::vitrin_shim_seat::events::GestureBegin;
 type SeatGestureSwipeUpdate = gen::vitrin_shim_seat::events::GestureSwipeUpdate;
 type SeatGesturePinchUpdate = gen::vitrin_shim_seat::events::GesturePinchUpdate;
 type SeatGestureEnd = gen::vitrin_shim_seat::events::GestureEnd;
+type SeatRevealNode = gen::vitrin_shim_seat::events::RevealNode;
 
 // ---------------------------------------------------------------------------
 // Shared field-level strategies.
@@ -306,6 +308,8 @@ impl_message!(
     ClickNode,
     TypeInto,
     Stale,
+    RevealNode,
+    SeatRevealNode,
 );
 
 /// Exhaustiveness gate: the `impl_message!` table must cover every message
@@ -585,6 +589,13 @@ fn stale() -> impl Strategy<Value = Stale> {
 
 fn click_node() -> impl Strategy<Value = ClickNode> {
     (any_u32(), any_u32()).prop_map(|(node_id, expected_epoch)| ClickNode {
+        node_id,
+        expected_epoch,
+    })
+}
+
+fn reveal_node() -> impl Strategy<Value = RevealNode> {
+    (any_u32(), any_u32()).prop_map(|(node_id, expected_epoch)| RevealNode {
         node_id,
         expected_epoch,
     })
@@ -950,6 +961,14 @@ fn seat_gesture_end() -> impl Strategy<Value = SeatGestureEnd> {
         })
 }
 
+fn seat_reveal_node() -> impl Strategy<Value = SeatRevealNode> {
+    (
+        bounded_string(510),
+        plain_enum(gen::vitrin_shim_seat::Origin::ALL),
+    )
+        .prop_map(|(source_key, origin)| SeatRevealNode { source_key, origin })
+}
+
 fn observe_tree() -> impl Strategy<Value = ObserveTree> {
     (
         any_u32(),
@@ -1099,6 +1118,7 @@ roundtrip_test!(roundtrip_vitrin_actuator_pointer_move, pointer_move());
 roundtrip_test!(roundtrip_vitrin_actuator_pointer_button, pointer_button());
 roundtrip_test!(roundtrip_vitrin_actuator_pointer_scroll, pointer_scroll());
 roundtrip_test!(roundtrip_vitrin_actuator_pointer_click_node, click_node());
+roundtrip_test!(roundtrip_vitrin_actuator_pointer_reveal_node, reveal_node());
 
 roundtrip_test!(roundtrip_vitrin_actuator_text_type, type_text());
 roundtrip_test!(roundtrip_vitrin_actuator_text_type_into, type_into());
@@ -1180,6 +1200,7 @@ roundtrip_test!(
     seat_gesture_pinch_update()
 );
 roundtrip_test!(roundtrip_vitrin_shim_seat_gesture_end, seat_gesture_end());
+roundtrip_test!(roundtrip_vitrin_shim_seat_reveal_node, seat_reveal_node());
 
 roundtrip_test!(roundtrip_vitrin_launcher_launch, launch());
 roundtrip_test!(roundtrip_vitrin_launcher_launched, launched());

@@ -2095,6 +2095,19 @@ and would leave the button refused for as long as it runs. And a `node:` grant
 stays on the button through such a change: a grant given for one row of a list
 that recycles its rows covers whichever row is drawn there next.
 
+**Bringing an element into view is a request the app may ignore.** An agent can
+name an element that is not on screen and ask for it to be scrolled into view
+(`reveal_node`). Firefox and Chromium do it. GTK 4 and Qt 6 do not, and some
+toolkits say they did and scroll nothing, so the core reports no outcome at all.
+The Python SDK looks where the element is afterwards and turns the mouse wheel
+when it has not moved, which scrolls the person's view like any wheel. Three
+things follow. An app that takes neither gives an error, and the view stays
+where the attempts left it. The SDK recognises a scrolling area by what the tree
+calls it, so an element hidden under the edge of an area the tree calls a plain
+container counts as in view. And only elements in the tree can be named: a row a
+long list has not drawn has none
+([#415](https://github.com/vitrin-os/vitrin-os/issues/415)).
+
 **An agent sees at most the first mebibyte of one text.** An app's text is
 served whole up to 1 MiB (1,048,576 bytes), less when an interface as a whole
 is over the format's 16 MiB, and never less than its first 4096 bytes. A longer

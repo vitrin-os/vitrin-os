@@ -832,6 +832,12 @@ class TreeCache:
         """The tree held at :attr:`version`."""
         return self._tree
 
+    @property
+    def accept_synthetic(self) -> bool:
+        """Whether the held tree was read by an observer that accepts
+        synthetic nodes."""
+        return self._accept_synthetic
+
     def since_version(self, *, accept_synthetic: bool) -> int:
         """What to ask with: the held version, or ``0`` when no tree is held
         or it was decoded for the other ``accept_synthetic`` (a tree read

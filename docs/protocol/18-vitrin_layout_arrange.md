@@ -172,7 +172,8 @@ A `set_fullscreen` that **changes the realm's view size** moves that realm's
 before the app has answered the `configure` with a single frame. An agent holding
 a node reference from an earlier observation is therefore answered
 [`vitrin_grant.stale`](04-vitrin_grant.md#stale) on its next
-[`click_node`](07-vitrin_actuator_pointer.md#click_node-since-2) or
+[`click_node`](07-vitrin_actuator_pointer.md#click_node-since-2),
+[`reveal_node`](07-vitrin_actuator_pointer.md#reveal_node-since-2) or
 [`type_into`](08-vitrin_actuator_text.md#type_into-since-2), rather than acting
 at coordinates the arrangement has already moved. Waiting for the app's next
 frame to move the epoch would leave a window in which the click is admitted at

@@ -93,6 +93,7 @@ type PointerButton = gen::vitrin_actuator_pointer::requests::Button;
 type PointerScroll = gen::vitrin_actuator_pointer::requests::Scroll;
 type TypeText = gen::vitrin_actuator_text::requests::Type;
 type ClickNode = gen::vitrin_actuator_pointer::requests::ClickNode;
+type RevealNode = gen::vitrin_actuator_pointer::requests::RevealNode;
 type TypeInto = gen::vitrin_actuator_text::requests::TypeInto;
 type CreateSurface = gen::vitrin_shim_session::requests::CreateSurface;
 type GetSeat = gen::vitrin_shim_session::requests::GetSeat;
@@ -122,6 +123,7 @@ type SeatGestureBegin = gen::vitrin_shim_seat::events::GestureBegin;
 type SeatGestureSwipeUpdate = gen::vitrin_shim_seat::events::GestureSwipeUpdate;
 type SeatGesturePinchUpdate = gen::vitrin_shim_seat::events::GesturePinchUpdate;
 type SeatGestureEnd = gen::vitrin_shim_seat::events::GestureEnd;
+type SeatRevealNode = gen::vitrin_shim_seat::events::RevealNode;
 type PowerboxRequestFile = gen::vitrin_powerbox::requests::RequestFile;
 type PowerboxRequestDir = gen::vitrin_powerbox::requests::RequestDir;
 type PowerboxDesignated = gen::vitrin_powerbox::events::Designated;
@@ -255,6 +257,7 @@ impl_decode_msg_no_fd!(
     PointerButton,
     PointerScroll,
     ClickNode,
+    RevealNode,
     TypeText,
     TypeInto,
     CreateSurface,
@@ -276,6 +279,7 @@ impl_decode_msg_no_fd!(
     SeatGestureSwipeUpdate,
     SeatGesturePinchUpdate,
     SeatGestureEnd,
+    SeatRevealNode,
     Launch,
     Launched,
     GetLayoutFocus,
@@ -391,6 +395,7 @@ static DECODERS: &[Decoder] = decoder_table!(
     PointerButton,
     PointerScroll,
     ClickNode,
+    RevealNode,
     TypeText,
     TypeInto,
     CreateSurface,
@@ -421,6 +426,7 @@ static DECODERS: &[Decoder] = decoder_table!(
     SeatGestureSwipeUpdate,
     SeatGesturePinchUpdate,
     SeatGestureEnd,
+    SeatRevealNode,
     Launch,
     Launched,
     LayoutFocus,

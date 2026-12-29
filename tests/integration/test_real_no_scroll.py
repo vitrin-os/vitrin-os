@@ -26,9 +26,11 @@ the form and two lists of 500 rows beside it.
   clicked and what the line under its caret holds now, from its own handlers,
   and both have to be what the agent meant. The edit is also read back: the
   whole text is the old one with that one line changed.
-* **The test never scrolls.** A `scroll` that is called from outside the SDK
-  raises (`OnlyTheSdkScrolls`), and the SDK's own are counted: the flight
-  recorder has to hold exactly that many, so no other way to the core was used.
+* **The test never scrolls.** Only the SDK's reveal and its list walk can so
+  much as name `PointerActuator.scroll`: anywhere else it raises, whoever would
+  call it in the end (`OnlyTheSdkScrolls`). The SDK's own are counted, and the
+  flight recorder has to hold exactly that many, so no other way to the core was
+  used.
 * **In Firefox the text and the full list take no `scroll` at all**, by the
   flight recorder. How many each part takes is printed for each app.
 
@@ -43,6 +45,7 @@ elsewhere for that module's reason. A fixture that is missing there fails.
 from __future__ import annotations
 
 import os
+import signal
 import sys
 import time
 import unittest
@@ -52,7 +55,7 @@ from unittest import mock
 import test_semantic_coverage as coverage
 from gtk4_realm import await_tree
 
-from vitrin_os import NodeState, StaleEpoch, type_into  # noqa: E402  (needs PYTHONPATH)
+from vitrin_os import NodeState, StaleEpoch, type_into, viewport  # noqa: E402  (needs PYTHONPATH)
 from vitrin_os.client import PointerActuator  # noqa: E402
 from vitrin_os.protocol import Axis  # noqa: E402
 from vitrin_os.viewport import patiently  # noqa: E402
@@ -60,26 +63,38 @@ from vitrin_os.viewport import patiently  # noqa: E402
 RUNS = int(os.environ.get("VITRIN_NO_SCROLL_RUNS") or 1)
 #: From an act to the app's word on it in the agent's tree, on a loaded runner.
 ACT_S = 60.0
+#: One run after its boot, as long as its worst case: the waits and the acts
+#: that are repeated, at most ACT_S each, and the search of a list.
+RUN_S = 12 * ACT_S + coverage.READ_S
 
 
 class OnlyTheSdkScrolls:
-    """Inside this `with`, a `scroll` from any code but the SDK's own raises,
-    and `sent` counts the SDK's."""
+    """Inside this `with`, any code that takes the pointer's `scroll` raises,
+    but the SDK's reveal and its list walk, and `sent` counts what those had the
+    core do.
+
+    It is the look-up that is judged and not the call: the SDK calls what it is
+    handed too (`patiently`), and that would make a test's scroll its own."""
+
+    MAY = ("vitrin_os.viewport", "vitrin_os.listwalk")
 
     def __enter__(self) -> OnlyTheSdkScrolls:
         self.sent = 0
-        real = PointerActuator.scroll
-
-        def scroll(actuator, *args, **kwargs):
-            caller = sys._getframe(1).f_globals["__name__"]
-            if not caller.startswith("vitrin_os."):
-                raise AssertionError(f"{caller} scrolls: that is the SDK's to do")
-            self.sent += 1
-            return real(actuator, *args, **kwargs)
-
-        self._patch = mock.patch.object(PointerActuator, "scroll", scroll)
+        self._real = PointerActuator.scroll
+        self._patch = mock.patch.object(PointerActuator, "scroll", self)
         self._patch.start()
         return self
+
+    def __get__(self, actuator, _=None):
+        taker = sys._getframe(1).f_globals["__name__"]
+        if taker not in self.MAY:
+            raise AssertionError(f"{taker} scrolls: that is the SDK's to do")
+
+        def scroll(*args, **kwargs):
+            self._real(actuator, *args, **kwargs)  # raises what the core refused
+            self.sent += 1
+
+        return scroll
 
     def __exit__(self, *_) -> None:
         self._patch.stop()
@@ -88,19 +103,30 @@ class OnlyTheSdkScrolls:
 class TheBan(unittest.TestCase):
     """Runs everywhere: the ban is watched refusing what it is there for."""
 
+    def setUp(self) -> None:
+        self.conn = mock.Mock()
+        self.pointer = PointerActuator(self.conn, 7, mock.Mock())
+
     def test_a_scroll_from_the_test_raises(self) -> None:
-        with OnlyTheSdkScrolls() as ban:
-            with self.assertRaisesRegex(AssertionError, "that is the SDK's to do"):
-                PointerActuator.scroll(mock.Mock(), Axis.VERTICAL, 120)
-        self.assertEqual(ban.sent, 0)
+        for how, scroll in {
+            "called": lambda: self.pointer.scroll(Axis.VERTICAL, 120),
+            "handed to the SDK to call": lambda: patiently(
+                partial(self.pointer.scroll, Axis.VERTICAL, 120), 0.0),
+            "taken from the class": lambda: PointerActuator.scroll(
+                self.pointer, Axis.VERTICAL, 120),
+        }.items():
+            with self.subTest(how), OnlyTheSdkScrolls() as ban:
+                with self.assertRaisesRegex(AssertionError, "that is the SDK's to do"):
+                    scroll()
+                self.assertEqual(ban.sent, 0)
+        self.conn._send.assert_not_called()
 
     def test_a_scroll_from_the_sdk_is_counted_and_sent(self) -> None:
-        actuator = mock.Mock(id=7)
         with OnlyTheSdkScrolls() as ban:
-            # `patiently` is where the SDK's reveal and its list walk call it.
-            patiently(partial(PointerActuator.scroll, actuator, Axis.VERTICAL, 120), 0.0)
+            # As if it stood in viewport.py, where the SDK's reveal takes it.
+            eval("pointer.scroll", vars(viewport), {"pointer": self.pointer})(Axis.VERTICAL, 120)
         self.assertEqual(ban.sent, 1)
-        actuator._conn._send.assert_called_once()
+        self.conn._send.assert_called_once()
 
 
 def said(tree, prefix: str) -> str | None:
@@ -149,6 +175,7 @@ class NoScroll(coverage.Columns):
         """The whole of it in one app; how many scrolls each part took."""
         self.stale = 0
         core, agent, obs, version = self.boot_far(key, pin)
+        signal.alarm(int(RUN_S))
         lines = coverage.document().splitlines()
         # Another line and other rows in each run, all far from where the app
         # starts: up to 20 runs stay on the text's last pages and in the lists.
@@ -195,7 +222,8 @@ class NoScroll(coverage.Columns):
         self.await_word(agent, "pressed: ", f"pressed: {contact}")
         scrolls.append(coverage.scroll_acts(core))
 
-        self.assertEqual(scrolls[-1], ban.sent, "the recorder holds a scroll the SDK never sent")
+        self.assertEqual(scrolls[-1], ban.sent,
+                         "the recorder's scrolls are not the ones the SDK sent")
         core.terminate()
         took = [after - before for before, after in zip(scrolls, scrolls[1:])]
         print(f"[no-scroll] {key} ({version}), run {run + 1} of {RUNS}: line {n} edited, "

@@ -279,8 +279,8 @@ def row_of(tree, listed, text: str):
 
 
 def scroll_acts(core) -> int:
-    """How often the core was asked to scroll, whatever it answered."""
-    return sum(n for (action, _), n in pointer_acts(core).items() if action == "scroll")
+    """How many `scroll` acts the core let through."""
+    return pointer_acts(core)["scroll", "allowed"]
 
 
 # -- the page ------------------------------------------------------------------
@@ -712,6 +712,7 @@ class Regenerate(Columns):
             core.terminate()
             name, word = "Rows", "Row"
             core, _, _ = self.boot("qt6-list", pin)
+            signal.alarm(int(LIMIT_S + READ_S + 120))
             agent = whole_realm_grant(core.connect())
             obs = await_tree(self, agent, lambda t: t.find("list", name) is not None,
                              "qt6: the list app", LIMIT_S, REST_S)

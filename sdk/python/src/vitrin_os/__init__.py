@@ -42,6 +42,7 @@ from .errors import (
     ResourceExhausted,
     Revoked,
     ServerContractViolation,
+    StaleCursor,
     StaleEpoch,
     VersionUnsupported,
     VitrinError,
@@ -75,7 +76,17 @@ from .protocol import (
     Refusal,
     Verb,
 )
-from .tree import Bounds, Node, NodeRef, Tree, TreeCache, decode_tree
+from .tree import (
+    Bounds,
+    Node,
+    NodeRef,
+    OutlinePage,
+    OutlineRow,
+    TextPage,
+    Tree,
+    TreeCache,
+    decode_tree,
+)
 
 __version__ = "0.1.0a0"
 
@@ -85,12 +96,15 @@ __all__ = [
     "Realm",
     "Grant",
     "Frame",
-    # the semantic tree (observe_tree, find)
+    # the semantic tree (observe_tree, find, outline, text)
     "TreeObservation",
     "Tree",
     "TreeCache",
     "NodeRef",
     "Node",
+    "OutlinePage",
+    "OutlineRow",
+    "TextPage",
     "Bounds",
     "decode_tree",
     "NodeRole",
@@ -108,6 +122,7 @@ __all__ = [
     "ObjectIdsExhausted",
     "MalformedTree",
     "NodeInvalidated",
+    "StaleCursor",
     "AmbiguousMatch",
     "FatalError",
     "InvalidObject",

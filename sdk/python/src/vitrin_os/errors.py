@@ -40,6 +40,7 @@ __all__ = [
     "MalformedTree",
     "AmbiguousMatch",
     "NodeInvalidated",
+    "StaleCursor",
     "FatalError",
     "InvalidObject",
     "InvalidOpcode",
@@ -162,6 +163,21 @@ class NodeInvalidated(VitrinError, LookupError):
         super().__init__(message)
         self.node_id = node_id
         self.version = version
+
+
+class StaleCursor(VitrinError):
+    """The next page was asked of another tree than the last one came from.
+
+    Raised by :meth:`~vitrin_os.tree.Tree.outline` for an ``after`` and by
+    :meth:`~vitrin_os.tree.Tree.text` for a ``next_line`` that came from
+    another tree version (P2.2.10). What is on the page after that one may
+    have moved, so going on could skip a line or read one twice, with nothing
+    to show for it.
+
+    **What to do:** read all the pages from one observation: its tree does not
+    change, however long the reading takes. To read what is there now,
+    observe again and start at the first page.
+    """
 
 
 class StaleEpoch(VitrinError):

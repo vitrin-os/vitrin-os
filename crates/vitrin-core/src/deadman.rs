@@ -2149,6 +2149,7 @@ mod tests {
                 grant_wire_id: 10,
                 consent_wire_id: 11,
                 resource: String::new(),
+                seen: None,
                 verbs: Verb::OBSERVE | Verb::ACTUATE_POINTER,
                 expiry_ms: 60_000,
                 max_event_rate: 0,

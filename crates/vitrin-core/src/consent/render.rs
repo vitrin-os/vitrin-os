@@ -42,13 +42,14 @@
 //! refuse cannot be drawn, and a rung that exists cannot be forgotten.
 
 use vitrin_protocol::generated::vitrin_grant::Verb;
+use vitrin_protocol::generated::vitrin_view::NodeRole;
 
 use std::net::IpAddr;
 use std::time::Duration;
 
 use super::{Choice, PanelContent, PromptContent};
 use crate::designation::{AskedFor, DesignationId};
-use crate::grants::{GrantId, NetSelector, PersistenceRung, RealmId, ResourceRef};
+use crate::grants::{GrantId, NetSelector, NodeTarget, PersistenceRung, RealmId, ResourceRef};
 use crate::grants_panel::register::RealmCopy;
 use crate::identity::PrincipalIdentity;
 use crate::paint::canvas::{Canvas, Rect};
@@ -306,6 +307,9 @@ const SUBTITLE: &str = "Approving grants the authority listed below.";
 const LABEL_PRINCIPAL: &str = "Principal";
 const LABEL_REALM: &str = "Realm";
 const LABEL_REQUESTS: &str = "Requests";
+/// Above the one element a `node:` petition is over (P2.2.6). It narrows the
+/// realm above it, and every line of the verb list below it.
+const LABEL_ONLY_IN: &str = "Only in one element of it";
 /// The `realm_launch` field's label. "Launches", not "Command": the human is
 /// deciding whether this principal may **start** that program, and a label
 /// reading like a field of the realm's description would invite them to skim
@@ -1087,6 +1091,11 @@ fn rows(prompt: &PromptContent, text: &mut Text) -> Vec<Row> {
         &[prompt.principal.to_string()],
     );
     field(&mut rows, text, LABEL_REALM, &[prompt.realm.to_string()]);
+    // **The element**, on a `node:` petition and nowhere else (P2.2.6): the
+    // verb lines below speak of the realm, and this says how much of it.
+    if let Some(node) = &prompt.node {
+        field(&mut rows, text, LABEL_ONLY_IN, &[node_text(node)]);
+    }
     // **The program**, on a `realm_launch` petition and nowhere else
     // (WS-E.1.1, issue #207). Placed under the realm and above the verb
     // list because it *narrows* the realm: this card is about starting one
@@ -1909,6 +1918,61 @@ fn packed(items: &[String], text: &mut Text) -> Vec<String> {
     lines
 }
 
+/// The one element a grant is over, in the core's words. The role is the
+/// app's claim, from the protocol's closed set, and is said to be; the text on
+/// the element is the app's own and is not on the card, which is no place for
+/// an app to write. A human who has to know *which* button reads the window.
+fn node_text(node: &NodeTarget) -> String {
+    let id = node.selector.id();
+    let Some(seen) = &node.seen else {
+        return format!("node {id}, which is not in the window: approving this grants nothing");
+    };
+    let what = role_words(seen.role)
+        .map(|words| format!(". The app says it is {words}"))
+        .unwrap_or_default();
+    format!("node {id} and everything inside it{what}")
+}
+
+/// A role in words, for the ones a person has a word for.
+fn role_words(role: u32) -> Option<&'static str> {
+    use NodeRole as R;
+    Some(match NodeRole::from_wire(role).ok()? {
+        R::Button | R::DefaultButton => "a button",
+        R::Link => "a link",
+        R::CheckBox | R::Switch => "a checkbox or switch",
+        R::RadioButton => "a radio button",
+        R::TextInput
+        | R::MultilineTextInput
+        | R::SearchInput
+        | R::EmailInput
+        | R::NumberInput
+        | R::PhoneNumberInput
+        | R::UrlInput => "a text field",
+        R::PasswordInput => "a password field",
+        R::ComboBox | R::EditableComboBox | R::ListBox => "a choice list",
+        R::Slider | R::SpinButton => "a value control",
+        R::List | R::Tree | R::Feed => "a list",
+        R::ListItem | R::TreeItem | R::ListBoxOption => "an item of a list",
+        R::Table | R::Grid | R::LayoutTable | R::TreeGrid | R::ListGrid => "a table",
+        R::Row | R::LayoutTableRow => "a row of a table",
+        R::Cell | R::GridCell | R::LayoutTableCell => "a cell of a table",
+        R::Menu | R::MenuBar | R::MenuListPopup => "a menu",
+        R::MenuItem | R::MenuItemCheckBox | R::MenuItemRadio | R::MenuListOption => {
+            "an item of a menu"
+        }
+        R::Tab => "a tab",
+        R::TabPanel => "the page of a tab",
+        R::Toolbar => "a toolbar",
+        R::Dialog | R::AlertDialog => "a dialog",
+        R::Form => "a form",
+        R::Image => "an image",
+        R::Document | R::RootWebArea | R::WebView => "a whole document",
+        R::Window | R::Application => "the whole window",
+        R::Terminal => "a terminal",
+        _ => return None,
+    })
+}
+
 /// The realm, and how much of it. For an `egress` grant the hosts follow
 /// ([`listed_endpoints`]).
 fn resource_text(realm: &RealmId, resource: &ResourceRef) -> String {
@@ -1917,7 +1981,7 @@ fn resource_text(realm: &RealmId, resource: &ResourceRef) -> String {
         ResourceRef::Net(_) | ResourceRef::Template(_) => format!("{realm}, to connect to"),
         ResourceRef::Node(node) => format!(
             "part of {realm}: node {} and everything inside it",
-            node.id()
+            node.selector.id()
         ),
     }
 }
@@ -2457,6 +2521,38 @@ mod tests {
         ];
         let lines = line_texts(&prompt, &mut text);
         assert!(!lines.iter().any(|l| l == LABEL_ONLY_AT_THOSE), "{lines:?}");
+    }
+
+    /// **A `node:` petition's card says it is for one element** (P2.2.6): its
+    /// id, what the app says it is, and none of the app's own text.
+    #[test]
+    fn a_node_card_says_how_much_of_the_realm_it_is_for() {
+        let mut text = Text::new();
+        let mut prompt = crate::consent::tests::node_fixture();
+        let shown = |prompt: &PromptContent, text: &mut Text| {
+            let lines = line_texts(prompt, text);
+            let at = lines.iter().position(|l| l == LABEL_ONLY_IN);
+            let end = lines.iter().position(|l| l == LABEL_REQUESTS).unwrap();
+            at.map(|at| lines[at + 1..end].join(" "))
+        };
+        assert_eq!(
+            shown(&prompt, &mut text).unwrap(),
+            "node 42 and everything inside it. The app says it is a button"
+        );
+        // A role nobody has a word for is left out, not guessed at.
+        let node = prompt.node.as_mut().unwrap();
+        node.seen.as_mut().unwrap().role = NodeRole::GenericContainer.to_wire();
+        assert_eq!(
+            shown(&prompt, &mut text).unwrap(),
+            "node 42 and everything inside it"
+        );
+        prompt.node.as_mut().unwrap().seen = None;
+        assert_eq!(
+            shown(&prompt, &mut text).unwrap(),
+            "node 42, which is not in the window: approving this grants nothing"
+        );
+        prompt.node = None;
+        assert_eq!(shown(&prompt, &mut text), None);
     }
 
     /// **A template's card is its list** (P2.7.5, issue #199): every endpoint,
@@ -3888,9 +3984,10 @@ mod tests {
             grant: GrantId::from_u64_for_test(u64::MAX),
             principal: long.clone(),
             realm: RealmId::new("a-realm-with-a-rather-long-name-of-its-own"),
-            resource: ResourceRef::Node(
-                crate::grants::NodeSelector::parse("node:4294967295").unwrap(),
-            ),
+            resource: ResourceRef::Node(NodeTarget {
+                selector: crate::grants::NodeSelector::parse("node:4294967295").unwrap(),
+                seen: None,
+            }),
             verbs: VERB_CATALOGUE
                 .iter()
                 .fold(Verb::OBSERVE, |all, (verb, _, _)| all | *verb),

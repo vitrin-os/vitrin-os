@@ -261,8 +261,8 @@ use vitrin_protocol::generated::vitrin_grant::{Outcome, Persistence as WirePersi
 use crate::consent::{Choice, PromptContent};
 use crate::grants::{
     EgressTemplate, GrantId, GrantSpec, GrantTable, HostPins, InsertError, Issuer, Lookup,
-    NetSelector, NodeSelector, PersistenceRung, PinnedAddrs, RealmId, ResourceRef,
-    NODE_SCOPABLE_VERBS,
+    NetSelector, NodeSelector, NodeTarget, PersistenceRung, PinnedAddrs, RealmId, ResourceRef,
+    SeenNode, NODE_SCOPABLE_VERBS,
 };
 use crate::identity::PrincipalIdentity;
 use crate::realm::RealmRegistry;
@@ -414,6 +414,12 @@ pub(crate) struct PetitionRequest {
     /// The wire `resource` selector (empty = whole realm; string bound
     /// already enforced by decode).
     pub resource: String,
+    /// What the realm view's tree says of the node a `node:` selector names,
+    /// as the petition arrives ([`crate::grants::NodeTarget::seen`]); `None`
+    /// for any other selector and for a node the tree does not hold. It
+    /// decides nothing here: no outcome depends on it, so a petition is still
+    /// no probe of the tree.
+    pub seen: Option<SeenNode>,
     /// The requested verb set (non-zero; wire-enforced).
     pub verbs: Verb,
     /// Requested lifetime in milliseconds; 0 = bounded by the rung.
@@ -574,6 +580,7 @@ pub(crate) struct ApprovedGrant {
 /// nothing, which the chokepoint enforces at every use.
 fn served_resource(
     selector: &str,
+    seen: Option<SeenNode>,
     verbs: Verb,
     realm: &RealmId,
     realms: &RealmRegistry,
@@ -593,8 +600,9 @@ fn served_resource(
     if selector.is_empty() {
         return Some(ResourceRef::WholeRealm);
     }
-    let node = NodeSelector::parse(selector).ok()?;
-    (verbs.bits() & !NODE_SCOPABLE_VERBS == 0).then_some(ResourceRef::Node(node))
+    let selector = NodeSelector::parse(selector).ok()?;
+    (verbs.bits() & !NODE_SCOPABLE_VERBS == 0)
+        .then_some(ResourceRef::Node(NodeTarget { selector, seen }))
 }
 
 impl PetitionRequest {
@@ -604,7 +612,7 @@ impl PetitionRequest {
     pub(crate) fn endpoints(&self, realms: &RealmRegistry) -> Vec<NetSelector> {
         realms
             .resolve_for_petition(&self.realm_name)
-            .and_then(|realm| served_resource(&self.resource, self.verbs, realm, realms))
+            .and_then(|realm| served_resource(&self.resource, self.seen, self.verbs, realm, realms))
             .map(|resource| resource.endpoints().to_vec())
             .unwrap_or_default()
     }
@@ -952,7 +960,8 @@ impl PetitionRegistry {
         // verbs can all be scoped to (P2.2.6), or what an `egress` connects to:
         // one `net:` endpoint (P2.7.3) or a template of this realm's (P2.7.5).
         // Every other selector is refused whole, like an unserved verb bit.
-        let Some(resource) = served_resource(&req.resource, req.verbs, &realm, realms) else {
+        let Some(resource) = served_resource(&req.resource, req.seen, req.verbs, &realm, realms)
+        else {
             return declined(Outcome::Unsupported);
         };
 
@@ -1329,6 +1338,7 @@ impl PetitionRegistry {
             // Resolved at admission, from the registry, for `realm_launch`
             // petitions only -- see [`PendingPetition::launch_command`].
             command: pending.launch_command.clone(),
+            node: pending.resource.node_target(),
             endpoints: pending.resource.endpoints().to_vec(),
             pinned: pending.pinned.clone(),
             // **Always `None`, and this is the site that makes that true.**
@@ -1653,6 +1663,7 @@ mod tests {
             grant_wire_id,
             consent_wire_id: grant_wire_id + 1,
             resource: String::new(),
+            seen: None,
             verbs: Verb::OBSERVE | Verb::ACTUATE_TEXT,
             expiry_ms: 0,
             max_event_rate: 0,
@@ -1856,6 +1867,7 @@ mod tests {
     fn for_a_name(who: &str, connection: ConnectionId, grant_wire_id: u32) -> PetitionRequest {
         PetitionRequest {
             resource: "net:example.com:443".into(),
+            seen: None,
             verbs: Verb::EGRESS,
             ..request(who, connection, grant_wire_id)
         }
@@ -2093,7 +2105,8 @@ mod tests {
         let t0 = t0();
         let mut reg = registry(ConsentPolicy::AutoApprove);
         let conn = reg.register_connection();
-        let node = NodeSelector::parse("node:42").unwrap();
+        let slot = crate::semantic::TreeSlot::default();
+        let node = slot.target(NodeSelector::parse("node:42").unwrap());
 
         for verbs in [
             Verb::OBSERVE,

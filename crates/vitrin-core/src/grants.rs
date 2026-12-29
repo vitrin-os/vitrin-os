@@ -190,6 +190,7 @@ use vitrin_protocol::generated::vitrin_grant::{Persistence as WirePersistence, R
 use vitrin_protocol::tree::Tree;
 
 use crate::identity::PrincipalIdentity;
+use crate::semantic::Naming;
 
 // ---------------------------------------------------------------------------
 // Row field types
@@ -298,8 +299,10 @@ pub(crate) enum ResourceRef {
     /// that use: its subtree's ids, their rectangles, which of them holds
     /// focus. An id the core has invalidated is in no later tree, and ids
     /// are never reissued, so a grant whose node is gone covers nothing,
-    /// ever again.
-    Node(NodeSelector),
+    /// ever again. And one other text names than when the grant was asked
+    /// for is, while it is so, no longer what was approved
+    /// ([`NodeTarget::seen`]): it covers nothing either.
+    Node(NodeTarget),
 }
 
 /// The verbs a `node:` grant may carry: the three whose every use has a
@@ -342,7 +345,7 @@ impl ResourceRef {
     pub fn covers(&self, target: &ResourceRef) -> bool {
         match (self, target) {
             (ResourceRef::WholeRealm, ResourceRef::WholeRealm | ResourceRef::Node(_)) => true,
-            (ResourceRef::Node(held), ResourceRef::Node(want)) => held == want,
+            (ResourceRef::Node(held), ResourceRef::Node(want)) => held.selector == want.selector,
             (
                 ResourceRef::Net(_) | ResourceRef::Template(_),
                 ResourceRef::Net(_) | ResourceRef::Template(_),
@@ -373,8 +376,8 @@ impl ResourceRef {
         }
     }
 
-    /// The `node:` selector, when this is one.
-    pub fn node_selector(&self) -> Option<NodeSelector> {
+    /// The node, when this is one.
+    pub fn node_target(&self) -> Option<NodeTarget> {
         match self {
             ResourceRef::Node(node) => Some(*node),
             ResourceRef::WholeRealm | ResourceRef::Net(_) | ResourceRef::Template(_) => None,
@@ -389,10 +392,34 @@ impl ResourceRef {
     pub fn covers_node(&self, node: u32, tree: &Tree) -> bool {
         match self {
             ResourceRef::WholeRealm => tree.nodes.contains_key(&node),
-            ResourceRef::Node(held) => held.contains(node, tree),
+            ResourceRef::Node(held) => held.selector.contains(node, tree),
             ResourceRef::Net(_) | ResourceRef::Template(_) => false,
         }
     }
+}
+
+/// The node a `node:` grant is over: the selector, and what the view's tree
+/// said of the node when the petition was admitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NodeTarget {
+    pub selector: NodeSelector,
+    /// `None` when no tree of the view held the node then. Nothing was asked
+    /// for that a human could have looked at, so the grant covers nothing,
+    /// whatever node carries the id later. The petitioner is not told
+    /// ([`crate::petitions`]: a petition is no probe of the tree).
+    pub seen: Option<SeenNode>,
+}
+
+/// What the tree said of a node when a grant over it was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SeenNode {
+    /// The app's word for what it is, of the protocol's closed set
+    /// (`vitrin_view.node_role`): what the consent card says of it.
+    pub role: u32,
+    /// The text that named it. The grant covers the node only while the same
+    /// text does: an app may draw the next row of a list into the objects of
+    /// this one, and the id stays through that.
+    pub naming: Naming,
 }
 
 /// One `node:ID` selector, parsed: a nonzero core node id, spelled in
@@ -1409,11 +1436,11 @@ pub(crate) struct Allowed {
     /// The row's `constraints.max_event_rate`, for the chokepoint's
     /// bucket. The table itself never rate-limits (one enforcement site).
     pub max_event_rate: NonZeroU32,
-    /// The row's `node:` selector, when its resource is one (P2.2.6): what
+    /// The row's `node:` target, when its resource is one (P2.2.6): what
     /// the chokepoint scopes the admitted use to. `None` for every other
     /// resource. The table states it; the chokepoint, which holds the view's
     /// tree, judges it.
-    pub node: Option<NodeSelector>,
+    pub node: Option<NodeTarget>,
 }
 
 /// Where a connection is asked to go: one host, spelled as whoever asked
@@ -1897,7 +1924,7 @@ impl GrantTable {
                 Ok(Allowed {
                     grant_id: id,
                     max_event_rate: entry.row.constraints.max_event_rate,
-                    node: entry.row.resource_ref.node_selector(),
+                    node: entry.row.resource_ref.node_target(),
                 })
             }
             None => Err(refusal.unwrap_or(RefusalReason::NotGranted)),
@@ -2126,7 +2153,7 @@ impl GrantTable {
         Ok(Allowed {
             grant_id: grant,
             max_event_rate: entry.row.constraints.max_event_rate,
-            node: entry.row.resource_ref.node_selector(),
+            node: entry.row.resource_ref.node_target(),
         })
     }
 
@@ -2317,7 +2344,13 @@ mod tests {
     #[test]
     fn a_node_covers_its_subtree_and_nothing_wider() {
         let tree = window();
-        let toolbar = ResourceRef::Node(NodeSelector::parse("node:2").unwrap());
+        let node = |selector| {
+            ResourceRef::Node(NodeTarget {
+                selector: NodeSelector::parse(selector).unwrap(),
+                seen: None,
+            })
+        };
+        let toolbar = node("node:2");
         assert!(toolbar.covers_node(2, &tree));
         assert!(toolbar.covers_node(3, &tree), "a descendant is covered");
         assert!(!toolbar.covers_node(1, &tree), "an ancestor is not");
@@ -2353,7 +2386,7 @@ mod tests {
         assert!(ResourceRef::WholeRealm.covers_node(3, &tree));
         assert!(ResourceRef::WholeRealm.covers(&toolbar));
         assert!(!toolbar.covers(&ResourceRef::WholeRealm));
-        assert!(!toolbar.covers(&ResourceRef::Node(NodeSelector::parse("node:3").unwrap())));
+        assert!(!toolbar.covers(&node("node:3")));
         assert!(!toolbar.covers(&ResourceRef::Net(
             NetSelector::parse("net:a.test:1").unwrap()
         )));

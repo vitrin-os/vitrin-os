@@ -285,7 +285,9 @@ be brought into view
   and never on the key alone. An object that shows another element of the
   same role keeps its id, and its epoch moves when the text that names it
   changes, so an act aimed at the element observed before is `stale`
-  ([`click_node`](07-vitrin_actuator_pointer.md#click_node-since-2)).
+  ([`click_node`](07-vitrin_actuator_pointer.md#click_node-since-2)), and a
+  [`node:` grant](04-vitrin_grant.md#the-node-resource-prefix) over it covers
+  nothing until that text is back.
   Two different keys say two different objects: the core never carries an id
   from one to the other, however alike the two nodes are.
 - **Observers.** The core serves a tree as the shim committed it (P2.1.6),

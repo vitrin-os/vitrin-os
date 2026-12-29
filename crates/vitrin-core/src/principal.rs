@@ -271,7 +271,7 @@ use crate::enforcement::{
     Chokepoint, EgressAsk, EgressAsker, LayoutMode, LookedUp, NodeAct, Onward, UseEnv, UseKind,
     UseOutcome, UseRequest, UseViolation,
 };
-use crate::grants::{GrantId, GrantTable, InsertError, NetEndpoint, RealmId};
+use crate::grants::{GrantId, GrantTable, InsertError, NetEndpoint, NodeSelector, RealmId};
 use crate::identity::{PresentedCredential, PrincipalIdentity, Verifier, VerifyOutcome};
 use crate::input::{PhysicalPresenceMap, SeatInput, SeatInputKind};
 use crate::petitions::{
@@ -2687,6 +2687,12 @@ impl PrincipalServer {
             }
             .into());
         };
+        // Which node, and by what text, before anybody is asked: the card says
+        // what it is, and the grant is held to that text.
+        let seen = NodeSelector::parse(&req.resource).ok().and_then(|node| {
+            let realm = ctx.realms.resolve_for_petition(&realm_name)?;
+            (ctx.realm_tree)(realm)?.target(node).seen
+        });
         let petition = PetitionRequest {
             connection: self.connection,
             identity,
@@ -2694,6 +2700,7 @@ impl PrincipalServer {
             grant_wire_id: req.grant,
             consent_wire_id: req.consent,
             resource: req.resource,
+            seen,
             verbs: req.verbs,
             expiry_ms: req.expiry_ms,
             max_event_rate: req.max_event_rate,

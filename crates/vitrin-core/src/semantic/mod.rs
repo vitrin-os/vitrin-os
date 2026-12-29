@@ -123,7 +123,7 @@ use vitrin_ipc::ReceivedFd;
 use vitrin_protocol::generated::vitrin_view::{events::TreeReady, TreeFlags};
 use vitrin_protocol::tree::{Tree, TreeError};
 
-use crate::grants::NodeSelector;
+use crate::grants::NodeTarget;
 use crate::recorder::ObservationDigest;
 
 mod delta;
@@ -139,6 +139,7 @@ pub(crate) use delta::{AheadOfView, Answer, ServedVersions, WalkBudget};
 #[cfg(test)]
 pub(crate) use epoch::TreeSnapshot;
 pub(crate) use epoch::{EpochCause, InvalidationCounts, LatchBase, Moved, Prepared, TreeSlot};
+pub(crate) use naming::Naming;
 pub(crate) use scope::{node_rect, NodeScope, PlacedSurface, TreeIndex};
 
 /// The payload bound (`docs/protocol/12-semantic-nodes.md`, "Bounds that
@@ -431,16 +432,19 @@ pub(crate) enum ServeTreeError {
 ///
 /// `scope` is a `node:` grant's node (P2.2.6): the answer is then over that
 /// node's subtree in every tree, and nothing outside it is served, whole or
-/// as a delta ([`TreeSlot::answer_scoped`]).
+/// as a delta ([`TreeSlot::answer_scoped`]). While other text names the node
+/// than when the grant was asked for, the answer is the empty tree whole
+/// ([`TreeSlot::answer_renamed`]).
 pub(crate) fn render_tree(
     slot: &TreeSlot,
     since_version: u32,
     served: &mut ServedVersions,
-    scope: Option<NodeSelector>,
+    scope: Option<NodeTarget>,
 ) -> Result<ServedTree, ServeTreeError> {
     let whole;
     let scoped;
     let walked;
+    let mut holds_version = true;
     let (bytes, flags, base, version): (&[u8], TreeFlags, Option<u32>, u32) = match scope {
         None => {
             walked = slot.diff_cost(since_version, served);
@@ -458,10 +462,21 @@ pub(crate) fn render_tree(
                 }
             }
         }
-        Some(node) => {
-            scoped = slot
-                .answer_scoped(since_version, served, node)
-                .map_err(ServeTreeError::Ahead)?;
+        Some(target) => {
+            let node = target.selector;
+            let in_tree = slot
+                .tree()
+                .is_some_and(|t| t.nodes.contains_key(&node.id()));
+            scoped = if in_tree && !slot.still_names(target) {
+                // The observer holds the empty tree and not the subtree at
+                // this version, so no delta may be taken from it: should the
+                // node get its text back, the next answer is a full tree.
+                holds_version = false;
+                slot.answer_renamed(since_version)
+            } else {
+                slot.answer_scoped(since_version, served, node)
+            }
+            .map_err(ServeTreeError::Ahead)?;
             walked = scoped.walked;
             let flags = if scoped.base.is_some() {
                 TreeFlags::DELTA
@@ -480,7 +495,9 @@ pub(crate) fn render_tree(
     })?;
     let digest = ObservationDigest::of(bytes);
     let fd = crate::capture::sealed_frame_memfd(bytes).map_err(ServeTreeError::Io)?;
-    served.record(version);
+    if holds_version {
+        served.record(version);
+    }
     Ok(ServedTree {
         ready: TreeReady {
             fd,
@@ -565,6 +582,42 @@ mod tests {
                 version: 0
             }
         );
+    }
+
+    /// While other text names its node, a `node:` grant is served the empty
+    /// tree whole, and the version it is served at is no base: once the text
+    /// is back, the subtree is too, whatever the observer says it holds.
+    #[test]
+    fn a_renamed_nodes_empty_answer_is_never_a_delta_base() {
+        let mut slot = TreeSlot::default();
+        let push = |slot: &mut TreeSlot, name| {
+            let tree = ReadTree::read(tree_bytes(name)).unwrap();
+            slot.latch(tree).unwrap()
+        };
+        push(&mut slot, "Row 5");
+        let id = slot.tree().unwrap().root;
+        let selector = crate::grants::NodeSelector::parse(&format!("node:{id}")).unwrap();
+        let target = slot.target(selector);
+        let mut served = ServedVersions::default();
+        let observe = |slot: &TreeSlot, since, served: &mut ServedVersions| {
+            let answer = render_tree(slot, since, served, Some(target)).unwrap();
+            let (version, size) = (answer.ready.version, answer.ready.size);
+            let delta = answer.base.is_some();
+            (version, delta, read_back(answer.ready.fd, size))
+        };
+        let (first, _, held) = observe(&slot, 0, &mut served);
+        assert_eq!(Tree::decode(&held).unwrap().root, id);
+
+        push(&mut slot, "Row 4");
+        let (second, delta, empty) = observe(&slot, first, &mut served);
+        assert!(second > first && !delta, "a full tree, at the version now");
+        assert_eq!(empty, EMPTY_TREE);
+        assert!(render_tree(&slot, second + 1, &mut served, Some(target)).is_err());
+
+        push(&mut slot, "Row 5");
+        let (_, delta, back) = observe(&slot, second, &mut served);
+        assert!(!delta, "nothing is based on the empty answer");
+        assert_eq!(Tree::decode(&back).unwrap().root, id);
     }
 
     #[test]
@@ -903,7 +956,7 @@ mod tests {
             &slot,
             0,
             &mut served,
-            Some(NodeSelector::parse(&format!("node:{deep}")).unwrap()),
+            Some(slot.target(crate::grants::NodeSelector::parse(&format!("node:{deep}")).unwrap())),
         )
         .unwrap();
         assert_eq!(scoped.base, None);

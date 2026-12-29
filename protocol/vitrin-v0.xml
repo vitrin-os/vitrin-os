@@ -693,7 +693,15 @@
         last admitted move. A node the view's tree no longer holds covers
         nothing, and because a view never reissues a node id it never
         covers anything again: every capture is wholly redacted, every
-        tree read is the empty tree, every actuation refuses. The coverage
+        tree read is the empty tree, every actuation refuses. So does a
+        node that other text names than when the petition arrived, for as
+        long as it does: an app may draw the next row of a list into the
+        objects of this one, whose ids stay. The text is the one a changed
+        name is judged by at click_node: the node's own name, its
+        ancestors' names, the headings in them, and the text of the row,
+        item or dialog it is or is in. A node no tree held when the
+        petition arrived is never covered, and the petitioner is not told
+        which of these it is. The coverage
         is the app's own statement through its tree (bounds, children,
         focus), as accurate as that statement and never wider than the
         app's own surface; another element the app draws inside the
@@ -1618,7 +1626,9 @@
       The interface deliberately carries no requests: nothing an agent
       sends can put content in front of the human, and everything the
       prompt renders is core-validated data (the verifier-canonical
-      identity, the parsed verbs, realm, and expiry). The authoritative
+      identity, the parsed verbs, realm, and expiry, and for a node:
+      petition the node's id and the role the realm's tree gives it, never
+      the node's own text). The authoritative
       decision is never here: it arrives as vitrin_grant.resolved, so a
       blocking client may ignore consent events entirely.
 

@@ -39,6 +39,11 @@
 //! a button has the same shape, and counting it would leave the button
 //! stale for as long as the clock runs. `docs/book/src/limits.md` says so.
 //!
+//! **A naming outlives its tree.** A `node:` grant keeps the naming its node
+//! had when it was asked for, and covers the node only while the two are
+//! equal ([`NodeTarget`](crate::grants::NodeTarget)). So a naming is a digest
+//! of the text and not a number good for two trees.
+//!
 //! It errs towards stale. A row that gains a badge changes its text, and an
 //! act aimed at it is refused and has to be observed again.
 
@@ -101,29 +106,57 @@ fn property(node: &Node, id: NodeProperty) -> &[u8] {
         .map_or(&[], Vec::as_slice)
 }
 
-/// A node's own name and value, and its children's texts.
-type Text<'a> = (&'a [u8], &'a [u8], Vec<u32>);
-/// What the node's parent hands down, its own name, the headings among its
-/// children, and its text if it is an item.
-type Path<'a> = (u32, &'a [u8], Vec<u32>, u32);
+/// What names one node, as a BLAKE3 digest: equal for equal text, in any two
+/// trees of any view, and never equal otherwise. An app chooses the text, so
+/// the hash has to be one it cannot find collisions in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Naming([u8; 32]);
 
-/// Exact interning, as node identity does it: equal keys get equal numbers,
-/// different keys different ones. The two trees of one latch share it, so
-/// their numbers compare. `0` is "nothing there".
-#[derive(Default)]
-pub(super) struct Namings<'a> {
-    texts: HashMap<Text<'a>, u32>,
-    paths: HashMap<Path<'a>, u32>,
-}
+impl Naming {
+    /// Nothing there: a node no text names.
+    const NONE: Self = Self([0; 32]);
 
-fn intern<K: std::hash::Hash + Eq>(map: &mut HashMap<K, u32>, key: K) -> u32 {
-    let next = map.len() as u32 + 1;
-    *map.entry(key).or_insert(next)
-}
+    /// A naming of its own for a fixture that has no tree.
+    #[cfg(test)]
+    pub fn for_test(text: &[u8]) -> Self {
+        Self::text(text, &[], &[])
+    }
 
-impl<'a> Namings<'a> {
-    /// Every node's naming, by id.
-    pub fn of(&mut self, tree: &'a Tree) -> HashMap<u32, u32> {
+    /// The digest of `name` and `value`, each with its length before it, and
+    /// of `parts`, whose number comes first. `kind` keeps a node's text and
+    /// its path apart.
+    fn digest(kind: u8, name: &[u8], value: &[u8], parts: &[Self]) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&[kind]);
+        for text in [name, value] {
+            hasher.update(&(text.len() as u64).to_le_bytes());
+            hasher.update(text);
+        }
+        hasher.update(&(parts.len() as u64).to_le_bytes());
+        for part in parts {
+            hasher.update(&part.0);
+        }
+        Self(*hasher.finalize().as_bytes())
+    }
+
+    /// A node's text: its name, its value and its children's texts.
+    fn text(name: &[u8], value: &[u8], kids: &[Self]) -> Self {
+        Self::digest(0, name, value, kids)
+    }
+
+    /// What `above` and a node's own name, headings and item text come to.
+    fn path(above: Self, name: &[u8], headings: &[Self], item: Self) -> Self {
+        if name.is_empty() && headings.is_empty() && item == Self::NONE {
+            return above;
+        }
+        let mut parts = vec![above, item];
+        parts.extend(headings);
+        Self::digest(1, name, &[], &parts)
+    }
+
+    /// Every node's naming, by id. Costs the size of the tree, so it is
+    /// worked out where the tree is prepared, off the event loop.
+    pub(super) fn of(tree: &Tree) -> HashMap<u32, Self> {
         // Parents before their children, without recursion: a tree is as
         // deep as its app makes it.
         let mut order: Vec<(u32, Option<u32>)> = Vec::with_capacity(tree.nodes.len());
@@ -136,29 +169,29 @@ impl<'a> Namings<'a> {
             at += 1;
         }
 
-        let mut text: HashMap<u32, u32> = HashMap::with_capacity(order.len());
+        let mut text: HashMap<u32, Self> = HashMap::with_capacity(order.len());
         for &(id, _) in order.iter().rev() {
             let node = &tree.nodes[&id];
             let names_nothing = is_text_target(node.role) || is_range(node.role);
-            let value = if names_nothing {
+            let value: &[u8] = if names_nothing {
                 &[]
             } else {
                 property(node, NodeProperty::Value)
             };
             let name = property(node, NodeProperty::Name);
-            let kids: Vec<u32> = node
+            let kids: Vec<Self> = node
                 .children
                 .iter()
                 .filter(|c| !(names_nothing && is_run(&tree.nodes[c])))
                 .map(|c| text[c])
-                .filter(|&t| t != 0)
+                .filter(|&t| t != Self::NONE)
                 .collect();
             // A node with no text of its own is its children's, so a wrapper
             // that comes or goes around one changes nothing.
             let own = match (name.is_empty() && value.is_empty(), kids.as_slice()) {
-                (true, []) => 0,
+                (true, []) => Self::NONE,
                 (true, &[only]) => only,
-                _ => intern(&mut self.texts, (name, value, kids)),
+                _ => Self::text(name, value, &kids),
             };
             text.insert(id, own);
         }
@@ -192,36 +225,29 @@ impl<'a> Namings<'a> {
         }
 
         // What each node hands down to its children, and its own naming.
-        let mut down: HashMap<u32, u32> = HashMap::with_capacity(order.len());
+        let mut down: HashMap<u32, Self> = HashMap::with_capacity(order.len());
         let mut out = HashMap::with_capacity(order.len());
         for &(id, parent) in &order {
             let node = &tree.nodes[&id];
-            let above = parent.map_or(0, |p| down[&p]);
+            let above = parent.map_or(Self::NONE, |p| down[&p]);
             let surface = is_surface(node.role);
-            let name = if surface {
+            let name: &[u8] = if surface {
                 &[]
             } else {
                 property(node, NodeProperty::Name)
             };
             let item = !surface && (is_item(node.role) || repeats.get(&id) == Some(&true));
-            let item = if item { text[&id] } else { 0 };
-            out.insert(id, self.path(above, name, vec![], item));
-            let headings = node
+            let item = if item { text[&id] } else { Self::NONE };
+            out.insert(id, Self::path(above, name, &[], item));
+            let headings: Vec<Self> = node
                 .children
                 .iter()
                 .filter(|c| tree.nodes[c].role == NodeRole::Heading.to_wire())
                 .map(|c| text[c])
                 .collect();
-            down.insert(id, self.path(above, name, headings, item));
+            down.insert(id, Self::path(above, name, &headings, item));
         }
         out
-    }
-
-    fn path(&mut self, above: u32, name: &'a [u8], headings: Vec<u32>, item: u32) -> u32 {
-        if name.is_empty() && headings.is_empty() && item == 0 {
-            return above;
-        }
-        intern(&mut self.paths, (above, name, headings, item))
     }
 }
 
@@ -265,10 +291,8 @@ mod tests {
     /// Whether line `at`'s naming differs between the two trees.
     fn renamed(old: &Spec, new: &Spec, at: usize) -> bool {
         let (old, new) = (tree(old), tree(new));
-        let mut namings = Namings::default();
         let id = at as u32 + 1;
-        let was = namings.of(&old)[&id];
-        was != namings.of(&new)[&id]
+        Naming::of(&old)[&id] != Naming::of(&new)[&id]
     }
 
     /// `spec` with line `at`'s name and value replaced.

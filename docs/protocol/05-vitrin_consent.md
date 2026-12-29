@@ -25,6 +25,10 @@ put content in front of the human, and everything the prompt renders is
 core-validated data: the verifier-canonical identity from
 [`vitrin_principal.bound`](./02-vitrin_principal.md), and the parsed verbs,
 realm, and expiry the core derived from the petition — never free client text.
+For a [`node:` petition](./04-vitrin_grant.md#the-node-resource-prefix) it also
+renders the node's id and the role the realm's tree gives it, in the core's
+words and as the app's claim. The node's own text is not rendered: the app
+writes it, and the prompt is no place for an app to write.
 Consent decisions are not protocol-expressible by design: the scripted-consent
 injector used by integration tests is a build-gated core hook, not a wire
 message.

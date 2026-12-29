@@ -42,7 +42,6 @@ import os
 import threading
 import time
 import unittest
-from unittest import mock
 
 import test_semantic_coverage as coverage
 from firefox_realm import PAGES, FirefoxRealm
@@ -53,7 +52,6 @@ from vitrin_os import Completeness, Stopped  # noqa: E402  (needs PYTHONPATH, wh
 
 PAGE = PAGES / "virtual-list.html"
 GTK4_APP = SHIM_TESTS / "a11y_gtk4_list.py"
-QT6_APP = SHIM_TESTS / "toolkits" / "qt6_list.py"
 ROWS = 500
 RUNS = int(os.environ.get("VITRIN_ROWS_RUNS") or 1)
 #: One read, on a loaded runner. On an idle machine it is 15 to 40 s.
@@ -266,15 +264,10 @@ class RowsInGtk4(Gtk4Realm, Reads):
 
 class RowsInQtQuick(coverage.Columns, Reads):
     def test_a_list_whose_rows_do_not_follow_is_partial(self) -> None:
-        def app(pin, work):
-            version, spec = coverage.app_qt6(pin, work)
-            return version, {**spec, "args": [str(QT6_APP)]}
-
-        with mock.patch.dict(coverage.APPS, {"qt6-list": app}):
-            try:
-                core, _, version = self.boot("qt6-list", coverage.read_pin(coverage.TOOLKITS_PIN))
-            except coverage.FixtureMissing as e:
-                self.fail(f"qt6: {e}")
+        try:
+            core, _, version = self.boot("qt6-list", coverage.read_pin(coverage.TOOLKITS_PIN))
+        except coverage.FixtureMissing as e:
+            self.fail(f"qt6: {e}")
         agent = whole_realm_grant(core.connect())
         obs = await_tree(
             self, agent, lambda t: the_list(t) is not None, "the app's list", quiet_s=1.0

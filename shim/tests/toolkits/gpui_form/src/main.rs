@@ -33,12 +33,21 @@
 //! exports its own, one AccessKit `TextRun` a line, which is what makes
 //! AccessKit's adapter serve it over AT-SPI's Text interface. Unset, "Notes"
 //! has the plain value it always had.
+//!
+//! `VITRIN_A11Y_ROWS=N`, beside `VITRIN_A11Y_NOTES`, adds what an agent reads
+//! and acts on off screen (P2.3.10), as a11y_gtk4_app.py says in full: two
+//! lists of N rows ("Messages", all of whose rows are elements in every frame,
+//! and "Contacts", a `uniform_list`, which makes the rows near the view), "Go
+//! to line", and the app's two receipts. "Notes" then takes what is typed at
+//! its caret, and draws the caret's line.
 
+use std::ops::Range;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    A11ySubtreeBuilder, App, Bounds, Context, FocusHandle, FontWeight, Role, SharedString,
-    Stateful, Toggled, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size, text,
+    A11ySubtreeBuilder, App, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent, Role,
+    SharedString, Stateful, Toggled, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb,
+    size, text, uniform_list,
 };
 
 /// The window's title, as every column's app names it.
@@ -48,6 +57,19 @@ struct Form {
     heading: SharedString,
     /// The text of `VITRIN_A11Y_NOTES`'s file, and the handle that focuses it.
     notes: Option<(SharedString, FocusHandle)>,
+    /// `VITRIN_A11Y_ROWS`'s part of the window.
+    far: Option<Far>,
+}
+
+/// The two lists, "Go to line", and what the app says happened to them.
+struct Far {
+    rows: usize,
+    pressed: SharedString,
+    /// What is typed in "Go to line" so far, and the handle that focuses it.
+    line: String,
+    line_focus: FocusHandle,
+    /// Where in "Notes" the caret is, in bytes.
+    caret: usize,
 }
 
 impl Form {
@@ -72,15 +94,18 @@ impl Form {
         let notes = std::env::var("VITRIN_A11Y_NOTES").ok().map(|path| {
             let focus = cx.focus_handle();
             window.focus(&focus, cx);
-            let text = std::fs::read_to_string(&path).unwrap_or_default().into();
+            let mut on_disk = std::fs::read_to_string(&path).unwrap_or_default();
+            let text = on_disk.clone().into();
             cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(Duration::from_millis(100)).await;
                     let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                    if text == on_disk {
+                        continue;
+                    }
+                    on_disk.clone_from(&text);
                     let updated = this.update(cx, |form, cx| {
-                        if let Some((held, _)) = &mut form.notes
-                            && **held != *text
-                        {
+                        if let Some((held, _)) = &mut form.notes {
                             *held = text.into();
                             cx.notify();
                         }
@@ -93,8 +118,127 @@ impl Form {
             .detach();
             (text, focus)
         });
-        Self { heading: "Sign in".into(), notes }
+        let rows = std::env::var("VITRIN_A11Y_ROWS").ok().and_then(|v| v.parse().ok());
+        let far = rows.filter(|&rows| rows > 0).map(|rows| Far {
+            rows,
+            pressed: "pressed: nothing".into(),
+            line: String::new(),
+            line_focus: cx.focus_handle(),
+            caret: 0,
+        });
+        Self { heading: "Sign in".into(), notes, far }
     }
+
+    /// A key in "Go to line": Enter puts the caret at the end of the line whose
+    /// number is there, and gives "Notes" the focus.
+    fn key_in_line(&mut self, key: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(far), Some((text, focus))) = (&mut self.far, &self.notes) else { return };
+        match typed(key) {
+            Some("\n") => {
+                let line = std::mem::take(&mut far.line).parse().unwrap_or(1);
+                let before: usize = text.split_inclusive('\n').take(line).map(str::len).sum();
+                far.caret = before - usize::from(text[..before].ends_with('\n'));
+                window.focus(focus, cx);
+            }
+            Some(typed) => far.line.push_str(typed),
+            None => return,
+        }
+        cx.notify();
+    }
+
+    /// A key in "Notes": what it types goes in at the caret.
+    fn key_in_notes(&mut self, key: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let (Some(far), Some((text, _)), Some(typed)) =
+            (&mut self.far, &mut self.notes, typed(key))
+        else {
+            return;
+        };
+        let mut edited = text.to_string();
+        edited.insert_str(far.caret, typed);
+        far.caret += typed.len();
+        *text = edited.into();
+        cx.notify();
+    }
+
+    /// The two lists beside the form, with the app's word on what was clicked.
+    /// "Messages" is as high as the window and stands in its middle. AccessKit's
+    /// adapter gives a scroll view the role of a plain panel, so the tree does
+    /// not say what cuts a row off: an agent's SDK turns the wheel in the middle
+    /// of the window, and takes a row that is under the edge of a lower list for
+    /// one in view (docs/book/src/limits.md).
+    fn lists(far: &Far, cx: &mut Context<Self>) -> gpui::Div {
+        let rows = far.rows;
+        let messages: Vec<_> = (0..rows).map(|i| list_row("Message", i, cx)).collect();
+        let contacts = cx.processor(move |_, range: Range<usize>, _, cx| {
+            range.map(|i| list_row("Contact", i, cx).aria_position_in_set(i)).collect::<Vec<_>>()
+        });
+        div()
+            .flex()
+            .gap_2()
+            .flex_1()
+            .child(
+                div()
+                    .id("messages-view")
+                    .role(Role::ScrollView)
+                    .h_full()
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .id("messages")
+                            .role(Role::List)
+                            .aria_label("Messages")
+                            .flex()
+                            .flex_col()
+                            .children(messages),
+                    ),
+            )
+            .child(
+                div()
+                    .id("contacts")
+                    .role(Role::List)
+                    .aria_label("Contacts")
+                    // AccessKit takes the total from the list, not from a row.
+                    .aria_size_of_set(rows)
+                    .h_full()
+                    .flex_1()
+                    .child(uniform_list("contacts-rows", rows, contacts).h_full()),
+            )
+    }
+}
+
+/// What a key types, or nothing.
+fn typed(key: &KeyDownEvent) -> Option<&str> {
+    match key.keystroke.key.as_str() {
+        "enter" => Some("\n"),
+        _ => key.keystroke.key_char.as_deref(),
+    }
+}
+
+/// The line of `text` that `caret` is in, with its number, counted from 1.
+fn line_at(text: &str, caret: usize) -> (usize, &str) {
+    let start = text[..caret].rfind('\n').map_or(0, |at| at + 1);
+    let end = text[caret..].find('\n').map_or(text.len(), |at| caret + at);
+    (text[..start].matches('\n').count() + 1, &text[start..end])
+}
+
+/// Row `i` of a list. Clicked, it says so.
+fn list_row(what: &str, i: usize, cx: &mut Context<Form>) -> Stateful<gpui::Div> {
+    let name = SharedString::from(format!("{what} {}", i + 1));
+    let said = name.clone();
+    div()
+        .id(name.clone())
+        .role(Role::ListItem)
+        .aria_label(name.clone())
+        .h(px(20.))
+        .flex_none()
+        .on_click(cx.listener(move |form, _, _, cx| {
+            if let Some(far) = &mut form.far {
+                far.pressed = format!("pressed: {said}").into();
+                cx.notify();
+            }
+        }))
+        .child(name)
 }
 
 /// A labelled control: a row holding the visible label and the control, which
@@ -140,16 +284,38 @@ fn text_runs(text: &str, notes: &mut A11ySubtreeBuilder) {
 }
 
 impl Render for Form {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let caret = self.far.as_ref().map_or(0, |far| far.caret);
+        let (line, line_text) =
+            self.notes.as_ref().map_or((1, ""), |(text, _)| line_at(text, caret));
+        let line_text = line_text.to_owned();
         let notes = control("notes", Role::MultilineTextInput, "Notes");
         let notes = match self.notes.clone() {
             None => notes.aria_value("a\nb").child("a b"),
             Some((text, focus)) => notes
                 .track_focus(&focus)
-                .child(text.lines().next().unwrap_or_default().to_owned())
+                .on_key_down(cx.listener(Self::key_in_notes))
+                .when(self.far.is_some(), |notes| notes.max_w(px(400.)).truncate())
+                .child(line_text.clone())
                 .a11y_synthetic_children(move |notes| text_runs(&text, notes)),
         };
-        div()
+        let go_to_line = self.far.as_ref().map(|far| {
+            let field = control("go-to-line", Role::TextInput, "Go to line")
+                .track_focus(&far.line_focus)
+                .on_key_down(cx.listener(Self::key_in_line))
+                .aria_value(far.line.clone())
+                .child(format!("{} ", far.line));
+            let says = SharedString::from(format!("line {line}: {line_text}"));
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(row("Go to line", field))
+                .child(text!(id = "line", says))
+                .child(text!(id = "pressed", far.pressed.clone()))
+        });
+        let lists = self.far.as_ref().map(|far| Self::lists(far, cx));
+        let form = div()
             .id("main")
             .role(Role::Main)
             .size_full()
@@ -274,6 +440,17 @@ impl Render for Form {
                     )
                     .child(text!(id = "details-text", "Details text.")),
             )
+            .children(go_to_line);
+        match lists {
+            None => form.into_any_element(),
+            Some(lists) => div()
+                .size_full()
+                .flex()
+                .bg(rgb(0xffffff))
+                .child(form.w(px(480.)))
+                .child(lists.text_color(rgb(0x000000)))
+                .into_any_element(),
+        }
     }
 }
 

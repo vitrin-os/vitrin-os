@@ -41,10 +41,10 @@ import unittest
 
 import test_semantic_coverage as coverage
 from harness import IN_REALM_HOME, whole_realm_grant
+from test_semantic_coverage import LINES, document, notes_of
 
 from vitrin_os import NodeRole, NodeState, StaleEpoch, errors, type_into  # noqa: E402
 
-LINES = 7300
 #: One byte past what a `value` holds is enough; an edit at half is far past.
 EDITED = LINES // 2
 MIRROR_BYTES = 1 << 20
@@ -54,17 +54,6 @@ PAGE_BYTES = 16 * 1024
 WAIT_S = 60.0
 #: No node has changed for this long: the window is laid out.
 REST_S = 2.0
-
-
-def document(lines: int = LINES) -> str:
-    """60 bytes a line, two characters of them not ASCII."""
-    return "".join(f"{i:05d} The quick brown fox jumps over the lazy dog. éç abc\n"
-                   for i in range(lines))
-
-
-def notes_of(tree):
-    """The form's one multi-line field, "Notes". By role: GTK 4 exports no name for it."""
-    return tree.find("multiline_text_input")
 
 
 def runs_of(tree, node) -> list:

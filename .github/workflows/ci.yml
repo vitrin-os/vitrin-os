@@ -1448,9 +1448,12 @@ jobs:
     # shim, renders the page from what it measured, and diffs it against the
     # published copy: any drift fails. test_real_long_text.py (P2.2.9, #408)
     # runs here too, on the GTK 4 and GPUI apps, and so does the Qt Quick list
-    # of test_real_rows.py (P2.2.11, #415). The job runs in the image the
-    # toolkit pins name (VITRIN_TOOLKITS_RUNNER), and the container is allowed
-    # to make the namespaces a realm is.
+    # of test_real_rows.py (P2.2.11, #415). So does a gate of M2.4,
+    # test_real_no_scroll.py (P2.3.10, #411), on Firefox ESR, GTK 4 and GPUI:
+    # an agent reads and edits a long text and presses far rows, and never
+    # scrolls itself. The job runs in the image the toolkit pins name
+    # (VITRIN_TOOLKITS_RUNNER), and the container is allowed to make the
+    # namespaces a realm is.
     name: semantic-coverage (the five-toolkit matrix, regenerated and diffed)
     runs-on: ubuntu-latest
     container:
@@ -1531,10 +1534,14 @@ jobs:
 
       - name: Regenerate the matrix in realms
         working-directory: /work/tests/integration
+        # Not a container's default `sh`: the suite's status has to come through
+        # the pipe to `tee`, and that takes pipefail.
+        shell: bash
         run: |
           export VITRIN_CORE_BIN=/work/target/release/vitrind
           export VITRIN_C_SHIM_BIN=/work/shim-build/vitrin-shim
           export VITRIN_SEMANTIC_COVERAGE="${RUNNER_TEMP}/semantic-coverage.md"
+          export VITRIN_NO_SCROLL_RUNS=3
           export PYTHONPATH=/work/sdk/python/src
           mkdir -p /run/user/0
           # SYS_ADMIN stays. The confinement suites drop it, so that a realm's
@@ -1550,10 +1557,18 @@ jobs:
           # /etc cannot carry locked submounts (EINVAL). The suite unmounts
           # them in a mount namespace of its own: unmounted in the job's
           # container, they would take DNS from every step after this one.
+          log="${RUNNER_TEMP}/semantic-coverage.log"
+          status=0
           unshare --mount --propagation private sh -c '
             umount /etc/hosts /etc/hostname /etc/resolv.conf || true
             exec python3 -m unittest -v test_semantic_coverage test_real_long_text \
-              test_real_rows.RowsInQtQuick'
+              test_real_rows.RowsInQtQuick test_real_no_scroll' 2>&1 | tee "$log" || status=$?
+          {
+            echo "## An agent that never scrolls itself"
+            echo ""
+            sed -n 's/^.*\[no-scroll\]/-/p' "$log"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
       - name: The published page is the regenerated page
         run: diff -u docs/book/src/semantic-coverage.md "${RUNNER_TEMP}/semantic-coverage.md"
@@ -1952,7 +1967,7 @@ jobs:
         if: hashFiles('tests/integration/run.sh') != ''
         run: |
           missing=0
-          for gate in test_real_app.py test_real_capture_fidelity.py test_real_actuation.py test_real_deadman.py test_real_consent.py test_demo.py test_real_ransomware.py test_real_ssh_localhost.py test_real_semantic_firefox.py test_real_a11y_isolation.py test_real_semantic_delta_size.py test_real_node_stability.py test_real_epoch_cas.py test_real_native_tree.py; do
+          for gate in test_real_app.py test_real_capture_fidelity.py test_real_actuation.py test_real_deadman.py test_real_consent.py test_demo.py test_real_ransomware.py test_real_ssh_localhost.py test_real_semantic_firefox.py test_real_a11y_isolation.py test_real_semantic_delta_size.py test_real_node_stability.py test_real_epoch_cas.py test_real_native_tree.py test_real_no_scroll.py; do
             if [ ! -f "tests/integration/$gate" ]; then
               echo "::error::named milestone gate tests/integration/$gate is missing -- unittest discover would not collect it and this job would stay green with that milestone's evidence contributing nothing. Restore it, or retire it from run.sh's MILESTONE_GATES, this list, and tests/integration/README.md's gate table together."
               missing=1

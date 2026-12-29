@@ -427,8 +427,10 @@ struct vitrin_seat_replay {
 	 * replayed iff its own press was -- per button code, Wayland-style. */
 	uint32_t pressed[VITRIN_MAX_PRESSED_BUTTONS];
 	unsigned npressed;
-	/* A pointer event has been sent since the last `wl_pointer.frame`. */
+	/* A pointer event has been sent since the last `wl_pointer.frame`, and
+	 * whether it was a scroll: a scroll shares a frame with scrolls only. */
 	bool frame_pending;
+	bool frame_scrolls;
 
 	/* ---- the two version-2 pointer extensions (WS-E.4.2, issue #222) ----
 	 *
@@ -540,7 +542,15 @@ void vitrin_seat_handle_event(struct vitrin_shim *s, const uint8_t *frame, size_
  * every event would tell the app those were unrelated; batching per wire
  * dispatch reproduces the grouping the core actually had. So the frame is
  * emitted once per drained batch of core traffic, which is what this
- * function is called at the end of. */
+ * function is called at the end of.
+ *
+ * WITH ONE CUT: a scroll and anything else are never in one frame. The
+ * protocol allows it, and GTK 4 loses the scroll: at a frame's end GDK hands
+ * on the motion or button it holds, else the scroll, never both
+ * (gdk_wayland_seat_flush_frame_event, read in 4.22.4). An agent's move and
+ * scroll come one right after the other, so whenever this process was late to
+ * read them they shared a frame: in some 1 of 400 clicks on a far row of a
+ * GTK 4 list every wheel turn was lost (measured 2026-12-29, P2.3.10). */
 void vitrin_seat_frame_boundary(struct vitrin_shim *s);
 
 /* Detach listeners and free the keymap machinery. Idempotent, and safe

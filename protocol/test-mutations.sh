@@ -309,7 +309,7 @@ check_rejected get-egress-untyped-newid \
 # string into the trusted core's enforcement path -- which is the argument the
 # chokepoint compares against the grant's selector.
 check_rejected request-connect-host-without-bound \
-  's|summary="the host half of the grant'"'"'s net: selector, byte-exact, IPv6 literals WITHOUT brackets (max 253 bytes)"|summary="the host half of the grant'"'"'s net: selector, byte-exact, IPv6 literals WITHOUT brackets"|'
+  's|it is pinned to; IPv6 literals WITHOUT brackets (max 253 bytes)"|it is pinned to; IPv6 literals WITHOUT brackets"|'
 
 # `connected`: `fd` arguments are BARE -- name, type, summary and nothing
 # else. `allow-null` is legal only on string and object arguments, and a

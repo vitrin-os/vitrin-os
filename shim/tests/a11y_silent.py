@@ -93,6 +93,9 @@ INTROSPECTION = Gio.DBusNodeInfo.new_for_xml("""<node>
   <method name="GetExtents">
     <arg direction="in" type="u"/><arg direction="out" type="(iiii)"/>
   </method>
+  <method name="ScrollTo">
+    <arg direction="in" type="u"/><arg direction="out" type="b"/>
+  </method>
 </interface>
 </node>""")
 ACCESSIBLE, TEXT, COMPONENT = INTROSPECTION.interfaces
@@ -107,6 +110,7 @@ class App:
         self.nodes = {}
         self.regs = {}
         self.serial = 0
+        self.on_scroll_to = lambda path, kind: True  # whether to answer it
         root = self.add(None, "root", 75, "replay")
         frame = self.add(root, None, 23, "Replay")
         self.bar = self.add(frame, None, 63, "Navigation")
@@ -174,6 +178,9 @@ class App:
             inv.return_value(GLib.Variant("(s)", (text,)))
         elif method == "GetExtents":
             inv.return_value(GLib.Variant("((iiii))", (tuple(n["ext"]),)))
+        elif method == "ScrollTo":
+            if self.on_scroll_to(path, params.unpack()[0]):
+                inv.return_value(GLib.Variant("(b)", (True,)))
         else:
             inv.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)
 
@@ -222,6 +229,13 @@ class App:
 def app(client, cmd_path, acks_path, *client_args):
     conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
     replay = App(conn)
+
+    def scroll_to(path, kind):
+        with open(acks_path, "a") as f:
+            f.write("scroll_to %s %d\n" % (path, kind))
+        return replay.nodes[path]["name"] != "Extensions"  # a11y_reveal.py's mute
+
+    replay.on_scroll_to = scroll_to
     conn.call_sync("org.a11y.atspi.Registry", ROOT, "org.a11y.atspi.Socket", "Embed",
                    GLib.Variant("((so))", ((replay.me, ROOT),)), GLib.VariantType("((so))"),
                    Gio.DBusCallFlags.NONE, 5000, None)

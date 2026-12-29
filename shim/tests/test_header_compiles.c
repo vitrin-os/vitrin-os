@@ -110,6 +110,7 @@ static int sink = 0;
     X(vitrin_actuator_pointer_req_button)                                    \
     X(vitrin_actuator_pointer_req_scroll)                                    \
     X(vitrin_actuator_pointer_req_click_node)                                \
+    X(vitrin_actuator_pointer_req_reveal_node)                               \
     X(vitrin_actuator_text_req_type)                                         \
     X(vitrin_actuator_text_req_type_into)                                    \
     X(vitrin_shim_session_req_create_surface)                                \
@@ -140,6 +141,7 @@ static int sink = 0;
     X(vitrin_shim_seat_evt_gesture_swipe_update)                             \
     X(vitrin_shim_seat_evt_gesture_pinch_update)                             \
     X(vitrin_shim_seat_evt_gesture_end)                                      \
+    X(vitrin_shim_seat_evt_reveal_node)                                      \
     X(vitrin_launcher_req_launch)                                            \
     X(vitrin_launcher_evt_launched)                                          \
     X(vitrin_layout_focus_req_focus)                                         \

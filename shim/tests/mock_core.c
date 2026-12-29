@@ -76,6 +76,8 @@
  *   scroll vertical|horizontal V120          physical|emulated
  *   key KEYSYM             pressed|released  physical|emulated
  *   text physical|emulated UTF-8 REST OF LINE  (\n, \t, \\, \xNN escapes)
+ *   reveal physical|emulated FILE  (reveal_node with the hex key in FILE; the
+ *                                   script waits until FILE is there)
  *
  * WIRE BATCHING. Consecutive script events with no `delay` between them are
  * written to the socket in ONE `send`, and a `delay` is a flush. That is
@@ -151,6 +153,7 @@ enum input_kind {
 	INPUT_SCROLL,
 	INPUT_KEY,
 	INPUT_TEXT,
+	INPUT_REVEAL,
 };
 
 /* One line of an `--input` script, parsed up front so a malformed script is
@@ -164,7 +167,7 @@ struct input_event {
 	uint32_t axis;    /* scroll */
 	int32_t value120; /* scroll */
 	int delay_ms;     /* delay */
-	char text[MAX_INPUT_TEXT];
+	char text[MAX_INPUT_TEXT]; /* text; reveal: the key's file, then the key */
 	size_t text_len;
 };
 
@@ -800,6 +803,12 @@ static bool load_input_script(struct core *c, const char *path) {
 			ev->kind = INPUT_TEXT;
 			/* The rest of the line, verbatim -- spaces included. */
 			ev->text_len = unescape(save != NULL ? save : "", ev->text, sizeof(ev->text));
+		} else if (strcmp(verb, "reveal") == 0) {
+			char *os = strtok_r(NULL, " \t", &save);
+			ok = ok && save != NULL && *save != '\0' && parse_origin(os, &ev->origin);
+			ev->kind = INPUT_REVEAL;
+			/* The rest of the line: the file the key will be in. */
+			snprintf(ev->text, sizeof(ev->text), "%s", save != NULL ? save : "");
 		} else {
 			fprintf(stderr, "input script %s:%d: unknown verb '%s'\n", path, lineno, verb);
 			ok = false;
@@ -904,6 +913,19 @@ static void send_seat_event(struct core *c, const struct input_event *ev) {
 		}
 		break;
 	}
+	case INPUT_REVEAL: {
+		vitrin_shim_seat_evt_reveal_node_t m = {
+			.source_key = {.len = (uint32_t)ev->text_len, .data = (const uint8_t *)ev->text},
+			.origin = (vitrin_shim_seat_origin_t)ev->origin,
+		};
+		n = vitrin_shim_seat_evt_reveal_node_encode(&m, c->seat_id, buf, sizeof(buf));
+		if (n > 0) {
+			trace("EV seat_send n=%llu event=reveal_node origin=%s key=%.*s",
+				(unsigned long long)(c->seat_sends + 1), origin_name(ev->origin),
+				(int)ev->text_len, ev->text);
+		}
+		break;
+	}
 	case INPUT_DELAY:
 	default:
 		return;
@@ -924,6 +946,24 @@ static void send_seat_event(struct core *c, const struct input_event *ev) {
 	c->seat_sends++;
 }
 
+/* A `reveal`'s key, read from the file its script line names once the file is
+ * there: a node's key holds the bus name the app is given when it connects, so
+ * no script written beforehand can state one. Whoever writes the file renames
+ * it into place, so it is read whole or not at all. */
+static bool read_reveal_key(struct input_event *ev) {
+	FILE *f = fopen(ev->text, "r");
+	if (f == NULL) {
+		return false;
+	}
+	char key[sizeof(ev->text)];
+	size_t n = fread(key, 1, sizeof(key) - 1, f);
+	fclose(f);
+	memcpy(ev->text, key, n);
+	ev->text[n] = '\0';
+	ev->text_len = n;
+	return true;
+}
+
 /* Advance the script. Called once per poll iteration; playback is armed by
  * the shim's Nth commit and paced by the script's own `delay` entries. */
 static void pump_input(struct core *c) {
@@ -939,7 +979,12 @@ static void pump_input(struct core *c) {
 			(unsigned long long)c->commits, c->input_len);
 	}
 	while (c->input_next < c->input_len && now_ms() >= c->input_due_ms) {
-		const struct input_event *ev = &c->input[c->input_next++];
+		struct input_event *ev = &c->input[c->input_next];
+		if (ev->kind == INPUT_REVEAL && !read_reveal_key(ev)) {
+			c->input_due_ms = now_ms() + 20; /* its key is not there yet */
+			break;
+		}
+		c->input_next++;
 		if (ev->kind == INPUT_DELAY) {
 			/* A `delay` is the batch boundary: everything before it goes out
 			 * now, so the shim sees the pause the script asked for. */

@@ -15,8 +15,10 @@ Request opcodes (document order):
                              get_egress=4           (all since=2)
     vitrin_view:             capture_frame=0, observe_tree=1
                                                     (observe_tree since=2)
-    vitrin_actuator_pointer: move=0, button=1, scroll=2, click_node=3
-                                                    (click_node since=2)
+    vitrin_actuator_pointer: move=0, button=1, scroll=2, click_node=3,
+                             reveal_node=4
+                                                    (click_node, reveal_node
+                                                     since=2)
     vitrin_actuator_text:    type=0, type_into=1    (type_into since=2)
     vitrin_launcher:         launch=0               (since=2)
     vitrin_layout_focus:     focus=0                (since=2)
@@ -93,6 +95,7 @@ OP_TYPE = 0
 # The node-addressed siblings (P2.3.2; the SDK's half is P2.3.6), appended
 # after the version-1 primitives on the same facets.
 OP_CLICK_NODE = 3
+OP_REVEAL_NODE = 4
 OP_TYPE_INTO = 1
 # Four of vitrin_grant's five since="2" structural mints, in document order.
 # The fifth is `get_egress` (opcode 4), listed in the table above and
@@ -372,6 +375,17 @@ def encode_click_node(pointer_oid: int, *, node_id: int, expected_epoch: int) ->
         .put_uint(node_id)
         .put_uint(expected_epoch)
         .finish(pointer_oid, OP_CLICK_NODE)
+    )
+
+
+def encode_reveal_node(pointer_oid: int, *, node_id: int, expected_epoch: int) -> bytes:
+    """`vitrin_actuator_pointer.reveal_node` (since 2): ask the app to show a node."""
+    _validate_node_act(node_id, expected_epoch)
+    return (
+        MessageEncoder()
+        .put_uint(node_id)
+        .put_uint(expected_epoch)
+        .finish(pointer_oid, OP_REVEAL_NODE)
     )
 
 

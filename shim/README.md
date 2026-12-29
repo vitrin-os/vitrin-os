@@ -340,8 +340,8 @@ meson test -C build          # header-compiles, loader-independence, idle-inhibi
                              # xdg-conformance, focus-succession, wire-designation,
                              # designation-receive, designation-relay, inventories,
                              # a11y-private-bus, a11y-mirror-convergence,
-                             # a11y-silent-removals, a11y-held-frame, a11y-normalize-golden,
-                             # a11y-mirror-gtk4, a11y-toolkits
+                             # a11y-silent-removals, a11y-held-frame, a11y-reveal-node,
+                             # a11y-normalize-golden, a11y-mirror-gtk4, a11y-toolkits
 
 # Build the vendored wlroots from source (e.g. CI, or no system wlroots-0.19),
 # taking wlroots' own dependencies from the system:
@@ -541,6 +541,13 @@ replayed app under a mock core that answers every frame late. It fails if the
 bridge says its tree describes the frame (`mark_described`) while the shim
 still holds the frame callback the app waits for to draw what it has laid out,
 and if it never says so to an app that keeps asking for callbacks.
+
+`a11y-reveal-node` (P2.3.9) is [`tests/a11y_reveal.py`](tests/a11y_reveal.py):
+the same replayed app, asked through the mock core's `reveal_node` event to
+bring one of its nodes into view. It requires `Component.ScrollTo` to be called
+on exactly the node the key names and on nothing else, a key that names no node
+or is malformed to ask nobody, and an app that never answers to be asked no more
+than a fixed number of times.
 
 `a11y-mirror-gtk4` (P2.1.4) is
 [`tests/a11y_gtk4_converge.py`](tests/a11y_gtk4_converge.py): the same

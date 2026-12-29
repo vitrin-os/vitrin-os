@@ -474,7 +474,7 @@ pub(crate) enum PrincipalViolation {
     /// chain refuses must not learn that state by whether it dies.
     TreeVersionAhead { object_id: u32, since_version: u32 },
     /// `invalid_argument`: a node-addressed actuation (`click_node`,
-    /// `type_into`, P2.3.2) naming node id 0. Core-owned ids are nonzero
+    /// `reveal_node`, `type_into`; P2.3.2, P2.3.9) naming node id 0. Core-owned ids are nonzero
     /// (`docs/protocol/12-semantic-nodes.md`), so no tree a core serves
     /// holds it and a correct client never sends it: grammar, decided before
     /// the chokepoint like [`PrincipalViolation::ZeroVerbs`].
@@ -1534,6 +1534,24 @@ impl PrincipalServer {
                                         object_id,
                                         grant,
                                         UseKind::ClickNode(act),
+                                        ctx,
+                                        send,
+                                    );
+                                }
+                                // P2.3.9: the same grammar and the same
+                                // judgement; only what is delivered differs.
+                                pointer::requests::RevealNode::OPCODE => {
+                                    let (_, req) =
+                                        pointer::requests::RevealNode::decode(&msg.bytes, msg.fd)
+                                            .map_err(|source| PrincipalViolation::Malformed {
+                                            object_id,
+                                            source,
+                                        })?;
+                                    let act = node_act(object_id, req.node_id, req.expected_epoch)?;
+                                    return self.serve_facet_use(
+                                        object_id,
+                                        grant,
+                                        UseKind::RevealNode(act),
                                         ctx,
                                         send,
                                     );
@@ -10154,6 +10172,22 @@ pub(crate) mod tests {
                     expected_epoch: 1_000,
                 }
                 .encode(8),
+                "expected_epoch",
+            ),
+            (
+                pointer::requests::RevealNode {
+                    node_id: 0,
+                    expected_epoch: 0,
+                }
+                .encode(7),
+                "node_id 0",
+            ),
+            (
+                pointer::requests::RevealNode {
+                    node_id: 2,
+                    expected_epoch: 1_000,
+                }
+                .encode(7),
                 "expected_epoch",
             ),
         ] {

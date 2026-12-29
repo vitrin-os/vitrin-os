@@ -30,7 +30,10 @@ conditions.
 
 from __future__ import annotations
 
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
+
+if TYPE_CHECKING:
+    from .tree import Bounds
 
 __all__ = [
     "VitrinError",
@@ -41,6 +44,7 @@ __all__ = [
     "AmbiguousMatch",
     "NodeInvalidated",
     "StaleCursor",
+    "RevealFailed",
     "FatalError",
     "InvalidObject",
     "InvalidOpcode",
@@ -243,6 +247,43 @@ class StaleEpoch(VitrinError):
     def in_transition(self) -> bool:
         """Whether the core said the node is mid-move (``retry_after_epoch`` set)."""
         return self.retry_after_epoch != 0
+
+
+class RevealFailed(VitrinError):
+    """A node could not be brought into view, and nothing was clicked.
+
+    Raised by :meth:`~vitrin_os.client.Grant.reveal` and
+    :meth:`~vitrin_os.client.Grant.click` (P2.3.9) when the app was asked to
+    show the node and did not, and turning the wheel did not bring it into
+    view either, within the call's timeout. ``node_id`` is the node,
+    ``version`` the version of the last tree looked at, and ``bounds`` where
+    that tree has the node (``None`` when it gives no rectangle).
+
+    The view may well have scrolled on the way: what was tried is not undone.
+    It is not a :class:`GrantRefused`: the core refused nothing.
+    """
+
+    guidance: ClassVar[str] = (
+        "The app did not bring this element into view, and scrolling did not "
+        "either. Nothing was clicked. Observe again: the element may need "
+        "another way in (open its section, use a search field or the "
+        "keyboard). Do not repeat the same call unchanged."
+    )
+    retryable: ClassVar[bool] = False
+
+    def __init__(self, *, node_id: int, version: int, bounds: Bounds | None) -> None:
+        where = (
+            "has no bounds"
+            if bounds is None
+            else f"is at {bounds.x},{bounds.y} ({bounds.width}x{bounds.height})"
+        )
+        super().__init__(
+            f"node {node_id} could not be brought into view: at version {version} it {where}, "
+            "after the app was asked to show it and the wheel was turned"
+        )
+        self.node_id = node_id
+        self.version = version
+        self.bounds = bounds
 
 
 # ---------------------------------------------------------------------------

@@ -264,6 +264,8 @@ VitrinError
 ├── StaleCursor                 outline()/text(): the page before was of another tree version
 ├── StaleEpoch                  vitrin_grant.stale: the node changed since observed,
 │                               or is in transition; nothing was performed
+├── RevealFailed                a node could not be brought into view; nothing was
+│                               clicked
 ├── FatalError                  vitrin_handshake.error received; connection dead
 │   ├── InvalidObject ─ InvalidOpcode ─ InvalidArgument ─ Oversized ─
 │   ├── FdViolation ─ PreHandshake ─ VersionUnsupported ─ AuthFailed ─
@@ -332,6 +334,50 @@ lost its authority raises its `GrantRefused` subclass, never `StaleEpoch`.
 the false-reject rate that P2.3.7 measures, and the PRD's own pseudocode
 leaves the retry to the agent. `StaleEpoch.retryable` is `False` for the same
 reason: the old act on the old epoch will be refused again.
+
+### A node that is not on screen: `reveal` and `click`
+
+A tree holds nodes that are not on screen, and `click_node` answers `stale` for
+one, because the core never clicks where a node is not. `grant.click` brings the
+node into view first when it has to:
+
+```python
+obs = grant.observe_tree()
+pay = obs.tree.find("button", "Pay now")
+grant.click(pay, expected_epoch=obs.epoch)
+```
+
+For a node whose click point is in view that is `actuate(click(pay.id), ...)` and
+nothing else. For another it first does what `grant.reveal(node,
+expected_epoch=...)` does, until that point is in view. `reveal` sends one
+`reveal_node`, which asks the app to scroll, and then observes until the node's
+bounds stand still in view. The app's own answer is worth nothing (some toolkits
+say "done" and scroll nothing), so nobody reports one. When a quarter of
+`timeout` (10 seconds by default) has passed and the node has not moved, as in
+GTK 4 and Qt 6, the SDK turns the wheel: `move` and `scroll` requests, sized by
+the bounds in the tree and checked after each step. They are ordinary uses of the
+grant and are recorded as what they are.
+
+`reveal` returns the observation the node is in view in. Act on the node at that
+observation's `epoch`, since the old one is stale once the node moved.
+
+- **`RevealFailed`**: neither way worked within `timeout`. Nothing was clicked.
+  The view stays where it was scrolled to.
+- **`StaleEpoch`**: the node is not the one that was observed. The SDK raises it
+  itself when scrolling changed what names the node: a list may draw another row
+  into the same widgets, and its "Delete" button then has the same id and is for
+  something else.
+- Any refusal of a use is raised as itself. Only `RateLimited` is waited out,
+  within `timeout`: a use over the rate was not performed.
+
+"In view" is judged inside the view and inside every scrolling container the
+tree names, so a row hidden under the edge of a list is out of view. A web page's
+scrolling box that the tree calls a plain container cannot be told from any
+other. Only nodes of the tree can be revealed: a row a virtual list has not made
+has no id.
+
+`actuate(reveal(node.id), expected_epoch=...)` is the bare request, for a caller
+that wants to wait and look for itself.
 
 **The PRD's lines are running code.** `examples/prd-18/steps_4_5.py` carries
 §18 steps 4 and 5 verbatim. `tests/test_prd_18.py` cuts the same lines out

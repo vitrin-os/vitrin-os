@@ -444,6 +444,9 @@ jobs:
         #   * `integration`'s in-transition gate (P2.3.4), which filters
         #     `unittest discover` to `test_real_in_transition.py` and
         #     asserts `Ran N` with N >= 1 the same way, for the same reason.
+        #   * `integration`'s reveal gate (P2.3.9), which filters
+        #     `unittest discover` to `test_real_reveal_node.py` and asserts
+        #     `Ran N` with N >= 3, its three apps, for the same reason.
         #   * `integration`'s epoch/CAS gate (★P2.3.7), which filters
         #     `unittest discover` to `test_real_epoch_cas.py` and asserts
         #     `Ran N` with N >= 1 the same way, for the same reason.
@@ -1971,7 +1974,7 @@ jobs:
           # check on a file no one had claimed to write. The extraction below
           # is anchored to array ENTRIES (two-space indent, then the name) so
           # a comment can never nominate a gate.
-          for gate in test_real_trust_band.py test_two_realms.py test_layout.py test_input_switch.py test_attention.py test_real_clipboard.py test_screenshot.py test_real_gestures.py test_real_confinement.py test_launch.py test_shell.py test_real_seccomp.py test_real_powerbox.py test_real_grants_panel.py test_real_egress.py test_real_egress_pin.py test_real_egress_prompts.py test_real_node_text.py test_real_node_capture.py test_real_in_transition.py test_nested_window.py test_real_a11y_confinement.py; do
+          for gate in test_real_trust_band.py test_two_realms.py test_layout.py test_input_switch.py test_attention.py test_real_clipboard.py test_screenshot.py test_real_gestures.py test_real_confinement.py test_launch.py test_shell.py test_real_seccomp.py test_real_powerbox.py test_real_grants_panel.py test_real_egress.py test_real_egress_pin.py test_real_egress_prompts.py test_real_node_text.py test_real_node_capture.py test_real_in_transition.py test_real_reveal_node.py test_nested_window.py test_real_a11y_confinement.py; do
             if [ ! -f "tests/integration/$gate" ]; then
               echo "::error::named property gate tests/integration/$gate is missing -- unittest discover would not collect it and this job would stay green with that property's evidence contributing nothing. Restore it, or retire it from run.sh's PROPERTY_GATES, this list, and tests/integration/README.md's gate table together."
               missing=1
@@ -1993,7 +1996,7 @@ jobs:
             test_real_confinement.py test_launch.py test_shell.py \
             test_real_seccomp.py test_real_powerbox.py test_real_grants_panel.py test_real_egress.py \
             test_real_egress_pin.py test_real_egress_prompts.py test_real_node_text.py test_real_node_capture.py \
-            test_real_in_transition.py test_nested_window.py \
+            test_real_in_transition.py test_real_reveal_node.py test_nested_window.py \
             test_real_a11y_confinement.py \
             | sort -u)
           if [ "$runsh_gates" != "$ci_gates" ]; then
@@ -2513,6 +2516,41 @@ jobs:
             exit 1
           fi
           echo "Node-capture gate: ${ran} test(s) actually ran"
+
+      - name: Install GTK 4 for the reveal gate
+        # The distribution's own GTK 4 and its introspection data; the Python
+        # bindings came with the shim's build dependencies.
+        if: hashFiles('tests/integration/run.sh') != ''
+        run: sudo apt-get install -y -qq gir1.2-gtk-4.0 python3-gi
+
+      - name: "Reveal an off-screen node, P2.3.9 (real vitrind -> real vitrin-shim -> Firefox, GTK 4 -> SDK click)"
+        # tests/integration/test_real_reveal_node.py: one SDK call clicks a
+        # button far below the fold. In Firefox the app scrolls it into view
+        # and the flight recorder holds no `scroll`; in GTK 4, which cannot be
+        # asked, the SDK turns the wheel; and an app that takes neither is a
+        # typed error within the timeout and no click. The app itself says
+        # which button was clicked. A property gate, not a milestone gate.
+        # Same browser, same FAIL-not-skip rule as the steps above, and
+        # `Ran N >= 3`: one test per app. The three take under two minutes,
+        # most of it booting Firefox and the wait of the third.
+        if: hashFiles('tests/integration/run.sh') != ''
+        timeout-minutes: 10
+        env:
+          VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
+        run: |
+          log="${RUNNER_TEMP}/reveal-node.log"
+          PYTHONPATH="$PWD/sdk/python/src" VITRIN_REPO="$PWD" \
+            python3 -m unittest discover -s tests/integration -p 'test_real_reveal_node.py' -v \
+            2>&1 | tee "$log"
+          status="${PIPESTATUS[0]}"
+          { echo "## Reveal an off-screen node"; echo ""; grep '^\[reveal-node\]' "$log" || true; } >> "$GITHUB_STEP_SUMMARY"
+          [ "$status" -eq 0 ] || exit "$status"
+          ran="$(sed -n 's/^Ran \([0-9][0-9]*\) test.*/\1/p' "$log" | tail -1)"
+          if [ -z "$ran" ] || [ "$ran" -lt 3 ]; then
+            echo "::error::the reveal gate collected ${ran:-no} test(s), not its three: the name filter matched too little, so this step held less than it says. Restore tests/integration/test_real_reveal_node.py under that name, or retire this step in the same commit."
+            exit 1
+          fi
+          echo "Reveal gate: ${ran} test(s) actually ran"
 
       - name: Keep the transition measurement
         if: always() && hashFiles('tests/integration/run.sh') != ''

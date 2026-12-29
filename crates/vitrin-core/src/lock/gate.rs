@@ -661,6 +661,7 @@ impl LockScreen {
             | SeatInputKind::Scroll { .. }
             | SeatInputKind::Button { .. }
             | SeatInputKind::Text { .. }
+            | SeatInputKind::RevealNode { .. }
             | SeatInputKind::RelativeMotion { .. }
             | SeatInputKind::GestureBegin { .. }
             | SeatInputKind::GestureSwipeUpdate { .. }
@@ -2161,6 +2162,9 @@ mod tests {
             }),
             phys(SeatInputKind::Text {
                 text: "hi".to_string(),
+            }),
+            phys(SeatInputKind::RevealNode {
+                source_key: b"k".to_vec(),
             }),
             phys(SeatInputKind::RelativeMotion {
                 dx: 1.0,

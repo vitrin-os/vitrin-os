@@ -17,6 +17,7 @@ The public shape mirrors PRD Document 2 section 18:
     frame = grant.observe()
     obs = grant.observe_tree()
     node = obs.tree.find(role="button", name="Search")
+    grant.click(node, expected_epoch=obs.epoch)
     grant.pointer.click(x, y)
     grant.text.type("hello\\n")
 """
@@ -28,8 +29,8 @@ import os
 from collections import deque
 from typing import Callable, Iterable, NoReturn
 
-from . import messages, png, protocol
-from .actions import Click, NodeAct, TypeInto
+from . import messages, png, protocol, viewport
+from .actions import Click, NodeAct, Reveal, TypeInto
 from .errors import (
     ConnectionClosed,
     MalformedTree,
@@ -190,6 +191,8 @@ class _ViewProxy(_Proxy):
         # core keeps the versions it served per view object (P2.2.4), so the
         # cache that asks with one lives here too.
         self._tree_cache = TreeCache()
+        # The size of the last frame captured, which is the view's.
+        self._size: tuple[int, int] | None = None
 
     def _handle_event(self, event: Event) -> None:
         if isinstance(event, FrameReadyEvent):
@@ -703,7 +706,9 @@ class Grant(_Proxy):
         PRD Doc 2 §18 step 5: ``grant.actuate(click(node.id),
         expected_epoch=obs.epoch)``. ``action`` is a
         :func:`~vitrin_os.actions.click` (``click_node`` on the pointer facet,
-        needs ``actuate.pointer``) or a :func:`~vitrin_os.actions.type_into`
+        needs ``actuate.pointer``), a :func:`~vitrin_os.actions.reveal`
+        (``reveal_node``, the same facet and verb; :meth:`reveal` is the call
+        that also waits for the node) or a :func:`~vitrin_os.actions.type_into`
         (``type_into`` on the text facet, needs ``actuate.text``).
         ``expected_epoch`` is the version of the tree the node was found in:
         the act is performed only if that node is still as it was then, and
@@ -725,6 +730,11 @@ class Grant(_Proxy):
                 self.pointer.id, node_id=action.node_id, expected_epoch=expected_epoch
             )
             verb = Verb.ACTUATE_POINTER
+        elif isinstance(action, Reveal):
+            frame = messages.encode_reveal_node(
+                self.pointer.id, node_id=action.node_id, expected_epoch=expected_epoch
+            )
+            verb = Verb.ACTUATE_POINTER
         elif isinstance(action, TypeInto):
             frame = messages.encode_type_into(
                 self.text.id,
@@ -734,7 +744,9 @@ class Grant(_Proxy):
             )
             verb = Verb.ACTUATE_TEXT
         else:
-            raise TypeError(f"actuate takes click(...) or type_into(...), not {action!r}")
+            raise TypeError(
+                f"actuate takes click(...), reveal(...) or type_into(...), not {action!r}"
+            )
         self._conn._send(frame)
         self._conn._barrier(self)
         # Every node-addressed act answered `stale` is answered, in request
@@ -753,6 +765,64 @@ class Grant(_Proxy):
                 retry_after_epoch=stale.retry_after_epoch,
                 grant_id=self.id,
             )
+
+    def reveal(
+        self, node: Node | NodeRef, *, expected_epoch: int, timeout: float = 10.0
+    ) -> TreeObservation:
+        """Bring ``node`` into view, and return the tree it is in view in.
+
+        Asks the app with one ``reveal_node`` at ``expected_epoch``, the
+        version of the tree the node was found in, and then observes until
+        the node's bounds stand still in view. An app that does not answer
+        that (GTK 4 and Qt 6 do not) gets the wheel instead: ordinary ``move``
+        and ``scroll`` requests, sized by the bounds the tree gives and
+        checked after each step. Everything sent is an ordinary use of this
+        grant, so it needs ``observe`` and ``actuate.pointer``, and a use that
+        is over the rate is repeated after the wait its refusal names.
+
+        In view means inside the view and inside every scrolling container
+        the tree names (:mod:`vitrin_os.viewport`). ``obs.epoch`` of the
+        returned observation is the epoch to act on the node at: the one the
+        agent had is stale once the node moved.
+
+        Raises :class:`~vitrin_os.errors.RevealFailed` when neither way
+        brought the node into view within ``timeout`` seconds;
+        :class:`~vitrin_os.errors.StaleEpoch` when the node is not as the
+        agent observed it, also when scrolling made it so (a list may draw
+        another row into the same widgets); and the typed
+        :class:`~vitrin_os.errors.GrantRefused` when the core refused a use.
+        The view stays where it was scrolled to in every case.
+        """
+        return viewport.bring_into_view(
+            self, node.id, expected_epoch=expected_epoch, timeout=timeout
+        )
+
+    def click(
+        self, node: Node | NodeRef, *, expected_epoch: int, timeout: float = 10.0
+    ) -> None:
+        """Click ``node``, bringing it into view first when it is out of it.
+
+        For a node in view this is ``actuate(click(node.id),
+        expected_epoch=...)`` and nothing else. For one whose click point is
+        not in view, it is what :meth:`reveal` does, until that point is in
+        view, and then the click at the version the node got there at. Like
+        :meth:`actuate` it clicks at most once and never repeats a click the
+        core answered ``stale``. A use over the rate was not performed, so
+        that one is repeated, within ``timeout``.
+
+        Raises what :meth:`actuate` and :meth:`reveal` raise. Nothing was
+        clicked when it raises. The first call on a grant that has captured
+        no frame captures one, because the view's size is on no other event.
+        """
+        viewport.click_node(self, node.id, expected_epoch=expected_epoch, timeout=timeout)
+
+    def _tree_since(self, version: int) -> Tree:
+        """The newest tree this view was served, if it is no older than
+        ``version``; else a new one."""
+        cache = self._view._tree_cache
+        if cache.version and cache.version >= version:
+            return cache.tree
+        return self.observe_tree(accept_synthetic=cache.accept_synthetic).tree
 
     # -- layout --------------------------------------------------------------
 
@@ -896,6 +966,7 @@ class Grant(_Proxy):
             )
         frame = self._conn._verify_frame(view._frames.popleft())
         frame._grant = self
+        view._size = (frame.width, frame.height)
         return frame
 
     def observe_tree(self, *, accept_synthetic: bool = False) -> TreeObservation:

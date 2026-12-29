@@ -1627,8 +1627,8 @@ impl ConsentGrab {
                 }
                 Gate::Consume
             }
-            // Text, which physical intake never produces but which would be
-            // human-aimed if it ever did. Relative motion and a gesture's
+            // Text and a reveal, which physical intake never produces but which
+            // would be human-aimed if it ever did. Relative motion and a gesture's
             // begin and updates join it: a human answering a consent card is
             // not driving the app, and a consumed begin starts nothing, so its
             // updates and its end are dropped by the router's own pairing
@@ -1648,6 +1648,7 @@ impl ConsentGrab {
             // Exhaustive by intent: a new input kind must be classified
             // here rather than defaulting to reaching the app mid-prompt.
             SeatInputKind::Text { .. }
+            | SeatInputKind::RevealNode { .. }
             | SeatInputKind::RelativeMotion { .. }
             | SeatInputKind::GestureBegin { .. }
             | SeatInputKind::GestureSwipeUpdate { .. }

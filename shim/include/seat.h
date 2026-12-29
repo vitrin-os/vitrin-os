@@ -331,13 +331,14 @@ const char *vitrin_origin_name(struct vitrin_origin o);
  * it means the next appended event grows the array by construction -- PROVIDED
  * the derivation still names the last opcode. Nothing in the generated header
  * can say whether it does, so seat.c pins `VITRIN_MESSAGE_COUNT` instead: an
- * event appended after `gesture_end` fails the build THERE, and sends the
- * maintainer back here before anything can index `delivered[]` with it.
+ * event appended after `reveal_node` (P2.3.9, the last one now) fails the
+ * build THERE, and sends the maintainer back here before anything can index
+ * `delivered[]` with it.
  *
  * An earlier version of this comment claimed seat.c `_Static_assert`ed that
- * gesture_end really was the last opcode. It did not, and the gap was a real
+ * gesture_end, the last opcode then, really was it. It did not, and the gap was a real
  * out-of-bounds write rather than a documentation slip -- see seat.c. */
-#define VITRIN_SEAT_EVENT_SLOTS ((unsigned)VITRIN_SHIM_SEAT_EVT_GESTURE_END_OPCODE + 1u)
+#define VITRIN_SEAT_EVENT_SLOTS ((unsigned)VITRIN_SHIM_SEAT_EVT_REVEAL_NODE_OPCODE + 1u)
 
 /* One keycode slot's binding. `held` is what keeps the FIFO recycler from
  * pulling a keycode out from under a key the app still believes is down. */

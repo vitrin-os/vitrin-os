@@ -2334,6 +2334,68 @@ durable rungs is E3.7's. It recalls no descriptor. It adds no panel to a plain
 `--headless` session, which has no keyboard to raise one. It adds no last-used
 time and no history. Its limits are published in `docs/book/src/limits.md`.
 
+### D-054 — An off-screen node is brought into view by a request of its own, `reveal_node`; the core reports no outcome, and the SDK turns the wheel when the app does not answer
+
+**Status:** accepted (2026-12-28), append-only. **Executes** the P2.3.9 row of
+[02-phase-2-semantic-epochs.md](02-phase-2-semantic-epochs.md) §2 E2.3
+([#409](https://github.com/vitrin-os/vitrin-os/issues/409)). Decisions 1 to 4 are
+the issue's own; 5 and 6 were taken while building it.
+
+**The question.** A tree holds nodes that are not on screen, and `click_node`
+answers `stale` for one, because the core never clicks where a node is not. That
+rule stays. What was missing is the step before it.
+
+**What was measured first.** AT-SPI's `Component.ScrollTo` moved the page in
+Firefox ESR 140 and Chromium 159. GTK 4.22.4 answered `NotSupported`, and Qt 6
+does not implement it. AccessKit's adapter answers success with no handler behind
+it. So the app can be asked, and its answer cannot be believed.
+
+**Decision 1: a request of its own.** `vitrin_actuator_pointer.reveal_node`
+(since 2), appended after `click_node`, and one `vitrin_shim_seat.reveal_node`
+event to deliver it. A hidden step of `click_node` was rejected: scrolling changes
+what the person at the screen sees, so it is judged, refused and recorded under
+its own name. It needs no new verb: `actuate_pointer` already covers `scroll`.
+
+**Decision 2: it is judged as `click_node` is.** Authority, then the
+compare-and-swap, then the rate bucket, at the one enforcement site. The one
+difference is that a node with no point in the view is what it is for. Under a
+`node:` grant a target outside the subtree is refused `not_granted`.
+
+**Decision 3: no outcome on the wire.** The shim ignores what the app answers,
+and the IDL says that an admitted `reveal_node` proves nothing. What shows that a
+node came into view is its bounds in a later tree. An event that carried the
+toolkit's answer was rejected: agents would build on it, and it lies.
+
+**Decision 4: the fallback is in the SDK, and it is ordinary `scroll`.** The core
+gains no scrolling logic. The wheel steps are judged and recorded as what they
+are. When they fail too, the SDK raises `RevealFailed` and clicks nothing.
+
+**Decision 5: the event carries the node's own `source_key` back to the shim.**
+The shim gave each record that key (bus name and object path), and it keeps no
+table of what it pushed. A core-owned id would have made it keep one. The key is
+opaque to the core, and only a key the latched tree holds, on one record alone, is
+ever sent; a node without such a key is admitted and nothing is delivered, which
+the caller sees as an app that did not answer. It crosses as lower-case hex
+because the wire's strings are UTF-8 without NUL and the key is neither.
+
+**Decision 6: the SDK compares the node itself after a scroll.** A scroll gives
+the node a new epoch, so the click after it is compared at the version the node
+came into view at. The agent's own epoch no longer guards anything between. A
+list that draws its next rows into the same widgets would turn "Delete" for one
+row into "Delete" for another, with the same id. So the SDK compares everything
+the core holds a node stale over, except where it is, with what the agent
+observed, and raises `StaleEpoch` on a difference. This is a second copy of the
+rule in `crates/vitrin-core/src/semantic/naming.rs`, written from
+[07-vitrin_actuator_pointer.md](../protocol/07-vitrin_actuator_pointer.md).
+Repeating the click by itself after a `stale` was rejected, as in P2.3.6.
+
+**What this entry does not do.** A row a virtual list has not made has no node,
+and so nothing to name here: that is P2.2.11
+([#415](https://github.com/vitrin-os/vitrin-os/issues/415)). The SDK knows a
+scrolling container by its role; a web page's scrolling box that the tree calls a
+plain container is not one it can tell, so a node hidden under the edge of such a
+box counts as in view.
+
 ---
 
 ## Part B — Open questions (PRD §20), with owners and decide-by gates

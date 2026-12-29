@@ -851,7 +851,8 @@
 
       Version 2 also defines one event beside resolved and refused:
       stale, the epoch-staleness answer to a node-addressed actuation
-      (vitrin_actuator_pointer.click_node, vitrin_actuator_text.type_into).
+      (vitrin_actuator_pointer.click_node and reveal_node,
+      vitrin_actuator_text.type_into).
       It was this list's last seam and has landed; it is a new event, not
       a refused code, because retry_after_ms cannot express an epoch.
     </description>
@@ -1083,7 +1084,8 @@
       <description summary="a node-addressed actuation was not performed: its target is not as observed">
         The compare-and-swap answer. Sent for one node-addressed actuation
         under this grant - vitrin_actuator_pointer.click_node or
-        vitrin_actuator_text.type_into - that the grant authorized but the
+        reveal_node, or vitrin_actuator_text.type_into - that the grant
+        authorized but the
         core did not perform, because the target is not as an act at the
         request's expected_epoch requires: the tree no longer holds the
         node, or the node's epoch is later than expected_epoch, or the node
@@ -1091,8 +1093,10 @@
         in_transition: its bounds are a reading of a move, not where it
         will be), whatever its epoch, or the node offers the act nothing
         (click_node: no point of it in the view; type_into: it is not the
-        tree's one focused node). Nothing of the actuation was delivered:
-        never part of a click, never part of the text. The core never holds
+        tree's one focused node; reveal_node asks nothing more of the node
+        and is never answered stale for this). Nothing of the actuation was
+        delivered: never part of a click, never part of the text, and the
+        app was not asked to scroll. The core never holds
         an actuation until a node settles: it refuses, and says when to
         come back.
 
@@ -2195,7 +2199,8 @@
         Version 2 carries three text properties, confidence
         (0x8000), reserved for E2.4 as P2.1.1 required, and source_key
         (0x8001), the shim's own name for the source node, which the core
-        uses to keep node identity across trees (P2.2.1). Value 0 is
+        uses to keep node identity across trees (P2.2.1) and hands back to
+        the shim that sent it in vitrin_shim_seat.reveal_node. Value 0 is
         invalid. Entries are appended, never renumbered, like every enum
         here.
       </description>
@@ -2270,11 +2275,13 @@
       duration and easing, interpolated server-side) as sibling requests;
       these primitives stay valid forever.
 
-      Version 2 adds the first such sibling, click_node: a click addressed
-      to a node of the view's semantic tree rather than to a pixel, under
-      compare-and-swap on the epoch the agent observed. It is the one
-      request on this interface that can detect a stale observation, and
-      it answers one with vitrin_grant.stale rather than clicking.
+      Version 2 adds the first such siblings, both addressed to a node of
+      the view's semantic tree rather than to a pixel, under
+      compare-and-swap on the epoch the agent observed: click_node, which
+      clicks the node, and reveal_node, which asks the app to scroll it
+      into view. They are the two requests on this interface that can
+      detect a stale observation, and each answers one with
+      vitrin_grant.stale rather than acting.
 
       CURSOR MODEL. Each principal has exactly one virtual pointer per
       realm it holds pointer authority over, and this facet is that
@@ -2406,6 +2413,67 @@
         primitives above. stale is not coalesced.
       </description>
       <arg name="node_id" type="uint" summary="core-owned id of the node to click, as observe_tree serves it; nonzero"/>
+      <arg name="expected_epoch" type="uint" summary="the tree version at which the agent observed the node"/>
+    </request>
+
+    <request name="reveal_node" since="2">
+      <description summary="ask the app to bring a node into view, if it is as the agent observed it">
+        Asks the app to scroll node node_id of the semantic tree of this
+        grant's realm view into view, under compare-and-swap on
+        expected_epoch. A tree holds nodes that are not on screen, and
+        click_node answers stale for one, because the core never clicks
+        where a node is not. This request is how an agent brings such a
+        node there first. Fire-and-forget: an admitted reveal_node produces
+        no wire acknowledgement.
+
+        It is a request of its own and never a hidden step of click_node:
+        scrolling changes what the person at the screen sees, so it is
+        judged, refused and recorded under its own name.
+
+        node_id and expected_epoch mean what they mean on click_node, and
+        so does the comparison: the app is asked if and only if the view's
+        tree holds the node now, the node's epoch is at most
+        expected_epoch, and the node is not in transition. Otherwise
+        nothing is delivered and the request is answered by
+        vitrin_grant.stale. A node_id of 0, and an expected_epoch above the
+        view's current epoch, are fatal invalid_argument on the same terms.
+        THE ONE DIFFERENCE: a node with no point in the view is what this
+        request is for, so it is never answered stale for having none. A
+        node that is already in view is a legal target too.
+
+        WHAT IS DELIVERED: one vitrin_shim_seat.reveal_node event, which
+        names the source node to the shim that described it, by the
+        source_key the shim gave its record
+        (docs/protocol/12-semantic-nodes.md). The shim asks the app's own
+        accessibility support to scroll. The core moves no pointer, presses
+        nothing and moves no focus: this principal's pointer stays where it
+        was. A node whose record carries no source_key, or one that another
+        record of the tree carries too, cannot be named to the shim: the
+        request is admitted and nothing is delivered.
+
+        AN ADMITTED reveal_node PROVES NOTHING. Not every toolkit can
+        scroll to a node, and one that cannot may still say that it did, so
+        the core reports no outcome, not even the toolkit's own answer.
+        What shows that the node came into view is its bounds in a later
+        tree. A scroll moves the node, and so its epoch: the agent observes
+        again, finds the node's bounds inside the view, and clicks at that
+        version, since a click at the version it observed before the scroll
+        is stale. When the bounds do not arrive, the agent can still turn
+        the wheel (scroll), which is judged and recorded as what it is.
+
+        Only a node of the tree can be revealed. A row that a virtualized
+        list has not made has no node, and so no id to name here.
+
+        ORDER, and every refusal, are click_node's: authority first, then
+        staleness; under a node: grant a target outside the granted
+        subtree, or no longer in the tree, is refused not_granted and never
+        compared; stale is not coalesced. What the app scrolls to show a
+        node is usually a container around it, so under a node: grant
+        content outside the granted subtree can move with it. That widens
+        nothing the grant covers, which is still the subtree's rectangles,
+        read at each use.
+      </description>
+      <arg name="node_id" type="uint" summary="core-owned id of the node to bring into view, as observe_tree serves it; nonzero"/>
       <arg name="expected_epoch" type="uint" summary="the tree version at which the agent observed the node"/>
     </request>
 
@@ -3471,6 +3539,13 @@
       ground. What would reopen each is recorded in this repository's
       decision log rather than here, because a wire can say what it
       carries but cannot say what evidence would change it.
+
+      VERSION 2 LATER APPENDED A SIXTH, reveal_node, and it is the one
+      event here the shim does not replay as input: it asks the app to
+      scroll one of its own nodes into view. It is on this interface
+      because it is delivered as every actuation is, in order with the
+      motion, buttons and text around it, and because a principal's
+      actuator caused it, which is what origin says.
     </description>
 
     <event name="motion">
@@ -3755,6 +3830,36 @@
       <arg name="origin" type="uint" enum="origin" summary="who caused this event"/>
     </event>
 
+    <event name="reveal_node" since="2">
+      <description summary="ask the app to scroll one of its nodes into view">
+        The delivery half of vitrin_actuator_pointer.reveal_node. The shim
+        asks the app to scroll the named node into view, through whatever
+        accessibility support the app has. It replays no input for it, and
+        the pointer does not move.
+
+        THE NODE IS NAMED BY ITS source_key, the shim's own name for it:
+        the bytes the shim put on the node's record in a tree it pushed
+        (docs/protocol/12-semantic-nodes.md), handed back unchanged. The
+        core never reads them and invents none, so a shim needs no memory
+        of which tree or which record an id came from. They are opaque
+        bytes and may hold a NUL, which a string argument may not, so they
+        travel as hex: two lowercase digits a byte, high digit first.
+
+        A shim that holds no node by that key now, or whose app cannot
+        scroll to one, does nothing. That is not an error on either side,
+        and no answer is owed: the agent reads the node's bounds in a later
+        tree. A key is only ever a name from this connection, so a shim
+        MUST look it up among the nodes it holds and MUST NOT act on one it
+        does not find.
+
+        Version 2 defines no physical source of this event, so a version-2
+        core emits it with origin emulated only. The tag is mandatory here
+        as everywhere on this interface.
+      </description>
+      <arg name="source_key" type="string" summary="the node's source_key, in lowercase hex (max 510 bytes)"/>
+      <arg name="origin" type="uint" enum="origin" summary="who caused this event"/>
+    </event>
+
     <enum name="key_state">
       <description summary="key states"/>
       <entry name="released" value="0" summary="key released"/>
@@ -3973,8 +4078,8 @@
         the one that gains the output and the one that loses it, because
         each one's stacking changed (D-018(5)). An agent holding a node
         reference into either from an earlier observation is answered
-        vitrin_grant.stale on its next click_node or type_into. The no-op
-        focus moves nothing.
+        vitrin_grant.stale on its next click_node, reveal_node or
+        type_into. The no-op focus moves nothing.
 
         Focus is rate-limited by the grant's max_event_rate like every
         other use, which is what stops a holder from flickering the output
@@ -4098,8 +4203,8 @@
         (D-018(5)), at the act and before the app has answered the
         configure with a single frame. An agent holding a node reference
         from an earlier observation is therefore answered
-        vitrin_grant.stale on its next click_node or type_into, rather than
-        acting at coordinates the arrangement has already moved. A
+        vitrin_grant.stale on its next click_node, reveal_node or
+        type_into, rather than acting at coordinates the arrangement has already moved. A
         set_fullscreen that changes no size moves nothing: windowed never
         does, and fullscreen at the size the realm already has does not.
 

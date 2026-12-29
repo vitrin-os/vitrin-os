@@ -466,6 +466,11 @@ pub(crate) enum SeatInputKind {
     /// reaches `session::route_seat` and the shim's virtual seat.
     Text { text: String },
 
+    /// Ask the app to scroll one of its nodes into view (P2.3.9): the shim's
+    /// own name for the node, which the core hands back unread. Agent-only on
+    /// [`Self::Text`]'s terms: only the chokepoint mints it.
+    RevealNode { source_key: Vec<u8> },
+
     /// Pointer motion as a **delta**, in view pixels — the class every
     /// pointing device on a bare-metal seat actually produces (WS-E.4.2,
     /// issue #222).
@@ -620,6 +625,10 @@ pub(crate) enum SeatDeliveryKind {
     Text {
         text: String,
     },
+    /// The wire twin of [`SeatInputKind::RevealNode`]; hex on the wire.
+    RevealNode {
+        source_key: Vec<u8>,
+    },
     /// The wire twin of [`SeatInputKind::RelativeMotion`], widened to 24.8
     /// fixed-point for [`Self::Motion`]'s sub-pixel reason.
     RelativeMotion {
@@ -677,6 +686,7 @@ impl SeatDelivery {
             SeatDeliveryKind::Scroll { .. } => "scroll",
             SeatDeliveryKind::Key { .. } => "key",
             SeatDeliveryKind::Text { .. } => "text",
+            SeatDeliveryKind::RevealNode { .. } => "reveal_node",
             SeatDeliveryKind::RelativeMotion { .. } => "relative_motion",
             SeatDeliveryKind::GestureBegin { .. } => "gesture_begin",
             SeatDeliveryKind::GestureSwipeUpdate { .. } => "gesture_swipe_update",
@@ -729,6 +739,13 @@ impl SeatDelivery {
             .encode(seat_object_id),
             SeatDeliveryKind::Text { text } => seat::events::Text {
                 text: text.clone(),
+                origin: self.origin,
+            }
+            .encode(seat_object_id),
+            SeatDeliveryKind::RevealNode { source_key } => seat::events::RevealNode {
+                // A key is opaque bytes and may hold a NUL, which a wire
+                // string may not (IDL `reveal_node`).
+                source_key: source_key.iter().map(|b| format!("{b:02x}")).collect(),
                 origin: self.origin,
             }
             .encode(seat_object_id),
@@ -2585,6 +2602,9 @@ impl<H: PreemptionHook> InputRouter<H> {
                 }
             },
             SeatInputKind::Text { text } => SeatDeliveryKind::Text { text },
+            // Addressed to a node, not to a place: no geometry, and the
+            // seat's pointer stays where it is.
+            SeatInputKind::RevealNode { source_key } => SeatDeliveryKind::RevealNode { source_key },
 
             SeatInputKind::Motion { x, y } => {
                 // The delivery half of the freeze sampled at the top of this
@@ -4858,6 +4878,19 @@ pub(crate) mod tests {
             let (_, ev) = seat::events::Text::decode(&bytes, None::<std::os::fd::OwnedFd>).unwrap();
             assert_eq!(ev.origin, origin);
             assert_eq!(ev.text, "héllo→世界");
+
+            // The key's bytes as hex, NUL and all.
+            let bytes = deliver(
+                &mut router,
+                SeatInputKind::RevealNode {
+                    source_key: b":1.7\0/a\xff".to_vec(),
+                },
+            )
+            .encode(SEAT_ID);
+            let (_, ev) =
+                seat::events::RevealNode::decode(&bytes, None::<std::os::fd::OwnedFd>).unwrap();
+            assert_eq!(ev.origin, origin);
+            assert_eq!(ev.source_key, "3a312e37002f61ff");
         }
     }
 
@@ -4901,6 +4934,12 @@ pub(crate) mod tests {
                     "key",
                 ),
                 (SeatInputKind::Text { text: "x".into() }, "text"),
+                (
+                    SeatInputKind::RevealNode {
+                        source_key: b"k".to_vec(),
+                    },
+                    "reveal_node",
+                ),
             ] {
                 let delivery = deliver(kind);
                 assert_eq!(delivery.event_label(), label);

@@ -13,8 +13,10 @@ Request opcodes (document order):
     vitrin_grant:            get_launcher=0, get_layout_focus=1,
                              get_layout_arrange=2, get_powerbox=3,
                              get_egress=4           (all since=2)
-    vitrin_view:             capture_frame=0, observe_tree=1
-                                                    (observe_tree since=2)
+    vitrin_view:             capture_frame=0, observe_tree=1,
+                             request_rows=2
+                                                    (observe_tree, request_rows
+                                                     since=2)
     vitrin_actuator_pointer: move=0, button=1, scroll=2, click_node=3,
                              reveal_node=4
                                                     (click_node, reveal_node
@@ -61,7 +63,9 @@ Event opcodes (document order):
                                                     (stale since=2)
     vitrin_consent:          state=0
     vitrin_view:             frame_ready=0 (fd_count=1), tree_ready=1
-                             (fd_count=1; since=2)
+                             (fd_count=1; since=2), rows_ready=2
+                             (fd_count=1; since=2), rows_unavailable=3
+                             (since=2)
     vitrin_launcher:         launched=0                  (since=2)
     vitrin_powerbox:         designated=0 (fd_count=1), refused=1
                                                         (both since=2)
@@ -88,6 +92,7 @@ OP_GET_REALM = 0
 OP_REQUEST_GRANT = 0
 OP_CAPTURE_FRAME = 0
 OP_OBSERVE_TREE = 1
+OP_REQUEST_ROWS = 2
 OP_MOVE = 0
 OP_BUTTON = 1
 OP_SCROLL = 2
@@ -196,6 +201,33 @@ def encode_observe_tree(view_oid: int, *, since_version: int, options: int) -> b
         .put_uint(since_version)
         .put_uint(options)
         .finish(view_oid, OP_OBSERVE_TREE)
+    )
+
+
+def encode_request_rows(
+    view_oid: int, *, cookie: int, node_id: int, first: int, count: int
+) -> bytes:
+    """`vitrin_view.request_rows` — ask the app for rows of a list (since=2).
+
+    Reply-bearing, with three terminals: ``rows_ready``, ``rows_unavailable``
+    or ``refused(observe, ...)``. What the server would answer with a fatal
+    ``invalid_argument`` is refused here instead.
+    """
+    if node_id == 0:
+        raise ValueError("request_rows names a node, and 0 is none")
+    if not 1 <= count <= protocol.MAX_ROWS_PER_REQUEST:
+        raise ValueError(
+            f"request_rows asks for 1 to {protocol.MAX_ROWS_PER_REQUEST} rows, not {count}"
+        )
+    if first < 0 or first + count > protocol.MAX_ROW_END:
+        raise ValueError(f"request_rows cannot ask for {count} rows from {first} on")
+    return (
+        MessageEncoder()
+        .put_uint(cookie)
+        .put_uint(node_id)
+        .put_uint(first)
+        .put_uint(count)
+        .finish(view_oid, OP_REQUEST_ROWS)
     )
 
 
@@ -633,6 +665,29 @@ class TreeReadyEvent:
     flags: int
 
 
+@dataclass(frozen=True)
+class RowsReadyEvent:
+    """vitrin_view.rows_ready — rows an app handed over; owns the received fd.
+
+    ``cookie`` is that of the ``request_rows`` it answers, and ``version`` the
+    view's epoch value when the core took the answer from the app.
+    """
+
+    cookie: int
+    fd: int
+    size: int
+    version: int
+
+
+@dataclass(frozen=True)
+class RowsUnavailableEvent:
+    """vitrin_view.rows_unavailable — an admitted ``request_rows`` that brought
+    no rows; ``reason`` is a :class:`~vitrin_os.protocol.RowsFailure`."""
+
+    cookie: int
+    reason: int
+
+
 Event = (
     ErrorEvent
     | DoneEvent
@@ -644,6 +699,8 @@ Event = (
     | ConsentStateEvent
     | FrameReadyEvent
     | TreeReadyEvent
+    | RowsReadyEvent
+    | RowsUnavailableEvent
     | LaunchedEvent
     | DesignatedEvent
     | PowerboxRefusedEvent
@@ -717,6 +774,15 @@ def _decode_tree_ready(dec: MessageDecoder, fd: int | None) -> TreeReadyEvent:
     return TreeReadyEvent(fd=fd, size=dec.uint(), version=dec.uint(), flags=dec.uint())
 
 
+def _decode_rows_ready(dec: MessageDecoder, fd: int | None) -> RowsReadyEvent:
+    assert fd is not None  # guaranteed by the fd_expected check in decode_event
+    return RowsReadyEvent(cookie=dec.uint(), fd=fd, size=dec.uint(), version=dec.uint())
+
+
+def _decode_rows_unavailable(dec: MessageDecoder, fd: int | None) -> RowsUnavailableEvent:
+    return RowsUnavailableEvent(cookie=dec.uint(), reason=dec.uint())
+
+
 def _decode_designated(dec: MessageDecoder, fd: int | None) -> DesignatedEvent:
     assert fd is not None  # guaranteed by the fd_expected check in decode_event
     return DesignatedEvent(
@@ -747,7 +813,12 @@ _EVENT_DECODERS: dict[
         2: (False, _decode_stale),
     },
     "vitrin_consent": {0: (False, _decode_consent_state)},
-    "vitrin_view": {0: (True, _decode_frame_ready), 1: (True, _decode_tree_ready)},
+    "vitrin_view": {
+        0: (True, _decode_frame_ready),
+        1: (True, _decode_tree_ready),
+        2: (True, _decode_rows_ready),
+        3: (False, _decode_rows_unavailable),
+    },
     "vitrin_launcher": {0: (False, _decode_launched)},
     # `designated` is the second fd-bearing event this SDK decodes, and the
     # only one whose fd is handed on to the caller rather than consumed.

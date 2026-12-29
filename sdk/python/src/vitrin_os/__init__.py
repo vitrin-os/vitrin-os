@@ -43,6 +43,10 @@ from .errors import (
     ResourceExhausted,
     RevealFailed,
     Revoked,
+    RowsBusy,
+    RowsFailed,
+    RowsTimedOut,
+    RowsUnavailable,
     ServerContractViolation,
     StaleCursor,
     StaleEpoch,
@@ -77,6 +81,7 @@ from .protocol import (
     Persistence,
     PowerboxRefusal,
     Refusal,
+    RowsFailure,
     Verb,
 )
 from .tree import (
@@ -133,6 +138,11 @@ __all__ = [
     "Row",
     "Gap",
     "Stopped",
+    # rows an app was asked for and did not hand over (Grant.rows, P2.5.7)
+    "RowsUnavailable",
+    "RowsTimedOut",
+    "RowsBusy",
+    "RowsFailed",
     # errors
     "VitrinError",
     "ConnectionClosed",
@@ -182,6 +192,7 @@ __all__ = [
     "Persistence",
     "Outcome",
     "Refusal",
+    "RowsFailure",
     "ConsentState",
     "ErrorCode",
     "Format",

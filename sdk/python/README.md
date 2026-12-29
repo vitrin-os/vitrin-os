@@ -285,6 +285,8 @@ VitrinError
 │                               or is in transition; nothing was performed
 ├── RevealFailed                a node could not be brought into view; nothing was
 │                               clicked
+├── RowsUnavailable             rows(): the app can be asked for its rows, and none came
+│   └── RowsTimedOut ─ RowsBusy ─ RowsFailed         (vitrin_view.rows_unavailable, §5.3)
 ├── FatalError                  vitrin_handshake.error received; connection dead
 │   ├── InvalidObject ─ InvalidOpcode ─ InvalidArgument ─ Oversized ─
 │   ├── FdViolation ─ PreHandshake ─ VersionUnsupported ─ AuthFailed ─
@@ -411,19 +413,41 @@ for row in page.rows:
 print(page.state, page.total)    # partial 500: a page of a list is not the list
 ```
 
-Rows that are in the tree are taken from it, and nothing is sent. For others the
-SDK turns the wheel over the list, a little less than what is shown each time,
-and joins what it sees by the rows two windows share. **That scrolls what the
-person sees, and an endless feed may load more.** The steps are ordinary `move`
-and `scroll` uses of `actuate_pointer`, recorded as what they are. A grant
-without that verb gets what the tree holds. 500 rows took 14 s in GTK 4 and 36 s
-in Firefox. Afterwards the list is put back where it was.
+Rows that are in the tree are taken from it, and nothing is sent. The others come
+in one of two ways, and the SDK picks:
+
+1. **The app hands them over** (`request_rows`). It is asked for its own data, so
+   nothing on screen moves and `observe` is enough. Few apps can be asked yet:
+   it takes one that describes itself through version 2 of `vitrin-semantic-v1`
+   ([page 15](../../docs/protocol/15-vitrin-semantic-v1.md)), as
+   `examples/native-demo` does.
+2. **The SDK turns the wheel** over the list of any other app, a little less than
+   what is shown each time, and joins what it sees by the rows two windows share.
+   **That scrolls what the person sees, and an endless feed may load more.** The
+   steps are ordinary `move` and `scroll` uses of `actuate_pointer`, recorded as
+   what they are. A grant without that verb gets what the tree holds. 500 rows
+   took 14 s in GTK 4 and 36 s in Firefox. Afterwards the list is put back where
+   it was.
+
+A row the app handed over has `drawn` `False`. It is there to be read: its nodes
+have no `bounds`, their ids name nothing in the view, and an act on one is
+answered as for a node that is gone. To act on such a row, bring it on screen,
+and act on the node it then has:
+
+```python
+row = page.rows[-1]
+found = grant.find_row(contacts, row.text, first=row.index, put_back=False)
+```
+
+An app that can be asked and does not answer raises **`RowsTimedOut`** after some
+seconds, which the core counts. The SDK does not turn the wheel over such an app
+on its own.
 
 What a result says:
 
 | | |
 |---|---|
-| `rows` | each with `index` (from 0), `text`, `node`, `nodes` (the row and all in it) and `epoch`, the version it was read at and the one to act on it at |
+| `rows` | each with `index` (from 0), `text`, `node`, `nodes` (the row and all in it), `epoch`, the version it was read at and the one to act on it at, and `drawn` |
 | `state` | of the **list**. `complete`: these are all of its rows, by the app's own total. `unknown`: it was read from end to end, and the app gives no total to check that with. `partial`: it has, or may have, others |
 | `missing` | the rows that were asked for and not read, as `Gap(first, end)` |
 | `next` | the `first` to go on with, `None` when nothing is left. A loop over the pages also ends at a `stopped` read, whose `next` is the first row that is missing |
@@ -443,6 +467,8 @@ takes over half a second to read, can still miss one: the core refuses what is
 sent during it, and the read goes on after.
 
 `grant.find_row(contacts, "Ada Lovelace")` stops at the first row that says so.
+It always turns the wheel for rows that are not in the tree: a row is looked for
+to act on it, and for that it has to be on screen.
 `match` is the whole text of the row or of a node in it, or a callable that gets
 the `Row`. To act on the row, leave the list there:
 

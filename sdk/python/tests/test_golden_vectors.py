@@ -22,6 +22,8 @@ from vitrin_os.messages import (
     FrameReadyEvent,
     LaunchedEvent,
     PowerboxRefusedEvent,
+    RowsReadyEvent,
+    RowsUnavailableEvent,
     TreeReadyEvent,
     decode_event,
 )
@@ -369,6 +371,41 @@ def test_golden_tree_ready_decodes_through_the_sdk_table() -> None:
     # descriptor is a contract violation, not a tree.
     with pytest.raises(ServerContractViolation, match="fd count"):
         decode_event("vitrin_view", opcode, vectors.GOLDEN_TREE_READY[HEADER_SIZE:], fd=None)
+
+
+def test_golden_rows_messages_match_the_sdk_codec() -> None:
+    encoded = messages.encode_request_rows(5, cookie=9, node_id=5, first=7000, count=200)
+    assert encoded == vectors.GOLDEN_REQUEST_ROWS
+
+    ready = vectors.GOLDEN_ROWS_READY
+    assert unpack_header(ready) == (5, len(ready), 2, 1)
+    event = decode_event("vitrin_view", 2, ready[HEADER_SIZE:], fd=99)
+    assert event == RowsReadyEvent(cookie=9, fd=99, size=70, version=3)
+    with pytest.raises(ServerContractViolation, match="fd count"):
+        decode_event("vitrin_view", 2, ready[HEADER_SIZE:], fd=None)
+
+    unavailable = vectors.GOLDEN_ROWS_UNAVAILABLE
+    assert unpack_header(unavailable) == (5, len(unavailable), 3, 0)
+    event = decode_event("vitrin_view", 3, unavailable[HEADER_SIZE:], fd=None)
+    assert event == RowsUnavailableEvent(cookie=9, reason=protocol.RowsFailure.TIMED_OUT)
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        {"node_id": 0},
+        {"count": 0},
+        {"count": 4097},
+        {"first": -1},
+        {"first": 0xFFFFFFFF, "count": 1},
+    ],
+)
+def test_request_rows_refuses_what_is_fatal_before_the_wire(wrong) -> None:
+    asked = {"cookie": 1, "node_id": 5, "first": 0, "count": 1}
+    messages.encode_request_rows(5, **asked)
+    messages.encode_request_rows(5, **asked | {"first": 0xFFFFFFFE})
+    with pytest.raises(ValueError):
+        messages.encode_request_rows(5, **asked | wrong)
 
 
 def test_golden_payloads_decode_through_the_independent_deserializer() -> None:

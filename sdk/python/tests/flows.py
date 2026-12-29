@@ -131,6 +131,21 @@ def tree_ready_frame(*, size: int, version: int, flags: int = 0) -> bytes:
     return frame(VIEW_ID, 1, u32(size) + u32(version) + u32(flags), fd_count=1)
 
 
+def request_rows_frame(*, cookie: int, node_id: int, first: int, count: int) -> bytes:
+    """`vitrin_view.request_rows` — request opcode 2, since version 2."""
+    return frame(VIEW_ID, 2, u32(cookie) + u32(node_id) + u32(first) + u32(count))
+
+
+def rows_ready_frame(*, cookie: int, size: int, version: int) -> bytes:
+    """`vitrin_view.rows_ready` — event opcode 2, fd_count 1."""
+    return frame(VIEW_ID, 2, u32(cookie) + u32(size) + u32(version), fd_count=1)
+
+
+def rows_unavailable_frame(*, cookie: int, reason: int) -> bytes:
+    """`vitrin_view.rows_unavailable` — event opcode 3."""
+    return frame(VIEW_ID, 3, u32(cookie) + u32(reason))
+
+
 def get_launcher_frame(facet_id: int = LAUNCHER_ID) -> bytes:
     """`vitrin_grant.get_launcher` — request opcode 0, since version 2."""
     return frame(GRANT_ID, 0, u32(facet_id))

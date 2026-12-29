@@ -308,6 +308,21 @@ OBSERVE_OPTIONS_MASK = int(ObserveOptions.ACCEPT_SYNTHETIC)
 TREE_FLAGS_MASK = int(TreeFlags.DELTA | TreeFlags.SYNTHETIC)
 
 
+class RowsFailure(enum.IntEnum):
+    """vitrin_view.rows_failure — why an ADMITTED ``request_rows`` brought no
+    rows. Never an authority answer: those are ``vitrin_grant.refused``."""
+
+    #: The app does not hand over the rows of this node, or of any.
+    NOT_OFFERED = 1
+    #: It did not answer in time, or still owes an answer that ran out.
+    TIMED_OUT = 2
+    #: Too many are unanswered, on this connection or on this view.
+    BUSY = 3
+    #: The node is not in the view's tree, or left it meanwhile.
+    GONE = 4
+    INTERNAL = 5
+
+
 class NodeRole(enum.IntEnum):
     """vitrin_view.node_role — AccessKit 0.25.2's ``Role``, one to one.
 
@@ -574,6 +589,13 @@ MAX_NODE_PROPERTIES = 64
 #: Over the whole tree, unknown ids included.
 MAX_TREE_PROPERTIES = 8 * MAX_TREE_NODES
 MAX_NODE_STRING_BYTES = 4096
+
+# vitrin_view.request_rows: how many rows one request may ask for, what the
+# last place asked for may not pass, and where the ids of rows that are not
+# drawn begin (no node of a view's tree has one from there on).
+MAX_ROWS_PER_REQUEST = 4096
+MAX_ROW_END = 0xFFFFFFFF
+UNDRAWN_ID_MIN = 0x80000000
 
 
 class ButtonState(enum.IntEnum):

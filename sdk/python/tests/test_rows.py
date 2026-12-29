@@ -32,6 +32,9 @@ from vitrin_os import (
     Preempted,
     RateLimited,
     Revoked,
+    RowsBusy,
+    RowsFailed,
+    RowsTimedOut,
     Stopped,
     Tree,
     TreeObservation,
@@ -52,7 +55,8 @@ HAND_S = 0.5  # how long the core holds an act off after a hand was there
 class App:
     """A grant over a realm that shows one virtualized list.
 
-    ``log`` is every pointer request in order, with the time it came at.
+    ``log`` is every pointer request in order, with the time it came at, and
+    ``asks`` every request for rows, as ``(first, count)``.
     """
 
     id = 7
@@ -96,6 +100,10 @@ class App:
         self.scoped = how.get("scoped", False)
         self.effective_verbs = how.get("verbs", Verb.OBSERVE | Verb.ACTUATE_POINTER)
         self.at_step = how.get("at_step")  # called after each wheel event
+        #: What the app does when it is asked for rows (:func:`_handing`):
+        #: ``None`` for one that cannot be asked, as most.
+        self.hands = how.get("hands")
+        self.asks: list[tuple[int, int]] = []
 
         self.now = 0.0
         self.start = float(how.get("start", 0))
@@ -251,6 +259,12 @@ class App:
             self._last = tree
         return TreeObservation(self._last, self.version)
 
+    def _ask_rows(self, node_id: int, first: int, count: int):
+        assert node_id == LIST_ID and 1 <= count <= 4096
+        self._spend(Verb.OBSERVE)
+        self.asks.append((first, count))
+        return self.hands(self, first, count) if self.hands else None
+
     def _judge(self, what: tuple) -> None:
         if self.refuses is not None:
             raise self.refuses
@@ -317,6 +331,28 @@ def build(*given: Node) -> Tree:
     )
 
 
+def _handing(most: int = 4096, total: bool = True, upto: float = math.inf):
+    """An app that hands over its rows, at most ``most`` at a time and none
+    from ``upto`` on, and says how many there are, or not."""
+
+    def hands(app: App, first: int, count: int):
+        end = min(first + min(count, most), len(app.texts), max(first, upto))
+        base = 0x80000001
+        rows = [
+            replace(
+                _plain(base + at, NodeRole.LIST_ITEM, None, (), app.texts[place]),
+                position_in_set=place,
+            )
+            for at, place in enumerate(range(first, end), 1)
+        ]
+        listed = _plain(base, NodeRole.LIST, None, tuple(row.id for row in rows))
+        app.version += 1
+        said = replace(listed, size_of_set=len(app.texts) if total else None)
+        return build(said, *rows), app.version
+
+    return hands
+
+
 def _numbers(result) -> list[int]:
     return [int(row.text.split()[-1]) for row in result.rows]
 
@@ -375,6 +411,127 @@ def test_without_the_pointer_a_list_nothing_is_known_of_is_partial(monkeypatch) 
     assert app.log == [] and len(result.rows) == 8
     assert result.state is Completeness.PARTIAL and result.missing == (Gap(None, None),)
     assert {row.index for row in result.rows} == {None}
+
+
+# ---------------------------------------------------------------------------
+# From the app itself (P2.5.7).
+# ---------------------------------------------------------------------------
+
+
+def test_rows_that_are_not_drawn_come_from_the_app_with_observe_alone(monkeypatch) -> None:
+    app = App(monkeypatch, 10_000, verbs=Verb.OBSERVE, hands=_handing())
+    result = app.rows(app.listed(), first=7000, count=200)
+    assert [row.text for row in result.rows] == [f"Row {n}" for n in range(7000, 7200)]
+    assert [row.index for row in result.rows] == list(range(7000, 7200))
+    assert app.asks == [(7000, 200)] and app.log == [], "one ask, and no act"
+    assert (result.missing, result.next, result.stopped) == ((), 7200, None)
+    assert result.total == 10_000 and result.state is Completeness.PARTIAL and result.put_back
+    for row in result.rows:
+        assert not row.drawn and row.node.bounds is None and row.epoch == app.version
+        assert row.node.id not in app.observe_tree().tree, "nothing in the view to act on"
+
+
+def test_rows_that_are_drawn_are_not_asked_for(monkeypatch) -> None:
+    app = App(monkeypatch, hands=_handing())
+    assert _numbers(app.rows(app.listed(), first=3, count=5)) == [3, 4, 5, 6, 7]
+    assert app.asks == []
+
+    # The rows in the tree are 48 to 61: what is around them is asked for.
+    app = App(monkeypatch, start=1000, hands=_handing())
+    result = app.rows(app.listed())
+    assert _numbers(result) == list(range(120)) and result.state is Completeness.COMPLETE
+    assert app.asks == [(0, 48), (62, 58)] and app.log == []
+    assert [row.index for row in result.rows if row.drawn] == list(range(48, 62))
+    assert all((row.node.bounds is not None) is row.drawn for row in result.rows)
+
+
+def test_an_app_that_hands_over_less_is_asked_again_from_where_it_stopped(monkeypatch) -> None:
+    app = App(monkeypatch, 1000, hands=_handing(most=30))
+    result = app.rows(app.listed(), first=500, count=100)
+    assert _numbers(result) == list(range(500, 600)) and result.missing == ()
+    assert app.asks == [(500, 100), (530, 70), (560, 40), (590, 10)] and app.log == []
+
+
+def test_a_long_list_is_asked_for_in_parts_the_wire_can_carry(monkeypatch) -> None:
+    app = App(monkeypatch, 10_000, hands=_handing())
+    result = app.rows(app.listed(), count=10_000)
+    assert len(result.rows) == 10_000 and result.state is Completeness.COMPLETE
+    assert app.asks == [(12, 4096), (4108, 4096), (8204, 1796)]
+
+
+def test_a_list_whose_rows_give_no_place_is_read_from_the_app_alone(monkeypatch) -> None:
+    # Nothing says where the rows in the tree belong, and the app's own do.
+    app = App(monkeypatch, places=False, total=False, start=1000, hands=_handing(total=False))
+    result = app.rows(app.listed())
+    assert [row.index for row in result.rows] == list(range(120)) and app.log == []
+    assert not any(row.drawn for row in result.rows)
+    assert result.state is Completeness.UNKNOWN and result.total is None, "nobody gave a total"
+    assert app.asks == [(0, 200), (120, 80)], "the second finds the end"
+
+
+def test_an_app_that_cannot_be_asked_is_walked(monkeypatch) -> None:
+    app = App(monkeypatch)
+    _whole(app, app.rows(app.listed()))
+    assert app.asks == [(12, 108)] and app.turns(), "asked once, and then the wheel"
+
+
+@pytest.mark.parametrize("places", [True, False])
+def test_what_an_app_does_not_hand_over_is_walked_for(monkeypatch, places) -> None:
+    app = App(monkeypatch, 200, places=places, hands=_handing(upto=100))
+    result = app.rows(app.listed())
+    _whole(app, result)
+    assert result.state is Completeness.COMPLETE and app.turns()
+    # With no places the app's rows cannot be joined to what the wheel shows.
+    assert any(not row.drawn for row in result.rows) is places
+
+
+def test_the_apps_later_word_on_how_long_the_list_is_counts(monkeypatch) -> None:
+    app = App(monkeypatch, 400, hands=_handing())
+    listed = app.listed()
+    observe = app.observe_tree
+
+    def then(app: App, first: int, count: int):
+        app.texts = [f"Row {n}" for n in range(to)]
+        return _handing()(app, first, count)
+
+    for to in (300, 350):
+        app.hands = then
+        tree = observe()
+        app.observe_tree = lambda tree=tree, **_: tree  # the app has not drawn since
+        result = app.rows(listed, first=200, count=200)
+        assert _numbers(result) == list(range(200, to)) and result.total == to
+        assert result.missing == () and result.next is None and app.log == []
+
+
+@pytest.mark.parametrize("error", [RowsTimedOut, RowsBusy, RowsFailed])
+def test_an_app_that_does_not_answer_is_an_error_and_not_a_walk(monkeypatch, error) -> None:
+    def hands(app: App, first: int, count: int):
+        raise error(node_id=LIST_ID, first=first, count=count)
+
+    app = App(monkeypatch, hands=hands)
+    with pytest.raises(error) as caught:
+        app.rows(app.listed())
+    assert (caught.value.node_id, caught.value.first, caught.value.count) == (LIST_ID, 12, 108)
+    assert app.log == [] and len(app.asks) == 1
+
+
+def test_asking_over_the_rate_is_waited_for_and_ends_in_time(monkeypatch) -> None:
+    app = App(monkeypatch, 1000, budget=2.0, rate=2.0, hands=_handing(most=100))
+    result = app.rows(app.listed(), count=1000)
+    assert len(result.rows) == 1000 and app.log == []
+
+    app = App(monkeypatch, 1000, budget=2.0, rate=2.0, hands=_handing(most=10))
+    result = app.rows(app.listed(), count=1000, timeout=10.0)
+    assert result.stopped is Stopped.TIMEOUT and app.log == [] and app.now < 11
+    read = len(result.rows)
+    assert _numbers(result) == list(range(read)) and result.missing == (Gap(read, 1000),)
+
+
+def test_find_row_asks_for_nothing(monkeypatch) -> None:
+    # A row is looked for to act on it, and for that it has to be on screen.
+    app = App(monkeypatch, hands=_handing())
+    found = app.find_row(app.listed(), "Row 47")
+    assert found.row.index == 47 and found.row.drawn and app.asks == [] and app.turns()
 
 
 # ---------------------------------------------------------------------------

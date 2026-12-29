@@ -112,6 +112,32 @@ def test_an_appended_refusal_fails_the_guidance_check() -> None:
     assert problems[0].startswith(f"appended_by_this_test ({next_value}):"), problems
 
 
+def test_every_rows_failure_has_its_result() -> None:
+    """``vitrin_view.rows_failure``: each entry is what conventions section 5.3
+    says it is to an agent, and the errors of its own say what to do."""
+    path = ".//interface[@name='vitrin_view']/enum[@name='rows_failure']/entry"
+    entries = ET.parse(IDL).getroot().findall(path)
+    results = {}
+    for entry in entries:
+        error = errors.rows_error_by_reason(
+            int(entry.get("value")), node_id=5, first=7000, count=200, version=3
+        )
+        results[entry.get("name")] = type(error)
+        if isinstance(error, errors.RowsUnavailable):
+            own = vars(type(error))
+            assert own["guidance"].strip() and isinstance(own["retryable"], bool)
+            assert "rows 7000 to 7199 of node 5" in str(error)
+    assert results == {
+        "not_offered": type(None),
+        "timed_out": errors.RowsTimedOut,
+        "busy": errors.RowsBusy,
+        "gone": errors.NodeInvalidated,
+        "internal": errors.RowsFailed,
+    }
+    with pytest.raises(errors.ServerContractViolation):
+        errors.rows_error_by_reason(len(entries) + 1, node_id=5, first=0, count=1, version=1)
+
+
 # Keyed by IDL wire name and held to the IDL's own name set below, so this
 # table cannot drift silently either: an appended refusal fails here until
 # somebody decides whether retrying it is right.

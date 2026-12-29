@@ -855,7 +855,8 @@ class Grant(_Proxy):
         ``observe`` and moves nothing on screen (P2.5.7). A row it hands over
         is not ``drawn``: its nodes have no bounds and are not in the view's
         tree, so nothing can act on them before the row is on screen
-        (:meth:`find_row` with ``put_back=False`` brings it there).
+        (:meth:`find_row` with ``put_back=False`` brings it there). One call
+        takes as much from an app as a tree may hold and is then ``full``.
 
         Most apps cannot be asked. For those the wheel is turned over the list,
         one step at a time, and what each step shows is joined to what was
@@ -923,9 +924,10 @@ class Grant(_Proxy):
         """
         return listwalk.find_row(self, node.id, match, first, timeout, put_back)
 
-    def _ask_rows(self, node_id: int, first: int, count: int) -> tuple[Tree, int] | None:
-        """One ``request_rows``: the rows the app hands over and the version
-        they were taken at, or ``None`` when it does not hand over this list's.
+    def _ask_rows(self, node_id: int, first: int, count: int) -> tuple[Tree, int, int] | None:
+        """One ``request_rows``: the rows the app hands over, the version they
+        were taken at and the bytes they came in, or ``None`` when it does not
+        hand over this list's.
 
         A use of ``observe`` like :meth:`observe_tree`, refused the same way.
         It blocks until the terminal, which the core owes within seconds
@@ -959,7 +961,7 @@ class Grant(_Proxy):
         if isinstance(answer, RowsReadyEvent):
             payload = self._conn._take_payload(answer.fd, answer.size, "rows_ready")
             rows = decode_rows(payload, first=first, count=count, version=answer.version)
-            return rows, answer.version
+            return rows, answer.version, answer.size
         error = rows_error_by_reason(
             answer.reason,
             node_id=node_id,

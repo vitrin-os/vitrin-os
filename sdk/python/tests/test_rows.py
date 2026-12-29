@@ -43,6 +43,7 @@ from vitrin_os import (
     viewport,
 )
 from vitrin_os.client import Grant
+from vitrin_os.protocol import MAX_TREE_BYTES, MAX_TREE_NODES
 from vitrin_os.tree import _count_rows
 
 VIEW = Bounds(0, 0, 400, 300)
@@ -331,9 +332,9 @@ def build(*given: Node) -> Tree:
     )
 
 
-def _handing(most: int = 4096, total: bool = True, upto: float = math.inf):
+def _handing(most: int = 4096, total: bool = True, upto: float = math.inf, size: int = 1000):
     """An app that hands over its rows, at most ``most`` at a time and none
-    from ``upto`` on, and says how many there are, or not."""
+    from ``upto`` on, in ``size`` bytes, and says how many there are, or not."""
 
     def hands(app: App, first: int, count: int):
         end = min(first + min(count, most), len(app.texts), max(first, upto))
@@ -348,7 +349,7 @@ def _handing(most: int = 4096, total: bool = True, upto: float = math.inf):
         listed = _plain(base, NodeRole.LIST, None, tuple(row.id for row in rows))
         app.version += 1
         said = replace(listed, size_of_set=len(app.texts) if total else None)
-        return build(said, *rows), app.version
+        return build(said, *rows), app.version, size
 
     return hands
 
@@ -436,11 +437,12 @@ def test_rows_that_are_drawn_are_not_asked_for(monkeypatch) -> None:
     assert _numbers(app.rows(app.listed(), first=3, count=5)) == [3, 4, 5, 6, 7]
     assert app.asks == []
 
-    # The rows in the tree are 48 to 61: what is around them is asked for.
+    # The rows in the tree are 48 to 61: what is around them is asked for, and
+    # the row at each seam once more.
     app = App(monkeypatch, start=1000, hands=_handing())
     result = app.rows(app.listed())
     assert _numbers(result) == list(range(120)) and result.state is Completeness.COMPLETE
-    assert app.asks == [(0, 48), (62, 58)] and app.log == []
+    assert app.asks == [(0, 49), (61, 59)] and app.log == []
     assert [row.index for row in result.rows if row.drawn] == list(range(48, 62))
     assert all((row.node.bounds is not None) is row.drawn for row in result.rows)
 
@@ -449,14 +451,84 @@ def test_an_app_that_hands_over_less_is_asked_again_from_where_it_stopped(monkey
     app = App(monkeypatch, 1000, hands=_handing(most=30))
     result = app.rows(app.listed(), first=500, count=100)
     assert _numbers(result) == list(range(500, 600)) and result.missing == ()
-    assert app.asks == [(500, 100), (530, 70), (560, 40), (590, 10)] and app.log == []
+    assert app.asks == [(500, 100), (529, 71), (558, 42), (587, 13)] and app.log == []
+
+    # One at a time: the row at the seam is all that comes, so the next is
+    # asked for alone.
+    app = App(monkeypatch, 1000, hands=_handing(most=1))
+    result = app.rows(app.listed(), first=500, count=3)
+    assert _numbers(result) == [500, 501, 502] and app.log == []
+    assert app.asks == [(500, 3), (500, 3), (501, 2), (501, 2), (502, 1)]
+
+
+def _shifted(app: App, by: int) -> None:
+    """Rows are put in at the top, and as many go at the end."""
+    app.texts = [f"New {n}" for n in range(by)] + app.texts[:-by]
+
+
+@pytest.mark.parametrize("places", [True, False])
+def test_a_list_that_changes_between_two_answers_is_never_read_as_whole(
+    monkeypatch, places
+) -> None:
+    # A row twice and another not at all is what joining by place alone gives.
+    def hands(app: App, first: int, count: int):
+        if len(app.asks) == 2:
+            _shifted(app, 1)
+        return _handing(most=50)(app, first, count)
+
+    app = App(monkeypatch, places=places, hands=hands)
+    result = app.rows(app.listed())
+    assert result.stopped is Stopped.CHANGED and result.state is Completeness.PARTIAL
+    assert _numbers(result) == list(range(len(result.rows))) and result.rows
+    assert result.missing == (Gap(len(result.rows), 120),) and app.log == []
+
+
+def test_a_list_that_changed_since_its_tree_is_not_joined_to_it(monkeypatch) -> None:
+    for start in (0, 1000):  # the app's rows come after the tree's, or before
+        app = App(monkeypatch, start=start)
+
+        def hands(app: App, first: int, count: int):
+            if len(app.asks) == 1:
+                _shifted(app, 1)
+            return _handing()(app, first, count)
+
+        app.hands = hands
+        result = app.rows(app.listed())
+        assert result.stopped is Stopped.CHANGED and result.state is Completeness.PARTIAL
+        assert all(row.drawn for row in result.rows) and result.missing
+
+
+def test_a_list_that_only_grows_is_read_on(monkeypatch) -> None:
+    def hands(app: App, first: int, count: int):
+        app.texts = [*app.texts, f"Row {len(app.texts)}"]
+        return _handing(most=50)(app, first, count)
+
+    app = App(monkeypatch, hands=hands)
+    result = app.rows(app.listed(), count=120)
+    assert _numbers(result) == list(range(120)) and result.stopped is None
+    assert result.total == 120 + len(app.asks)
+
+
+def test_what_one_read_takes_from_an_app_has_a_bound(monkeypatch) -> None:
+    # One row an answer, and each as large as a tree may be.
+    app = App(monkeypatch, 1000, hands=_handing(most=1, size=MAX_TREE_BYTES))
+    result = app.rows(app.listed(), first=500, count=200)
+    assert len(app.asks) == 1 and _numbers(result) == [500]
+    assert (result.stopped, result.next) == (Stopped.FULL, 501)
+
+    app = App(monkeypatch, 100_000, hands=_handing())
+    listed = app.listed()
+    result = app.rows(listed, count=100_000)
+    assert result.stopped is Stopped.FULL and MAX_TREE_NODES - 100 < result.next < 70_000
+    rest = app.rows(listed, first=result.next, count=100_000)
+    assert len(result.rows) + len(rest.rows) == 100_000 and rest.next is None
 
 
 def test_a_long_list_is_asked_for_in_parts_the_wire_can_carry(monkeypatch) -> None:
     app = App(monkeypatch, 10_000, hands=_handing())
     result = app.rows(app.listed(), count=10_000)
     assert len(result.rows) == 10_000 and result.state is Completeness.COMPLETE
-    assert app.asks == [(12, 4096), (4108, 4096), (8204, 1796)]
+    assert app.asks == [(11, 4096), (4106, 4096), (8201, 1799)]
 
 
 def test_a_list_whose_rows_give_no_place_is_read_from_the_app_alone(monkeypatch) -> None:
@@ -466,13 +538,19 @@ def test_a_list_whose_rows_give_no_place_is_read_from_the_app_alone(monkeypatch)
     assert [row.index for row in result.rows] == list(range(120)) and app.log == []
     assert not any(row.drawn for row in result.rows)
     assert result.state is Completeness.UNKNOWN and result.total is None, "nobody gave a total"
-    assert app.asks == [(0, 200), (120, 80)], "the second finds the end"
+    assert app.asks == [(0, 200), (119, 81), (120, 80)], "the last finds the end"
 
 
 def test_an_app_that_cannot_be_asked_is_walked(monkeypatch) -> None:
     app = App(monkeypatch)
     _whole(app, app.rows(app.listed()))
-    assert app.asks == [(12, 108)] and app.turns(), "asked once, and then the wheel"
+    assert app.asks == [(11, 109)] and app.turns(), "asked once, and then the wheel"
+
+
+def test_the_trees_rows_are_kept_when_there_is_no_time_to_ask(monkeypatch) -> None:
+    app = App(monkeypatch, places=False)
+    result = app.rows(app.listed(), timeout=0.3)
+    assert result.stopped is Stopped.TIMEOUT and app.asks == [] and len(result.rows) > 10
 
 
 @pytest.mark.parametrize("places", [True, False])
@@ -511,7 +589,7 @@ def test_an_app_that_does_not_answer_is_an_error_and_not_a_walk(monkeypatch, err
     app = App(monkeypatch, hands=hands)
     with pytest.raises(error) as caught:
         app.rows(app.listed())
-    assert (caught.value.node_id, caught.value.first, caught.value.count) == (LIST_ID, 12, 108)
+    assert (caught.value.node_id, caught.value.first, caught.value.count) == (LIST_ID, 11, 109)
     assert app.log == [] and len(app.asks) == 1
 
 

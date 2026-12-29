@@ -92,8 +92,8 @@ def _grant(server, *steps: tuple):
 
 def test_the_rows_an_app_hands_over(server) -> None:
     conn, grant = _grant(server, _asked(), _answer(_rows(7000, 3)), *ALIVE)
-    tree, version = grant._ask_rows(LIST, 7000, 3)
-    assert version == 40 and tree.root.size_of_set == 10_000
+    tree, version, size = grant._ask_rows(LIST, 7000, 3)
+    assert version == 40 and size > 100 and tree.root.size_of_set == 10_000
     rows = tree.children(tree.root)
     assert [(row.name, row.position_in_set) for row in rows] == [
         ("Row 7000", 7000),
@@ -115,7 +115,7 @@ def test_fewer_rows_and_none_are_answers(server) -> None:
         _answer(_rows(7001, 0), cookie=2),
     )
     assert len(grant._ask_rows(LIST, 7000, 3)[0]) == 2
-    tree, _ = grant._ask_rows(LIST, 7001, 2)
+    tree, *_ = grant._ask_rows(LIST, 7001, 2)
     assert len(tree) == 1 and tree.root.children == ()
     conn.close()
 
@@ -191,7 +191,7 @@ def test_the_answer_to_an_interrupted_ask_is_not_taken_for_the_next(server, monk
         patch.setattr(conn, "_run_until", interrupted)
         with pytest.raises(KeyboardInterrupt):
             grant._ask_rows(LIST, 7000, 3)
-    tree, _ = grant._ask_rows(LIST, 20, 3)
+    tree, *_ = grant._ask_rows(LIST, 20, 3)
     assert [row.position_in_set for row in tree.children(tree.root)] == [20, 21, 22]
     (left,) = grant._view._rows_answers.values()
     assert isinstance(left, RowsReadyEvent)

@@ -51,7 +51,16 @@ from functools import partial
 from typing import TYPE_CHECKING, TypeVar
 
 from .errors import NodeInvalidated, Preempted, RateLimited
-from .protocol import MAX_ROW_END, MAX_ROWS_PER_REQUEST, Axis, NodeRole, NodeState, Verb
+from .protocol import (
+    MAX_ROW_END,
+    MAX_ROWS_PER_REQUEST,
+    MAX_TREE_BYTES,
+    MAX_TREE_NODES,
+    Axis,
+    NodeRole,
+    NodeState,
+    Verb,
+)
 from .tree import _ROWS, _TABLES, Bounds, Completeness, Node, Tree
 from .viewport import (
     _CLIPS,
@@ -136,6 +145,8 @@ class Stopped(enum.StrEnum):
     NOT_JOINED = "not_joined"
     #: A place showed another row than it did before.
     CHANGED = "changed"
+    #: The app handed over as much as one read holds. ``next`` goes on.
+    FULL = "full"
     #: No part of the list is in view, so there is nowhere to turn the wheel.
     #: Reveal one of its rows first.
     OUT_OF_VIEW = "out_of_view"
@@ -363,6 +374,13 @@ def _row(tree: Tree, epoch: int, cell: _Cell, index: int | None, drawn: bool = T
     )
 
 
+def _alike(one: Row, other: Row) -> bool:
+    """Whether two readings can be of one row. An app may say more of a row it
+    draws than of one it hands over, or less."""
+    a, b = set(one.said), set(other.said)
+    return one.text == other.text or a <= b or b <= a
+
+
 def _follows(above: _Cell, below: _Cell) -> bool:
     """Whether ``below`` stands after ``above``: under it, or beside it."""
     a, b = above.box, below.box
@@ -533,6 +551,8 @@ class _Walk:
         self._rows: dict[int, Row] = {}
         #: The rows the app handed over, which no window showed.
         self._handed: dict[int, Row] = {}
+        #: The nodes they came with, and the bytes.
+        self._held = (0, 0)
         self._top: int | None = None
         self._bottom: int | None = None
         self._total: int | None = None
@@ -615,46 +635,75 @@ class _Walk:
             # Nothing says where the tree's rows belong. Those handed over say
             # it, so then all that is wanted comes from the app or none of it.
             self._top, self._bottom, self._seen, self._rows = 0, None, {}, {}
-        at = None
-        while (wanted := self._wanted()) not in (None, at):
-            at = wanted
-            assert at is not None
-            count = self._missing_from(at)
-            if count < 1 or not self._hand_over(at, count):
-                break
-        if not self._placed and self._wanted() is not None:
-            self._handed.clear()
-            self._top, self._total, self._bottom, self._cut, self._seen, self._rows = tree_only
+        ended = True
+        try:
+            at = None
+            while (wanted := self._wanted()) not in (None, at):
+                at = wanted
+                assert at is not None
+                if not self._hand_over(at):
+                    break
+            ended = False
+        finally:
+            some = bool(self._handed) if ended else self._wanted() is None
+            if not self._placed and not some:
+                self._handed.clear()
+                self._top, self._total, self._bottom, self._cut, self._seen, self._rows = tree_only
 
-    def _missing_from(self, at: int) -> int:
-        """How many rows from ``at`` on one request can ask for."""
-        ends = [at + MAX_ROWS_PER_REQUEST, MAX_ROW_END]
+    def _known(self, place: int) -> Row | None:
+        return self._handed.get(place) or self._rows.get(place)
+
+    def _hand_over(self, at: int) -> bool:
+        """Ask for the missing rows from ``at`` on: whether the app hands over
+        the rows of this list at all.
+
+        A row that is known at either end is asked for again. The list can
+        change between two answers, and the one row then stands elsewhere.
+        """
+        start = at - 1 if at and self._known(at - 1) else at
+        ends = [start + MAX_ROWS_PER_REQUEST, MAX_ROW_END]
         ends += [self._first + self._count] if self._count is not None else []
         ends += [self._total] if self._total is not None else []
-        ends += [min(later)] if (later := [seen for seen in self._seen if seen > at]) else []
-        return min(ends) - at
+        ends += [min(later) + 1] if (later := [seen for seen in self._seen if seen > at]) else []
+        end = min(ends)
+        if end <= at:
+            return False
+        came = self._rows_from(start, end)
+        if came == 1 and start < at:
+            # That one again: the list ends there, or the app gives one a time.
+            came = self._rows_from(at, end)
+        return came is not None
 
-    def _hand_over(self, at: int, count: int) -> bool:
-        """Ask for ``count`` rows from ``at`` on: whether the app hands over
-        the rows of this list at all."""
+    def _rows_from(self, start: int, end: int) -> int | None:
+        """Ask for the rows from ``start`` up to ``end``: how many came, or
+        ``None`` when the app does not hand this list's over."""
+        nodes, size = self._held
+        if nodes >= MAX_TREE_NODES or size >= MAX_TREE_BYTES:
+            raise _End(Stopped.FULL)
         if time.monotonic() >= self._deadline:
             raise _End(Stopped.TIMEOUT)
-        answer = self._use(partial(self._grant._ask_rows, self._list_id, at, count))
+        answer = self._use(partial(self._grant._ask_rows, self._list_id, start, end - start))
         if answer is None:
-            return False
-        tree, version = answer
+            return None
+        tree, version, more = answer
+        self._held = nodes + len(tree), size + more
         listed = tree.root
         assert listed is not None
-        rows = tree.children(listed)
-        for place, node in enumerate(rows, at):
-            self._handed[place] = _row(tree, version, _cell(tree, node), place, drawn=False)
+        rows = {
+            place: _row(tree, version, _cell(tree, node), place, drawn=False)
+            for place, node in enumerate(tree.children(listed), start)
+        }
+        for place, row in rows.items():
+            if (known := self._known(place)) and not _alike(known, row):
+                raise _End(Stopped.CHANGED)
+        self._handed |= {place: row for place, row in rows.items() if place not in self._seen}
         total = listed.row_count if listed.role in _TABLES else listed.size_of_set
-        if total is not None and (not rows or total >= at + len(rows)):
+        if total is not None and (not rows or total >= start + len(rows)):
             # The app's own word of its own data, later than the tree's.
             self._total, self._cut = total, False
-        elif not rows and self._total is None and max(self._seen, default=-1) < at:
-            self._bottom = at - 1  # it has none from here on
-        return True
+        elif not rows and self._total is None and max(self._seen, default=-1) < start:
+            self._bottom = start - 1  # it has none from here on
+        return len(rows)
 
     def _walk(self) -> None:
         """Read until nothing more is wanted."""

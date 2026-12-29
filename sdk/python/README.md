@@ -451,7 +451,7 @@ What a result says:
 | `state` | of the **list**. `complete`: these are all of its rows, by the app's own total. `unknown`: it was read from end to end, and the app gives no total to check that with. `partial`: it has, or may have, others |
 | `missing` | the rows that were asked for and not read, as `Gap(first, end)` |
 | `next` | the `first` to go on with, `None` when nothing is left. A loop over the pages also ends at a `stopped` read, whose `next` is the first row that is missing |
-| `stopped` | why a read ended early: `no_pointer`, `physical_input`, `timeout`, `not_followed` (the rows do not follow the wheel), `not_joined`, `changed`, `out_of_view`, `gone` |
+| `stopped` | why a read ended early: `no_pointer`, `physical_input`, `timeout`, `not_followed` (the rows do not follow the wheel), `not_joined`, `changed` (a row stood elsewhere than before, so the list changed while it was read: read it again), `full` (the app handed over as much as one read holds: go on at `next`), `out_of_view`, `gone` |
 | `put_back` | whether the list is known to stand where it stood |
 
 When nothing says where the rows belong, as with `observe` alone on a list that

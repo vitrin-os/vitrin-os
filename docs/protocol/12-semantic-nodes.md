@@ -235,12 +235,14 @@ agent acts on the node the runs belong to: a run has no bounds, so
 [`click_node`](07-vitrin_actuator_pointer.md#click_node-since-2) has no point to
 click on it, and it never holds focus, so
 [`type_into`](08-vitrin_actuator_text.md#type_into-since-2) has no target in it.
-Both are answered `stale`. The core compares a text target's **whole** text from
-tree to tree: its `value`, and the `value`s of all its `text_run` children, the
-app's own among them. An edit in any of them moves the epoch of the node,
-exactly as an edit of its `value` does, and other cuts of the same text move
-nothing. What the core is not sent it cannot compare: an edit wholly past the
-cut of a marked text moves no epoch.
+Both are answered `stale`. A
+[`reveal_node`](07-vitrin_actuator_pointer.md#reveal_node-since-2) of a run
+scrolls nothing, because a run is no object of the app's. The core compares a
+text target's **whole** text from tree to tree: its `value`, and the `value`s of
+all its `text_run` children, the app's own among them. An edit in any of them
+moves the epoch of the node, exactly as an edit of its `value` does, and other
+cuts of the same text move nothing. What the core is not sent it cannot compare:
+an edit wholly past the cut of a marked text moves no epoch.
 
 ### The source key
 

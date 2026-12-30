@@ -1044,7 +1044,12 @@ Condensed from [docs/PRD.md](docs/PRD.md) §8:
 - **Phase 3 — Network + X11 + fleet.** [QUIC](https://www.rfc-editor.org/rfc/rfc9000) network sessions, per-app X11
   shim with embedded WM, multi-realm headless fleet mode, journal replay
   tooling, synthetic-path FUSE layer, credential wallet v0, mission-control
-  shell v0.
+  shell v0. First in the phase, and not built: approval from another device with
+  a passkey, and [privileged acts](docs/PRD.md#121-privileged-acts), so that an
+  agent can have one thing done as root without ever holding root. That is the
+  first step of a wider aim, one authority layer for humans, agents and machines
+  with the GUI as its first surface
+  ([D-057](docs/plan/20-decision-log.md)).
 - **Phase 4 — Horizon.** Session mode on bare DRM/KMS, Flutter/iced/egui
   semantic backends, capability-remoting protocol hardened for third-party
   clients, EUDI/OID4VC conformance — entered only when adoption justifies the

@@ -280,6 +280,17 @@ owner's clauses rather than a derivation. Items 7 and 8 above are blocked on it,
 the honest reason they are last rather than an assertion that identity matters less
 than the MCP server.
 
+> **ANSWERED 2026-12-30, DISCHARGED WHEN THE OWNER SIGNS IT:
+> [D-057](20-decision-log.md#d-057--one-authority-layer-for-humans-agents-and-machines-with-the-gui-as-its-first-surface-root-is-given-one-act-at-a-time-and-never-handed-over-and-a-human-can-approve-without-this-machines-screen)
+> (decision 6, DERIVED, owner sign-off pending).** It adopts §7.2's ceiling rule
+> and §7.6's asymmetry. The paragraph above asks for the owner's clauses, so items
+> 7 and 8 stay blocked until that sign-off. Two things follow for the order
+> above. **Item 7 (#167) moves ahead of item 1:** §6.2 has to
+> be answered before an MCP server is written, §7.3(1) answers it with per-agent
+> identity, and per-agent identity is item 7. **And item 7 has a second
+> consumer:** E3.9, approval away from the screen, needs a verified identity for
+> the person who approves. Item 8 still follows item 7.
+
 ### Label mismatch, noted for the tracker pass
 
 CLAUDE.md's rule: **`phase-N` belongs only where a plan document actually schedules the

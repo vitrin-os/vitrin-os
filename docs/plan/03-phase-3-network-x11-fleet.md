@@ -6,7 +6,7 @@
 
 **Phase exit = milestone M3** ([00-roadmap.md](00-roadmap.md)): 50-realm headless box, remote QUIC principal, X11 app in a realm, journal replay, wallet v0, mission-control shell v0. **M3 keeps its number** — D-047 decision 3 splits M2 into M2a/M2b precisely so this gate does not move. **The 50-realm half is restated in "E3.3, realigned" below against the cap the core actually enforces.**
 
-**Internal dependency structure:** E3.1, E3.2, and E3.6 can start independently; E3.3 needs E3.1 + E3.2 late; E3.7 has the longest external-standards lead time (its tracking starts during Phase 2 via the WS-A liaison table); E3.8 consumes everything — it is the phase's integrating demo. **This sentence is about ordering *inside* Phase 3 and is unchanged; what it does not say is what each epic needs from *outside* it — see the section immediately below.**
+**Internal dependency structure:** E3.1, E3.2, and E3.6 can start independently; E3.3 needs E3.1 + E3.2 late; E3.7 has the longest external-standards lead time (its tracking starts during Phase 2 via the WS-A liaison table); E3.8 consumes everything — it is the phase's integrating demo. **This sentence is about ordering *inside* Phase 3 and is unchanged; what it does not say is what each epic needs from *outside* it — see the section immediately below.** **Three epics were added on 2026-12-30 by D-057 (E3.9, E3.10, E3.11), and the first two run before everything named here; see the last section of this document.**
 
 ---
 
@@ -342,3 +342,109 @@ D-038's shell-as-a-realm is the shape that keeps it true: the alternative —
 giving principals a surface interface — would make every connected client a
 potential painter of the human's screen, which is a far larger change to the
 TCB's attack surface than a shell needs.
+
+---
+
+## Three epics added 2026-12-30 by D-057
+
+[D-057](20-decision-log.md#d-057--one-authority-layer-for-humans-agents-and-machines-with-the-gui-as-its-first-surface-root-is-given-one-act-at-a-time-and-never-handed-over-and-a-human-can-approve-without-this-machines-screen) widens the vision to one authority layer for
+humans, agents and machines, and this is where its work lives. The eight epics
+above and M3's exit evidence do not change.
+
+**Order.** E3.9 → E3.10 run first in this phase, after M2b, and close **M3a**.
+They need nothing from the semantic chain: no tree, no epoch, no network session.
+E3.11 comes after them, and M3 does not wait for it. The OIDC verifier
+([#167](https://github.com/vitrin-os/vitrin-os/issues/167), WS-D) comes before
+E3.9 and may start before M2b, once the owner has signed D-057's decision 6.
+
+No issue exists for any of the three. Each epic's issues are cut when it starts
+(D-047 decision 2).
+
+## E3.9 — Approval away from the screen
+
+- **Goal:** a human who is not at the machine can approve, refuse and revoke, and
+  the journal says which human did (PRD P16, Doc 2 §5.5). Today a headless core
+  cannot ask at all: `--headless` refuses `--consent=interactive` and requires
+  `auto-approve`.
+- **Dependencies:** A3 grants and consent; A4 for the record of who approved; the
+  pluggable verifier (D-008) with an OIDC implementation (#167), so that the
+  approver and the agent both have an identity. **Not E3.1:** the approval does
+  not travel over a Vitrin network session.
+- **Design decisions:** **Q20**, how an approval travels and how the person can know what they sign; how
+  a person's authenticator is enrolled on a machine, and by whom; what the
+  question shows, with that part of Q13's re-review done before this ships; what a headless core does with
+  no approver enrolled (**recommended:** refuse every petition, and keep
+  `auto-approve` as the explicit flag it is today); how a revoke from the phone
+  reaches the grant table.
+- **Exit criteria:** a headless core raises a petition, a person approves it on
+  another device, and the grant resolves with that person's identity in the
+  journal. An approval for one request is refused for any other, for a second use
+  and after its expiry. Silence resolves `timed_out`. A revoke from the same
+  device ends a live grant, with the latency measured.
+
+## E3.10 — Privileged acts
+
+- **Goal:** an agent has work done that needs root without holding root, one
+  approved act or one short written-out list at a time (PRD P15, Doc 2 §12.1).
+- **Dependencies:** E3.9; **C4**, because the claim that a realm cannot do it
+  alone rests on the confined spawn; the egress proxy (P2.7.3) as the pattern for
+  a process outside the core that acts on the core's decision.
+- **Design decisions:** **Q21**, the catalogue and the `root_equivalent` mark; the
+  act service's own confinement, since it is the first part of this project that
+  runs as root; what of an act's output the agent may read; the verb bit, taken
+  from the registry in
+  [02-phase-2-semantic-epochs.md](02-phase-2-semantic-epochs.md) §5 with the
+  paired IDL and prose edit.
+- **Exit criteria, the ★ gate `test_real_privileged_act.py`:** a real service on
+  the test machine is restarted at an agent's request, through the shipped core
+  and the shipped act service, as a user with no `sudo` rule. Every refusal below
+  has a positive control in the same run:
+  1. The same command run by the agent itself, outside a realm and inside one,
+     changes nothing.
+  2. The approved act happens once. The same approval a second time is refused.
+  3. An approval with one parameter changed is refused, and so is an expired one.
+  4. A process of the core's own uid that talks to the act service without an
+     approval is refused, and so is one that asks for a listed act while another
+     agent's window is open. **This is the one that matters most:** it is the
+     difference between this design and a `sudoers` rule.
+  5. A window performs what it lists, refuses what it does not, and refuses
+     everything once it has closed or been revoked. A spent approval is still
+     refused after the act service restarts.
+  6. A `root_equivalent` act is refused in a window, and refused altogether while
+     Q20 is open.
+  7. The journal names who asked, who approved, what ran and how it ended.
+
+  **One seam CI cannot make real:** there is no person with a passkey on a
+  runner, so the gate signs with a software authenticator and says so in its
+  docstring. M3a therefore also needs one dated run by hand, with a real passkey
+  on a real phone.
+
+## E3.11 — An agent's terminal in a realm
+
+- **Goal:** an agent that works on code or a server rather than in a window gets
+  the same bounds as one that does: one project folder, the hosts it was given, a
+  stated time, and a human who can end it from elsewhere (PRD §1.9).
+- **Dependencies:** E3.9; C4 and C5; **a project folder mounted inside the
+  realm.** That last one does not exist: v0 gives a chosen folder to the asking
+  agent only, because a bare directory descriptor inside a realm leads out of it
+  ([13-vitrin_powerbox.md](../protocol/13-vitrin_powerbox.md#a-directory-reaches-the-asking-agent-only)).
+  It needs a mount whose `..` stops at the realm's own root, no document has
+  scheduled it until now, and this epic takes it. Also
+  [#234](https://github.com/vitrin-os/vitrin-os/issues/234), as for E3.3: a
+  session nobody can end is not a bounded one.
+- **Design decisions:** where the agent itself runs. A realm cannot reach the
+  core's socket, and D-046 opens that for a shell realm only, and refuses it
+  `observe` and both actuation verbs. So either the agent stays outside and runs its
+  commands in the realm, or a second kind of realm-held connection is designed.
+  Then: authority is given to the session, not to each command
+  (D-057 decision 7; the capability shell stays in
+  [04-phase-4-horizon.md](04-phase-4-horizon.md)); whether a realm with no window
+  is a new way to spawn or today's shim with nothing mapped; how the agent gets a
+  credential for a remote service. A `net:` grant can say `github.com:443` and
+  cannot say which repository, so that limit has to come from a short-lived token
+  made for this session, never from the user's own.
+- **Exit criteria, the ★ gate `test_real_agent_terminal.py`:** a program in a
+  realm changes, builds and tests a real project in the folder it was given. It
+  reads nothing outside that folder and reaches no host it was not given, each
+  with a positive control. Ending the session from another device stops it, and
+  nothing of it is left running.

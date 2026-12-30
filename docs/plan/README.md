@@ -1,6 +1,6 @@
 # Vitrin OS — execution plan
 
-This tree is the planning layer over [`docs/PRD.md`](../PRD.md). The PRD is normative for **what** the project is and **why** (vision, pillars, architecture, threat model); this plan is normative for **when and in what order** (phases, epics, tasks, decision gates, workstreams). PRD pillar IDs (P1–P14) and sections are cited from here, never restated.
+This tree is the planning layer over [`docs/PRD.md`](../PRD.md). The PRD is normative for **what** the project is and **why** (vision, pillars, architecture, threat model); this plan is normative for **when and in what order** (phases, epics, tasks, decision gates, workstreams). PRD pillar IDs (P1–P16) and sections are cited from here, never restated.
 
 ## Reading order
 

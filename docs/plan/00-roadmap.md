@@ -1,6 +1,6 @@
 # Roadmap
 
-The master sequencing view: four engineering phases and five parallel workstreams, hung on a six-rung milestone ladder. The [PRD](../PRD.md) (§8, §19) is normative for *what and why*; this document owns *when and in what order*.
+The master sequencing view: four engineering phases and five parallel workstreams, hung on a seven-rung milestone ladder. The [PRD](../PRD.md) (§8, §19) is normative for *what and why*; this document owns *when and in what order*.
 
 **No calendar dates.** Sequencing is milestone-relative only — with a single maintainer through at least Phase 1 (risk R8), dates would be fiction. The one external cadence that matters (NLnet call cycles) is handled milestone-relatively in [11-workstream-funding.md](11-workstream-funding.md).
 
@@ -13,6 +13,7 @@ The master sequencing view: four engineering phases and five parallel workstream
 | **M2 — Semantic realm** (Phase 2 exit) — **split by D-047; this row is left standing as the record of the single gate it was, and is no longer the rung anything exits on. See the M2a and M2b rows below and "The M2 split" after this table** | Agent drives Firefox by semantic tree + epoch/CAS; ransomware demo (E2.6); `ssh localhost` demo (E2.7); first benchmark numbers | [02-phase-2-semantic-epochs.md](02-phase-2-semantic-epochs.md) exits; core spec 1.0-candidate |
 | **M2a — The non-ambient realm** (a Phase-2 rung, not a phase exit) | A realm with no ambient filesystem or network authority, demonstrated: the ransomware demo (★P2.6.9, [#193](https://github.com/vitrin-os/vitrin-os/issues/193)) and the `ssh localhost` demo (★P2.7.6, [#200](https://github.com/vitrin-os/vitrin-os/issues/200)). **Ships first**, but since **D-051** (2026-12-17) as a consequence rather than a choice: the semantic spine's work now runs before M2a's open rows | [02-phase-2-semantic-epochs.md](02-phase-2-semantic-epochs.md) M2.5's two named gates — `test_real_ransomware.py` **and** `test_real_ssh_localhost.py`, mock-free per D12. *WS-C's second announcement beat lands here, moved from M2 by D-047(3)* |
 | **M2b — The semantic realm** (Phase 2 exit) | Agent drives Firefox by semantic tree under epoch/CAS; first benchmark numbers | [02-phase-2-semantic-epochs.md](02-phase-2-semantic-epochs.md) exits (M2.6); core spec 1.0-candidate |
+| **M3a — Root, one act at a time** (a Phase-3 rung, not a phase exit; added 2026-12-30 by **D-057**) | An agent has a privileged act done after a person approves it with a passkey on another device, and the agent never holds root | [03-phase-3-network-x11-fleet.md](03-phase-3-network-x11-fleet.md) E3.9 + E3.10: `test_real_privileged_act.py`, mock-free per D12 except the authenticator, **and** one dated run by hand with a real passkey on a real phone |
 | **M3 — Fleet** (Phase 3 exit) | 50-realm headless box; remote QUIC principal; X11 app in a realm; journal replay; wallet v0; mission-control shell v0 | [03-phase-3-network-x11-fleet.md](03-phase-3-network-x11-fleet.md) exits; network spec 1.0-candidate |
 | **M4 — Horizon gate review** (not a delivery) | Adoption-metric checkpoint deciding Phase 4 entry (PRD §8: "only when Phase 1–3 adoption metrics justify the support treadmill") | gate thresholds in [04-phase-4-horizon.md](04-phase-4-horizon.md) |
 
@@ -38,6 +39,27 @@ The reason is an *admission* floor, not a degradation: `--isolation=default` ref
 **What an existing reference to "M2" now means: M2b.** Every "M2" elsewhere in this tree and in [20-decision-log.md](20-decision-log.md) Part B denotes the Phase-2 *exit*, which M2b is; §4 and §5 below are read that way and are deliberately not rewritten. Two references are written out rather than left to that reading, for different reasons. **Exactly one thing moves: WS-C's second announcement beat, from M2 to M2a** (**D-047**(3)), because its two named demos live there — and under the inversion they are four tasks from done rather than sixty. And [04-phase-4-horizon.md](04-phase-4-horizon.md)'s entry-gate bullet, which keys the published benchmark to an "M2/M3 exit artifact", now names **M2b** in place: nothing moves and no threshold changes — the benchmark is still the Phase-2 exit's — but an M4 gate-review threshold is the wrong place to make a reader resolve which half of a split gate was meant.
 
 **Where the rungs behind this split are cut, and it is not here.** **D-047** obliged [02-phase-2-semantic-epochs.md](02-phase-2-semantic-epochs.md) §4 to re-cut its M2.1–M2.6 rungs against this split, and that has landed: its block headed "REALIGNED 2026-08-25 BY D-047 — the rungs re-cut against M2a/M2b" leaves the M2.1–M2.6 table standing and adds a mapping table over it — **M2a** = **M2.5** entire, **M2b** = **M2.1** (skeleton) → **M2.2** → **M2.3** → **M2.4** → **M2.6** — each row naming the mock-free gates that close it. That document owns the mapping; this table is the ladder's view of it, and the two are to be read together.
+
+#### M3a — added 2026-12-30 BY D-057
+
+[**D-057**](20-decision-log.md#d-057--one-authority-layer-for-humans-agents-and-machines-with-the-gui-as-its-first-surface-root-is-given-one-act-at-a-time-and-never-handed-over-and-a-human-can-approve-without-this-machines-screen) widens the vision from the GUI's shell to
+one authority layer for humans, agents and machines, the GUI being its first
+surface ([PRD](../PRD.md) §1.9, §2). On this ladder it adds one rung and moves
+none:
+
+- **Phase 2 does not change.** No row is added to it, and M2a and M2b close on
+  what they closed on before.
+- **M3a comes first in Phase 3.** E3.9 (approval away from the screen) and E3.10
+  (privileged acts) need nothing from the semantic chain. M3 keeps its number and
+  its exit evidence, and is further away by the size of the two epics.
+- **E3.11** (an agent's terminal in a realm) follows on a gate of its own. M3 does
+  not wait for it.
+- **[#167](https://github.com/vitrin-os/vitrin-os/issues/167), the OIDC verifier,
+  may start before M2b,** once the owner has signed D-057's decision 6. It is WS-D's, it touches no semantic code, and E3.9
+  stands on it.
+
+The diagram in §2 is not redrawn: M3a sits between M2b and M3 in the engineering
+lane, and no other lane is keyed to it.
 
 ## 2. Swimlanes and coupling points
 

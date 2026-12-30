@@ -2546,6 +2546,213 @@ take an ask back.
 
 ---
 
+### D-057 — One authority layer for humans, agents and machines, with the GUI as its first surface; root is given one act at a time and never handed over; and a human can approve without this machine's screen
+
+**Status:** accepted (2026-12-30), append-only. **Decisions 1 and 2 are the
+owner's**, taken 2026-12-30. **Decisions 3 to 7 are DERIVED from them, owner
+sign-off pending**, and are marked so on D-047's precedent. It widens
+[PRD](../PRD.md) §2, adds pillars P15 and P16 and renounces five things, which
+[D-007](#d-007--scope-tiering-invariants--v1--horizon--renounced) keeps for a
+decision entry. **It is a direction and builds nothing:** no code, no wire
+message, no verb bit.
+
+**The owner's words, translated.** *"Another thing this gives us is that even
+where there is no GUI, the shell's authority is granular, and the authority of
+agents, machines and humans is managed with modern identity management. So the
+goal in the PRD widens a little and is turning into a modern operating system."*
+And, on what that is for: *"Say I want an agent to do something with sudo. I give
+permission with a passkey, once or for a five-minute window, and it does it."*
+
+**What the tree already showed.**
+
+- **A third of the verbs are not about pixels.** Of the nine that are defined,
+  `realm_launch`, `designate_file` and `egress` name a process, a file and a
+  socket. The grant table under all nine is the same one.
+- **The PRD's reason for leaving the terminal alone fails for an agent.** §1.7
+  says a typed command *is* the act of designation. That is true when a human
+  types it. When an agent types it, nobody designated anything, and the shell
+  hands over the user's whole authority all the same.
+- **A headless core cannot ask anyone.** `--headless` refuses
+  `--consent=interactive`, because it has nothing to draw a card on and nothing
+  to answer it with, and requires `auto-approve`. The deployment D-011 puts first
+  is the one where consent does not exist.
+
+---
+
+**Decision 1, the owner's: Vitrin is one authority layer for humans, agents and
+machines, and the GUI is its first surface.** *"The core is the GUI's shell"*
+stands. What is added is that the same grant table, the same consent and the same
+revocation answer for files, network, processes and privileged work, whether or
+not a window is involved, and that every party in it has a verified identity,
+the human who approves included.
+
+**Decision 2, the owner's: an agent can have work done that needs root, when a
+human approves it with a passkey, once or for a short window.** This is the first
+thing built on decision 1.
+
+---
+
+**Decision 3, DERIVED: the name does not promise an operating system.** A kernel,
+a driver stack, a distribution, a package manager and an init system are
+**renounced**, in D-007's sense and in PRD §5.4's list. Linux keeps them. The
+project's one-line description stays *"agent-first display server"* until M3a
+(decision 7) has passed: a description that runs ahead of the code is the Arcan
+failure PRD §9 names.
+
+**Decision 4, DERIVED: what is granted is a privileged act, not root.** An
+act is an entry in a catalogue that the machine's administrator writes and root
+owns: a name, a fixed command, and parameters with a closed grammar. The agent
+names the act and fills in the parameters. A catalogue act's command never
+crosses the wire, which is the rule [`vitrin_launcher`](../protocol/16-vitrin_launcher.md) already
+follows. Two forms, and no new rung for either:
+
+- **Once.** One act with these parameters, one time. A changed parameter is a new
+  question.
+- **A window.** A written-out list of acts for a stated time, five minutes unless
+  the human picks less. It is a `while_running` row with an expiry.
+
+**"Root for five minutes" was rejected.** When the window closes the permission
+ends, and what was done in it does not: a service unit, a `sudoers` line or a
+setuid file left behind is root for good. So an act that can be turned into root
+is marked `root_equivalent` in the catalogue, the approval says so in those
+words, and it can never be in a window. Installing a package is one, because
+packages run scripts as root. An editor is another, because it opens a shell.
+**What an act reads counts too:** restarting nginx is `root_equivalent` when the
+agent can write nginx's configuration, because root then loads what the agent
+wrote.
+
+**An approved `root_equivalent` act is root**, and this entry does not pretend
+otherwise. It is allowed once, and the person is told. The same holds for a
+command the catalogue does not hold, asked for whole: that form does put a command
+on the wire, it is the one exception to the rule above, and it is always
+`root_equivalent`. **Neither form ships until Q20 is answered.** Until then the
+page that shows the question could show a harmless one and collect a signature for
+root.
+
+**Decision 5, DERIVED: a small service outside the core performs the act, and it
+checks the human's approval itself.** The shape is the egress proxy's: the core
+decides, and a process outside every realm acts. One thing has to differ. The
+core runs as the operator's own uid, and so does every agent
+([D-053](#d-053--the-standing-grant-is-while_running-and-the-human-sees-and-revokes-it-on-a-card-the-core-draws)).
+A root service that believed whoever connects from that uid would give root to
+any of them. So the act service takes no approval on the core's word. It verifies a
+signature over the exact request, made by an authenticator that root enrolled on
+that machine, and it remembers which approvals are spent. The core stays
+unprivileged.
+
+**A window is not a pass for whoever holds it.** PRD §5.1 allows no bearer
+credentials, and every process of that uid could present one. So the approval
+names a key the asking agent holds, and the agent signs each act it asks for
+inside the window.
+
+**A stop needs no signature.** The act service takes one from the core at its
+word, because a stop can only take authority away. A window ends there on expiry,
+on a revoke, on the dead-man switch, and when the agent's connection ends. The
+record of spent approvals survives a restart of the service.
+
+What that leaves, both inside the operator's own uid:
+
+- A process that can read the agent's memory or files can take its key, and use
+  an open window until it closes. The list, the parameters and the clock are what
+  bound it.
+- The agent's **name** on the phone is the core's word. A process of the same uid
+  can ask in another agent's name. The machine, the act and its parameters are
+  what the signature makes certain, so they are what the person should judge.
+
+Rejected:
+
+- **A `sudoers` rule for the agent.** It is standing authority with no human in
+  it.
+- **A filter that reads the agent's commands.** It judges a string, not what the
+  string does, and an agent has many ways to write the same thing.
+- **`sudo` inside a realm.** It cannot work there, and should not: at the default
+  isolation a realm holds no capabilities and has `no_new_privs` set, so a setuid
+  program gains nothing.
+- **A core that runs as root.** It would put a compositor one bug away from the
+  whole machine.
+
+**Decision 6, DERIVED: approval away from the screen is a signature by an
+enrolled person over exactly what was asked.** This is for a machine without a
+screen, and for privileged acts on every machine, since the act service has
+nothing else to check. The consent card cannot be faked because the core owns the
+screen. Without that screen the property is gone, and it has to be replaced
+rather than assumed. The replacement has five rules:
+
+1. The approval covers the principal, the machine, the realm, the act or verbs,
+   the parameters, the expiry and a one-time value, and it is valid for nothing else.
+2. The approver is a person with an identity, keyed on issuer and subject, and
+   the journal names them.
+3. Silence is a refusal. It resolves `timed_out`, as an unanswered card does.
+4. The agent cannot give the approval: it cannot drive the device, or the
+   signed-in session, that the approval comes from.
+5. Ending a grant works from the same place as giving one. Expiry is what bounds
+   a grant when the network between them is down.
+
+**An OAuth scope is still only a ceiling.** It bounds what may be asked for and
+never answers. This entry adopts [13-workstream-agent-integration.md](13-workstream-agent-integration.md)
+§7.2's rule (a scope is a ceiling) and §7.6's asymmetry with its token lifetime
+(expiry refreshes, revocation kills). It does not adopt the words "on screen" in
+§7.2's table, which this decision is the exception to. The document asked for the
+**owner's** clauses here and not a derivation, so this answers it only once the
+owner has signed this decision. Until then [#167](https://github.com/vitrin-os/vitrin-os/issues/167) and
+[#170](https://github.com/vitrin-os/vitrin-os/issues/170) still wait.
+
+**Decision 7, DERIVED: the work is three Phase-3 epics, and Phase 2 does not
+change.** They are in
+[03-phase-3-network-x11-fleet.md](03-phase-3-network-x11-fleet.md):
+
+- **E3.9**, approval away from the screen.
+- **E3.10**, privileged acts.
+- **E3.11**, an agent's terminal in a realm: one project folder, the named hosts,
+  a stated time.
+
+E3.9 and E3.10 run first in Phase 3 and close a rung of their own, **M3a**. M3
+keeps its number and its exit evidence. #167 is the one piece that may start
+before M2b, once decision 6 is signed, because it touches no semantic code and
+E3.9 stands on it.
+
+**The capability shell stays horizon research.** E3.11 bounds a session. It does
+not bound each command, because what a command will touch cannot be read off its
+text: `make` is one word. A shell that hands each program only its designated
+files is still the PRD's §5.3 item behind the M4 gate. What E3.11 changes is one
+sentence of that item, that terminal realms stay ambient in v1. It keeps holding
+for a terminal a human types into, and stops holding for one an agent types into.
+
+---
+
+**Costs, stated:**
+
+- **Phase 3 grows from eight epics to eleven**, with one maintainer. M3 is
+  further away than it was.
+- **The trusted base gets bigger where there is no screen.** On a machine with
+  one, the core draws the question and nobody else can. Here a phone, its browser
+  and whoever serves the page show it. An authenticator signs what it is given,
+  and does not show the person what that is.
+- **The project gets its first part that runs as root.**
+- **The catalogue is work, and a careless entry is a hole.** An act with a loose
+  parameter is root with a nicer name.
+- **It bounds an agent only where the agent has no other way to root.** An agent
+  outside a realm has the operator's own reach. An operator with a passwordless
+  `sudo` rule, or in the `docker` group, has already given root to it.
+- **An act that was performed stays performed.** Revoking, and the dead-man
+  switch, stop what has not run yet.
+- **Consent fatigue moves to a phone**, where people approve faster and read
+  less. Q13's re-review now covers it, and has to happen before E3.9 ships.
+- **There is competition here that the GUI does not have.** Containers, gVisor
+  and access gateways already work on a headless box. What they do not have is
+  one table over all of it that a human can take back at once.
+
+**What this entry does not do.** It allocates no verb bit: E3.10 takes one from
+the registry when it starts. It cuts no issue, on D-047 decision 2's rule that an
+epic's issues are cut when it starts. It gives no date. It does not unlock the
+durable rungs, which still wait for provenance (E3.7). It does not change the
+wallet's rule that a presentation needs input from a physical device at this
+machine. It names no authorization server as a dependency. It does not decide
+how an approval travels or how a person can know what they are signing (Q20), or
+what the catalogue looks like (Q21).
+
+---
+
 ## Part B — Open questions (PRD §20), with owners and decide-by gates
 
 Each row: the PRD §20 question (kept verbatim there; summarized here), the epic(s) it blocks, and the milestone or moment by which a decision must exist. Epic IDs refer to [02-phase-2-semantic-epochs.md](02-phase-2-semantic-epochs.md) and [03-phase-3-network-x11-fleet.md](03-phase-3-network-x11-fleet.md); milestones to [00-roadmap.md](00-roadmap.md).
@@ -2564,10 +2771,12 @@ Each row: the PRD §20 question (kept verbatim there; summarized here), the epic
 | Q10 | Atomic-save patterns over FUSE synthetic paths | E3.6 | empirical; compat matrix at M3 |
 | Q11 | Principal boundary vs. Unix-user boundary; PRD Doc 2 §4.5 promises every realm its "own PID / IPC / UID" while the only reachable-without-privilege mechanism gives a distinct uid *inside a user namespace*, not on the host | **E2.6 + E2.7 spawn/namespace layout**; E2.1's in-realm bus path (Track B) | **CLOSED by [D-020](#d-020--the-realm-boundary-is-a-namespace-boundary-intra-user-by-default-in-namespace-uidgid-and-a-residue-that-lives-outside-every-realm)** (2026-08-06): intra-user by default, per-realm uid/gid inside an unprivileged user namespace, a reserved in-realm path for the private a11y bus socket, host-level sidecars outside every realm, and a measured refuse-to-start floor. **Residual, tracked there, not here:** per-UID provisioning packaging — E3.3; confinement of the host-level sidecars (the VLM sidecar's unmediated host network access) — M3; the hardened and paranoid tiers of [D-010](#d-010--per-realm-isolation-dial)'s dial — unscheduled |
 | Q12 | Egress-designation ergonomics (browser realms) | E2.7 (v0), fleet UX | v0 posture (per-realm template allowlists, no blanket grants) at E2.7; full answer by M3. **AMENDMENT 2026-12-24:** the v0 posture is **executed** by P2.7.5 ([#199](https://github.com/vitrin-os/vitrin-os/issues/199)): `[[egress_template]]` in `realm.toml`, a written-out list of at most 16 `host:port` entries that one petition can name and one card shows whole. It is a way to ask and never an allowlist the core consults. The prompts it saves are published in [`docs/benchmarks/egress-prompts.md`](../benchmarks/egress-prompts.md): one instead of four over a scripted session of four sites. **The question stays open** for the full answer |
-| Q13 | Human factors of the consent ladder | E2.6 prompts; E3.7 durable rungs | first prompt-design review at E2.6; mandatory re-review before durable rungs ship (E3.7). **AMENDMENT 2026-09-11:** first review done ([D-048](#d-048--the-durable-rungs-stay-unreachable-by-construction-through-the-change-that-will-one-day-inhabit-provenanceref-designate_file-gets-the-consent-copy-it-was-served-without-egresss-copy-is-staged-rather-than-rendered-and-publish_trees-waits-for-a-bit-that-does-not-exist), DERIVED, owner sign-off pending): `designate_file`'s copy landed, `egress`'s staged pending P2.7.3/P2.7.4 (**2026-12-24:** landed with P2.7.3, reworded as D-048's amendment records; P2.7.4's clause still pending), `publish_tree` deferred to P2.4.1. The re-review before E3.7 stands, with D-046's per-session shell card in its scope; this row is not closed |
+| Q13 | Human factors of the consent ladder | E2.6 prompts; E3.7 durable rungs | first prompt-design review at E2.6; mandatory re-review before durable rungs ship (E3.7). **AMENDMENT 2026-09-11:** first review done ([D-048](#d-048--the-durable-rungs-stay-unreachable-by-construction-through-the-change-that-will-one-day-inhabit-provenanceref-designate_file-gets-the-consent-copy-it-was-served-without-egresss-copy-is-staged-rather-than-rendered-and-publish_trees-waits-for-a-bit-that-does-not-exist), DERIVED, owner sign-off pending): `designate_file`'s copy landed, `egress`'s staged pending P2.7.3/P2.7.4 (**2026-12-24:** landed with P2.7.3, reworded as D-048's amendment records; P2.7.4's clause still pending), `publish_tree` deferred to P2.4.1. The re-review before E3.7 stands, with D-046's per-session shell card in its scope; this row is not closed. **AMENDMENT 2026-12-30 (D-057):** the question shown on another device (E3.9) is in scope too, and that part of the re-review comes before E3.9 ships, which is earlier than E3.7 |
 | Q14 | Trust-root governance (logs, issuers) | E3.7 durable rungs | before any durable grant ships; cross-references governance in WS-C |
 | Q15 | Per-principal cursors + the cursor-visibility relation; absent from the IDL (`cursor` appears 0× in `protocol/vitrin-v0.xml`, and the core records "v0 shares one cursor between origins") | **protocol spec (E1)**; input routing (E2.x); mission-control shell (E3) | **CLOSED by [D-017](#d-017--per-principal-cursors-the-model-is-decided-and-on-the-wire-delivery-is-deferred-to-m2)** (2026-07-26): model decided, vocabulary landed before v0 freeze. **Amended by [D-019](#d-019--the-agent-cursor-is-drawn-display-only-human-visible-output-only-d-017s-delivery-deferral-stands)** (2026-07-26): cursor *drawing* is no longer deferred — an agent's own cursor is composited into human-visible output only — which is why "the core composites no cursor at all" no longer appears in the IDL. **Residual, tracked in D-017/D-019, not here:** per-principal cursor *delivery*, serving `observe_cursor`, and a per-agent visual identity — M2 (E3 for the last) |
 | Q16 | Is layout a capability? `raise`/`move`/`focus`/`fullscreen` are authority over the human's attention, and the consent surface is unspoofable today only because nothing outside the core does layout at all | **mission-control shell (E3)**; protocol spec (E1); epoch/CAS interaction (E2.3) | **CLOSED by [D-018](#d-018--layout-is-a-capability-grant-governed-arrangement-core-enforced-ordering)** (2026-07-26): posture, verbs, and the unpurchasable ordering invariants decided. **Enforcement landed early by [D-022](#d-022--layout-enforcement-lands-early-for-the-nested-single-output-case-d-018s-deferral-is-discharged-and-its-unpurchasable-set-gains-a-fifth-member)** (2026-08-07): both verbs served for the nested single-output case, the second-holder code named `layout_held`, and the invariants tested as invariants. **Residual, tracked in D-022, not here:** the epoch definition D-018(5) binds — E2.3, **discharged by P2.3.8** (2026-12-18: both layout verbs move the view epoch at the act, and a node-addressed actuation against an earlier observation is answered `stale`); multi-output arrangement; every arrangement the scene cannot express |
 | Q17 | How do the status numbers reach a shell realm that draws them? **D-038** moved the *drawing* of the status rows below the trust line and said nothing about the *reading*. The battery comes from `/sys/class/power_supply` on a 30 s cadence inside the TCB (`crates/vitrin-core/src/status/battery.rs`), and a confined realm cannot read it — **D-020**'s realm boundary and **D-037**(5)'s mount table are exactly what stands between a realm and the host's device tree, and a shell realm is a realm | **WS-E Stage 5 (the shell as a realm, D-038)**; `track:protocol` if the wire answer wins | before the shell realm draws the strip. Two candidates, **neither chosen**: the core keeps the sampler and ships the numbers over the wire — a paired IDL+prose edit, for a clock — or the shell realm's mount table gets a hole into `/sys`, which is a confinement widening decided for cosmetics. **D-026**'s *"recurring filesystem read inside the TCB"* cost is reopened here rather than closed |
 | Q18 | How does a credential reach a shell realm? **D-046** decided the *transport* — a descriptor the core mints and passes down the spawn path — but `hello` is still mandatory and still presents a credential to the pluggable verifier, and how a confined realm comes to hold one is undecided: a file in its private storage, an allow-listed environment entry, or a core-minted token | **WS-E Stage 5**; D-046's build | before the shell realm's principal connection is built. Named because this is exactly where D-046 decision 2's clean *"operator declares, human consents"* could quietly become *"the operator pasted a token into a realm's environment"*. D-046 is about **authority**, not credential delivery, and conflating the two is easy |
 | Q19 | How is an operator-extensible core-owned chord set published honestly? **D-039** makes the hotkey table operator-defined, so `limits.md`'s enumeration of core-owned gestures *"stops being an enumeration at all — it becomes a fixed set plus whatever the operator added"*, and an app inside a realm has no way to ask a bound key back and gets no diagnostic when one is taken | **WS-E Stage 5 (D-039's paired IDL+prose edit, #305)**; the published-limits surface | before the hotkey table ships. The startup check catches *unresolvable* chords; nothing catches *inadvisable* ones, and D-023's and D-024's per-key arguments (*"every desktop reserves it"*) are unavailable to a table |
+| Q20 | How does an approval made away from the screen travel, and how can the person know what they are signing? **D-057** settles who checks it: the machine does, against a key enrolled there, because a server that may issue approvals could mint root on every machine that trusts it. Open are the carrier, and the page: an authenticator signs what it is given and does not show it, so whoever serves the page can describe one act and collect a signature for another. If the specifications, once read, do not let a machine check an authenticator this way, D-057 decision 5 is reopened, not worked around | **E3.9** and, through it, E3.10; WS-A's liaison table (WebAuthn, CIBA) | E3.9 start, with the specifications pinned and read first. **Until it is answered no `root_equivalent` act and no whole command is served** |
+| Q21 | What does the catalogue of privileged acts look like, and who says an act is `root_equivalent`? A parameter grammar that is too tight makes people reach for the whole-command form every time, and one that is too loose is root. A mark the administrator forgets is a window that hands out root | **E3.10** | E3.10 start. The catalogue the gate uses is not the answer: it has to be tried on the acts one real machine needs in a month |

@@ -19,7 +19,7 @@ Per PRD §8: "entered only when Phase 1–3 adoption metrics justify the support
 - **Capability-remoting protocol hardening.** Third-party-client-grade spec + conformance suite for the E3.1 network layer — "share exactly one window, capability-scoped, audited, revocable." The *protocol* is claimed; the consumer remoting *product* remains renounced (§5.4) — third parties build "Parsec for realms."
 - **EUDI / OID4VC conformance.** Formal conformance testing of the E3.7 wallet against settled eIDAS 2.0 profiles, once the standards churn (PRD Caveats) settles.
 - **Session mode on bare DRM/KMS.** The same core as a daily-driver display server, every app in a shim. Architecturally emergent — no new design, only the support treadmill (hardware matrix, HDR, color management, fractional scaling, human accessibility, IME-for-everyone). Explicitly the **last** item to start; its product face is the consumer security desktop (bounded ransomware, powerbox files, wallet login) — the *point* of the horizon per §5.3, not an accident. **Two of this bullet's three claims are spent — see "Session mode on bare DRM/KMS" below, the REALIGNED block, which is the standing statement of what this tier holds and restates the bullet rather than replacing it.**
-- **Capability shell (research).** A terminal whose shell passes designated fds instead of ambient authority (Capsicum/CloudABI lineage). Research track: publishable output, not a shippable component.
+- **Capability shell (research).** A terminal whose shell passes designated fds instead of ambient authority (Capsicum/CloudABI lineage). Research track: publishable output, not a shippable component. **Still here after D-057 (2026-12-30):** E3.11 bounds an agent's terminal *session* in Phase 3, and bounding each *command* stays this item.
 
 ### Session mode on bare DRM/KMS — REALIGNED 2026-08-25 BY D-047
 
@@ -40,4 +40,4 @@ Per PRD §8: "entered only when Phase 1–3 adoption metrics justify the support
 
 ## Non-goals (restated so horizon never silently absorbs them)
 
-Per PRD §5.4, renounced outright: a full application toolkit; a consumer remote-desktop *product*; displacing Wayland on today's human desktop as a project aim.
+Per PRD §5.4, renounced outright: a full application toolkit; a consumer remote-desktop *product*; displacing Wayland on today's human desktop as a project aim; and, since D-057, a kernel, a driver stack, a distribution, a package manager or an init system.

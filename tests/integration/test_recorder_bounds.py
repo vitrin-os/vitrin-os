@@ -15,7 +15,6 @@ lines, and every use still counted in them.
 
 from __future__ import annotations
 
-import json
 import resource
 import signal
 import time
@@ -152,9 +151,6 @@ class FullDisk(IntegrationTest):
         grant = whole_realm_grant(conn, verbs=("observe", "actuate.pointer"))
         capture_when_ready(grant)
 
-        def kinds() -> list[str]:
-            return [json.loads(x)["kind"] for x in core.recorder.read_text().splitlines() if x]
-
         def act_until(deadline: float, stop=lambda: False) -> None:
             # An agent at work: the recorder only retries when it has
             # something to record. Moves, because a capture's memfd is a file
@@ -177,10 +173,10 @@ class FullDisk(IntegrationTest):
         )
         self.assertIn(
             "recording_resumed",
-            kinds(),
+            core.kinds(),
             "the disk takes writes again and the recorder is still off",
         )
-        before = len(kinds())
+        before = len(core.kinds())
         grant.pointer.move(2, 2)
-        self.assertIn("use_decision", kinds()[before:], "and it records what follows")
+        self.assertIn("use_decision", core.kinds()[before:], "and it records what follows")
         conn.close()

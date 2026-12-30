@@ -374,6 +374,8 @@ SUPPORTING_MODULES=(
                                 # shipped binary really builds
   test_hostile_client.py        # a peer that lies on the wire is refused
                                 # rather than crashing the core
+  test_journal_reader.py        # the harness reading a journal that is still
+                                # being written (no core is booted)
   test_recorder_bounds.py       # what a flood or a full disk costs the
                                 # flight recorder (GHSA-3fgp-rjxf-j6v6)
   test_multi_realm.py           # several realms at once over one socket

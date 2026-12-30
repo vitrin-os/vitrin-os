@@ -221,6 +221,10 @@ Version 0 is frozen for Phase 1 — **not forever**. The wire integer is now
 - the semantic tree: `vitrin_view.observe_tree`/`tree_ready` and
   `vitrin_shim_surface.push_tree`, with the enums the messages and the tree
   payload carry;
+- the rows of a list that the app has not drawn: `vitrin_view.request_rows`
+  asks for a range of them, `rows_ready` brings it and `rows_unavailable` says
+  why there is none, and on `vitrin_shim_surface` `request_rows`, `push_rows`
+  and `decline_rows` carry the ask to the app and its answer back;
 - node-addressed compare-and-swap actuation:
   `vitrin_actuator_pointer.click_node` and `reveal_node`, and
   `vitrin_actuator_text.type_into`, each carrying the tree version the agent

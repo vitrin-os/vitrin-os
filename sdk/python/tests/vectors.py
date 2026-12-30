@@ -239,6 +239,20 @@ GOLDEN_TREE_READY = bytes(
     [5, 0, 0, 0, 20, 0, 1, 1, 70, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0]
 )
 
+# vitrin_view.request_rows(cookie=9, node_id=5, first=7000, count=200) on
+# object 5: request opcode 2, no fd (P2.5.7).
+GOLDEN_REQUEST_ROWS = bytes(
+    [5, 0, 0, 0, 24, 0, 2, 0, 9, 0, 0, 0, 5, 0, 0, 0, 0x58, 0x1B, 0, 0, 200, 0, 0, 0]
+)
+
+# vitrin_view.rows_ready(cookie=9, fd, size=70, version=3) on object 5: event
+# opcode 2, fd_count 1, the fd never in the body although it is declared second.
+GOLDEN_ROWS_READY = bytes([5, 0, 0, 0, 20, 0, 2, 1, 9, 0, 0, 0, 70, 0, 0, 0, 3, 0, 0, 0])
+
+# vitrin_view.rows_unavailable(cookie=9, reason=timed_out) on object 5: event
+# opcode 3, no fd.
+GOLDEN_ROWS_UNAVAILABLE = bytes([5, 0, 0, 0, 16, 0, 3, 0, 9, 0, 0, 0, 2, 0, 0, 0])
+
 # vitrin_shim_surface.push_tree(fd, size=70, version=1, format=canonical_v1)
 # on object 9: request opcode 3, fd_count 1. Shim class; recorded here because
 # the corpus is the IDL's, not the SDK's.

@@ -451,6 +451,7 @@ that was ever wrong.
 | `vitrin_shim_session.designation` | `name` | 255 (`NAME_MAX`: it is a **basename** for display, never a path — see [`vitrin_powerbox`](13-vitrin_powerbox.md)) |
 | `vitrin_shim_seat.text` | `text` | 4096 |
 | `vitrin_shim_seat.reveal_node` | `source_key` | 510 (a [`source_key`](12-semantic-nodes.md#the-source-key)'s 255 bytes, two hex digits each) |
+| `vitrin_shim_surface.request_rows` | `source_key` | 510 (the same key in the same spelling) |
 | `vitrin_launcher.launched` | `realm` | 64 (same bound as every other realm id, so it passes back through `get_realm` unchanged) |
 | `vitrin_powerbox.designated` | `name` | 255 (the same basename, delivered to the asking agent) |
 | `vitrin_egress.request_connect` | `host` | 253 (the DNS name maximum, stated in its own terms rather than derived from `request_grant`'s 256-byte `resource` — and deliberately the **looser** of the two, so a 251-byte host fits here and fits in no `net:` selector, is therefore accepted by the decoder and refused `not_granted` by the chokepoint, which is the fail-closed direction) |
@@ -549,8 +550,8 @@ Concretely: an event caused by request *N* is always delivered before the
 wait on an unbounded human consent delay and do **not** participate in this
 rule: a `done` confirms that an earlier petition was registered and its consent
 initiated, never that it resolved. **Terminals that wait** do not either: an
-admitted designation ask waits on the human, and an admitted `request_connect`
-on the far end (§6.4).
+admitted designation ask waits on the human, an admitted `request_connect`
+on the far end, and an admitted `request_rows` on the app (§6.4).
 
 ---
 
@@ -609,23 +610,25 @@ as a wire code):
 | Condition | Trigger |
 |---|---|
 | `invalid_buffer` | geometry inconsistent with the fd's actual size, a zero dimension, or a stride overflow in `attach` |
-| `bad_order` | `damage` or `commit` against a surface that has never been attached, an unknown `buffer_id`, or re-attaching a dmabuf `buffer_id` that has not yet received `buffer_done` |
+| `bad_order` | `damage` or `commit` against a surface that has never been attached, an unknown `buffer_id`, re-attaching a dmabuf `buffer_id` that has not yet received `buffer_done`, or *(since 2)* `push_rows` or `decline_rows` with a serial that names no unanswered `request_rows` |
 | `already_initialized` | a second `get_seat` on a session |
 | `resource_exhausted` | a documented per-connection resource bound was breached on a shim connection: the live-object cap, or the bound on `commit`s whose `frame_done` has not been sent ([10 — `commit`](10-vitrin_shim_surface.md#commit)) |
-| `invalid_tree` *(since 2)* | `push_tree` with a payload over the size bound of [12 — semantic nodes](12-semantic-nodes.md#the-payload-canonical_v1), a serial that does not increase strictly, an unsealed fd or one shorter than `size`, or (since P2.2.4) a payload that breaks one of that page's full-tree rules (a `format` outside `tree_format` fails decoding first, like every out-of-range enum value) |
+| `invalid_tree` *(since 2)* | `push_tree` with a payload over the size bound of [12 — semantic nodes](12-semantic-nodes.md#the-payload-canonical_v1), a serial that does not increase strictly, an unsealed fd or one shorter than `size`, or (since P2.2.4) a payload that breaks one of that page's full-tree rules (a `format` outside `tree_format` fails decoding first, like every out-of-range enum value); and `push_rows` with a payload that breaks any of these or a rule of [its own](10-vitrin_shim_surface.md#push_rows-since-2) |
 
 ### 5.3 Recoverable errors
 
 Recoverable failures are delivered as ordinary events and never close the
-connection. There are **six** classes, and what separates them is *who
+connection. There are **seven** classes, and what separates them is *who
 decided*, and about what: two are this server's own answers about a grant (at
 petition time and at use time), the third is the **human's** answer to a
 designation ask this server had already admitted, the fourth is the **far
 end's** non-answer to a use this server had already admitted, the fifth is the
-shim's buffer-import fallback, and the sixth is this server's answer about the
-**target** of a use the grant authorized, rather than about its authority. The
-third, fourth and sixth are the ones a reader is most likely to fold into the
-second; the paragraphs on them say why that folding is the expensive mistake.
+shim's buffer-import fallback, the sixth is this server's answer about the
+**target** of a use the grant authorized, rather than about its authority, and
+the seventh is the **app's** non-answer to a use this server had already
+admitted. The
+third, fourth, sixth and seventh are the ones a reader is most likely to fold
+into the second; the paragraphs on them say why that folding is the expensive mistake.
 
 **Petition outcomes** — `vitrin_grant.resolved(outcome, verbs, persistence,
 expiry_ms)`, sent **exactly once per grant, ever**. On `granted` the trailing
@@ -716,14 +719,26 @@ A use is answered by at most one of the two, and authority is judged first, so
 this class is unreachable for a grant that is not granted, expired or revoked.
 See [`vitrin_grant.stale`](04-vitrin_grant.md#stale).
 
+**The app's non-answer** — `vitrin_view.rows_unavailable(cookie, reason)`
+*(since 2)* ends a [`request_rows`](06-vitrin_view.md#request_rows-since-2) that
+the chokepoint **admitted** and that brought no rows: the app does not hand its
+rows over, it did not answer in time, too many asks are open, the list is gone,
+or this server failed after it had admitted the use. It stands to `request_rows`
+as `connect_failed` stands to `request_connect`, and for the same reason is not
+a code in [`refusal`](04-vitrin_grant.md#refusal): an app that is busy decided
+nothing about a grant. The one difference is `internal`, which `connect_failed`
+leaves to the chokepoint's voice. Here it is a reason of the event, because the
+event carries the request's cookie and `refused` does not. See
+[`rows_failure`](06-vitrin_view.md#rows_failure).
+
 #### SDK typed-exception mapping
 
 Each recoverable code maps to exactly one distinct typed SDK exception (or
 success), so a blocking SDK can translate the wire directly.
 
-**Two of the six classes are mapped here, and the other four are not — say so
-rather than let the tables imply a completeness they do not have.** `outcome`
-and `refusal` are below. The **shim fallback**'s `buffer_done` status is on a
+**Three of the seven classes are mapped here, and the other four are not — say
+so rather than let the tables imply a completeness they do not have.** `outcome`,
+`refusal` and `rows_failure` are below. The **shim fallback**'s `buffer_done` status is on a
 shim connection, which no agent SDK speaks. **The human's answer**
 ([`vitrin_powerbox.refusal`](13-vitrin_powerbox.md#refusal)) and **the transport
 non-answer** ([`vitrin_egress.failure`](19-vitrin_egress.md#failure)) have **no
@@ -764,6 +779,14 @@ enum's own lapses record.*
 | `no_surface` (6) | `NoSurface` |
 | `internal` (7) | `OperationFailed` |
 | `capacity` (8) | `AtCapacity` |
+
+| `rows_failure` *(since 2)* | SDK result |
+|---|---|
+| `not_offered` (1) | none: `rows()` reads the list the way it does without this request |
+| `timed_out` (2) | `RowsTimedOut` |
+| `busy` (3) | `RowsBusy` |
+| `gone` (4) | `NodeInvalidated` |
+| `internal` (5) | `RowsFailed` |
 
 `vitrin_powerbox.refusal` *(since 2)* has **no row here yet, and that is
 stated rather than left blank**: the Python SDK does not implement the
@@ -822,6 +845,7 @@ the mint is still always legal, because minting is not an authority oracle.
 | `vitrin_realm.request_grant` | `vitrin_grant.resolved` (delivered when the petition resolves — exempt from cross-request order, §4) |
 | `vitrin_view.capture_frame` | `vitrin_view.frame_ready` **or** `vitrin_grant.refused(observe, …)` |
 | `vitrin_view.observe_tree` *(since 2)* | `vitrin_view.tree_ready` **or** `vitrin_grant.refused(observe, …)` — served since P2.1.6 ([`vitrin_view`](06-vitrin_view.md#observe_tree-since-2)) |
+| `vitrin_view.request_rows` *(since 2)* | `vitrin_view.rows_ready` **or** `vitrin_view.rows_unavailable` **or** `vitrin_grant.refused(observe, …)` — the first two carry the request's cookie ([`vitrin_view`](06-vitrin_view.md#request_rows-since-2)) |
 | `vitrin_launcher.launch` *(since 2)* | `vitrin_launcher.launched` **or** `vitrin_grant.refused(realm_launch, …)` |
 | `vitrin_powerbox.request_file` *(since 2)* | `vitrin_powerbox.designated` **or** `vitrin_powerbox.refused` **or** `vitrin_grant.refused(designate_file, …)` |
 | `vitrin_powerbox.request_dir` *(since 2)* | the same three |
@@ -829,7 +853,7 @@ the mint is still always legal, because minting is not an authority oracle.
 
 **Exactly-one-terminal rule.** Every reply-bearing request receives **exactly
 one** terminal event, in request order (petition resolution excepted, and the
-terminals that wait on a human or a far end — §4, §6.4), and such terminals are **never
+terminals that wait on a human, a far end or an app — §4, §6.4), and such terminals are **never
 coalesced**. For `capture_frame` the one-of pairing is forced by the type
 system: `fd` arguments have no null form, so failure must be a distinct event.
 `launch`'s pairing is the same shape for a different reason: a realm id has no
@@ -840,7 +864,7 @@ distinct event rather than a sentinel string.
 three-way rows are where the difference shows.** The rows above already carry
 terminal sets of three different sizes: `sync` and `request_grant` have exactly
 one terminal each, `capture_frame` and `launch` one **of two**, and the
-powerbox pair and `request_connect` one **of three**. Every one of them obeys
+powerbox pair, `request_connect` and `request_rows` one **of three**. Every one of them obeys
 the same rule —
 one request, one terminal, drawn from that row's set. So this paragraph is
 **not widened** by the powerbox or the egress facet: what the rule bounds is
@@ -863,12 +887,13 @@ normative: the chokepoint answers first, so `connect_failed` is unreachable for
 a principal whose grant does not cover the endpoint.
 
 **The seam this opens, named rather than discovered later.** Three-terminal
-requests are a **family of three** — `request_file`, `request_dir`,
-`request_connect` — against two on `capture_frame` and `launch` and one apiece
+requests are a **family of four** — `request_file`, `request_dir`,
+`request_connect`, `request_rows` — against two on `capture_frame` and `launch` and one apiece
 on `sync` and `request_grant`. The general
 rule that follows is: a later reply-bearing request whose failure is **not the
 server's decision** adds *its own* terminal event on *its own* facet, and never
-a new code in `refusal`. What it may not do is deliver a *second* terminal for
+a new code in `refusal`. `request_rows` followed it: its third arm is the
+**app's** non-answer. What it may not do is deliver a *second* terminal for
 one request — that is the part of this rule that has not moved.
 `designated`'s own one-of pairing is forced by the type system
 exactly as `frame_ready`'s and `connected`'s are: an `fd` argument has no null
@@ -904,10 +929,10 @@ event to the request it answers, and three of the terminals above
 live on a different interface from the request they terminate. The nearest
 heuristic
 — *"events on a `@verb`-bearing facet, plus one for the chokepoint arm"* —
-gives the right answer for all four verbed facets today and is already
-*scheduled* to break: [§7.4](#74-growth-rules-wayland-style)'s **capture
-streaming** row adds a frame-push event to `vitrin_view`, after which the
-heuristic reads `capture_frame` as three. A gate that goes green on a wrong
+gave the right answer for all four verbed facets until `vitrin_view` had more
+than one reply-bearing request: it now reads `capture_frame` as five.
+[§7.4](#74-growth-rules-wayland-style)'s **capture streaming** row would have
+broken it the same way. A gate that goes green on a wrong
 answer is worse than no gate, so this is checked by review, and the count
 sentences here are where the next stale claim will appear.
 **One already did, and its opposite did too.** *"Clients handle three terminals
@@ -932,7 +957,7 @@ still holds.
 
 `move`, `button`, `scroll`, `click_node`, `reveal_node`
 (`vitrin_actuator_pointer`); `type`, `type_into` (`vitrin_actuator_text`); `attach`, `damage`, `commit`, `push_tree`,
-`set_tree_source`, `mark_described` (`vitrin_shim_surface`); `focus` ([`vitrin_layout_focus`](17-vitrin_layout_focus.md))
+`set_tree_source`, `mark_described`, `push_rows`, `decline_rows` (`vitrin_shim_surface`); `focus` ([`vitrin_layout_focus`](17-vitrin_layout_focus.md))
 and `set_fullscreen` ([`vitrin_layout_arrange`](18-vitrin_layout_arrange.md));
 `selection`, `pointer_constraint` and `idle_inhibit`
 (`vitrin_shim_session`). Every message named after `commit` is *since 2*, and
@@ -962,6 +987,10 @@ transition and never coalesces two different states.
 serial and has no verdict event ([`vitrin_shim_session`](09-vitrin_shim_session.md)),
 so there is no answer to coalesce and none to hold stricter.
 
+`push_rows` and `decline_rows` are themselves the answers to an event, the
+core's `vitrin_shim_surface.request_rows`, exactly one to each. Nothing answers
+them in turn, and like every shim request they have no refusal to coalesce.
+
 The node-addressed three, `click_node`, `reveal_node` and `type_into`, are
 fire-and-forget like the primitives beside them, and their **refusals**
 coalesce under the rules above. Their other answer does not:
@@ -980,9 +1009,9 @@ This list is a **closed enumeration**, and it has now gone stale twice.
 here, and were added after the fact rather than in the change that shipped
 them. What would catch the next omission without inventing a tool: §6's three
 classes partition every `<request>` in `protocol/vitrin-v0.xml`, of which there
-are **thirty-five** — nine
+are **thirty-eight** — ten
 reply-bearing ([§6.1](#61-reply-bearing-requests)), eight structural mints
-([§6](#6-delivery-classification)), and the **eighteen** named above. Those counts
+([§6](#6-delivery-classification)), and the **twenty** named above. Those counts
 are stated as numbers *and* as lists for the same reason the version table's
 enum count is ([§7.3](#73-version-semantics)): counting `<request name=` in
 `protocol/vitrin-v0.xml` and comparing it against the number is the cheapest way
@@ -1015,6 +1044,9 @@ P2.3.9 moved the same two in the same way, and corrected them (34 → 35
 requests, 17 → 18 fire-and-forget; the page had said 32 and 15, two short of
 the IDL and of its own list): `reveal_node` is fire-and-forget, and the seat event that
 delivers it is a core→shim event, which this section does not count.
+P2.5.7 moved three (35 → 38 requests, 9 → 10 reply-bearing, 18 → 20
+fire-and-forget): `request_rows` is reply-bearing, and `push_rows` and
+`decline_rows` are the shim's.
 
 The same shape a third time, so the sentence above about nothing in CI doing
 this for the reader is a live cost rather than a caveat.
@@ -1069,11 +1101,15 @@ against an unrelated pending prompt.
 
 The terminal of an admitted designation ask
 ([`request_file`](13-vitrin_powerbox.md#request_file), `request_dir`) waits on
-the human, and that of an admitted
-[`request_connect`](19-vitrin_egress.md#request_connect) on the far end. Neither
+the human, that of an admitted
+[`request_connect`](19-vitrin_egress.md#request_connect) on the far end, and that
+of an admitted [`request_rows`](06-vitrin_view.md#request_rows-since-2) on the
+app. None of them
 participates in the barrier: `done` confirms the request was processed, and may
 arrive before its terminal and before any later terminal that has to wait behind
-that one.
+that one. Behind a `request_rows` nothing waits, because its own terminals carry
+its cookie. A chokepoint refusal of it does come before the `done`, so a `sync`
+sent after a `request_rows` tells a client whether it was admitted.
 
 ---
 
@@ -1189,8 +1225,8 @@ messages, and nothing else:
 | `vitrin_egress` | request `request_connect`, events `connected`, `connect_failed` |
 | `vitrin_shim_session` | events `request_selection`, `offer_selection`, `pointer_constraint_state`, `designation`; requests `selection`, `pointer_constraint`, `idle_inhibit` |
 | `vitrin_shim_seat` | events `relative_motion`, `gesture_begin`, `gesture_swipe_update`, `gesture_pinch_update`, `gesture_end`, `reveal_node` (P2.3.9) |
-| `vitrin_view` | request `observe_tree`, event `tree_ready` (P2.1.2) |
-| `vitrin_shim_surface` | requests `push_tree` (P2.1.2), `set_tree_source` (P2.5.5) and `mark_described` (GHSA-mfwp-6fhv-hw52) |
+| `vitrin_view` | request `observe_tree`, event `tree_ready` (P2.1.2); request `request_rows`, events `rows_ready`, `rows_unavailable` (P2.5.7) |
+| `vitrin_shim_surface` | requests `push_tree` (P2.1.2), `set_tree_source` (P2.5.5), `mark_described` (GHSA-mfwp-6fhv-hw52), `push_rows` and `decline_rows` (P2.5.7); event `request_rows` (P2.5.7) |
 
 `egress` (128) appended **no message at all** when the bit landed, and it is
 listed above with
@@ -1204,7 +1240,7 @@ that negotiated version 1 sees neither the mint nor the facet, and may still
 name the verb in a petition and be answered `unsupported`. `designate_file`
 (64) did not take that shape: its bit and its facet landed together at P2.6.5.
 
-Plus, at the same version and for the same reason, sixteen enums that carry
+Plus, at the same version and for the same reason, seventeen enums that carry
 arguments of those messages and are defined nowhere else:
 `vitrin_shim_session.selection_status`,
 `vitrin_shim_session.pointer_constraint_kind`,
@@ -1220,8 +1256,9 @@ arguments of those messages and are defined nowhere else:
 `vitrin_egress.failure`,
 `vitrin_view.tree_format`,
 `vitrin_view.tree_flags`,
-`vitrin_view.observe_options` and
-`vitrin_shim_surface.tree_source` (P2.5.5). And three more that carry **no** message argument at
+`vitrin_view.observe_options`,
+`vitrin_shim_surface.tree_source` (P2.5.5) and
+`vitrin_view.rows_failure` (P2.5.7). And three more that carry **no** message argument at
 all, because they are the vocabulary of the semantic tree payload rather than
 of a message: `vitrin_view.node_role` and `vitrin_view.node_state`, the node
 schema of [12 — semantic nodes](12-semantic-nodes.md) (P2.1.1), and
@@ -1552,6 +1589,7 @@ record of *how* it arrived, which is what a later seam copies.
 | dmabuf params builder | new `since="2"` builder on `vitrin_shim_surface`, one fd per add | `attach` stays single-plane linear (no modifier argument to fail to honor); explicit modifiers / multi-planar formats accumulate fds across messages, preserving the one-fd rule |
 | `frame_ready` `flags` bits | reserved bits in the existing `frame_flags` bitfield | a later zero-copy dmabuf handoff sets a flag on the *same* `frame_ready` message; `flags` is always 0 in version 0, so setting a bit is additive |
 | **the semantic tree** *(landed, version 2: P2.1.2)* | one `since="2"` request on [`vitrin_shim_surface`](10-vitrin_shim_surface.md#push_tree-since-2) (`push_tree(fd, size, version, format)`, request opcode 3, double-buffered and applied at `commit`) and a reply-bearing pair on [`vitrin_view`](06-vitrin_view.md#observe_tree-since-2) (`observe_tree(since_version, options)` at request opcode 1, `tree_ready(fd, size, version, flags)` at event opcode 1) | three messages appended, no signature changed; every argument a later Phase-2 epic needs is reserved in the landed signatures (`options`, `flags`, and one `version` number space shared with E2.4's `observed_epoch`), so E2.2–E2.4 grow by enum entries, not by sibling requests |
+| **rows an app has not drawn** *(landed, version 2: P2.5.7)* | a reply-bearing request on [`vitrin_view`](06-vitrin_view.md#request_rows-since-2) — `request_rows(cookie, node_id, first, count)` at request opcode 2 — with two events of its own, `rows_ready(cookie, fd, size, version)` and `rows_unavailable(cookie, reason)` at event opcodes 2 and 3; and on [`vitrin_shim_surface`](10-vitrin_shim_surface.md#request_rows-since-2) the event that delivers it, `request_rows(serial, source_key, first, count)` at event opcode 2, with the two requests that answer it, `push_rows(serial, fd, size, format)` and `decline_rows(serial)` at request opcodes 6 and 7; **no verb bit**, one new enum | six messages appended, no signature changed. `observe` covers it, because nothing on screen moves and nothing is acted on. The rows travel in the tree payload that exists, as a full tree of their own, so no format is added; their ids are from 0x80000000 up, where no tree has one. The answer waits on an app, so it is the third kind of terminal that waits, and it carries a cookie rather than an order. The cost the rows above name applies unchanged: a client that sends it to a version-2 `vitrind` built before it is killed `invalid_opcode` ([D-056](../plan/20-decision-log.md)) |
 | capture streaming | new `since="2"` sibling messages on `vitrin_view` (a subscription request and its frame-push event, appended after the poll pair) | `capture_frame`/`frame_ready` stay valid forever; refusals still voice through `vitrin_grant.refused`, and each pushed frame carries one fd, so the one-fd rule holds |
 | realm enumeration events | new `since="2"` events on `vitrin_realm` | `vitrin_realm` is authority-free and carries no version-0 events; multi-realm phases add enumeration/lifecycle here instead of re-plumbing addressing |
 | drag intents | new `since="2"` sibling requests on `vitrin_actuator_pointer` | intent-level motion (drag with duration/easing, interpolated server-side) is added beside `move`/`button`/`scroll`, which stay valid forever |

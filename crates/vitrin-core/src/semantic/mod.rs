@@ -114,7 +114,7 @@ mod identity;
 use std::fmt;
 use std::fs::File;
 use std::io;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
@@ -129,6 +129,7 @@ use crate::recorder::ObservationDigest;
 mod delta;
 mod epoch;
 mod naming;
+mod rows;
 mod runs;
 mod scope;
 pub(crate) mod worker;
@@ -140,6 +141,7 @@ pub(crate) use delta::{AheadOfView, Answer, ServedVersions, WalkBudget};
 pub(crate) use epoch::TreeSnapshot;
 pub(crate) use epoch::{EpochCause, InvalidationCounts, LatchBase, Moved, Prepared, TreeSlot};
 pub(crate) use naming::Naming;
+pub(crate) use rows::{HandedRows, ReadRows, RowsWanted};
 pub(crate) use scope::{node_rect, NodeScope, PlacedSurface, TreeIndex};
 
 /// The payload bound (`docs/protocol/12-semantic-nodes.md`, "Bounds that
@@ -165,8 +167,9 @@ const REQUIRED_SEALS: SealFlags = SealFlags::SHRINK
     .union(SealFlags::GROW)
     .union(SealFlags::WRITE);
 
-/// Why a `push_tree` is the log-and-close condition `invalid_tree`. Each
-/// variant is one of the IDL's named conditions, so a log line says which.
+/// Why a `push_tree` or a `push_rows` is the log-and-close condition
+/// `invalid_tree`. Each variant is one of the IDL's named conditions, so a log
+/// line says which.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InvalidTree {
     /// `size` is over [`MAX_TREE_BYTES`].
@@ -187,6 +190,9 @@ pub(crate) enum InvalidTree {
     /// The payload breaks a rule of `docs/protocol/12-semantic-nodes.md`'s
     /// full-tree grammar (P2.2.4): the reader's [`TreeError`] names which.
     Malformed(TreeError),
+    /// The payload of a `push_rows` is a tree and not the rows the core asked
+    /// for (P2.5.7): which of that request's own rules it breaks.
+    NotTheRows(&'static str),
 }
 
 impl InvalidTree {
@@ -201,14 +207,18 @@ impl InvalidTree {
             InvalidTree::Short { .. } => "short",
             InvalidTree::Unreadable(_) => "unreadable",
             InvalidTree::Malformed(_) => "malformed",
+            InvalidTree::NotTheRows(_) => "not_the_rows",
         }
     }
 
     /// For `malformed`, the page's rule the reader refused it by, named as
-    /// the reader names it; `None` for the envelope conditions.
+    /// the reader names it, and for `not_the_rows` the one of `push_rows`;
+    /// `None` for the envelope conditions.
     pub fn reader_rule(&self) -> Option<&'static str> {
-        let InvalidTree::Malformed(err) = self else {
-            return None;
+        let err = match self {
+            InvalidTree::Malformed(err) => err,
+            InvalidTree::NotTheRows(rule) => return Some(rule),
+            _ => return None,
         };
         Some(match err {
             TreeError::TooLarge(_) => "too_large",
@@ -265,6 +275,9 @@ impl fmt::Display for InvalidTree {
             InvalidTree::Malformed(err) => {
                 write!(f, "the payload is not a canonical_v1 tree: {err}")
             }
+            InvalidTree::NotTheRows(rule) => {
+                write!(f, "the payload is not the rows that were asked for: {rule}")
+            }
         }
     }
 }
@@ -283,8 +296,8 @@ pub(crate) struct PendingTree {
     staged: Option<StagedTree>,
 }
 
-/// A pushed payload that passed every check a push gets, still in the shim's
-/// memfd. Sealed, so what a later [`read`](Self::read) finds there is what
+/// A payload that passed every check it gets when it arrives, still in the
+/// shim's memfd. Sealed, so what a later [`read`](Self::read) finds there is what
 /// the shim sent, and its memory is still the shim's to account for.
 #[derive(Debug)]
 pub(crate) struct StagedTree {
@@ -317,23 +330,37 @@ impl ReadTree {
 }
 
 impl PendingTree {
-    /// Check one `push_tree`'s envelope and keep its descriptor.
-    ///
-    /// The checks run cheapest first, and none reads past the payload's
-    /// header: a payload over the bound is refused before the fd is touched,
-    /// so a hostile `size` costs the core nothing, and one whose header
-    /// breaks a rule is refused after a 16-byte read (P2.5.3). The rest of
-    /// the payload's rules are checked when a commit has it read
-    /// ([`StagedTree::read`]). The serial moves only for a push that passed.
+    /// Check one `push_tree`'s envelope ([`StagedTree::of`]) and keep its
+    /// descriptor. The serial moves only for a push that passed.
     pub fn stage(&mut self, fd: ReceivedFd, size: u32, version: u32) -> Result<(), InvalidTree> {
-        if size > MAX_TREE_BYTES {
-            return Err(InvalidTree::OverBound { size });
-        }
         if version <= self.last_serial {
             return Err(InvalidTree::SerialNotIncreasing {
                 version,
                 last: self.last_serial,
             });
+        }
+        self.staged = Some(StagedTree::of(fd, size)?);
+        self.last_serial = version;
+        Ok(())
+    }
+
+    /// The staged tree, taken by the `commit` that latches it.
+    pub fn take(&mut self) -> Option<StagedTree> {
+        self.staged.take()
+    }
+}
+
+impl StagedTree {
+    /// Check the envelope of a payload a shim sent, and keep its descriptor.
+    ///
+    /// The checks run cheapest first, and none reads past the payload's
+    /// header: a payload over the bound is refused before the fd is touched,
+    /// so a hostile `size` costs the core nothing, and one whose header
+    /// breaks a rule is refused after a 16-byte read (P2.5.3). The rest of
+    /// the payload's rules are checked when it is [`read`](Self::read).
+    pub fn of(fd: ReceivedFd, size: u32) -> Result<Self, InvalidTree> {
+        if size > MAX_TREE_BYTES {
+            return Err(InvalidTree::OverBound { size });
         }
         // `fcntl_get_seals` fails on anything that is not a memfd, which is
         // what keeps the reads from reaching a FUSE file or a pipe; the
@@ -361,22 +388,23 @@ impl PendingTree {
         read_at_start(&fd, &mut header[..head])?;
         let nodes =
             Tree::check_header(&header[..head], size as usize).map_err(InvalidTree::Malformed)?;
-        self.last_serial = version;
-        self.staged = Some(StagedTree {
+        Ok(Self {
             fd,
             size,
             nodes: nodes as u32,
-        });
-        Ok(())
+        })
     }
 
-    /// The staged tree, taken by the `commit` that latches it.
-    pub fn take(&mut self) -> Option<StagedTree> {
-        self.staged.take()
+    /// Where in the descriptor table it is held.
+    pub fn raw_fd(&self) -> RawFd {
+        self.fd.as_fd().as_raw_fd()
     }
-}
 
-impl StagedTree {
+    /// What reading it costs, in nodes.
+    pub(super) fn cost(&self) -> u32 {
+        self.nodes.max(self.size / delta::BYTES_PER_NODE as u32)
+    }
+
     /// Copy the payload in and read it, rejecting it unless every rule of
     /// the page holds. This is what costs, so not on the event loop.
     pub fn read(self) -> Result<ReadTree, InvalidTree> {

@@ -119,6 +119,11 @@
 //! the tree's version is in `tree.version`, and what an epoch is beyond
 //! that is E2.3's to define.
 //!
+//! **And rows an app was asked for (P2.5.7).** An admitted `request_rows` is
+//! `owed` when it is judged: the app has not answered. Its `rows_settled` entry
+//! says how it ended, and for rows that were delivered carries the same `tree`
+//! object over the exact bytes, and how many rows they are.
+//!
 //! **The cost, honestly.** One extra linear pass over the frame. Measured
 //! on the default 1280x800 headless view (4,096,000 bytes) on a 13th-gen
 //! Core i9: ~1.0 ms/frame at ~4 GB/s. For scale, that capture already pays
@@ -413,6 +418,7 @@ use crate::grants::{GrantId, HostPins, Issuer, NetSelector, OutOfReach, Persiste
 use crate::identity::{PrincipalIdentity, RejectionCause};
 use crate::input::SeatInputKind;
 use crate::petitions::{ConnectionId, EffectiveAuthority, PetitionId};
+use crate::rows::{RowsId, RowsRange};
 use crate::spawn::SpawnOrigin;
 
 /// The entry-schema version stamped on every line. Bump only when an
@@ -609,6 +615,10 @@ pub(crate) enum ActuationDetail {
     /// epoch, as [`Self::ClickNode`]. Whether the app scrolled is not known
     /// here; the next tree's bounds say it.
     RevealNode { node: u32, expected_epoch: u32 },
+    /// `vitrin_view.request_rows` (P2.5.7): the one observation that asks for
+    /// something in particular. What it delivered is in the entry it settles
+    /// with ([`Event::RowsSettled`]).
+    RequestRows(RowsRange),
     /// `vitrin_actuator_text.type_into` (P2.3.2): the node, the epoch, and
     /// the text by shape only, exactly as [`Self::Text`].
     TypeInto {
@@ -656,6 +666,7 @@ impl ActuationDetail {
             UseKind::LayoutArrange(mode) => Some(Self::Arrange {
                 fullscreen: matches!(mode, crate::enforcement::LayoutMode::Fullscreen),
             }),
+            UseKind::RequestRows(ask) => Some(Self::RequestRows(ask.range)),
             UseKind::ClickNode(act) => Some(Self::ClickNode {
                 node: act.node,
                 expected_epoch: act.expected_epoch,
@@ -797,6 +808,11 @@ fn write_input(out: &mut String, detail: Option<ActuationDetail>) {
         // (`write_epoch_reference`), the slot B1 kept for them.
         ActuationDetail::ClickNode { .. } => field_str(out, "action", "click_node"),
         ActuationDetail::RevealNode { .. } => field_str(out, "action", "reveal_node"),
+        ActuationDetail::RequestRows(range) => {
+            field_str(out, "action", "request_rows");
+            field_u64(out, "first", u64::from(range.first));
+            field_u64(out, "count", u64::from(range.count));
+        }
         ActuationDetail::TypeInto {
             chars,
             bytes,
@@ -1133,6 +1149,19 @@ pub(crate) enum Event<'a> {
         /// `timed_out`, `resolution_failed`); why the core handed nothing over
         /// (`revoked`, `expired`, `internal`); or `connection_gone`.
         outcome: &'static str,
+    },
+    /// How an admitted `request_rows` ended (P2.5.7), joined to its
+    /// `use_decision` by `rows`.
+    RowsSettled {
+        connection: ConnectionId,
+        rows: RowsId,
+        grant_id: GrantId,
+        /// `ready`; why there were none (`not_offered`, `timed_out`, `busy`,
+        /// `gone`, `internal`); that the grant ended first (`revoked`,
+        /// `expired`); or `connection_gone`.
+        outcome: &'static str,
+        /// How many rows were delivered, and the payload they were in.
+        delivered: Option<(u32, ObservedTree)>,
     },
     /// A `once` grant's single use was consumed by an admitted use: the
     /// active-to-spent lifecycle transition.
@@ -1667,20 +1696,21 @@ pub(crate) enum Event<'a> {
         /// journal reader has no way to know this machine's.
         percent: Option<u8>,
     },
-    /// A shim's `push_tree` the core refused (P2.5.3): `invalid_tree`, the
-    /// log-and-close condition of `vitrin_shim_surface`, so this realm's
-    /// `realm_died` with `connection_fault` follows it. Since E2.5 the
-    /// payload can be an app's own tree relayed by its shim
-    /// (docs/protocol/15-vitrin-semantic-v1.md), and a shim checks it first,
-    /// so this entry is the journal's evidence of a shim that relayed what it
-    /// should have refused, or forged one. It names the rule and never
-    /// carries a byte of the payload.
+    /// A shim's `push_tree` (P2.5.3) or `push_rows` (P2.5.7) the core
+    /// refused: `invalid_tree`, the log-and-close condition of
+    /// `vitrin_shim_surface`, so this realm's `realm_died` with
+    /// `connection_fault` follows it. Since E2.5 the payload can be an app's
+    /// own, relayed by its shim (docs/protocol/15-vitrin-semantic-v1.md), and
+    /// a shim checks it first, so this entry is the journal's evidence of a
+    /// shim that relayed what it should have refused, or forged one. It names
+    /// the rule and never carries a byte of the payload.
     TreeRefused {
         realm: &'a RealmId,
         /// The IDL condition, from a closed vocabulary
         /// ([`crate::semantic::InvalidTree::label`]).
         rule: &'static str,
-        /// For `malformed`, the page's rule the reader refused it by
+        /// For `malformed` the page's rule the reader refused it by, and for
+        /// `not_the_rows` the one of `push_rows`
         /// ([`crate::semantic::InvalidTree::reader_rule`]); `null` otherwise.
         reader_rule: Option<&'static str>,
     },
@@ -1758,6 +1788,7 @@ impl Event<'_> {
             Event::DesignationSettled { .. } => "designation_settled",
             Event::EgressProxyAttached { .. } => "egress_proxy_attached",
             Event::ConnectSettled { .. } => "connect_settled",
+            Event::RowsSettled { .. } => "rows_settled",
             Event::GrantSpent { .. } => "grant_spent",
             Event::GrantExpired { .. } => "grant_expired",
             Event::GrantRevoked { .. } => "grant_revoked",
@@ -2023,6 +2054,17 @@ impl Event<'_> {
                         write_frame(out, None);
                         write_tree(out, None);
                     }
+                    // `owed` too (P2.5.7): the app has not answered, and
+                    // nothing was observed.
+                    UseOutcome::Asking { grant, rows, .. } => {
+                        field_str(out, "decision", "owed");
+                        field_display(out, "grant_id", grant);
+                        field_display(out, "rows_id", rows);
+                        field_null(out, "refusal");
+                        field_null(out, "refusal_voiced");
+                        write_frame(out, None);
+                        write_tree(out, None);
+                    }
                     // **`fatal`** (P2.2.4): admitted, then the request
                     // proved to name something no correct client sends, and
                     // the connection closes. Nothing was delivered.
@@ -2192,6 +2234,23 @@ impl Event<'_> {
                 field_display(out, "connect_id", connect);
                 field_display(out, "grant_id", grant_id);
                 field_str(out, "outcome", outcome);
+            }
+            Event::RowsSettled {
+                connection,
+                rows,
+                grant_id,
+                outcome,
+                delivered,
+            } => {
+                field_display(out, "connection", connection);
+                field_display(out, "rows_id", rows);
+                field_display(out, "grant_id", grant_id);
+                field_str(out, "outcome", outcome);
+                match delivered {
+                    Some((rows, _)) => field_u64(out, "rows", u64::from(rows)),
+                    None => field_null(out, "rows"),
+                }
+                write_tree(out, delivered.map(|(_, tree)| tree));
             }
             Event::DesignationSettled {
                 connection,
@@ -2657,6 +2716,11 @@ fn write_epoch_reference(out: &mut String, detail: Option<ActuationDetail>) {
         ) => {
             field_u64(out, "expected", u64::from(expected_epoch));
             field_u64(out, "target", u64::from(node));
+        }
+        // It names a node of the view's tree and holds nobody to an epoch.
+        Some(ActuationDetail::RequestRows(range)) => {
+            field_null(out, "expected");
+            field_u64(out, "target", u64::from(range.node));
         }
         _ => {
             field_null(out, "expected");

@@ -853,6 +853,34 @@ def decode_tree(payload: bytes, *, accept_synthetic: bool = False, version: int 
     return _link(nodes, root_id, accept_synthetic, f"{version}-{zlib.crc32(data):08x}")
 
 
+def decode_rows(payload: bytes, *, first: int, count: int, version: int = 0) -> Tree:
+    """Decode the payload of ``rows_ready``: rows an app has not drawn (P2.5.7).
+
+    A full tree, whose root stands for the list and whose root's children are
+    its rows from ``first`` on, at most ``count``. Besides what
+    :func:`decode_tree` checks, that is held to: rows only, each at its place
+    with none left out, and every node marked as not drawn, by having no bounds
+    and an id no node of the view has. Raises
+    :class:`~vitrin_os.errors.MalformedTree`.
+    """
+    tree = decode_tree(payload, version=version)
+    if tree.root is None:
+        raise MalformedTree("rows refused: the payload is the empty tree")
+    rows = tree.children(tree.root)
+    if len(rows) > count:
+        raise MalformedTree(f"rows refused: {len(rows)} rows, and {count} were asked for")
+    for place, row in enumerate(rows, first):
+        if row.role not in _ROWS or row.position_in_set != place:
+            raise MalformedTree(
+                f"rows refused: {row!r} is at place {row.position_in_set}, "
+                f"where the row at {place} is due"
+            )
+    for node in tree:
+        if node.bounds is not None or node.id < protocol.UNDRAWN_ID_MIN:
+            raise MalformedTree(f"rows refused: {node!r} is not marked as not drawn")
+    return tree
+
+
 def _decode_record(reader: _Reader, index: int, accept_synthetic: bool) -> Node:
     node_id, role_value, record_flags, x, y, width, height = reader.fixed()
     where = f"record {index} (id {node_id})"

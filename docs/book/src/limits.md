@@ -2153,8 +2153,13 @@ because a browser fills in the number of rows it sees where the page gives none,
 and the two look alike. Vitrin itself holds at most 65,536 elements of one app
 and 256 levels, and marks where it stopped.
 
-**Reading the rest of such a list scrolls it.** The Python SDK's `rows()` and
-`find_row()` read the rows that are not in the tree by turning the mouse wheel
+**Reading the rest of such a list scrolls it, unless its app hands the rows
+over.** An app can do that since P2.5.7
+([page 15](https://github.com/vitrin-os/vitrin-os/blob/main/docs/protocol/15-vitrin-semantic-v1.md)),
+and then `rows()` needs no more than `observe` and nothing moves. No toolkit does
+it by itself: the one app that does is this repository's demo. For every other
+app the Python SDK's `rows()`, and for all of them its `find_row()`, read the
+rows that are not in the tree by turning the mouse wheel
 over the list and joining what they see, so an agent needs authority over the
 pointer for it, and the person sees the list move and come back. It is slow: 500
 rows took 14 seconds in GTK 4 and 36 in Firefox (December 2026). An endless feed

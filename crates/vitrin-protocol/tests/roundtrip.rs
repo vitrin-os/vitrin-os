@@ -96,6 +96,12 @@ type TreeReady = gen::vitrin_view::events::TreeReady;
 type PushTree = gen::vitrin_shim_surface::requests::PushTree;
 type SetTreeSource = gen::vitrin_shim_surface::requests::SetTreeSource;
 type MarkDescribed = gen::vitrin_shim_surface::requests::MarkDescribed;
+type RequestRows = gen::vitrin_view::requests::RequestRows;
+type RowsReady = gen::vitrin_view::events::RowsReady;
+type RowsUnavailable = gen::vitrin_view::events::RowsUnavailable;
+type PushRows = gen::vitrin_shim_surface::requests::PushRows;
+type DeclineRows = gen::vitrin_shim_surface::requests::DeclineRows;
+type ShimRequestRows = gen::vitrin_shim_surface::events::RequestRows;
 
 type PointerMove = gen::vitrin_actuator_pointer::requests::Move;
 type PointerButton = gen::vitrin_actuator_pointer::requests::Button;
@@ -310,6 +316,12 @@ impl_message!(
     Stale,
     RevealNode,
     SeatRevealNode,
+    RequestRows,
+    RowsReady,
+    RowsUnavailable,
+    PushRows,
+    DeclineRows,
+    ShimRequestRows,
 );
 
 /// Exhaustiveness gate: the `impl_message!` table must cover every message
@@ -969,6 +981,37 @@ fn seat_reveal_node() -> impl Strategy<Value = SeatRevealNode> {
         .prop_map(|(source_key, origin)| SeatRevealNode { source_key, origin })
 }
 
+fn request_rows() -> impl Strategy<Value = RequestRows> {
+    (any_u32(), any_u32(), any_u32(), any_u32()).prop_map(|(cookie, node_id, first, count)| {
+        RequestRows {
+            cookie,
+            node_id,
+            first,
+            count,
+        }
+    })
+}
+
+fn rows_unavailable() -> impl Strategy<Value = RowsUnavailable> {
+    (any_u32(), plain_enum(gen::vitrin_view::RowsFailure::ALL))
+        .prop_map(|(cookie, reason)| RowsUnavailable { cookie, reason })
+}
+
+fn decline_rows() -> impl Strategy<Value = DeclineRows> {
+    any_u32().prop_map(|serial| DeclineRows { serial })
+}
+
+fn shim_request_rows() -> impl Strategy<Value = ShimRequestRows> {
+    (any_u32(), bounded_string(510), any_u32(), any_u32()).prop_map(
+        |(serial, source_key, first, count)| ShimRequestRows {
+            serial,
+            source_key,
+            first,
+            count,
+        },
+    )
+}
+
 fn observe_tree() -> impl Strategy<Value = ObserveTree> {
     (
         any_u32(),
@@ -1110,6 +1153,8 @@ roundtrip_test!(roundtrip_vitrin_consent_state, consent_state_event());
 
 roundtrip_test!(roundtrip_vitrin_view_capture_frame, capture_frame());
 roundtrip_test!(roundtrip_vitrin_view_observe_tree, observe_tree());
+roundtrip_test!(roundtrip_vitrin_view_request_rows, request_rows());
+roundtrip_test!(roundtrip_vitrin_view_rows_unavailable, rows_unavailable());
 // vitrin_view.tree_ready and vitrin_shim_surface.push_tree: fd-bearing, see
 // dedicated blocks below.
 // vitrin_view.frame_ready: fd-bearing, see dedicated block below.
@@ -1177,6 +1222,11 @@ roundtrip_test!(
 );
 roundtrip_test!(roundtrip_vitrin_shim_surface_frame_done, frame_done());
 roundtrip_test!(roundtrip_vitrin_shim_surface_buffer_done, buffer_done());
+roundtrip_test!(roundtrip_vitrin_shim_surface_decline_rows, decline_rows());
+roundtrip_test!(
+    roundtrip_vitrin_shim_surface_request_rows,
+    shim_request_rows()
+);
 
 roundtrip_test!(roundtrip_vitrin_shim_seat_motion, seat_motion());
 roundtrip_test!(roundtrip_vitrin_shim_seat_button, seat_button());
@@ -1282,6 +1332,34 @@ proptest! {
     ) {
         let (reader, writer) = std::io::pipe().expect("creating a disposable pipe for fd round-trip coverage");
         let value = PushTree { fd: OwnedFd::from(reader), size, version, format };
+        assert_roundtrip(value, object_id, Some(OwnedFd::from(writer)));
+    }
+}
+
+proptest! {
+    #[test]
+    fn roundtrip_vitrin_view_rows_ready(
+        object_id in any::<u32>(),
+        cookie in any_u32(),
+        size in any_u32(),
+        version in any_u32(),
+    ) {
+        let (reader, writer) = std::io::pipe().expect("creating a disposable pipe for fd round-trip coverage");
+        let value = RowsReady { cookie, fd: OwnedFd::from(reader), size, version };
+        assert_roundtrip(value, object_id, Some(OwnedFd::from(writer)));
+    }
+}
+
+proptest! {
+    #[test]
+    fn roundtrip_vitrin_shim_surface_push_rows(
+        object_id in any::<u32>(),
+        serial in any_u32(),
+        size in any_u32(),
+        format in plain_enum(gen::vitrin_view::TreeFormat::ALL),
+    ) {
+        let (reader, writer) = std::io::pipe().expect("creating a disposable pipe for fd round-trip coverage");
+        let value = PushRows { serial, fd: OwnedFd::from(reader), size, format };
         assert_roundtrip(value, object_id, Some(OwnedFd::from(writer)));
     }
 }

@@ -17,6 +17,14 @@
  *   app  -> shim   wl_surface.commit
  *   shim -> core   attach, damage, push_tree(fd, size, version, format), commit
  *
+ * Since version 2 it also puts the core's question about rows to the app, and
+ * carries the answer back (P2.5.7, ROWS THE APP HAS NOT DRAWN):
+ *
+ *   core -> shim   request_rows(serial, source_key, first, count)
+ *   shim -> app    rows_requested(serial, container, first, count)
+ *   app  -> shim   set_rows(serial, fd, size, format)
+ *   shim -> core   push_rows(serial, fd, size, format), or decline_rows(serial)
+ *
  * ====================================================================
  * TWO PRODUCERS, ONE ENCODING: THE SHIM RELAYS, IT DOES NOT TRANSLATE
  * ====================================================================
@@ -42,8 +50,9 @@
  * reader holds a full tree to (crates/vitrin-protocol/src/tree.rs,
  * `Tree::decode`), plus the three set_tree adds because a relay of
  * unchanged bytes has to keep them itself: only the properties name,
- * description, value and source_key; no duplicate source_key; no state
- * `synthetic`. A payload that fails is the Wayland protocol error
+ * description, value and source_key, and from version 2 the four that
+ * describe a list; no duplicate source_key; no state `synthetic`. A payload
+ * that fails is the Wayland protocol error
  * `invalid_tree` on the app's connection, and none of it goes upstream.
  *
  * WHY HERE AND NOT ONLY IN THE CORE. The core reads every payload anyway, and
@@ -93,6 +102,27 @@
  * exactly the state it was committed with. Only an xdg_toplevel's tree is
  * ever relayed (version 1's rule), but the state stays right on every
  * surface.
+ *
+ * ====================================================================
+ * ROWS THE APP HAS NOT DRAWN (P2.5.7)
+ * ====================================================================
+ *
+ * The core asks for rows of a container by the key the app gave it. The shim
+ * puts that to the app whose tree the core holds, the front toplevel's, and
+ * owes the core one answer for each ask: the app's bytes, held first to the
+ * rules the core holds them to, or decline_rows.
+ *
+ * IT DECLINES when there is nobody to ask: no native tree in front (the
+ * bridge's tree has no app behind it that could answer), an object of version
+ * 1, or MAX_OPEN_ASKS of the app's answers still to come. It declines for the
+ * app when the object, its surface or its place in front goes away with asks
+ * open, and when the app answers with the empty tree.
+ *
+ * IT SETS NO TIME OF ITS OWN. An app that never answers costs the shim one
+ * table entry, and the core stops waiting by itself.
+ *
+ * AN ANSWER IS NOT SURFACE STATE. No commit applies it, it is no tree of any
+ * surface, and it goes up the moment it has passed.
  */
 #ifndef VITRIN_SEMANTIC_H
 #define VITRIN_SEMANTIC_H
@@ -103,6 +133,9 @@
 
 #include <wayland-server-core.h>
 
+#include "a11y_norm.h" /* VITRIN_TREE_MAX_SOURCE_KEY */
+
+struct semantic_surface;
 struct vitrin_shim;
 struct wlr_surface;
 
@@ -125,23 +158,43 @@ enum vitrin_semantic_check {
 	VITRIN_SEMANTIC_BAD_STATES,     /* over 64, not ascending, or not node_state entries */
 	VITRIN_SEMANTIC_SYNTHETIC,      /* the state `synthetic` (set_tree's rule 3) */
 	VITRIN_SEMANTIC_BAD_PROPERTIES, /* over 64, not ascending, or a value outside its rule */
-	VITRIN_SEMANTIC_PROPERTY,       /* not name/description/value/source_key (rule 1) */
+	VITRIN_SEMANTIC_PROPERTY,       /* not one the object's version lets an app set (rule 1) */
 	VITRIN_SEMANTIC_DUPLICATE_KEY,  /* two records with one source_key (rule 2) */
 	VITRIN_SEMANTIC_ROOT,           /* root not a record, or a child, or nonzero when empty */
 	VITRIN_SEMANTIC_DANGLING,       /* a child id that is no record */
 	VITRIN_SEMANTIC_PARENTAGE,      /* a node with two parents, or none */
 	VITRIN_SEMANTIC_UNREACHABLE,    /* a cycle cut off from the root */
 	VITRIN_SEMANTIC_NO_MEMORY,      /* the check could not allocate; refused, never passed */
+	/* A set_rows whose payload is a tree, but not the rows asked for: */
+	VITRIN_SEMANTIC_ROWS_CONTAINER, /* its root is not the container asked about */
+	VITRIN_SEMANTIC_ROWS_BOUNDS,    /* a node has bounds: a row that is drawn */
+	VITRIN_SEMANTIC_ROWS_TOO_MANY,  /* more rows than `count` */
+	VITRIN_SEMANTIC_ROWS_ROLE,      /* a child of the root whose role is not a row's */
+	VITRIN_SEMANTIC_ROWS_POSITION,  /* a row that is not the one its place calls for */
+};
+
+/* The rows one ask is about: `count` of them from `first` on, under the
+ * container with this source_key. */
+struct vitrin_rows_range {
+	uint8_t key[VITRIN_TREE_MAX_SOURCE_KEY];
+	uint32_t key_len;
+	uint32_t first, count;
 };
 
 /* The check's name for a result, for logs and the protocol error's text. */
 const char *vitrin_semantic_check_name(enum vitrin_semantic_check c);
 
-/* Hold `len` bytes at `p` to every full-tree rule and set_tree's three.
- * Pure: reads only `p`, allocates scratch of O(node count) and frees it.
- * `nodes`, if not NULL, receives the header's node count on success. */
+/* Hold `len` bytes at `p` to every full-tree rule and set_tree's three, as
+ * `version` of the interface states them. Pure: reads only `p`, allocates
+ * scratch of O(node count) and frees it. `nodes`, if not NULL, receives the
+ * header's node count on success. */
 enum vitrin_semantic_check vitrin_semantic_check_payload(const uint8_t *p, size_t len,
-	uint32_t *nodes);
+	uint32_t version, uint32_t *nodes);
+
+/* The same, and then set_rows's rules: the rows `asked` names, none of them
+ * drawn, or the empty tree (`*nodes` 0). */
+enum vitrin_semantic_check vitrin_semantic_check_rows(const uint8_t *p, size_t len,
+	uint32_t version, const struct vitrin_rows_range *asked, uint32_t *nodes);
 
 /* FNV-1a, 64-bit: the digest the ledger records for a tree and
  * tests/mock_core.c traces for every push_tree, so a test can say that the
@@ -163,6 +216,13 @@ struct vitrin_semantic {
 	/* The upstream tree is this file's: the front toplevel's surface
 	 * describes itself. Cleared when that stops, by the empty tree's relay. */
 	bool owned;
+	/* The one surface with asks the core still waits for: only the front one
+	 * is asked, and one that leaves the front has its asks declined. */
+	struct semantic_surface *asked;
+	/* Whose tree was staged last, and whose the core has: the one the last
+	 * commit carried. The core asks by the tree it has. NULL for a tree that
+	 * is no surface's (the empty one, or the bridge's). */
+	struct semantic_surface *staged, *served;
 };
 
 /* Advertise `vitrin_semantic_manager_v1` (globals.c). A failure is logged and
@@ -186,5 +246,15 @@ bool vitrin_semantic_owns_tree(const struct vitrin_shim *s);
  * GOES UP). Idempotent: called again with nothing changed, it relays nothing
  * new. */
 void vitrin_semantic_front_changed(struct vitrin_shim *s);
+
+/* A commit took the staged tree to the core (upstream.c). `native` says that
+ * it was this file's. */
+void vitrin_semantic_tree_sent(struct vitrin_shim *s, bool native);
+
+/* The core's request_rows (upstream.c). Asks the front toplevel's app, or
+ * declines at once. Either way the core gets exactly one answer to `serial`,
+ * unless the app never gives one. */
+void vitrin_semantic_request_rows(struct vitrin_shim *s, uint32_t serial,
+	const struct vitrin_rows_range *range);
 
 #endif /* VITRIN_SEMANTIC_H */

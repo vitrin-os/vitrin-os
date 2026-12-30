@@ -233,7 +233,7 @@ delivered.
 This is the **second facet** in this protocol to need three, not the first and
 not a departure from every other:
 [`vitrin_powerbox`](13-vitrin_powerbox.md#request_file) got there first, at
-P2.6.5, and its `request_file` and `request_dir` are the first two of the three
+P2.6.5, and its `request_file` and `request_dir` are the first two of the
 requests that carry a three-terminal set. A client must handle all three:
 
 | terminal | means |
@@ -266,9 +266,10 @@ failure as a lost authority abandons work it is permitted to do, and an agent
 that reads a refusal as a transient failure retries forever against a wall.
 
 **The cost, named rather than hidden — and shared rather than unique.**
-Three-terminal requests are a family of three:
+Three-terminal requests are a family of four:
 [`request_file`](13-vitrin_powerbox.md#request_file),
-[`request_dir`](13-vitrin_powerbox.md#request_dir) and this one — against two on
+[`request_dir`](13-vitrin_powerbox.md#request_dir), this one and
+[`request_rows`](06-vitrin_view.md#request_rows-since-2) — against two on
 [`capture_frame`](06-vitrin_view.md) and [`launch`](16-vitrin_launcher.md#launch),
 one apiece on [`sync`](01-vitrin_handshake.md) and
 [`request_grant`](03-vitrin_realm.md#request_grant). The powerbox pair reached

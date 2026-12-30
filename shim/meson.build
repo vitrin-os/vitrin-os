@@ -917,7 +917,8 @@ endif
 # `mock_core.c`, never milestone acceptance (CLAUDE.md): it proves the shim
 # relays one push_tree per commit whose tree changed, none for one that did
 # not, in the frame's order, and refuses every malformed request on the app's
-# connection without relaying it. E2.5's gate is P2.5.5's real-app test.
+# connection without relaying it. The same of rows an app has not drawn
+# (P2.5.7). E2.5's gate is P2.5.5's real-app test.
 #
 # The client half of the protocol is the scanner's output above, run with
 # `--strict` like the server half the shim compiles.
@@ -942,8 +943,9 @@ test(
     'BUILD_DIR': meson.current_build_dir(),
   },
   depends: [shim_exe, mock_core, semantic_client],
-  # Two runs, each ended by the script when its client exits; (B) opens 28
-  # connections in turn. The budget is for a loaded runner, not the pace.
+  # Four runs, each ended by the script when its client exits; (B) opens 28
+  # connections in turn and (D) 14. The budget is for a loaded runner, not the
+  # pace.
   timeout: 120,
 )
 
@@ -951,8 +953,10 @@ test(
 # tests/native_tree_minimal.c is written ONLY from
 # docs/protocol/15-vitrin-semantic-v1-conformance.md and the XML, and shares
 # no code with semantic-client or examples/native-demo. It must pass the SAME
-# acceptance script, unchanged: only CLIENT differs. A second test holds it to
-# the 300 lines the plan allows, so the bound is a check rather than a promise.
+# acceptance script: only CLIENT differs, and ROWS, because it binds version 1.
+# So it is also the evidence that a version 1 client works as it did before
+# version 2. A second test holds it to the 300 lines the plan allows, so the
+# bound is a check rather than a promise.
 native_tree_minimal = executable(
   'native-tree-minimal',
   files('tests/native_tree_minimal.c'),
@@ -973,6 +977,7 @@ test(
   env: {
     'BUILD_DIR': meson.current_build_dir(),
     'CLIENT': native_tree_minimal.full_path(),
+    'ROWS': 'no',
   },
   depends: [shim_exe, mock_core, native_tree_minimal],
   timeout: 120,

@@ -1044,6 +1044,45 @@ void vitrin_ledger_semantic_refused(struct vitrin_shim *s, const char *error, co
 		(unsigned long long)++l->seq, error, rule, size);
 }
 
+/* Count one outcome; true if its record is still under the cap. */
+static bool rows_count(struct vitrin_ledger *l, enum vitrin_ledger_rows_outcome o) {
+	l->rows_outcomes[o]++;
+	if (l->rows_printed[o] >= VITRIN_LEDGER_TREE_RECORDS) {
+		l->semantic_suppressed++;
+		return false;
+	}
+	l->rows_printed[o]++;
+	return l->active;
+}
+
+void vitrin_ledger_rows_relayed(struct vitrin_shim *s, uint32_t serial, uint32_t size,
+		uint32_t nodes, uint64_t digest) {
+	struct vitrin_ledger *l = &s->ledger;
+	if (rows_count(l, VITRIN_LEDGER_ROWS_RELAYED)) {
+		record_live(s, WLR_INFO,
+			"semantic-rows: seq=%llu outcome=relayed serial=%u size=%u nodes=%u digest=%016llx",
+			(unsigned long long)++l->seq, serial, size, nodes, (unsigned long long)digest);
+	}
+}
+
+void vitrin_ledger_rows_declined(struct vitrin_shim *s, uint32_t serial, const char *why) {
+	struct vitrin_ledger *l = &s->ledger;
+	if (rows_count(l, VITRIN_LEDGER_ROWS_DECLINED)) {
+		record_live(s, WLR_INFO, "semantic-rows: seq=%llu outcome=declined serial=%u why=%s",
+			(unsigned long long)++l->seq, serial, why);
+	}
+}
+
+void vitrin_ledger_rows_refused(struct vitrin_shim *s, const char *error, const char *rule,
+		uint32_t size) {
+	struct vitrin_ledger *l = &s->ledger;
+	if (rows_count(l, VITRIN_LEDGER_ROWS_REFUSED)) {
+		record_live(s, WLR_ERROR,
+			"semantic-rows: seq=%llu outcome=refused error=%s rule=%s size=%u",
+			(unsigned long long)++l->seq, error, rule, size);
+	}
+}
+
 void vitrin_ledger_finish(struct vitrin_shim *s) {
 	struct vitrin_ledger *l = &s->ledger;
 	if (!l->active) {
@@ -1143,7 +1182,8 @@ void vitrin_ledger_finish(struct vitrin_shim *s) {
 	 * contributed nothing" are both facts a reader checks (ledger.h). */
 	record_live(s, WLR_INFO,
 		"semantic-summary: surfaces=%llu relayed=%llu unchanged=%llu held=%llu failed=%llu "
-		"refused=%llu bridge_suppressed=%llu suppressed_records=%llu",
+		"refused=%llu bridge_suppressed=%llu suppressed_records=%llu "
+		"rows_relayed=%llu rows_declined=%llu rows_refused=%llu",
 		(unsigned long long)l->semantic_surfaces,
 		(unsigned long long)l->semantic_outcomes[VITRIN_LEDGER_SEMANTIC_RELAYED],
 		(unsigned long long)l->semantic_outcomes[VITRIN_LEDGER_SEMANTIC_UNCHANGED],
@@ -1151,7 +1191,10 @@ void vitrin_ledger_finish(struct vitrin_shim *s) {
 		(unsigned long long)l->semantic_outcomes[VITRIN_LEDGER_SEMANTIC_FAILED],
 		(unsigned long long)l->semantic_outcomes[VITRIN_LEDGER_SEMANTIC_REFUSED],
 		(unsigned long long)s->up.trees_suppressed,
-		(unsigned long long)l->semantic_suppressed);
+		(unsigned long long)l->semantic_suppressed,
+		(unsigned long long)l->rows_outcomes[VITRIN_LEDGER_ROWS_RELAYED],
+		(unsigned long long)l->rows_outcomes[VITRIN_LEDGER_ROWS_DECLINED],
+		(unsigned long long)l->rows_outcomes[VITRIN_LEDGER_ROWS_REFUSED]);
 
 	if (l->logger != NULL) {
 		wl_protocol_logger_destroy(l->logger);

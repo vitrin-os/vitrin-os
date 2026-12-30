@@ -295,6 +295,13 @@ void vitrin_upstream_set_described(struct vitrin_shim *s, bool described);
  * The one way either source makes the fd it stages. */
 int vitrin_upstream_tree_memfd(const uint8_t *data, size_t len);
 
+/* The two answers to a request_rows (P2.5.7), sent at once: neither is surface
+ * state, so no commit carries them. `push_rows` is false, with nothing sent, if
+ * it could not make the memfd; that ask still has its answer to come. */
+bool vitrin_upstream_push_rows(struct vitrin_shim *s, uint32_t serial, const uint8_t *bytes,
+	uint32_t len);
+void vitrin_upstream_decline_rows(struct vitrin_shim *s, uint32_t serial);
+
 /* True when a staged tree, or a mark, can only go up on a commit of its own:
  * one is staged, the frame path is free, and the core has a buffer to re-present
  * (a commit before any attach is a protocol violation). */

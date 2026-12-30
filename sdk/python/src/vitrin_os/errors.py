@@ -45,6 +45,10 @@ __all__ = [
     "NodeInvalidated",
     "StaleCursor",
     "RevealFailed",
+    "RowsUnavailable",
+    "RowsTimedOut",
+    "RowsBusy",
+    "RowsFailed",
     "FatalError",
     "InvalidObject",
     "InvalidOpcode",
@@ -76,6 +80,7 @@ __all__ = [
     "fatal_error_by_code",
     "resolution_error_by_outcome",
     "refusal_error_by_code",
+    "rows_error_by_reason",
 ]
 
 
@@ -115,7 +120,8 @@ class MalformedTree(VitrinError):
     :class:`~vitrin_os.tree.TreeCache` for a delta it refuses whole (the held
     tree is unchanged), and by :meth:`~vitrin_os.client.Grant.observe_tree`
     for the payload it received; that one resyncs a refused delta with a full
-    tree first.
+    tree first. :meth:`~vitrin_os.client.Grant.rows` raises it for rows that
+    are not the ones it asked for, or not marked as not drawn.
     The message names the rule of docs/protocol/12-semantic-nodes.md the
     payload broke. The whole payload is rejected: there is no partial tree
     and no "best effort" (fail closed).
@@ -304,6 +310,103 @@ class RevealFailed(VitrinError):
         self.node_id = node_id
         self.version = version
         self.bounds = bounds
+
+
+class RowsUnavailable(VitrinError):
+    """An app was asked for rows it has not drawn, and none came (P2.5.7).
+
+    Raised by :meth:`~vitrin_os.client.Grant.rows`, as one of the subclasses:
+    the use was admitted and the app offers its rows, so there is something to
+    wait for or to report. Nothing on screen moved, and the grant, the view
+    and the connection are as they were. An app that offers no rows raises
+    nothing: the list is then read by turning the wheel over it.
+
+    ``node_id`` is the list, and ``first`` and ``count`` what was asked for
+    when it failed. It is not a :class:`GrantRefused`: no authority was
+    withheld.
+    """
+
+    REASON: ClassVar[int]  # set on each subclass
+    WHAT: ClassVar[str]
+    guidance: ClassVar[str]
+    retryable: ClassVar[bool]
+
+    def __init__(self, *, node_id: int, first: int, count: int) -> None:
+        super().__init__(
+            f"rows {first} to {first + count - 1} of node {node_id} did not come: {self.WHAT}"
+        )
+        self.node_id = node_id
+        self.first = first
+        self.count = count
+
+
+class RowsTimedOut(RowsUnavailable):
+    """The app did not answer in time, or still owes an answer that ran out.
+
+    ``retryable`` is ``False`` because the core asks such an app nothing more
+    until it has answered, and says ``timed_out`` at once: a loop would spin.
+    """
+
+    REASON = 2
+    WHAT = "the app did not answer in time"
+    guidance = (
+        "The app was asked for these rows and did not answer in time; it may be "
+        "busy or hung. Nothing on screen moved. Until it answers, asking again "
+        "fails at once. Do something else and ask once more later, or read the "
+        "list on screen with find_row, which turns the wheel."
+    )
+    retryable = False
+
+
+class RowsBusy(RowsUnavailable):
+    """Too many requests for rows are unanswered, on this connection or on the
+    view, and the app was asked nothing."""
+
+    REASON = 3
+    WHAT = "too many requests for rows are unanswered on this connection or view"
+    guidance = (
+        "Too many requests for rows of this app are waiting for an answer. "
+        "Nothing was asked. Wait a moment and call again."
+    )
+    retryable = True
+
+
+class RowsFailed(RowsUnavailable):
+    """The core failed while it carried the request out."""
+
+    REASON = 5
+    WHAT = "the core failed on its own side"
+    guidance = (
+        "The core failed on its own side. Not your fault, not the app's and not "
+        "a permission problem; retry once, then report rather than loop."
+    )
+    retryable = False
+
+
+_ROWS_BY_REASON: dict[int, type[RowsUnavailable]] = {
+    cls.REASON: cls for cls in (RowsTimedOut, RowsBusy, RowsFailed)
+}
+
+
+def rows_error_by_reason(
+    reason: int, *, node_id: int, first: int, count: int, version: int
+) -> RowsUnavailable | NodeInvalidated | None:
+    """The typed error for one ``rows_unavailable`` event: ``None`` for
+    ``not_offered`` (1), which is no error, and :class:`NodeInvalidated`, with
+    the tree ``version`` the node was seen in, for ``gone`` (4)."""
+    if reason == 1:
+        return None
+    if reason == 4:
+        return NodeInvalidated(
+            f"node {node_id}, seen in the tree at version {version}, is gone: the app "
+            "could not be asked for its rows",
+            node_id=node_id,
+            version=version,
+        )
+    cls = _ROWS_BY_REASON.get(reason)
+    if cls is None:
+        raise ServerContractViolation(f"server sent unknown rows_failure {reason}")
+    return cls(node_id=node_id, first=first, count=count)
 
 
 # ---------------------------------------------------------------------------
@@ -716,3 +819,4 @@ assert sorted(_RESOLUTION_BY_OUTCOME) == list(range(1, 7)), (
     "resolution outcome mapping not exhaustive"
 )
 assert sorted(_REFUSAL_BY_CODE) == list(range(9)), "refusal code mapping not exhaustive"
+assert sorted({1, 4, *_ROWS_BY_REASON}) == list(range(1, 6)), "rows failure mapping not exhaustive"

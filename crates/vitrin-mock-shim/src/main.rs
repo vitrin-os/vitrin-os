@@ -75,6 +75,9 @@
 //!   frame and then send the costliest trees the format allows
 //!   ([`MockShim::send_heavy_trees`]): `N` of them on one surface, one on each
 //!   of `N` surfaces, or one with every commit without pause; then serve on.
+//! - `--rows hand-over|decline|silent|too-many` — with `--serve`, answer every
+//!   `request_rows` that way ([`MockShim::serve_rows`]) once the frames are
+//!   painted. Without it one goes unanswered, as any message does.
 //! - `--seat` — with `--serve`, mint the input-delivery object
 //!   ([`MockShim::get_seat`]) during bring-up, so the core's `ShimServer`
 //!   has a seat to address. A real shim mints one; the fixture defaulted to
@@ -295,6 +298,21 @@ fn main() -> ExitCode {
 
     if let Some(frames) = value("--animate") {
         let _ = shim.run_paced_animation(frames);
+    }
+
+    // `--rows HOW` (P2.5.7).
+    if let Some(at) = args.iter().position(|a| a == "--rows") {
+        let how = match args.get(at + 1).map(String::as_str) {
+            Some("hand-over") => vitrin_mock_shim::Rows::HandOver,
+            Some("decline") => vitrin_mock_shim::Rows::Decline,
+            Some("silent") => vitrin_mock_shim::Rows::Silent,
+            Some("too-many") => vitrin_mock_shim::Rows::TooMany,
+            other => {
+                eprintln!("vitrin-mock-shim: unknown --rows {other:?}");
+                return ExitCode::from(2);
+            }
+        };
+        let _ = shim.serve_rows(how);
     }
 
     // Serve until the core hangs up (or kills us). Every message is drained

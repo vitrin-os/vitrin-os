@@ -344,6 +344,11 @@ mod realm;
 /// rather than reading this as the module still being unreachable.
 #[cfg_attr(not(test), allow(dead_code))]
 mod recorder;
+/// Rows an app has not drawn (P2.5.7, issue #416): what one shim was asked for
+/// with `vitrin_shim_surface.request_rows` and has not answered, with the
+/// bounds and the deadline that keep an app that does not answer from costing
+/// anybody but the agent that asked.
+mod rows;
 mod scene;
 /// Semantic trees (P2.1.6, issue #328): one canonical tree per surface,
 /// staged by `vitrin_shim_surface.push_tree`, latched at commit beside the

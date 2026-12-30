@@ -106,6 +106,9 @@ static int sink = 0;
     X(vitrin_view_evt_frame_ready)                                           \
     X(vitrin_view_req_observe_tree)                                          \
     X(vitrin_view_evt_tree_ready)                                            \
+    X(vitrin_view_req_request_rows)                                          \
+    X(vitrin_view_evt_rows_ready)                                            \
+    X(vitrin_view_evt_rows_unavailable)                                      \
     X(vitrin_actuator_pointer_req_move)                                      \
     X(vitrin_actuator_pointer_req_button)                                    \
     X(vitrin_actuator_pointer_req_scroll)                                    \
@@ -129,8 +132,11 @@ static int sink = 0;
     X(vitrin_shim_surface_req_push_tree)                                     \
     X(vitrin_shim_surface_req_set_tree_source)                              \
     X(vitrin_shim_surface_req_mark_described)                                \
+    X(vitrin_shim_surface_req_push_rows)                                     \
+    X(vitrin_shim_surface_req_decline_rows)                                  \
     X(vitrin_shim_surface_evt_frame_done)                                    \
     X(vitrin_shim_surface_evt_buffer_done)                                   \
+    X(vitrin_shim_surface_evt_request_rows)                                  \
     X(vitrin_shim_seat_evt_motion)                                           \
     X(vitrin_shim_seat_evt_button)                                           \
     X(vitrin_shim_seat_evt_scroll)                                           \
@@ -202,6 +208,7 @@ _Static_assert((int)vitrin_messages_listed == (int)VITRIN_MESSAGE_COUNT,
     X(vitrin_view_tree_format)                                               \
     X(vitrin_view_tree_flags)                                                \
     X(vitrin_view_observe_options)                                           \
+    X(vitrin_view_rows_failure)                                              \
     X(vitrin_view_node_role)                                                 \
     X(vitrin_view_node_property)                                             \
     X(vitrin_view_node_state)                                                \

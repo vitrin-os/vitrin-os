@@ -146,6 +146,8 @@
 /* `--designate-when-exists` may be repeated once per send it gates; more
  * triggers than this is a script that should be two runs. */
 #define MAX_DESIGNATION_TRIGGERS 8
+/* `--ask-rows` is repeatable up to this many times. */
+#define MAX_ROW_ASKS 8
 
 enum input_kind {
 	INPUT_DELAY = 0,
@@ -329,6 +331,20 @@ struct core {
 	 * 0 for none, else a vitrin_shim_surface.tree_source value. */
 	uint32_t next_tree_source;
 	uint64_t trees;
+
+	/* --ask-rows (P2.5.7): what to ask the shim for, once after every commit
+	 * that latched a tree with nodes, and the serials it has not answered. */
+	struct {
+		char key[511]; /* the container's source_key, in hex */
+		uint32_t first, count;
+	} asks[MAX_ROW_ASKS];
+	int n_asks;
+	bool tree_latching;
+	uint32_t rows_serial;
+	uint32_t rows_open[64];
+	int n_rows_open;
+	/* --ask-again: ask once more, the moment the shim first declines. */
+	bool ask_again;
 
 	/* accounting the acceptance script asserts on */
 	uint64_t commits;
@@ -1332,6 +1348,45 @@ static uint64_t copy_in_digest(struct core *c, uint64_t *out_bytes,
 	return hash;
 }
 
+/* request_rows (P2.5.7): every --ask-rows, in the order given. */
+static void send_row_asks(struct core *c) {
+	for (int i = 0; i < c->n_asks; i++) {
+		if (c->n_rows_open == (int)(sizeof(c->rows_open) / sizeof(c->rows_open[0]))) {
+			fail(c, "--ask-rows: too many asks unanswered");
+			return;
+		}
+		uint8_t buf[1024];
+		vitrin_shim_surface_evt_request_rows_t ev = {
+			.serial = ++c->rows_serial,
+			.source_key = {.len = (uint32_t)strlen(c->asks[i].key),
+				.data = (const uint8_t *)c->asks[i].key},
+			.first = c->asks[i].first,
+			.count = c->asks[i].count,
+		};
+		int32_t n = vitrin_shim_surface_evt_request_rows_encode(&ev, c->surface_id, buf,
+			sizeof(buf));
+		if (n < 0 || !core_send(c, buf, (size_t)n)) {
+			fail(c, "cannot send request_rows");
+			return;
+		}
+		c->rows_open[c->n_rows_open++] = ev.serial;
+		trace("EV request_rows serial=%u key=%s first=%u count=%u", ev.serial,
+			c->asks[i].key, ev.first, ev.count);
+	}
+}
+
+/* The answer to `serial` arrived: false, with a FAIL, if none is owed. */
+static bool rows_answered(struct core *c, const char *req, uint32_t serial) {
+	for (int i = 0; i < c->n_rows_open; i++) {
+		if (c->rows_open[i] == serial) {
+			c->rows_open[i] = c->rows_open[--c->n_rows_open];
+			return true;
+		}
+	}
+	fail(c, "bad_order: %s for serial=%u, which names no unanswered request_rows", req, serial);
+	return false;
+}
+
 static void handle_commit(struct core *c, const uint8_t *f, size_t len) {
 	uint32_t oid = 0;
 	vitrin_shim_surface_req_commit_t req;
@@ -1398,6 +1453,10 @@ static void handle_commit(struct core *c, const uint8_t *f, size_t len) {
 
 	c->damage_len = 0;
 	c->next_described = false;
+	if (c->tree_latching) {
+		c->tree_latching = false;
+		send_row_asks(c);
+	}
 
 	/* Exactly one frame_done owed per commit, sent after `frame_delay_ms`
 	 * so a deliberately slow core is expressible. */
@@ -1460,6 +1519,30 @@ static void write_tree(struct core *c, int fd, size_t size) {
 	}
 }
 
+/* The envelope of a payload, which push_tree and push_rows share: a memfd
+ * sealed against change, as long as its size, within 16 MiB, and canonical_v1
+ * by its header. True, with its node count, or a named FAIL. */
+static bool payload_ok(struct core *c, const char *req, int fd, uint32_t size, uint32_t *nodes) {
+	int seals = fcntl(fd, F_GET_SEALS);
+	int need = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
+	struct stat sb;
+	uint8_t head[16] = {0};
+	if (seals < 0 || (seals & need) != need) {
+		fail(c, "invalid_tree: %s: the memfd is not sealed (seals=%#x)", req, seals);
+	} else if (fstat(fd, &sb) != 0 || (uint64_t)sb.st_size < size) {
+		fail(c, "invalid_tree: %s: the memfd is shorter than size=%u", req, size);
+	} else if (size > 16u * 1024u * 1024u) {
+		fail(c, "invalid_tree: %s: size=%u is over the 16 MiB bound", req, size);
+	} else if (size < 16 || pread(fd, head, 16, 0) != 16 || memcmp(head, "VTRE", 4) != 0) {
+		fail(c, "%s: the payload is not canonical_v1 (no VTRE header)", req);
+	} else {
+		*nodes = (uint32_t)head[8] | (uint32_t)head[9] << 8 | (uint32_t)head[10] << 16 |
+			(uint32_t)head[11] << 24;
+		return true;
+	}
+	return false;
+}
+
 /* push_tree (P2.1.5): the shim stages its semantic tree. The mock checks
  * the envelope push_tree's IDL makes the log-and-close condition
  * invalid_tree -- sealed, long enough, within 16 MiB, a strictly increasing
@@ -1476,33 +1559,19 @@ static void handle_push_tree(struct core *c, const uint8_t *f, size_t len, int f
 		fail(c, "push_tree decode: %s", vitrin_decode_status_string(st));
 		return;
 	}
-	int seals = fcntl(fd, F_GET_SEALS);
-	int need = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
-	struct stat sb;
-	uint8_t magic[4] = {0};
-	if (seals < 0 || (seals & need) != need) {
-		fail(c, "invalid_tree: the tree's memfd is not sealed (seals=%#x)", seals);
-	} else if (fstat(fd, &sb) != 0 || (uint64_t)sb.st_size < req.size) {
-		fail(c, "invalid_tree: the memfd is shorter than size=%u", req.size);
-	} else if (req.size > 16u * 1024u * 1024u) {
-		fail(c, "invalid_tree: size=%u is over the 16 MiB bound", req.size);
-	} else if (req.version <= c->tree_version) {
+	uint32_t nodes = 0;
+	if (req.version <= c->tree_version) {
 		fail(c, "invalid_tree: version=%u does not increase (last %u)", req.version,
 			c->tree_version);
-	} else if (req.size < 16 || pread(fd, magic, 4, 0) != 4 || memcmp(magic, "VTRE", 4) != 0) {
-		fail(c, "push_tree: the payload is not canonical_v1 (no VTRE header)");
-	} else {
-		uint8_t count[4] = {0};
-		(void)!pread(fd, count, 4, 8);
+	} else if (payload_ok(c, "push_tree", fd, req.size, &nodes)) {
 		c->tree_version = req.version;
 		c->trees++;
+		c->tree_latching = nodes > 0;
 		const char *source = c->next_tree_source == VITRIN_SHIM_SURFACE_TREE_SOURCE_NATIVE ?
 			"native" : c->next_tree_source == VITRIN_SHIM_SURFACE_TREE_SOURCE_BRIDGE ?
 			"bridge" : "none";
 		trace("EV push_tree version=%u size=%u source=%s nodes=%u digest=%016llx",
-			req.version, req.size, source,
-			(unsigned)count[0] | (unsigned)count[1] << 8 | (unsigned)count[2] << 16 |
-				(unsigned)count[3] << 24,
+			req.version, req.size, source, nodes,
 			(unsigned long long)tree_digest(fd, req.size));
 		if (c->tree_out != NULL) {
 			write_tree(c, fd, req.size);
@@ -1510,6 +1579,47 @@ static void handle_push_tree(struct core *c, const uint8_t *f, size_t len, int f
 	}
 	c->next_tree_source = 0; /* it names one push_tree (IDL) */
 	close(fd);
+}
+
+/* push_rows (P2.5.7): the rows one request_rows asked for. The envelope as
+ * push_tree's, traced with the same digest. What is in it is the real core's
+ * to check, as a tree's is. */
+static void handle_push_rows(struct core *c, const uint8_t *f, size_t len, int fd) {
+	uint32_t oid = 0;
+	vitrin_shim_surface_req_push_rows_t req;
+	vitrin_decode_status_t st = vitrin_shim_surface_req_push_rows_decode(f, len, fd, &oid, &req);
+	if (st != VITRIN_DECODE_OK) {
+		if (fd >= 0) {
+			close(fd);
+		}
+		fail(c, "push_rows decode: %s", vitrin_decode_status_string(st));
+		return;
+	}
+	uint32_t nodes = 0;
+	if (rows_answered(c, "push_rows", req.serial) &&
+			payload_ok(c, "push_rows", fd, req.size, &nodes)) {
+		trace("EV push_rows serial=%u size=%u nodes=%u digest=%016llx", req.serial, req.size,
+			nodes, (unsigned long long)tree_digest(fd, req.size));
+	}
+	close(fd);
+}
+
+static void handle_decline_rows(struct core *c, const uint8_t *f, size_t len) {
+	uint32_t oid = 0;
+	vitrin_shim_surface_req_decline_rows_t req;
+	vitrin_decode_status_t st =
+		vitrin_shim_surface_req_decline_rows_decode(f, len, -1, &oid, &req);
+	if (st != VITRIN_DECODE_OK) {
+		fail(c, "decline_rows decode: %s", vitrin_decode_status_string(st));
+		return;
+	}
+	if (rows_answered(c, "decline_rows", req.serial)) {
+		trace("EV decline_rows serial=%u", req.serial);
+	}
+	if (c->ask_again) {
+		c->ask_again = false;
+		send_row_asks(c);
+	}
 }
 
 /* set_tree_source (P2.5.5): the producer of the next push_tree. Traced, and
@@ -1573,6 +1683,10 @@ static void dispatch(struct core *c, const uint8_t *f, size_t len, int fd) {
 			handle_push_tree(c, f, len, fd);
 			return; /* push_tree owns the fd */
 		}
+		if (hdr.opcode == VITRIN_SHIM_SURFACE_REQ_PUSH_ROWS_OPCODE) {
+			handle_push_rows(c, f, len, fd);
+			return; /* and so does push_rows */
+		}
 		if (fd >= 0) {
 			close(fd);
 			fail(c, "fd_violation: non-attach surface request carried an fd");
@@ -1586,6 +1700,8 @@ static void dispatch(struct core *c, const uint8_t *f, size_t len, int fd) {
 			handle_set_tree_source(c, f, len);
 		} else if (hdr.opcode == VITRIN_SHIM_SURFACE_REQ_MARK_DESCRIBED_OPCODE) {
 			handle_mark_described(c, f, len);
+		} else if (hdr.opcode == VITRIN_SHIM_SURFACE_REQ_DECLINE_ROWS_OPCODE) {
+			handle_decline_rows(c, f, len);
 		} else {
 			fail(c, "unknown surface opcode %u", hdr.opcode);
 		}
@@ -1710,6 +1826,7 @@ static void usage(void) {
 		"                 [--frame-delay MS] [--defer-release]\n"
 		"                 [--input SCRIPT] [--input-after-commits N]\n"
 		"                 [--dump-frame N:PATH] [--tree-out PATH]\n"
+		"                 [--ask-rows HEXKEY:FIRST:COUNT]... [--ask-again]\n"
 		"                 [--designate PATH] [--designate-after-ms MS]\n"
 		"                 [--designate-count N] [--designate-interval-ms MS]\n"
 		"                 [--designate-mode read|read_write]\n"
@@ -1800,6 +1917,18 @@ int main(int argc, char **argv) {
 			smuggle_fd = true;
 		} else if (strcmp(argv[i], "--tree-out") == 0 && i + 1 < argc) {
 			g_core.tree_out = argv[++i];
+		} else if (strcmp(argv[i], "--ask-again") == 0) {
+			g_core.ask_again = true;
+		} else if (strcmp(argv[i], "--ask-rows") == 0 && i + 1 < argc) {
+			int n = g_core.n_asks;
+			if (n == MAX_ROW_ASKS || sscanf(argv[++i], "%510[0-9a-f]:%u:%u",
+					g_core.asks[n].key, &g_core.asks[n].first,
+					&g_core.asks[n].count) != 3) {
+				fprintf(stderr, "mock-core: --ask-rows wants HEXKEY:FIRST:COUNT, "
+					"at most %d times\n", MAX_ROW_ASKS);
+				usage();
+			}
+			g_core.n_asks++;
 		} else if (strcmp(argv[i], "--dump-frame") == 0 && i + 1 < argc) {
 			/* N:PATH -- the commit index to capture, then where to put it.
 			 * Which frame matters: frame 0 of a browser is usually blank,

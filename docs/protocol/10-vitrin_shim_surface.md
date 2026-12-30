@@ -1,6 +1,6 @@
 # vitrin_shim_surface — the shim-to-core buffer path
 
-**Interface version:** 2 · **Connection class:** shim · **Messages:** 6 requests + 2 events (`push_tree`, `set_tree_source` and `mark_described` since 2)
+**Interface version:** 2 · **Connection class:** shim · **Messages:** 8 requests + 3 events (`push_tree`, `set_tree_source`, `mark_described`, `push_rows`, `decline_rows` and `request_rows` since 2)
 
 > Framing, object-id rules, the error taxonomy, delivery classification, and versioning are defined once in [00-conventions.md](./00-conventions.md) and are not restated here. This page documents only what `vitrin_shim_surface` adds.
 
@@ -161,9 +161,39 @@ A tree that changes only words or states leaves the description as it was.
 
 **Served status.** Served since 2026-12-22. The reference shim sends it with every `commit` while the app sets its own tree ([15 — vitrin-semantic-v1](15-vitrin-semantic-v1.md)), because the app sets that tree with the `commit` it describes. For a tree of its accessibility bridge it sends it once a re-read of every node's place finds none moved and none in transition, if it began at least 100 ms after the app was free to draw what it had laid out: after the last frame or move, and not while the shim still holds a `wl_surface.frame` callback of the app's (`shim/include/a11y.h`, DESCRIBED).
 
+### push_rows (since 2)
+
+```
+push_rows(serial: uint, fd: fd, size: uint, format: uint<vitrin_view.tree_format>)
+```
+
+Answers one [`request_rows`](#request_rows-since-2) with the rows the app gave (P2.5.7). It is **not surface state**: no `commit` applies it, it changes no tree, and it does not move the view's epoch. Exactly one `push_rows` or [`decline_rows`](#decline_rows-since-2) answers each `request_rows`, in any order. One that comes after the core stopped waiting is still owed, and the core drops what it holds.
+
+`fd`, `size` and `format` are [`push_tree`](#push_tree-since-2)'s, and the payload is held to the same bounds and [full-tree rules](12-semantic-nodes.md#the-payload-canonical_v1). It has at least one node, and three rules are its own:
+
+1. no node has bounds, and none carries the state `synthetic`;
+2. the root stands for the container: its `source_key` is the one the event named;
+3. the root's children are the rows, at most `count` of them, each with a row role (`row`, `list_item`, `list_box_option`, `tree_item`), and the *n*-th, counted from 0, has the `position_in_set` `first + n`.
+
+Ids are the payload's own. The core replaces them with ids from `0x80000000` up before it serves the rows ([`rows_ready`](06-vitrin_view.md#rows_ready-since-2)).
+
+**What it costs, and who waits for it.** The core reads the payload off the thread that serves everyone, one at a time for a connection, and bounds the nodes it reads a second as it does for trees, counted apart. So rows never hold up a `commit`.
+
+**Failure modes.** A payload over a bound or breaking a rule is the log-and-close condition `invalid_tree`, whoever wrote it. So a shim checks what its app gives it first, and closes the app's connection rather than losing its own. A serial that names no unanswered `request_rows` is `bad_order`.
+
+### decline_rows (since 2)
+
+```
+decline_rows(serial: uint)
+```
+
+The other answer: the app does not hand over the rows of that node. A shim sends it at once when it cannot ask (the tree is its accessibility bridge's, the app bound no version of the extension that has rows, or the window that held the node is no longer in front), and when the app itself says so. The core answers the agent `not_offered`, or `gone` if the node has left the tree.
+
+**Failure modes.** A serial that names no unanswered `request_rows` is `bad_order`.
+
 ## Events
 
-Neither event is a reply to a request in the reply-bearing sense; both are server-originated facts about buffers and pacing. `buffer_done`, however, is an exactly-once terminal per `attach` and is the interface's one recoverable-signal carrier (its failure statuses drive the dmabuf-to-shm fallback).
+Neither `frame_done` nor `buffer_done` is a reply to a request in the reply-bearing sense; both are server-originated facts about buffers and pacing. The third event, `request_rows`, is an ask, which the shim answers. `buffer_done`, however, is an exactly-once terminal per `attach` and is the interface's one recoverable-signal carrier (its failure statuses drive the dmabuf-to-shm fallback).
 
 ### frame_done
 
@@ -195,6 +225,27 @@ The terminal disposition of one `attach`. **Exactly one `buffer_done` is deliver
 Status `released` means the core (and the GPU) are done with the buffer: the shim, and its app, MAY reuse it. Under version-1 shm copy-in this fires promptly, after the copy; under dmabuf passthrough it fires at GPU-done. It is the same message — only the timing regime changes.
 
 The failure statuses (`import_failed`, `format_unsupported`, `too_large`) mean the buffer was **not** used: the previously committed content remains on screen, and the shim is directed to fall back to shm. Ownership returns in the same breath — a failure status is still a `buffer_done`, so it still counts as the one terminal for that attach. This is the recoverable dmabuf-fallback path: it is the shim-connection analogue of a recoverable refusal, delivered as an event rather than killing the connection.
+
+### request_rows (since 2)
+
+```
+request_rows(serial: uint, source_key: string, first: uint, count: uint)
+```
+
+| arg | type | description |
+|---|---|---|
+| `serial` | uint | names this ask; strictly increasing on one connection |
+| `source_key` | string | the container's [`source_key`](12-semantic-nodes.md#the-source-key), in lowercase hex (max 510 bytes) |
+| `first` | uint | `position_in_set` of the first row asked for, from 0 |
+| `count` | uint | how many rows are asked for, 1 to 4096 |
+
+The delivery half of [`vitrin_view.request_rows`](06-vitrin_view.md#request_rows-since-2) (P2.5.7). The shim asks its app for `count` rows from `first` on of one container and answers with one `push_rows` or one `decline_rows` that carries `serial`. It replays no input and changes nothing on screen.
+
+The container is named by its `source_key`, in the spelling [`vitrin_shim_seat.reveal_node`](11-vitrin_shim_seat.md#reveal_node) uses and for the same reason: the key is the shim's own name for the node, handed back unread, so the shim needs no memory of which tree an id came from.
+
+The shim owes the answer for as long as its app does, and sets no time of its own, because the core stops waiting by itself. The core MUST NOT have more than **16** of these unanswered on one surface, and MUST NOT send another while one whose time ran out is unanswered.
+
+**Served status.** Served since P2.5.7. The reference shim asks the front toplevel's app if it bound [`vitrin-semantic-v1`](15-vitrin-semantic-v1.md) at version 2 and set the tree, and otherwise declines. A tree its accessibility bridge wrote is declined too, so the rows of such an app are read by scrolling.
 
 ## Enums
 
@@ -238,8 +289,8 @@ Because `vitrin_shim_surface` is a shim-connection interface, it has no fatal-er
 | condition | triggered by |
 |---|---|
 | `invalid_buffer` | `attach` with geometry inconsistent with the fd's actual size, a zero dimension, or a stride overflow |
-| `bad_order` | `damage` or `commit` against a never-attached surface; an unknown `buffer_id`; re-attaching a `dmabuf` `buffer_id` that has not yet received `buffer_done` |
-| `invalid_tree` *(since 2)* | `push_tree` with a payload over the size bound, a serial that does not increase strictly, an unsealed fd or one shorter than `size`, or (since P2.2.4) a payload that breaks a full-tree rule of [12 — semantic nodes](12-semantic-nodes.md#the-payload-canonical_v1), found at the `commit` that would latch it |
+| `bad_order` | `damage` or `commit` against a never-attached surface; an unknown `buffer_id`; re-attaching a `dmabuf` `buffer_id` that has not yet received `buffer_done`; *(since 2)* `push_rows` or `decline_rows` with a serial that names no unanswered `request_rows` |
+| `invalid_tree` *(since 2)* | `push_tree` with a payload over the size bound, a serial that does not increase strictly, an unsealed fd or one shorter than `size`, or (since P2.2.4) a payload that breaks a full-tree rule of [12 — semantic nodes](12-semantic-nodes.md#the-payload-canonical_v1), found at the `commit` that would latch it; `push_rows` with a payload that breaks any of these or one of [its own three rules](#push_rows-since-2) |
 | `resource_exhausted` | a `commit` past the core's bound on commits whose `frame_done` it has not sent yet |
 
 These are conditions a correct shim can always avoid, so they are treated like a client's own object-graph violation — not a recoverable refusal. The dmabuf-import path does have a recoverable outcome, but it is delivered as `buffer_done(status ≠ released)`, not as a connection death.
@@ -286,6 +337,7 @@ If the shim is killed mid-loop, the socketpair reaches EOF. The core closes ever
 Version 1 freezes the three request signatures and the two event signatures forever; growth is [additive](./00-conventions.md#74-growth-rules-wayland-style). The named version-2+ seams for this interface:
 
 - **The semantic tree** *(landed at version 2, P2.1.2)*. `push_tree` appended at request opcode 3, as double-buffered surface state that `commit` latches. E2.5's native path relays a native app's tree through this same request, so "one node model from two producers" is a byte comparison of two `push_tree` payloads (C6). The app hands its shim that tree over [`vitrin-semantic-v1`](./15-vitrin-semantic-v1.md) (P2.5.1), a Wayland extension the shim serves; nothing on this interface changes for it. The one thing the payload cannot say, which of the two producers wrote it, arrived beside it at P2.5.5: `set_tree_source`, appended at request opcode 4, with its `tree_source` enum. Whether the tree fits the pixels, which the payload cannot say either, is `mark_described`, appended at request opcode 5.
+- **Rows an app has not drawn** *(landed at version 2, P2.5.7)*. The event `request_rows` at opcode 2, and the two requests that answer it, `push_rows` and `decline_rows`, at opcodes 6 and 7. A separate pair rather than a `push_tree` with a flag, because rows are not surface state: a `commit` must not latch them, and no capture shows them.
 
 - **Explicit dmabuf modifiers and multi-planar formats.** Version 1's `attach` is single-plane with a linear modifier implied — deliberately no modifier or plane-count argument. Richer buffers arrive as a since-gated *parameter builder* request (linux-dmabuf precedent): a small object accumulates one fd per message, so the one-fd-per-message framing invariant never becomes a wall. `attach` itself is untouched.
 - **The `kind`, `format`, and `buffer_status` enums are open.** New fd kinds, pixel formats, and failure dispositions are appended with immutable values; nothing shifts. `format` is shared with `vitrin_view`, so a format added there is available here automatically.

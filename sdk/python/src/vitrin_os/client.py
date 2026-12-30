@@ -40,6 +40,7 @@ from .errors import (
     fatal_error_by_code,
     refusal_error_by_code,
     resolution_error_by_outcome,
+    rows_error_by_reason,
 )
 from .messages import (
     AttentionEvent,
@@ -54,6 +55,8 @@ from .messages import (
     PowerboxRefusedEvent,
     RefusedEvent,
     ResolvedEvent,
+    RowsReadyEvent,
+    RowsUnavailableEvent,
     StaleEvent,
     TreeReadyEvent,
 )
@@ -69,11 +72,12 @@ from .protocol import (
     Persistence,
     PowerboxRefusal,
     Refusal,
+    RowsFailure,
     TreeFlags,
     Verb,
 )
 from .transport import Transport
-from .tree import Node, NodeRef, Tree, TreeCache
+from .tree import Node, NodeRef, Tree, TreeCache, decode_rows
 
 __all__ = ["connect", "Connection", "Realm", "Grant", "Frame", "TreeObservation"]
 
@@ -187,6 +191,11 @@ class _ViewProxy(_Proxy):
         self._grant = grant
         self._frames: deque[FrameReadyEvent] = deque()
         self._trees: deque[TreeReadyEvent] = deque()
+        # What the unanswered `request_rows` carry, and the answers by it: the
+        # one terminal here that is paired by a cookie and not by its order.
+        self._rows_asked: set[int] = set()
+        self._rows_answers: dict[int, RowsReadyEvent | RowsUnavailableEvent] = {}
+        self._next_rows_cookie = 1
         # The tree this view object was last served, and its version: the
         # core keeps the versions it served per view object (P2.2.4), so the
         # cache that asks with one lives here too.
@@ -199,6 +208,22 @@ class _ViewProxy(_Proxy):
             self._frames.append(event)
         elif isinstance(event, TreeReadyEvent):
             self._trees.append(event)
+        elif isinstance(event, RowsReadyEvent | RowsUnavailableEvent):
+            if event.cookie not in self._rows_asked:
+                if isinstance(event, RowsReadyEvent):
+                    os.close(event.fd)
+                self._conn._die_contract(
+                    f"server answered a request_rows with cookie {event.cookie}, and none is open"
+                )
+            if isinstance(event, RowsUnavailableEvent):
+                try:
+                    RowsFailure(event.reason)
+                except ValueError:
+                    self._conn._die_contract(
+                        f"server sent undefined rows_failure {event.reason}"
+                    )
+            self._rows_asked.discard(event.cookie)
+            self._rows_answers[event.cookie] = event
 
 
 class PointerActuator(_Proxy):
@@ -826,11 +851,18 @@ class Grant(_Proxy):
 
         A virtualized list has nodes only for the rows near the view. When the
         rows asked for are in the tree they are taken from it and nothing is
-        sent. Otherwise the wheel is turned over the list, one step at a time,
-        and what each step shows is joined to what was read. **That moves what
-        the person sees, and an endless feed may load more.** It needs
-        ``actuate_pointer``: without it the result is what the tree holds, and
-        ``partial``.
+        sent. For the others the app itself is asked, which needs no more than
+        ``observe`` and moves nothing on screen (P2.5.7). A row it hands over
+        is not ``drawn``: its nodes have no bounds and are not in the view's
+        tree, so nothing can act on them before the row is on screen
+        (:meth:`find_row` with ``put_back=False`` brings it there). One call
+        takes as much from an app as a tree may hold and is then ``full``.
+
+        Most apps cannot be asked. For those the wheel is turned over the list,
+        one step at a time, and what each step shows is joined to what was
+        read. **That moves what the person sees, and an endless feed may load
+        more.** It needs ``actuate_pointer``: without it the result is what the
+        tree holds, and ``partial``.
 
         The result says what is known (:class:`~vitrin_os.listwalk.ListRows`):
         ``state`` is ``complete`` only when the app's own total was met,
@@ -849,7 +881,9 @@ class Grant(_Proxy):
         in the tree any more, :class:`ValueError` when it is not a list, and
         the typed :class:`~vitrin_os.errors.GrantRefused` when the core refused
         a use for another reason than the rate or the person's input. The list
-        is then left where it is.
+        is then left where it is. When the app can be asked and its rows did
+        not come, raises a :class:`~vitrin_os.errors.RowsUnavailable`:
+        :class:`~vitrin_os.errors.RowsTimedOut` for an app that did not answer.
         """
         return listwalk.read_rows(self, node.id, first, count, timeout)
 
@@ -871,8 +905,10 @@ class Grant(_Proxy):
         callable can be given a row twice: with ``index`` ``None``, and with
         its index once that is known. While it runs, nothing watches for a
         person's input. The rows in the tree are looked at first and then the
-        list is read from ``first`` on, as :meth:`rows` does: of two rows
-        alike, the one met first is returned.
+        list is read from ``first`` on by turning the wheel, also when the app
+        could be asked for its rows: a row is looked for to act on it, and for
+        that it has to be on screen. Of two rows alike, the one met first is
+        returned.
 
         ``put_back=False`` leaves the list with the match where it can be acted
         on: ``grant.click(found.row.node, expected_epoch=found.row.epoch)``.
@@ -882,9 +918,60 @@ class Grant(_Proxy):
         is ``None`` if it worked. With the list put back, a row that was not in
         the tree before is not in it any more.
 
-        Raises what :meth:`rows` raises, and whatever ``match`` raises.
+        Raises what :meth:`rows` raises, but for
+        :class:`~vitrin_os.errors.RowsUnavailable`, and whatever ``match``
+        raises.
         """
         return listwalk.find_row(self, node.id, match, first, timeout, put_back)
+
+    def _ask_rows(self, node_id: int, first: int, count: int) -> tuple[Tree, int, int] | None:
+        """One ``request_rows``: the rows the app hands over, the version they
+        were taken at and the bytes they came in, or ``None`` when it does not
+        hand over this list's.
+
+        A use of ``observe`` like :meth:`observe_tree`, refused the same way.
+        It blocks until the terminal, which the core owes within seconds
+        whatever the app does, so this sets no time of its own.
+        """
+        view = self._view
+        # What an interrupted call left behind; its descriptor is this end's.
+        for left in view._rows_answers.values():
+            if isinstance(left, RowsReadyEvent):
+                os.close(left.fd)
+        view._rows_answers.clear()
+        cookie = view._next_rows_cookie
+        view._next_rows_cookie = cookie + 1 & 0xFFFFFFFF
+        request = messages.encode_request_rows(
+            view.id, cookie=cookie, node_id=node_id, first=first, count=count
+        )
+        view._rows_asked.add(cookie)
+        self._conn._send(request)
+        self._conn._run_until(
+            lambda: cookie in view._rows_answers or self._first_refusal(Verb.OBSERVE) is not None
+        )
+        answer = view._rows_answers.pop(cookie, None)
+        if answer is None:
+            view._rows_asked.discard(cookie)
+            refusal = self._first_refusal(Verb.OBSERVE)
+            assert refusal is not None
+            self._refusals.remove(refusal)
+            raise refusal_error_by_code(
+                refusal.verb, refusal.code, refusal.retry_after_ms, grant_id=self.id
+            )
+        if isinstance(answer, RowsReadyEvent):
+            payload = self._conn._take_payload(answer.fd, answer.size, "rows_ready")
+            rows = decode_rows(payload, first=first, count=count, version=answer.version)
+            return rows, answer.version, answer.size
+        error = rows_error_by_reason(
+            answer.reason,
+            node_id=node_id,
+            first=first,
+            count=count,
+            version=view._tree_cache.version,
+        )
+        if error is not None:
+            raise error
+        return None
 
     def _tree_since(self, version: int) -> Tree:
         """The newest tree this view was served, if it is no older than
@@ -1699,24 +1786,7 @@ class Connection:
                     "tree_ready is flagged synthetic, but this observer did not "
                     "ask with accept_synthetic"
                 )
-            if event.size > protocol.MAX_TREE_BYTES:
-                raise ServerContractViolation(
-                    f"tree_ready size {event.size} is over the "
-                    f"{protocol.MAX_TREE_BYTES}-byte bound"
-                )
-            actual_size = os.fstat(fd).st_size
-            if actual_size != event.size:
-                raise ServerContractViolation(
-                    f"tree memfd size {actual_size} != tree_ready size {event.size}"
-                )
-            seals = fcntl.fcntl(fd, fcntl.F_GET_SEALS)
-            required = protocol.REQUIRED_TREE_SEALS
-            if seals & required != required:
-                raise ServerContractViolation(
-                    f"tree memfd seals {seals:#x} lack the required "
-                    f"SHRINK|GROW|WRITE set {required:#x}"
-                )
-            payload = _read_whole(fd, event.size)
+            payload = _read_sealed(fd, event.size, "tree_ready")
             if not delta and event.version == 0 and payload != _EMPTY_TREE:
                 raise ServerContractViolation(
                     "tree_ready version 0 means no tree is stored, but the "
@@ -1734,6 +1804,17 @@ class Connection:
             )
         tree = cache.take_full(payload, event.version, accept_synthetic=accept_synthetic)
         return TreeObservation(tree, event.version, cache, size=event.size)
+
+    def _take_payload(self, fd: int, size: int, what: str) -> bytes:
+        """The bytes of a tree memfd the core owes, and the end of ``fd``. One
+        that is not what it owes closes the connection."""
+        try:
+            return _read_sealed(fd, size, what)
+        except ServerContractViolation:
+            self._transport.close()
+            raise
+        finally:
+            os.close(fd)
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -1755,6 +1836,26 @@ class Connection:
 # (docs/protocol/12-semantic-nodes.md), which is what a view with no stored
 # tree serves at version 0.
 _EMPTY_TREE = protocol.TREE_MAGIC + bytes([1, 0, 0, 0]) + bytes(8)
+
+
+def _read_sealed(fd: int, size: int, what: str) -> bytes:
+    """Read the tree payload the event ``what`` says is ``size`` bytes, once the
+    memfd is what the core owes: that size, within the bound, and immutable."""
+    if size > protocol.MAX_TREE_BYTES:
+        raise ServerContractViolation(
+            f"{what} size {size} is over the {protocol.MAX_TREE_BYTES}-byte bound"
+        )
+    actual_size = os.fstat(fd).st_size
+    if actual_size != size:
+        raise ServerContractViolation(f"tree memfd size {actual_size} != {what} size {size}")
+    seals = fcntl.fcntl(fd, fcntl.F_GET_SEALS)
+    required = protocol.REQUIRED_TREE_SEALS
+    if seals & required != required:
+        raise ServerContractViolation(
+            f"tree memfd seals {seals:#x} lack the required "
+            f"SHRINK|GROW|WRITE set {required:#x}"
+        )
+    return _read_whole(fd, size)
 
 
 def _read_whole(fd: int, size: int) -> bytes:

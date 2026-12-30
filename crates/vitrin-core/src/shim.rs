@@ -167,16 +167,18 @@ use std::fs::File;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
+use std::time::Instant;
 
 use vitrin_ipc::{Closer, Message, ReceivedFd, TransportError};
 use vitrin_protocol::error::DecodeError;
 use vitrin_protocol::generated::vitrin_shim_session as session;
 use vitrin_protocol::generated::vitrin_shim_surface as shim_surface;
-use vitrin_protocol::generated::vitrin_view::Format;
+use vitrin_protocol::generated::vitrin_view::{Format, RowsFailure};
 
 use crate::dmabuf::{CopyMeter, DmabufImporter, DmabufSpec, ImportDenied};
+use crate::rows::{AskedRows, Asks, BadAnswer, RowsEnd};
 use crate::scene::{DamageRect, Scene, SurfaceContent, BYTES_PER_PIXEL};
-use crate::semantic::worker::TreeWorker;
+use crate::semantic::worker::{CommitTree, Reader};
 use crate::semantic::{LatchBase, Prepared, StagedTree};
 
 /// The shim-session bootstrap object: implicit object 1 on a shim
@@ -271,7 +273,7 @@ pub(crate) enum ShimViolation {
     /// The frame did not decode as the selected message (bad enum value,
     /// truncated payload, fd-count contradiction, ...).
     Malformed(DecodeError),
-    /// `invalid_tree` (since 2): a `push_tree` the IDL refuses -- over the
+    /// `invalid_tree` (since 2): a `push_tree` or `push_rows` the IDL refuses -- over the
     /// size bound, a serial that does not increase strictly, an unsealed fd
     /// or one shorter than `size`, or (since P2.2.4) a payload that breaks a
     /// rule of the full-tree grammar ([`crate::semantic::InvalidTree`] names
@@ -298,6 +300,17 @@ impl fmt::Display for ShimViolation {
             }
             ShimViolation::Malformed(e) => write!(f, "malformed message: {e}"),
             ShimViolation::InvalidTree(detail) => write!(f, "invalid_tree: {detail}"),
+        }
+    }
+}
+
+impl From<BadAnswer> for ShimViolation {
+    fn from(e: BadAnswer) -> Self {
+        match e {
+            BadAnswer::NotAsked => {
+                ShimViolation::BadOrder("an answer to no request_rows that is unanswered")
+            }
+            BadAnswer::Invalid(why) => ShimViolation::InvalidTree(why),
         }
     }
 }
@@ -481,12 +494,17 @@ pub(crate) struct ShimServer {
     /// What the trees latched on this connection came from (P2.5.5).
     tree_sources: TreeSourceCounts,
     /// Reads this connection's trees off the event loop.
-    tree_worker: TreeWorker,
+    tree_reader: Reader<CommitTree>,
     /// The commit waiting for its tree, if one is. While it waits, nothing
     /// this shim sends may be handled ([`Self::commit_in_hand`]).
     held_commit: Option<HeldCommit>,
     /// A latched tree has not been presented yet, so the next one waits.
     tree_unpresented: bool,
+    /// The surface whose tree the realm's view has: the one asked for rows of
+    /// it (P2.5.7).
+    tree_surface: Option<u32>,
+    /// The rows this shim was asked for and owes.
+    rows: Asks,
     /// The `selection` answer this shim sent and the runtime has not yet
     /// drained (WS-E.2.1, issue #213).
     ///
@@ -547,24 +565,56 @@ impl ShimServer {
             retained_dmabuf: None,
             copy_meter: CopyMeter::default(),
             tree_sources: TreeSourceCounts::default(),
-            tree_worker: TreeWorker::in_place(),
+            tree_reader: Reader::in_place(),
             held_commit: None,
             tree_unpresented: false,
+            tree_surface: None,
+            rows: Asks::new(),
             selection_answer: None,
             pointer_constraint_ask: None,
             idle_inhibit_ask: None,
         }
     }
 
-    /// Read this connection's trees on a thread of its own from now on, and
-    /// have `waker` ask for a turn when one is ready, for
-    /// [`finish_commit`](Self::finish_commit).
+    /// Read what this connection sends on threads of its own from now on, its
+    /// trees on one and the rows it hands over on another, and have `waker` ask
+    /// for a turn when something is ready, for
+    /// [`finish_reading`](Self::finish_reading).
     ///
     /// Every embedder that serves more than this one connection must call
-    /// this: without it a commit's tree is read in place, for as long as the
-    /// shim's tree takes.
-    pub fn read_trees_on_a_thread(&mut self, waker: vitrin_ipc::Waker) {
-        self.tree_worker.use_thread(waker);
+    /// this: without it a payload is read in place, for as long as the
+    /// shim's payload takes.
+    pub fn read_on_threads(&mut self, waker: vitrin_ipc::Waker) {
+        self.tree_reader.use_thread(waker.clone());
+        self.rows.read_on_a_thread(waker);
+    }
+
+    /// What this shim was asked for and owes (P2.5.7).
+    pub fn rows(&mut self) -> &mut Asks {
+        &mut self.rows
+    }
+
+    /// Ask the shim for rows of the container `key` of the view's tree
+    /// (`vitrin_shim_surface.request_rows`), or say why it is asked nothing.
+    pub fn ask_for_rows<F>(
+        &mut self,
+        key: &[u8],
+        asked: AskedRows,
+        now: Instant,
+        send: &mut F,
+    ) -> Result<(), (AskedRows, RowsFailure)>
+    where
+        F: FnMut(&[u8]) -> Result<(), TransportError>,
+    {
+        let Some(surface_id) = self.tree_surface else {
+            return Err((asked, RowsFailure::Gone));
+        };
+        let event = self.rows.ask(key, asked, now)?;
+        // A send that fails ends the connection, and that ends every ask.
+        if let Err(err) = send(&event.encode(surface_id)) {
+            tracing::debug!(%err, "a request for rows did not reach the shim");
+        }
+        Ok(())
     }
 
     /// Whether a `commit` is waiting for its tree. Until
@@ -942,6 +992,24 @@ impl ShimServer {
                         .next_tree_source = Some(req.source);
                     Ok(false)
                 }
+                shim_surface::requests::PushRows::OPCODE => {
+                    let closer = closer_of(&msg);
+                    let (_, req) = shim_surface::requests::PushRows::decode(&msg.bytes, msg.fd)
+                        .map_err(ShimViolation::from)?;
+                    let fd = closer.guard(req.fd);
+                    self.rows
+                        .answered(req.serial, || StagedTree::of(fd, req.size))
+                        .map_err(ShimViolation::from)?;
+                    Ok(false)
+                }
+                shim_surface::requests::DeclineRows::OPCODE => {
+                    let (_, req) = shim_surface::requests::DeclineRows::decode(&msg.bytes, msg.fd)
+                        .map_err(ShimViolation::from)?;
+                    self.rows
+                        .declined(req.serial)
+                        .map_err(ShimViolation::from)?;
+                    Ok(false)
+                }
                 shim_surface::requests::MarkDescribed::OPCODE => {
                     shim_surface::requests::MarkDescribed::decode(&msg.bytes, msg.fd)
                         .map_err(ShimViolation::from)?;
@@ -982,7 +1050,7 @@ impl ShimServer {
     {
         self.tree_unpresented = false;
         if let Some((tree, base)) = self.held_commit.as_mut().and_then(|h| h.waiting.take()) {
-            self.tree_worker.start(tree, base);
+            self.tree_reader.start(CommitTree { tree, base });
         }
         while let Some(surface_id) = self.owed_frame_dones.pop_front() {
             let event = shim_surface::events::FrameDone { time_ms };
@@ -1036,7 +1104,9 @@ impl ShimServer {
     /// press — a phantom grab), and release every staged buffer fd (they
     /// close as `self` drops — no fd leak). The embedder calls this exactly
     /// once, with the connection's importer and the session's router, then
-    /// forgets server, importer state, and connection. Taking the router
+    /// forgets server, importer state, and connection. What it still has to do
+    /// is give the `request_rows` that waited for this shim their terminals:
+    /// they are returned (P2.5.7). Taking the router
     /// here keeps realm teardown a single funnel: an embedder (P1.5.2)
     /// cannot reset the scene but forget the seat state.
     ///
@@ -1062,13 +1132,14 @@ impl ShimServer {
         scene: &mut Scene,
         importer: Option<&mut dyn DmabufImporter>,
         router: &mut crate::input::InputRouter<H>,
-    ) {
+    ) -> Vec<(AskedRows, RowsEnd)> {
         scene.clear_surface();
         if let Some(importer) = importer {
             importer.clear();
         }
         router.reset_for(realm);
         // `self` drops here: every `PendingBuffer.fd` closes with it.
+        self.rows.abandon()
     }
 
     /// Enforce the watermark rule (conventions 3.1) for one `new_id`:
@@ -1316,7 +1387,7 @@ impl ShimServer {
         let waiting = if self.tree_unpresented {
             Some((tree, base))
         } else {
-            self.tree_worker.start(tree, base);
+            self.tree_reader.start(CommitTree { tree, base });
             None
         };
         self.held_commit = Some(HeldCommit {
@@ -1324,6 +1395,24 @@ impl ShimServer {
             waiting,
         });
         // Read in place, it is ready already.
+        self.finish_commit(scene, importer, send)
+    }
+
+    /// What a thread of this connection's has read: end the asks whose rows it
+    /// is, and latch the commit in hand if its tree is ready. Returns whether
+    /// one latched.
+    pub fn finish_reading<F>(
+        &mut self,
+        scene: &mut Scene,
+        importer: Option<&mut dyn DmabufImporter>,
+        send: &mut F,
+    ) -> Result<bool, ShimFault>
+    where
+        F: FnMut(&[u8]) -> Result<(), TransportError>,
+    {
+        self.rows
+            .finish_reading()
+            .map_err(ShimViolation::InvalidTree)?;
         self.finish_commit(scene, importer, send)
     }
 
@@ -1343,7 +1432,7 @@ impl ShimServer {
         let Some(surface_id) = self.held_commit.as_ref().map(|held| held.surface_id) else {
             return Ok(false);
         };
-        let Some(outcome) = self.tree_worker.finished() else {
+        let Some(outcome) = self.tree_reader.finished() else {
             return Ok(false);
         };
         self.held_commit = None;
@@ -1427,6 +1516,7 @@ impl ShimServer {
                 .and_then(|state| state.staged_tree_source.take());
             let (nodes, bytes) = tree.size();
             self.tree_unpresented = true;
+            self.tree_surface = Some(surface_id);
             match scene.commit_tree(tree) {
                 Some(version) => {
                     // Counted once it is latched, so the count is of trees
@@ -3368,7 +3458,7 @@ pub(crate) mod tests {
         // No loop here: the wakes go nowhere and the test polls instead.
         let (idle, _peer) = Connection::pair().unwrap();
         let (_source, outbox) = vitrin_ipc::ConnectionSource::with_outbox(idle).unwrap();
-        server.read_trees_on_a_thread(outbox.waker());
+        server.read_on_threads(outbox.waker());
 
         send_tree(
             &mut shim,
@@ -3539,7 +3629,7 @@ pub(crate) mod tests {
             let (idle, _peer) = Connection::pair().unwrap();
             let (_source, outbox) = vitrin_ipc::ConnectionSource::with_outbox(idle).unwrap();
             if on_a_thread {
-                server.read_trees_on_a_thread(outbox.waker());
+                server.read_on_threads(outbox.waker());
             }
             let good = vitrin_mock_shim::button_tree("ok");
             send_tree(&mut shim, SURFACE_ID, 1, &good[..good.len() - 1]);

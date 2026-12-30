@@ -1,6 +1,6 @@
 # vitrin_view — observation facet (poll-model frame capture)
 
-**Interface version:** 2 · **Connection class:** principal · **Grant verb:** `observe` · **Messages:** 2 requests + 2 events (`observe_tree` and `tree_ready` since 2)
+**Interface version:** 2 · **Connection class:** principal · **Grant verb:** `observe` · **Messages:** 3 requests + 4 events (`observe_tree`, `request_rows`, `tree_ready`, `rows_ready` and `rows_unavailable` since 2)
 
 ## Purpose
 
@@ -99,6 +99,39 @@ Asks for the view's semantic tree (P2.1.2). **Reply-bearing, exactly like `captu
 
 **What moves `version` (P2.2.3).** `version` is the view's **epoch**, one counter per view that every change to what the view shows moves by one: a commit that latches new pixels (including a zero-copy import), a commit that latches a pushed tree, the surface dropping back to the background, the view's geometry changing (the output resizing under it, or a [`vitrin_layout_arrange.set_fullscreen`](18-vitrin_layout_arrange.md#the-views-epoch) that changes the realm's size, at the act rather than at the app's next frame), and its stacking changing (the realm gaining or losing the output, which is what [`vitrin_layout_focus.focus`](17-vitrin_layout_focus.md) does). A commit that latches both pixels and a tree moves it twice, and a bind that moves the output from one realm to another moves both realms' epochs. So a stored tree is served at the view's epoch *now*, and a layout change re-stamps it even though its bytes did not change. That is D-018(5)'s point: an agent's cached coordinates are invalidated by a layout move exactly as by a repaint. The epoch is per view and survives the shim: a shim that dies and comes back continues the count, so a version is never reused within a session. It is not the shim's `push_tree` serial, which restarts with each shim connection. `0` stays the sentinel for "no tree stored", not a reading of the clock.
 
+### request_rows (since 2)
+
+```
+request_rows(cookie: uint, node_id: uint, first: uint, count: uint)
+```
+
+| arg | type | description |
+| --- | --- | --- |
+| `cookie` | uint | the client's own number, echoed in `rows_ready` or `rows_unavailable`; the server does not read it |
+| `node_id` | uint | core-owned id of the list, table or tree, as [`observe_tree`](#observe_tree-since-2) serves it; nonzero |
+| `first` | uint | `position_in_set` of the first row asked for, from 0 |
+| `count` | uint | how many rows are asked for, 1 to 4096 |
+
+Asks the app for a range of a list's rows, drawn or not (P2.5.7). A tree holds the rows an app has drawn: of a list of 10,000, thirty or so ([rows that are not in the tree](12-semantic-nodes.md#rows-that-are-not-in-the-tree)). The app knows the others, and an app that hands its own tree to its shim can hand them over too, from its own data ([`vitrin-semantic-v1`](15-vitrin-semantic-v1.md#set_rows)). **Nothing on screen moves and nothing is acted on.** Offering this is the app's choice. A client that hears `not_offered` reads the list the way it would without this request, by scrolling it, which needs `actuate_pointer`.
+
+**Authority.** It is a use of the `observe` verb through the same enforcement chokepoint as `capture_frame` and `observe_tree`, under the same rate bucket, and like them it is never refused `preempted` or `consent_held`. `observe` is enough because an app says no more here than its tree would say if a person scrolled the list. Under a [`node:` grant](04-vitrin_grant.md#the-node-resource-prefix) the container must be in the granted subtree. Any other `node_id`, one that no longer exists included, is refused `not_granted`, so a holder cannot learn by asking which ids outside its subtree exist.
+
+**Three terminals**, exactly one per request, never coalesced:
+
+| terminal | means |
+| --- | --- |
+| [`rows_ready(cookie, …)`](#rows_ready-since-2) | the app handed rows over |
+| [`rows_unavailable(cookie, reason)`](#rows_unavailable-since-2) | the use was admitted, and there is no answer to give |
+| [`vitrin_grant.refused(observe, …)`](04-vitrin_grant.md#refused) | the chokepoint withheld the use, or the grant ended (`expired`, `revoked`) while the app was being asked, and then no rows are delivered |
+
+**What waits, and how answers pair.** An admitted `request_rows` waits on the app. So it does not participate in the [sync barrier](00-conventions.md#64-the-sync-barrier-idiom), and nothing waits behind it either: captures, trees and other `request_rows` sent later may be answered first, and an app that hangs delays nothing but its own rows. `rows_ready` and `rows_unavailable` carry the `cookie`. `refused` carries nothing to pair it by, so when it is sent is part of the contract: the chokepoint's refusal goes out when the request is processed, in request order with every other request of the connection. A client with other `observe` requests in flight sends a `sync` after its `request_rows`; a `done` with no `refused` before it says the use was admitted. After that only the end of the grant refuses it, and that refuses every other use of the grant alike, so it does not matter which one a client pairs it with.
+
+**Bounds.** A server MUST answer within a bounded time whatever the app does, and MUST bound the requests in flight, per connection and per view. Past a bound it answers `rows_unavailable(busy)` and asks the app nothing. **An app that let one ask run out is asked nothing more until it has answered that one**, and until then every `request_rows` on its view that it would be asked about is answered `timed_out` at once: a hung app is not sent asks it cannot read, and an agent does not wait out the same silence again and again. What the app hands over is held to every bound of a tree, 16 MiB and 65,536 nodes among them ([`push_rows`](10-vitrin_shim_surface.md#push_rows-since-2)).
+
+**Fatal and recoverable.** `node_id` `0`, a `count` that is not 1 to 4096, and a `first` and `count` whose sum is over `0xffffffff` are fatal `invalid_argument`: a client could have known. A `node_id` that the view's tree does not hold is not, because the tree moves on under a client. It is answered `gone`.
+
+**Served status.** Served since P2.5.7. The reference core gives an app **5 seconds** (and may notice up to a second late that they are over), lets one connection have **4** unanswered and one view **16**. It reads an answer off the thread that serves everyone, and charges its nodes to the grant that asked, against the 131 072 a second that [`observe_tree`](#observe_tree-since-2) states for the nodes compared: a grant past it is refused `rate_limited` with the time to wait. The flight recorder journals the use as it does an `observe_tree`, and then how it ended: the digest and the row count of what was served, or the reason there was nothing.
+
 ## Events
 
 ### frame_ready
@@ -155,6 +188,30 @@ The success reply to `observe_tree`.
 
 The counter is a `uint`. At one bump per composited frame at 60 Hz it is exhausted after about 828 days of one session. What a view must refuse at exhaustion is E2.3's to specify. Until then the reference core drops a spent view's tree and serves the empty tree at version `0` from then on. Reuse is never the answer.
 
+### rows_ready (since 2)
+
+```
+rows_ready(cookie: uint, fd: fd, size: uint, version: uint)
+```
+
+The success reply to `request_rows`.
+
+- **`fd`** is a fresh memfd holding `size` bytes, sealed and copied exactly as `tree_ready`'s is. The payload is always a **full tree** in `canonical_v1` ([12 — semantic nodes](12-semantic-nodes.md#the-payload-canonical_v1)) of at least one node, so a client reads it with the reader it has.
+- **Its root stands for the container** asked about, and may carry the list's total (`size_of_set` or `row_count`). **Its children are the rows**, at most `count` of them, in order and without a gap: the *n*-th, counted from 0, has the `position_in_set` `first + n`. Fewer than `count` is no error. The list ends there, or the app handed over what it could, and the client asks again from where the answer stopped. A root with no children says the app has no row to hand over from `first` on.
+- **`version`** is the view's epoch value when the server took the answer from the app. The app may have changed its rows without drawing, so it does not say that a tree of that version agrees with them.
+
+**The rows are not drawn, and the payload marks them so twice.** No node has bounds. And every node id is **`0x80000000` or above**, a range from which the server never names a node of a tree. Such an id tells the nodes of this one payload apart and does nothing else. It is not a node of the view, so no request can act on it: a `click_node`, `reveal_node` or `type_into` that names one is answered as for any node the tree does not hold (`stale`, or `not_granted` under a `node:` grant). To act on a row, bring it on screen and use the node it then has in a tree.
+
+The rows are the app's own words about its own data, exactly as its tree is.
+
+### rows_unavailable (since 2)
+
+```
+rows_unavailable(cookie: uint, reason: uint<rows_failure>)
+```
+
+A terminal of `request_rows`: the use was admitted, and no rows come. [`reason`](#rows_failure) says why. Like [`connect_failed`](19-vitrin_egress.md#connect_failed), it is never an authority answer; every one of those is `vitrin_grant.refused`. The grant, the view and the connection stay as they were, and the client may ask again, except on a `once` grant, which the admission spent.
+
 ## Enums
 
 ### format
@@ -206,6 +263,18 @@ Bits of `observe_tree.options`. `accept_synthetic` is a request flag and **not a
 | entry | value | meaning |
 | --- | --- | --- |
 | `accept_synthetic` | `1` | reserved for E2.4: the observer accepts synthetic nodes in the reply |
+
+### rows_failure
+
+Why an admitted `request_rows` brought no rows. Nothing here is a decision about a grant. Value `0` is invalid.
+
+| entry | value | meaning |
+| --- | --- | --- |
+| `not_offered` | `1` | the app does not hand over the rows of this node, or of any: read the list another way |
+| `timed_out` | `2` | the app did not answer in time, or still owes an answer that ran out |
+| `busy` | `3` | too many `request_rows` of this connection or on this view are unanswered; ask again when one is |
+| `gone` | `4` | the node is not in the view's tree, or left it (or the view lost its surface) while the app was asked |
+| `internal` | `5` | this server failed while it carried the admitted use out; neither the grant nor the app is at fault |
 
 ### node_role, node_state and node_property
 
@@ -285,6 +354,15 @@ The SDK mmaps the memfd and closes it after use.
 3. A→C `vitrin_view.capture_frame()`
 4. C→A `vitrin_grant.refused(observe, no_surface, 0)` — a refusal, never a stale frame; the SDK raises `NoSurface`.
 
+### Flow G — the rows of a list that are not drawn (since 2)
+
+1. A→C `vitrin_view.observe_tree(0, 0)` → C→A `vitrin_view.tree_ready(…, 41, …)` — node `5` is a `list_box` whose `size_of_set` is 10,000 and which has 18 rows in the tree.
+2. A→C `vitrin_view.request_rows(cookie=1, node_id=5, first=7000, count=200)`
+3. The core judges the use, and asks the shim by the node's own `source_key` ([`request_rows`](10-vitrin_shim_surface.md#request_rows-since-2)); the shim asks the app.
+4. C→A `vitrin_view.rows_ready(cookie=1, <fd>, size, 41)` — a tree of 201 nodes: the list, and rows 7,000 to 7,199. The next `capture_frame` is byte for byte the last one.
+
+If the app never answers, step 4 is `vitrin_view.rows_unavailable(cookie=1, timed_out)`, and every other request of this and any other client is served meanwhile.
+
 ## Growth
 
 Every version-2+ addition below is purely additive: version-1 clients see no signature change. The reserved fields and the shared enum absorb new delivery capabilities on the *existing* messages; anything genuinely new (a streaming subscription) arrives as appended sibling messages, never as a changed one.
@@ -296,5 +374,7 @@ Every version-2+ addition below is purely additive: version-1 clients see no sig
 - **Cursor-bearing captures.** Serving the [`observe_cursor`](04-vitrin_grant.md) verb widens what this *same* `frame_ready` composites for a grant that holds it — the human's cursor appears in the frame. No new message and no changed signature: the verb bit already exists, and version 1 refuses it `unsupported` (D-017). Another *agent* principal's cursor stays out of the frame at every version; that one is not purchasable, which is why the rule above is stated as an asymmetry rather than as a blanket exclusion.
 
 - **The semantic tree** *(landed at version 2, P2.1.2)*. `observe_tree` and `tree_ready` appended at request and event opcode 1, beside the poll pair they mirror, with every argument a later Phase-2 epic needs already in their signatures: `since_version` and `options` for E2.2's deltas and E2.4's `accept_synthetic`, `flags` for the payload's kind, and a `version` in the view epoch's number space, so E2.4's `observed_epoch` names the same counter. E2.2–E2.4 grow these by enum entries, not by sibling messages. P2.2.2 is the first such step: it defines `tree_flags` `delta` and the delta payload, and it makes the resync triggers normative on `observe_tree`, without a new message or a changed signature.
+
+- **Rows an app has not drawn** *(landed at version 2, P2.5.7)*. `request_rows`, `rows_ready` and `rows_unavailable` appended. The rows travel in the tree payload that was there, so whatever a later version adds to a node reaches them with no new message.
 
 See [conventions § versioning](00-conventions.md) for the append-only growth rules and the additive-safety table naming every reserved seam.

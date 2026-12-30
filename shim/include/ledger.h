@@ -130,8 +130,12 @@
  *                     digest=HEX16 upstream=core|none [error=WHAT]
  *   semantic-tree:    seq=N outcome=refused error=invalid_tree|invalid_fd|invalid_format
  *                     rule=NAME size=N
+ *   semantic-rows:    seq=N outcome=relayed serial=N size=N nodes=N digest=HEX16
+ *   semantic-rows:    seq=N outcome=declined serial=N why=NAME
+ *   semantic-rows:    seq=N outcome=refused error=NAME rule=NAME size=N
  *   semantic-summary: surfaces=N relayed=N unchanged=N held=N failed=N refused=N
  *                     bridge_suppressed=N suppressed_records=N
+ *                     rows_relayed=N rows_declined=N rows_refused=N
  *
  * `relayed` is a tree the shim staged for the core's next commit; with
  * `upstream=none` (--no-upstream) there is no core and the record says what
@@ -148,6 +152,16 @@
  * reader can match a tree the app set to the bytes the core read. A record
  * with `nodes=0 size=16` is the empty tree, which the shim relays when the
  * front toplevel stops describing itself (semantic.c `settle`).
+ *
+ * `semantic-rows` (P2.5.7) is what became of the core's request_rows, by the
+ * core's serial: `relayed` as push_rows, with the digest tests/mock_core.c
+ * traces, or `declined`, and why: no_native_tree, not_offered (an object of
+ * version 1), too_many_open, app_has_none (its answer was the empty tree),
+ * not_in_front, object_destroyed, surface_destroyed (each with the ask open)
+ * or memfd. `refused` is a set_rows the app was answered with a protocol error
+ * for; its connection dies with it, and the ask it left open is a `declined`
+ * of its own. An answer that comes after the shim declined for the app is
+ * dropped without a record.
  *
  * `semantic-surface` is one get_semantic_surface served; `surfaces` counts
  * them. It and `semantic-tree` are APP-PACED (an app may set a tree every
@@ -347,6 +361,10 @@ struct vitrin_ledger {
 	uint64_t semantic_outcomes[5];
 	uint64_t semantic_printed[5];
 	uint64_t semantic_suppressed;
+	/* What became of the core's request_rows (P2.5.7), the same way: indexed
+	 * by `enum vitrin_ledger_rows_outcome`. */
+	uint64_t rows_outcomes[3];
+	uint64_t rows_printed[3];
 
 	/* `--globals-log PATH`, or NULL. Flushed after every record the run may
 	 * not survive to repeat -- `globals-demand` and `globals-error`, both at
@@ -432,6 +450,19 @@ void vitrin_ledger_semantic_tree(struct vitrin_shim *s,
 /* One set_tree answered with a protocol error: `error` is the protocol
  * error's name, `rule` the check that failed. Capped like the others. */
 void vitrin_ledger_semantic_refused(struct vitrin_shim *s, const char *error, const char *rule,
+	uint32_t size);
+
+/* The `semantic-rows` outcomes (P2.5.7), in the grammar's order, and one
+ * emitter for each. Capped per outcome like the trees'. */
+enum vitrin_ledger_rows_outcome {
+	VITRIN_LEDGER_ROWS_RELAYED = 0,
+	VITRIN_LEDGER_ROWS_DECLINED = 1,
+	VITRIN_LEDGER_ROWS_REFUSED = 2,
+};
+void vitrin_ledger_rows_relayed(struct vitrin_shim *s, uint32_t serial, uint32_t size,
+	uint32_t nodes, uint64_t digest);
+void vitrin_ledger_rows_declined(struct vitrin_shim *s, uint32_t serial, const char *why);
+void vitrin_ledger_rows_refused(struct vitrin_shim *s, const char *error, const char *rule,
 	uint32_t size);
 
 /* `app-domain: ...`, once, from `vitrin_app_landlock_prepare` (P2.6.11): the

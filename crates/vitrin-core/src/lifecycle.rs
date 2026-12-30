@@ -298,6 +298,7 @@ use crate::grants::RealmId;
 use crate::input::{InputRouter, PreemptionHook};
 use crate::realm::RealmRegistry;
 use crate::recorder::{Event, Recorder};
+use crate::rows::{AskedRows, RowsEnd};
 use crate::scene::Scene;
 use crate::shim::ShimFault;
 use crate::shim::ShimServer;
@@ -532,6 +533,10 @@ pub(crate) struct RealmTeardown<'a, 'v, H: PreemptionHook> {
     /// Taken (not borrowed) by the teardown funnel, which consumes it --
     /// so an embedder cannot keep serving a dead shim's object graph.
     pub shim: &'a mut Option<ShimServer>,
+    /// Where the `request_rows` that waited for that shim go (P2.5.7), for the
+    /// embedder to give each its terminal: this funnel reaches no agent's
+    /// connection.
+    pub rows: &'a mut Vec<(AskedRows, RowsEnd)>,
     /// **This realm's** dmabuf importer, if the embedder has a GPU: its own
     /// retained zero-copy content is dropped with it, and a sibling's stays
     /// resident. Keyed since WS-E.1.3 -- the nested backend builds this over
@@ -1190,12 +1195,12 @@ impl RealmLifecycle {
             // by the latch above. (A reborrow would also not compile --
             // `&mut` is invariant, so shortening the borrow inside a
             // `&mut RealmTeardown` is not allowed.)
-            Some(shim) => shim.connection_closed(
+            Some(shim) => teardown.rows.extend(shim.connection_closed(
                 &self.realm_id,
                 teardown.scene,
                 teardown.importer.take(),
                 teardown.router,
-            ),
+            )),
             None => {
                 // The realm died before its shim session came up, so there
                 // is no server to run the funnel through. Do the same
@@ -1708,6 +1713,7 @@ mod tests {
         shim: Option<ShimServer>,
         router: InputRouter<NoopHook>,
         retained: FakeRetained,
+        rows: Vec<(AskedRows, RowsEnd)>,
         clipboard: crate::clipboard::ClipboardSlot,
         idle_inhibits: crate::backend::blank::IdleInhibitTable,
         handed: crate::grants_panel::register::HandedOver,
@@ -1723,6 +1729,7 @@ mod tests {
                 log,
                 scene: Scene::new(),
                 shim: None,
+                rows: Vec::new(),
                 router: InputRouter::detached(NoopHook),
                 retained: FakeRetained::new(),
                 clipboard: crate::clipboard::ClipboardSlot::default(),
@@ -1737,6 +1744,7 @@ mod tests {
             RealmTeardown {
                 scene: &mut self.scene,
                 shim: &mut self.shim,
+                rows: &mut self.rows,
                 importer: None,
                 router: &mut self.router,
                 retained: Some(&mut self.retained),

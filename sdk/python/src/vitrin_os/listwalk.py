@@ -4,9 +4,13 @@
 
 A virtualized list has nodes only for the rows near the view, so no paging of
 the tree returns the others. When the rows asked for are in the tree they are
-taken from it. When they are not, this module turns the wheel over the list,
-one step at a time, and joins what each step shows to what it has: ordinary
-``move`` and ``scroll`` requests, each checked and recorded as what it is.
+taken from it. When they are not, ``Grant.rows`` asks the app for them, and an
+app that can be asked hands them over with nothing moved on screen (P2.5.7).
+
+Otherwise this module turns the wheel over the list, one step at a time, and
+joins what each step shows to what it has: ordinary ``move`` and ``scroll``
+requests, each checked and recorded as what it is. The rest of this text is
+about that.
 
 **A window** is the rows one tree holds of the list. It is read once it has
 stood still, and only if it makes sense: toolkits update a row's text, its
@@ -48,8 +52,17 @@ from typing import TYPE_CHECKING, TypeVar
 
 from .actions import reveal
 from .errors import NodeInvalidated, Preempted, RateLimited, StaleEpoch
-from .protocol import Axis, NodeRole, NodeState, Verb
-from .tree import _ROWS, Bounds, Completeness, Node, Tree
+from .protocol import (
+    MAX_ROW_END,
+    MAX_ROWS_PER_REQUEST,
+    MAX_TREE_BYTES,
+    MAX_TREE_NODES,
+    Axis,
+    NodeRole,
+    NodeState,
+    Verb,
+)
+from .tree import _ROWS, _TABLES, Bounds, Completeness, Node, Tree
 from .viewport import (
     _CLIPS,
     _DEAD_STEPS,
@@ -133,6 +146,8 @@ class Stopped(enum.StrEnum):
     NOT_JOINED = "not_joined"
     #: A place showed another row than it did before.
     CHANGED = "changed"
+    #: The app handed over as much as one read holds. ``next`` goes on.
+    FULL = "full"
     #: No part of the list is in view, so there is nowhere to turn the wheel.
     #: Reveal one of its rows first.
     OUT_OF_VIEW = "out_of_view"
@@ -151,7 +166,9 @@ class Row:
 
     ``epoch`` is the version of the tree they were read in: the epoch to act on
     any of them at. A row that has been scrolled away since is answered
-    ``stale``, also when the app draws another row into the same widgets.
+    ``stale``, also when the app draws another row into the same widgets. For a
+    row that is not ``drawn`` it is the version the view had when the app
+    answered.
     """
 
     index: int | None
@@ -161,6 +178,11 @@ class Row:
     nodes: tuple[Node, ...] = field(repr=False)
     #: What each node in it says, for a match.
     said: tuple[str, ...] = field(repr=False, compare=False)
+    #: Whether the app had drawn it. ``False`` for a row the app handed over
+    #: when it was asked: its nodes have no bounds and their ids name no node of
+    #: the view, so it is there to be read and cannot be acted on. Bring it on
+    #: screen first, and act on the node it then has.
+    drawn: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,6 +362,26 @@ def _cell(tree: Tree, row: Node) -> _Cell:
     return _Cell(row, says, tuple(full), row.position_in_set)
 
 
+def _row(tree: Tree, epoch: int, cell: _Cell, index: int | None, drawn: bool = True) -> Row:
+    nodes = (cell.node, *tree._below(cell.node))
+    return Row(
+        index=index,
+        text=" ".join(cell.says),
+        node=cell.node,
+        epoch=epoch,
+        nodes=nodes,
+        said=tuple(said for node in nodes for said in _said(tree, node)),
+        drawn=drawn,
+    )
+
+
+def _alike(one: Row, other: Row) -> bool:
+    """Whether two readings can be of one row. An app may say more of a row it
+    draws than of one it hands over, or less."""
+    a, b = set(one.said), set(other.said)
+    return one.text == other.text or a <= b or b <= a
+
+
 def _follows(above: _Cell, below: _Cell) -> bool:
     """Whether ``below`` stands after ``above``: under it, or beside it."""
     a, b = above.box, below.box
@@ -508,6 +550,10 @@ class _Walk:
         #: such a list, the same texts in other nodes are other rows.
         self._keeps = False
         self._rows: dict[int, Row] = {}
+        #: The rows the app handed over, which no window showed.
+        self._handed: dict[int, Row] = {}
+        #: The nodes they came with, and the bytes.
+        self._held = (0, 0)
         self._top: int | None = None
         self._bottom: int | None = None
         self._total: int | None = None
@@ -555,6 +601,8 @@ class _Walk:
         began = time.monotonic()
         try:
             self._begin()
+            if self._match is None and self._wanted() is not None:
+                self._ask_app()
             if self._wanted() is not None:
                 self._walk()
         except _End as end:
@@ -579,6 +627,84 @@ class _Walk:
                 self.stopped = end.why
         if leaves:
             self.put_back = self._turned == -math.inf
+
+    def _ask_app(self) -> None:
+        """Ask the app for the rows the tree lacks, and keep those it hands
+        over. What is wanted after that is walked for."""
+        tree_only = self._top, self._total, self._bottom, self._cut, self._seen, self._rows
+        if not self._placed:
+            # Nothing says where the tree's rows belong. Those handed over say
+            # it, so then all that is wanted comes from the app or none of it.
+            self._top, self._bottom, self._seen, self._rows = 0, None, {}, {}
+        ended = True
+        try:
+            at = None
+            while (wanted := self._wanted()) not in (None, at):
+                at = wanted
+                assert at is not None
+                if not self._hand_over(at):
+                    break
+            ended = False
+        finally:
+            some = bool(self._handed) if ended else self._wanted() is None
+            if not self._placed and not some:
+                self._handed.clear()
+                self._top, self._total, self._bottom, self._cut, self._seen, self._rows = tree_only
+
+    def _known(self, place: int) -> Row | None:
+        return self._handed.get(place) or self._rows.get(place)
+
+    def _hand_over(self, at: int) -> bool:
+        """Ask for the missing rows from ``at`` on: whether the app hands over
+        the rows of this list at all.
+
+        A row that is known at either end is asked for again. The list can
+        change between two answers, and the one row then stands elsewhere.
+        """
+        start = at - 1 if at and self._known(at - 1) else at
+        ends = [start + MAX_ROWS_PER_REQUEST, MAX_ROW_END]
+        ends += [self._first + self._count] if self._count is not None else []
+        ends += [self._total] if self._total is not None else []
+        ends += [min(later) + 1] if (later := [seen for seen in self._seen if seen > at]) else []
+        end = min(ends)
+        if end <= at:
+            return False
+        came = self._rows_from(start, end)
+        if came == 1 and start < at:
+            # That one again: the list ends there, or the app gives one a time.
+            came = self._rows_from(at, end)
+        return came is not None
+
+    def _rows_from(self, start: int, end: int) -> int | None:
+        """Ask for the rows from ``start`` up to ``end``: how many came, or
+        ``None`` when the app does not hand this list's over."""
+        nodes, size = self._held
+        if nodes >= MAX_TREE_NODES or size >= MAX_TREE_BYTES:
+            raise _End(Stopped.FULL)
+        if time.monotonic() >= self._deadline:
+            raise _End(Stopped.TIMEOUT)
+        answer = self._use(partial(self._grant._ask_rows, self._list_id, start, end - start))
+        if answer is None:
+            return None
+        tree, version, more = answer
+        self._held = nodes + len(tree), size + more
+        listed = tree.root
+        assert listed is not None
+        rows = {
+            place: _row(tree, version, _cell(tree, node), place, drawn=False)
+            for place, node in enumerate(tree.children(listed), start)
+        }
+        for place, row in rows.items():
+            if (known := self._known(place)) and not _alike(known, row):
+                raise _End(Stopped.CHANGED)
+        self._handed |= {place: row for place, row in rows.items() if place not in self._seen}
+        total = listed.row_count if listed.role in _TABLES else listed.size_of_set
+        if total is not None and (not rows or total >= start + len(rows)):
+            # The app's own word of its own data, later than the tree's.
+            self._total, self._cut = total, False
+        elif not rows and self._total is None and max(self._seen, default=-1) < start:
+            self._bottom = start - 1  # it has none from here on
+        return len(rows)
 
     def _walk(self) -> None:
         """Read until nothing more is wanted."""
@@ -647,7 +773,7 @@ class _Walk:
         ends += [at + self._count] if self._count is not None else []
         ends += [self._bottom + 1] if self._bottom is not None else []
         while not ends or at < min(ends):
-            if at not in self._seen and at not in self._absent:
+            if not any(at in known for known in (self._seen, self._handed, self._absent)):
                 return at
             at += 1
         return None
@@ -821,18 +947,7 @@ class _Walk:
             if old is None or (old.says, old.full) != (cell.says, cell.full):
                 self._unmatched.add(at)
             self._seen[at] = cell
-            self._rows[at] = Row(
-                index=at if self._placed else None,
-                text=" ".join(cell.says),
-                node=cell.node,
-                epoch=window.epoch,
-                nodes=(cell.node, *window.tree._below(cell.node)),
-                said=tuple(
-                    said
-                    for at_node in (cell.node, *window.tree._below(cell.node))
-                    for said in _said(window.tree, at_node)
-                ),
-            )
+            self._rows[at] = _row(window.tree, window.epoch, cell, at if self._placed else None)
         # A total below what is there counts something else.
         there = max(self._seen, default=-1) + 1 if self._placed else len(self._seen)
         if self._total is not None and there > self._total:
@@ -1153,7 +1268,7 @@ class _Walk:
             box = window.run[at - window.lo].box
             off = box.y + box.height // 2 - (top + end) // 2
             if abs(off) <= (end - top) // 10:
-                self._ask(at)
+                self._ask_reveal(at)
                 return
             towards = 1 if off > 0 else -1
             units = max(1, min(round(abs(off) / self._rate), _JUMP)) if self._rate else _NOTCH
@@ -1170,7 +1285,7 @@ class _Walk:
                     # At an end, the rows on this side of the middle are seen.
                     at_top, at_bottom = self._edges(window)
                     if at_top if towards < 0 else at_bottom:
-                        self._ask(at)
+                        self._ask_reveal(at)
                         return
                     raise _End(Stopped.NOT_FOLLOWED)
                 continue
@@ -1181,7 +1296,7 @@ class _Walk:
                 self._seek(at)
         raise _End(Stopped.NOT_FOLLOWED)
 
-    def _ask(self, at: int) -> None:
+    def _ask_reveal(self, at: int) -> None:
         """Ask the app to show the match (``reveal_node``), until that moves
         nothing: it is in view then, or the app does not answer. A list that
         moves can draw the row in another element, which is asked for anew."""
@@ -1293,7 +1408,8 @@ class _Walk:
                 put_back=self.put_back,
             )
         first, top = self._first, self._top
-        read = {at - top: row for at, row in self._rows.items() if at >= top}
+        # One that is on screen as well is given as it is there, to act on.
+        read = {at - top: row for at, row in (self._handed | self._rows).items() if at >= top}
         end = self._total
         if end is None and self._bottom is not None:
             end = self._bottom - top + 1

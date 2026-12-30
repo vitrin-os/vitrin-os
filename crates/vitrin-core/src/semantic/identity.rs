@@ -126,6 +126,8 @@ use std::fmt;
 use vitrin_protocol::generated::vitrin_view::NodeProperty;
 use vitrin_protocol::tree::{Node, Tree};
 
+use super::rows::FIRST_ROW_ID;
+
 /// Which tier carried a node's id, or that none did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Tier {
@@ -167,7 +169,8 @@ impl fmt::Display for Exhausted {
 #[derive(Debug, Clone)]
 pub(crate) struct Identity {
     /// The next fresh id. Never 0 (the payload's "no node"), never reused;
-    /// a `u64` so that handing out `u32::MAX` itself cannot overflow it.
+    /// a `u64` so that adding to it cannot overflow. The ids end where the ones
+    /// of rows an app has not drawn begin ([`FIRST_ROW_ID`]).
     next: u64,
 }
 
@@ -318,7 +321,7 @@ impl Identity {
         }
 
         let fresh = carried.iter().filter(|c| c.is_none()).count() as u64;
-        if self.next + fresh > u64::from(u32::MAX) + 1 {
+        if self.next + fresh > u64::from(FIRST_ROW_ID) {
             return Err(Exhausted);
         }
         let mut ids = Vec::with_capacity(n);
@@ -350,9 +353,10 @@ impl Identity {
 /// `tree` with the node at record position `i` renamed `ids[i]`, in its
 /// key, in its parent's child list and as the root. `ids` is a bijection
 /// onto ids that are nonzero and distinct (carried ones are each taken
-/// once, fresh ones are above every id ever handed out), so the result is
-/// a well-formed tree of the same shape.
-fn relabel(tree: Tree, ids: &[u32]) -> Tree {
+/// once, fresh ones are above every id ever handed out; an app's undrawn rows
+/// are numbered from [`FIRST_ROW_ID`]), so the result is a well-formed tree of
+/// the same shape.
+pub(super) fn relabel(tree: Tree, ids: &[u32]) -> Tree {
     let to: HashMap<u32, u32> = tree
         .nodes
         .keys()
@@ -879,12 +883,10 @@ mod tests {
 
     #[test]
     fn running_out_of_ids_is_an_error_not_a_wrap() {
-        let mut id = View::starting_at(u32::MAX - 1);
+        let last = FIRST_ROW_ID - 1;
+        let mut id = View::starting_at(last - 1);
         let spec = [(0, Window, "w", "k0"), (1, Button, "A", "k1")];
-        assert_eq!(
-            id.rebind(tree(&spec)).unwrap().ids,
-            vec![u32::MAX - 1, u32::MAX]
-        );
+        assert_eq!(id.rebind(tree(&spec)).unwrap().ids, vec![last - 1, last]);
         // Nothing fresh needed: still fine.
         assert!(id.rebind(tree(&spec)).is_ok());
         // One fresh id needed, none left.

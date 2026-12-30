@@ -1,6 +1,6 @@
 # vitrin-semantic-v1 — an app's own semantic tree
 
-**Protocol:** `vitrin_semantic_v1`, a **Wayland** protocol · **Interfaces:** `vitrin_semantic_manager_v1` (version 1, 2 requests) and `vitrin_semantic_surface_v1` (version 1, 2 requests), no events · **Served by:** the shim, to the app it hosts · **IDL:** [`protocol/vitrin-semantic-v1.xml`](../../protocol/vitrin-semantic-v1.xml) · **Writing a client:** [the conformance page](15-vitrin-semantic-v1-conformance.md)
+**Protocol:** `vitrin_semantic_v1`, a **Wayland** protocol · **Interfaces:** `vitrin_semantic_manager_v1` (version 2, 2 requests) and `vitrin_semantic_surface_v1` (version 2, 3 requests and 1 event) · **Served by:** the shim, to the app it hosts · **IDL:** [`protocol/vitrin-semantic-v1.xml`](../../protocol/vitrin-semantic-v1.xml) · **Writing a client:** [the conformance page](15-vitrin-semantic-v1-conformance.md)
 
 > **This is not a page of the Vitrin wire.** Every other interface page in this
 > directory describes `protocol/vitrin-v0.xml`, which a principal or a shim
@@ -67,10 +67,11 @@ get_semantic_surface(id: new_id<vitrin_semantic_surface_v1>, surface: object<wl_
 
 Creates the object through which the client sets the semantic tree of one
 `wl_surface`. A `wl_surface` has at most one; asking for a second while the
-first exists is the protocol error `surface_exists`.
+first exists is the protocol error `surface_exists`. The object's version is the
+version the client bound the manager at.
 
-Any `wl_surface` may have one, with or without a role. **In version 1 a shim
-relays only the tree of an `xdg_toplevel`'s surface.** A window is described
+Any `wl_surface` may have one, with or without a role. **A shim relays only the
+tree of an `xdg_toplevel`'s surface.** A window is described
 by its toplevel, and a window's popups and subsurfaces are nodes of its
 toplevel's tree, in the toplevel's coordinates (below). A tree set on any
 other surface is held and never relayed.
@@ -163,12 +164,17 @@ full tree:
 Three rules are this protocol's own. Each is a rule that a shim relaying the
 bytes unchanged must itself keep, so it is held at the app's door:
 
-1. **A node carries only `name`, `description`, `value` and `source_key`.**
+1. **A node carries only `name`, `description`, `value` and `source_key`**, and
+   the four properties below that version 2 adds.
    The payload page lets a *reader* skip a property id it does not know. A
    *producer* on this path may not send one, because the shim relays what it
    receives and the meaning of an id unallocated today is not the app's to
-   choose. `confidence` (`0x8000`) is not among the four: it is the inference
-   confidence of a synthetic node (E2.4).
+   choose. `confidence` (`0x8000`) is not among them: it is the inference
+   confidence of a synthetic node (E2.4). **Since version 2** a node may also
+   carry `position_in_set`, `size_of_set`, `row_count` and `children_omitted`,
+   which say [what of a list is not in the
+   tree](./12-semantic-nodes.md#rows-that-are-not-in-the-tree). On an object of
+   version 1 they are still `invalid_tree`.
 2. **No two records carry the same `source_key`.** The payload page says a
    shim MUST NOT send a duplicate, and a shim relaying unchanged bytes can
    only keep that by refusing one.
@@ -200,6 +206,92 @@ when it is animating a node, so on this path it says so, from the frame that
 starts the animation until the frame it settles in. An actuation aimed at such
 a node is answered `stale`, with the core's estimate of when it will settle.
 
+### rows_requested
+
+*Event, since version 2.*
+
+```
+rows_requested(serial: uint, container: array, first: uint, count: uint)
+```
+
+| arg | type | description |
+|---|---|---|
+| `serial` | uint | names this ask; `set_rows` carries it back |
+| `container` | array | the `source_key` of the container's node, 1 to 255 bytes |
+| `first` | uint | `position_in_set` of the first row asked for, from 0 |
+| `count` | uint | how many rows are asked for, 1 to 4096 |
+
+Asks the app for the `count` rows from `first` on of one container: a list, a
+table, a tree, or a row that has rows of its own (P2.5.7). An app draws a long
+list a few rows at a time, and its tree describes what it draws. It knows the
+other rows all the same. This is how an agent that may only observe reads them,
+with nothing on screen moving; UI Automation's name for the same idea is a
+virtualized item. The client answers with one [`set_rows`](#set_rows).
+
+**Binding version 2 is the offer.** A shim never sends this event to a client
+that bound version 1, and such a client works exactly as before: its long lists
+are read by scrolling them. An app that binds version 2 for the row properties
+only answers every ask with the empty tree.
+
+**The container is named by the client's own key**, the `source_key` it gave the
+node in a tree it set on this surface, handed back unread. The list may have
+changed since that tree. The client answers for the list as it is now, and for a
+key it no longer holds with the empty tree.
+
+**The client owes the answer whenever it can give it.** Whoever asked stops
+waiting after some seconds (5 in the reference core) and is told that the app did
+not answer. An answer that comes later is still owed and is no error, but nobody
+receives it, and the client is asked nothing more until it has come. The answer
+is owed in the same way when an ask is given up for another reason, such as
+another window coming to the front, but then there may be new asks before it. At
+most 16 of these are unanswered on one object at a time.
+
+### set_rows
+
+*Request, since version 2.*
+
+```
+set_rows(serial: uint, fd: fd, size: uint, format: uint<format>)
+```
+
+Answers one `rows_requested`: it hands the rows over, or says there are none to
+hand over. Every `rows_requested` is answered by exactly one `set_rows`, in any
+order. A serial that names no ask of this object still unanswered is the protocol
+error `invalid_serial`, checked first.
+
+**An answer is not surface state.** It is not staged, no `wl_surface.commit`
+applies it, and it neither replaces nor changes the surface's current tree. A
+client answers from its own data and does not draw, scroll or otherwise change
+its window because it was asked.
+
+`fd`, `size` and `format` are [`set_tree`](#set_tree)'s, checked in the same
+order and refused with the same errors, and the payload is held to every rule
+`set_tree` states, the bounds on bytes, nodes and shape among them. It is one of
+two:
+
+- **The empty tree** says that the client does not hand over the rows of the node
+  it was asked about: it holds none by that key, or it draws all of them anyway.
+- **Otherwise the root stands for the container.** It carries the container's key
+  as `source_key`, and SHOULD carry its total (`size_of_set`, or `row_count` for
+  a table, a grid or a tree grid). Its children are the rows, at most `count` of
+  them and nothing else, in order and without a gap: each has the role `row`,
+  `list_item`, `list_box_option` or `tree_item`, and the *n*-th, counted from 0,
+  has the `position_in_set` `first + n`. What a row holds, such as its cells, is
+  below it.
+
+**Fewer rows than asked for is no error.** The list may end there, or the rest
+may not fit the payload's bounds or not be at hand. The asker asks again from
+where the answer stopped. A root with no children says there is no row to hand
+over from `first` on.
+
+**No node has bounds, the root included.** That is what marks the rows as not
+drawn. A row that is on screen now is handed over without bounds too, because an
+answer says nothing about the screen. A client SHOULD give a row the
+`source_key` it has, or will have, in a tree.
+
+A payload that breaks any of these rules is the protocol error `invalid_tree`,
+and no part of it is relayed.
+
 ### destroy
 
 ```
@@ -217,9 +309,10 @@ surface that never had this object.
 | Error | Value | When |
 |---|---|---|
 | `no_surface` | 0 | a request other than `destroy` after the `wl_surface` was destroyed |
-| `invalid_format` | 1 | `set_tree`'s `format` is not an entry of [`format`](#format) |
-| `invalid_fd` | 2 | `set_tree`'s `fd` is not a memfd, lacks `F_SEAL_SHRINK`, `F_SEAL_GROW` or `F_SEAL_WRITE`, or holds fewer than `size` bytes |
-| `invalid_tree` | 3 | `set_tree`'s payload breaks a full-tree rule of the payload page or one of `set_tree`'s three own rules |
+| `invalid_format` | 1 | the `format` of a `set_tree` or `set_rows` is not an entry of [`format`](#format) |
+| `invalid_fd` | 2 | its `fd` is not a memfd, lacks `F_SEAL_SHRINK`, `F_SEAL_GROW` or `F_SEAL_WRITE`, or holds fewer than `size` bytes |
+| `invalid_tree` | 3 | its payload breaks a full-tree rule of the payload page, one of `set_tree`'s three own rules or, in a `set_rows`, one of [`set_rows`](#set_rows)'s |
+| `invalid_serial` *(since version 2)* | 4 | `set_rows`'s `serial` names no `rows_requested` of the object that is still unanswered |
 
 These are Wayland protocol errors: `wl_display.error`, then the client's
 connection is closed. Each is a condition the client could have known and
@@ -315,6 +408,24 @@ describes this frame. A capture under a `node:` grant depends on it, so an app
 that moves an element and keeps its old tree shows that grant whatever is now
 at the old place.
 
+### Flow — rows that are not drawn (since version 2)
+
+```
+core → shim  vitrin_shim_surface.request_rows(3, "6c697374", 7000, 200)
+shim → app   vitrin_semantic_surface_v1.rows_requested(3, "list", 7000, 200)
+app → shim   vitrin_semantic_surface_v1.set_rows(3, fd, 18432, canonical_v1)
+                                      [shim reads and checks the bytes]
+shim → core  vitrin_shim_surface.push_rows(3, fd, 18432, canonical_v1)
+                                      [the same bytes; no commit on either leg]
+```
+
+The shim asks the **front toplevel's** app, the one whose tree the core holds,
+and carries the core's serial through. It answers for the app with
+`vitrin_shim_surface.decline_rows` when it cannot ask: the front toplevel has no
+`vitrin_semantic_surface_v1`, or one of version 1, or it goes away, or stops
+describing its surface, with the ask still open. The empty tree is relayed as
+`decline_rows` too.
+
 ## What the tree confers, and what it does not
 
 **Nothing on the app.** The tree is the app's statement about its own window.
@@ -373,9 +484,10 @@ The spec's reference client is P2.5.6's
 [`shim/tests/native_tree_minimal.c`](../../shim/tests/native_tree_minimal.c): at
 most 300 lines of C written only from the XML and the
 [conformance page](15-vitrin-semantic-v1-conformance.md), sharing no code with
-the demo. `native_tree.sh` passes against it unchanged (`meson test
-native-tree-minimal`), which is the evidence that the page and the XML are
-enough to write a client. The questions writing it raised are answered in that
+the demo. `native_tree.sh` passes against it (`meson test native-tree-minimal`),
+which is the evidence that the page and the XML are enough to write a client. It
+binds version 1, so it is also the evidence that such a client works as it did
+before version 2. The questions writing it raised are answered in that
 page's §5.
 
 The mock-free gate is ★P2.5.5's
@@ -389,6 +501,15 @@ core's `tree_sources` entry then shows the served trees came from the app:
 `bridge_nodes=0`, native nodes above zero. The gate's own source is parsed to
 show the agent's path names no pixel.
 
+**Rows an app has not drawn** (`rows_requested`, `set_rows`) are served since
+P2.5.7. [`examples/native-demo/`](../../examples/native-demo/README.md) answers
+them for its list of 10,000 rows. The shim's half is held by
+`shim/tests/acceptance/native_tree.sh`, with the shim's mock core asking, and the
+whole path by
+[`tests/integration/test_real_native_rows.py`](../../tests/integration/test_real_native_rows.py):
+the shipped `vitrind`, the shipped shim, that app and the real SDK, reading rows
+7,000 to 7,199 with `observe` alone.
+
 ## Growth
 
 Wayland's rules, not the Vitrin wire's: a request or event is appended with a
@@ -399,19 +520,24 @@ protocol, `vitrin_semantic_v2`, never a change to this one. The named seams:
 - **Another serialization** is a new [`format`](#format) entry and an
   interface version that accepts it. Until a shim advertises that version, a
   client sends `canonical_v1`.
-- **More properties.** `set_tree`'s rule 1 names the four properties version 1
+- **More properties.** `set_tree`'s rule 1 names the properties each version
   accepts. A property id the payload page allocates later is accepted from
-  the interface version that says so.
-- **A refusal the app can read.** Version 1 has no events, because every
-  failure on it is one the app could have avoided. A recoverable answer (for
-  example, telling the app that its tree is not being served) would be a new
-  event with a `since`.
+  the interface version that says so, as version 2 did for the four that
+  describe a list.
+- **A refusal the app can read.** The one event, `rows_requested`, is an ask.
+  Nothing tells an app of a failure it could not have avoided, because there is
+  none yet. A recoverable answer (for example, telling the app that its tree is
+  not being served) would be a new event with a `since`.
+- **Finding a row by its text.** `rows_requested` asks by position. An app that
+  can search its own data could be asked for the position of a match, in an event
+  and a request of their own.
 
 ## Version history
 
 | Interface version | Change |
 |---|---|
 | 1 | P2.5.1: `vitrin_semantic_manager_v1` (`destroy`, `get_semantic_surface`) and `vitrin_semantic_surface_v1` (`destroy`, `set_tree`), the `format` enum with `canonical_v1` |
+| 2 | P2.5.7: `rows_requested`, `set_rows` and the error `invalid_serial`; `set_tree` accepts `position_in_set`, `size_of_set`, `row_count` and `children_omitted` |
 
 ## License
 

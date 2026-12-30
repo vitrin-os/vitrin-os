@@ -811,6 +811,7 @@ realm's surface.
 |---|---|
 | `capture_frame` | the whole realm view at its full size, with **every pixel outside those rectangles redacted** to opaque black (frame bytes `00 00 00 ff`); so is every pixel inside them that was drawn since the realm's shim last said its tree describes the surface, and the whole frame when the core cannot tell which those are ([`mark_described`](10-vitrin_shim_surface.md#mark_described-since-2)) |
 | `observe_tree` | the subtree rooted at the node; nothing outside it is served, whole or as a delta, and a delta is the difference between two subtrees |
+| `request_rows` *(since 2)* | asked only of a node that is in the subtree now, and answered only if it still is when the rows arrive; for any other node, one no longer in the tree included, refused `not_granted` |
 | pointer `move` | delivered if the point (after clamping) is in those rectangles; otherwise refused `not_granted` and nothing is delivered |
 | pointer `button`, `scroll` | delivered at **this grant's own last admitted move**, re-asserted first, if that point is in those rectangles now; otherwise (or before any move) refused `not_granted` and nothing is delivered |
 | text `type` | delivered if the tree has exactly one focused node and it is in the subtree, and the text cannot move focus and go on (below); otherwise refused `not_granted` and nothing is delivered |
@@ -1550,8 +1551,10 @@ rules](00-conventions.md) guarantee.
   [`request_file`](13-vitrin_powerbox.md#request_file) and `request_dir` (the
   powerbox row above, P2.6.5) got there one task earlier, on the unrelated
   argument that a designation has **two answerers**; `request_connect`'s third
-  arm is the far end's non-answer. Three-terminal requests are therefore a
-  family of three, and this bullet said *"new to this protocol"* with only
+  arm is the far end's non-answer. Three-terminal requests were therefore a
+  family of three (four since P2.5.7's
+  [`request_rows`](06-vitrin_view.md#request_rows-since-2), whose third arm is
+  the app's non-answer), and this bullet said *"new to this protocol"* with only
   `request_connect` beside it until the two parallel branches were merged. It
   is the sixth carrier of that superlative;
   [§6.1](00-conventions.md#61-reply-bearing-requests) holds the record of all

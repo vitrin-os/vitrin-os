@@ -50,6 +50,11 @@ pub fn role_value(role: Role) -> u32 {
         .map_or(NodeRole::Unknown as u32, |r| *r as u32)
 }
 
+/// The `source_key` a widget has in every tree the app writes.
+pub fn source_key(id: NodeId) -> Vec<u8> {
+    id.0.to_le_bytes().to_vec()
+}
+
 /// Converts one egui pass's update. `None` when the update names no root,
 /// which egui never sends; an app that did would describe nothing.
 pub fn convert(update: &TreeUpdate) -> Option<Tree> {
@@ -102,7 +107,15 @@ pub fn convert(update: &TreeUpdate) -> Option<Tree> {
                 properties.insert(NodeProperty::Value as u32, clamp(value));
             }
         }
-        properties.insert(NodeProperty::SourceKey as u32, id.0.to_le_bytes().to_vec());
+        for (property, count) in [
+            (NodeProperty::PositionInSet, node.position_in_set()),
+            (NodeProperty::SizeOfSet, node.size_of_set()),
+        ] {
+            if let Some(n) = count.and_then(|n| u32::try_from(n).ok()) {
+                properties.insert(property as u32, n.to_le_bytes().to_vec());
+            }
+        }
+        properties.insert(NodeProperty::SourceKey as u32, source_key(*id));
 
         let children = node
             .children()

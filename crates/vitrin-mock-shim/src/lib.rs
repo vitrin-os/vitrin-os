@@ -314,6 +314,51 @@ pub fn list_tree(n: u32) -> Vec<u8> {
     Tree { root: 1, nodes }.encode()
 }
 
+/// The rows `from..from + n` of the list `key`, as a shim hands them over
+/// (`push_rows`, P2.5.7): the container, and under it a list item named
+/// `Row <position>` with one cell for each.
+pub fn rows_tree(key: &str, from: u32, n: u32) -> vitrin_protocol::tree::Tree {
+    use vitrin_protocol::generated::vitrin_view::{NodeProperty, NodeRole};
+    use vitrin_protocol::tree::{Node, Tree};
+    let node = |role: NodeRole, properties: Vec<(NodeProperty, Vec<u8>)>, children: Vec<u32>| {
+        let properties = properties.into_iter().map(|(p, v)| (p.to_wire(), v));
+        Node {
+            role: role.to_wire(),
+            children,
+            properties: properties.collect(),
+            ..Node::default()
+        }
+    };
+    let row = |i: u32| 2 + 2 * i;
+    let list = vec![(NodeProperty::SourceKey, key.into())];
+    let list = node(NodeRole::List, list, (0..n).map(row).collect());
+    let mut nodes = std::collections::BTreeMap::from([(1, list)]);
+    for i in 0..n {
+        let position = from + i;
+        let properties = vec![
+            (NodeProperty::Name, format!("Row {position}").into()),
+            (NodeProperty::PositionInSet, position.to_le_bytes().into()),
+        ];
+        let cell = row(i) + 1;
+        nodes.insert(row(i), node(NodeRole::ListItem, properties, vec![cell]));
+        nodes.insert(cell, node(NodeRole::Label, vec![], vec![]));
+    }
+    Tree { root: 1, nodes }
+}
+
+/// How [`MockShim::serve_rows`] answers a `request_rows` (P2.5.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rows {
+    /// With the rows asked for.
+    HandOver,
+    /// With `decline_rows`.
+    Decline,
+    /// Not at all: the app that hangs.
+    Silent,
+    /// With one row more than was asked for, which no shim may.
+    TooMany,
+}
+
 /// A tree of `count` nodes (at least 1): a root and its `count - 1`
 /// children, every node covering the whole `width` x `height` surface. The
 /// largest shape an app may push, for tests of what one use costs the core.
@@ -679,6 +724,44 @@ impl MockShim {
         self.push_tree(&wide_tree(count, self.width, self.height))?;
         self.mark_described()?;
         self.commit()
+    }
+
+    /// Serve until the core hangs up, answering each `request_rows` as `how`
+    /// says and leaving every other event unread.
+    pub fn serve_rows(&mut self, how: Rows) -> Result<(), MockShimError> {
+        while let Some(msg) = self.conn.recv_message()? {
+            let to = (msg.header.object_id, msg.header.opcode);
+            if how == Rows::Silent
+                || to != (self.surface_id, shim_surface::events::RequestRows::OPCODE)
+            {
+                continue;
+            }
+            let (_, ask) = shim_surface::events::RequestRows::decode(&msg.bytes, msg.fd)?;
+            let serial = ask.serial;
+            if how == Rows::Decline {
+                let decline = shim_surface::requests::DeclineRows { serial };
+                self.conn
+                    .send_message(&decline.encode(self.surface_id), None)?;
+                continue;
+            }
+            // This fixture's keys are text.
+            let hex = ask.source_key.as_bytes().chunks_exact(2);
+            let key: String = hex
+                .filter_map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+                .map(char::from)
+                .collect();
+            let count = ask.count + u32::from(how == Rows::TooMany);
+            let payload = rows_tree(&key, ask.first, count).encode();
+            let push = shim_surface::requests::PushRows {
+                serial,
+                fd: sealed_memfd_with_bytes(&payload)?,
+                size: payload.len() as u32,
+                format: TreeFormat::CanonicalV1,
+            };
+            self.conn
+                .send_message(&push.encode(self.surface_id), Some(push.fd.as_fd()))?;
+        }
+        Ok(())
     }
 
     /// Block for the next core-to-shim event on the surface object.

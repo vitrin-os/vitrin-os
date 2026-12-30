@@ -268,10 +268,12 @@ use crate::capture::RealmViewFrame;
 use crate::designation::AskedFor;
 use crate::egress::{ConnectEnd, ConnectId};
 use crate::enforcement::{
-    Chokepoint, EgressAsk, EgressAsker, LayoutMode, LookedUp, NodeAct, Onward, UseEnv, UseKind,
-    UseOutcome, UseRequest, UseViolation,
+    Chokepoint, EgressAsk, EgressAsker, LayoutMode, LookedUp, NodeAct, Onward, RowsAsk,
+    SettledRows, UseEnv, UseKind, UseOutcome, UseRequest, UseViolation,
 };
-use crate::grants::{GrantId, GrantTable, InsertError, NetEndpoint, NodeSelector, RealmId};
+use crate::grants::{
+    ConnectionStanding, GrantId, GrantTable, InsertError, NetEndpoint, NodeSelector, RealmId,
+};
 use crate::identity::{PresentedCredential, PrincipalIdentity, Verifier, VerifyOutcome};
 use crate::input::{PhysicalPresenceMap, SeatInput, SeatInputKind};
 use crate::petitions::{
@@ -282,6 +284,7 @@ use crate::recorder::{
     self, auth_cause_class, ActuationDetail, Event, Recorder, RequestedAuthority,
     VERIFIER_UNAVAILABLE_CLASS,
 };
+use crate::rows::{AskedRows, RowsEnd, RowsId, RowsRange, MAX_ROWS};
 use crate::semantic::TreeSlot;
 
 /// The handshake bootstrap object: implicit object 1 on a principal
@@ -479,6 +482,12 @@ pub(crate) enum PrincipalViolation {
     /// holds it and a correct client never sends it: grammar, decided before
     /// the chokepoint like [`PrincipalViolation::ZeroVerbs`].
     NodeIdZero { object_id: u32 },
+    /// `invalid_argument`: a `request_rows` for a range no correct client asks
+    /// for (IDL `vitrin_view.request_rows`, P2.5.7). Grammar too.
+    RowsOutOfRange {
+        object_id: u32,
+        detail: &'static str,
+    },
     /// `invalid_argument`: an admitted node-addressed actuation whose
     /// `expected_epoch` is above the view's epoch, an epoch the view never
     /// had (IDL `click_node`, P2.3.2). Raised after the chokepoint has
@@ -517,6 +526,7 @@ impl PrincipalViolation {
             | PrincipalViolation::PortOutOfRange { .. }
             | PrincipalViolation::TreeVersionAhead { .. }
             | PrincipalViolation::NodeIdZero { .. }
+            | PrincipalViolation::RowsOutOfRange { .. }
             | PrincipalViolation::EpochAhead { .. } => WireError::InvalidArgument,
             PrincipalViolation::ResourceExhausted(_) => WireError::ResourceExhausted,
             PrincipalViolation::ServerError { .. } | PrincipalViolation::ConnectionDead => {
@@ -538,6 +548,7 @@ impl PrincipalViolation {
             | PrincipalViolation::PortOutOfRange { object_id, .. }
             | PrincipalViolation::TreeVersionAhead { object_id, .. }
             | PrincipalViolation::NodeIdZero { object_id }
+            | PrincipalViolation::RowsOutOfRange { object_id, .. }
             | PrincipalViolation::EpochAhead { object_id, .. }
             | PrincipalViolation::ServerError { object_id, .. } => *object_id,
             _ => HANDSHAKE_ID,
@@ -574,6 +585,7 @@ impl PrincipalViolation {
                 format!("since_version {since_version} is a version this view never had")
             }
             PrincipalViolation::NodeIdZero { .. } => "node_id 0 names no node".into(),
+            PrincipalViolation::RowsOutOfRange { detail, .. } => (*detail).into(),
             // As for since_version: the client's own number only.
             PrincipalViolation::EpochAhead { expected_epoch, .. } => {
                 format!("expected_epoch {expected_epoch} is an epoch this view never had")
@@ -662,9 +674,12 @@ impl fmt::Display for PrincipalViolation {
             PrincipalViolation::NodeIdZero { object_id } => {
                 write!(
                     f,
-                    "invalid_argument: node-addressed actuation names node_id 0 \
+                    "invalid_argument: a node-addressed request names node_id 0 \
                      on object {object_id}"
                 )
+            }
+            PrincipalViolation::RowsOutOfRange { object_id, detail } => {
+                write!(f, "invalid_argument: {detail} on object {object_id}")
             }
             PrincipalViolation::EpochAhead {
                 object_id,
@@ -1200,6 +1215,14 @@ pub(crate) struct PrincipalServer {
     /// `vitrin_grant` handle they were judged on (P2.7.3). A grant with none
     /// has no entry.
     connects: BTreeMap<u32, VecDeque<OwedConnect>>,
+    /// The `request_rows` admitted in this dispatch, for the runtime to put to
+    /// the app ([`Self::take_asked_rows`]).
+    asked_rows: Option<AskedRows>,
+    /// How many `request_rows` this connection sent: the last one's number.
+    rows_sent: u64,
+    /// The rows that wait for a turn to go out, each a descriptor of this
+    /// process.
+    rows_ready: VecDeque<(Vec<u8>, OwnedFd)>,
     /// Petition-rate token bucket: remaining burst tokens.
     petition_tokens: u32,
     /// The bucket's refill anchor (the instant up to which refill has been
@@ -1236,6 +1259,9 @@ impl PrincipalServer {
             powerbox_count: 0,
             egress_count: 0,
             connects: BTreeMap::new(),
+            asked_rows: None,
+            rows_sent: 0,
+            rows_ready: VecDeque::new(),
             petition_tokens: PETITION_RATE_BURST,
             petition_refill_anchor: None,
             chokepoint: Chokepoint::new(),
@@ -1459,6 +1485,15 @@ impl PrincipalServer {
                             // `since_version` rides to the admitted arm
                             // (P2.2.4): whether it is ahead of the view is
                             // decided there, after authority, never here.
+                            view::requests::RequestRows::OPCODE => {
+                                let (_, req) =
+                                    view::requests::RequestRows::decode(&msg.bytes, msg.fd)
+                                        .map_err(|source| PrincipalViolation::Malformed {
+                                            object_id,
+                                            source,
+                                        })?;
+                                self.serve_rows(object_id, grant, req, ctx, send)
+                            }
                             view::requests::ObserveTree::OPCODE => {
                                 let (_, req) =
                                     view::requests::ObserveTree::decode(&msg.bytes, msg.fd)
@@ -1947,8 +1982,9 @@ impl PrincipalServer {
             ),
             ConnectEnd::Denied(code) => {
                 let mut said = Vec::new();
-                let _ = self.chokepoint.refuse_admitted_connection(
+                let _ = self.chokepoint.refuse_admitted(
                     grant_wire_id,
+                    Verb::EGRESS,
                     code,
                     now,
                     &mut |frame, _| {
@@ -1987,6 +2023,101 @@ impl PrincipalServer {
             }
         }
         self.connects.retain(|_, queue| !queue.is_empty());
+        Ok(())
+    }
+
+    /// Serve one `request_rows` (P2.5.7): judge it, and leave an admitted one
+    /// for the runtime, which alone reaches the realm's shim.
+    ///
+    /// Its terminal comes when it comes and holds nothing else back: it carries
+    /// the client's cookie, so nothing here keeps a line as
+    /// [`Self::serve_connect`] does.
+    fn serve_rows<F>(
+        &mut self,
+        facet_id: u32,
+        grant_wire_id: u32,
+        req: view::requests::RequestRows,
+        ctx: &mut ServerCtx<'_>,
+        send: &mut F,
+    ) -> Result<(), PrincipalFault>
+    where
+        F: FnMut(&[u8], Option<BorrowedFd<'_>>) -> Result<(), TransportError>,
+    {
+        let object_id = facet_id;
+        let bad = |detail| PrincipalViolation::RowsOutOfRange { object_id, detail };
+        if req.node_id == 0 {
+            return Err(PrincipalViolation::NodeIdZero { object_id }.into());
+        }
+        if !(1..=MAX_ROWS).contains(&req.count) {
+            return Err(bad("the count of a request_rows is not 1 to 4096").into());
+        }
+        if req.first.checked_add(req.count).is_none() {
+            return Err(bad("a request_rows goes past the last position there can be").into());
+        }
+        let range = RowsRange {
+            node: req.node_id,
+            first: req.first,
+            count: req.count,
+        };
+        self.rows_sent += 1;
+        let id = RowsId(self.rows_sent);
+        let kind = UseKind::RequestRows(RowsAsk { id, range });
+        if let UseOutcome::Asking { grant, node, .. } =
+            self.use_facet(facet_id, grant_wire_id, kind, ctx, send)?
+        {
+            self.asked_rows = Some(AskedRows {
+                id,
+                connection: self.connection,
+                facet_id,
+                grant_wire_id,
+                grant,
+                scope: node,
+                cookie: req.cookie,
+                range,
+            });
+        }
+        Ok(())
+    }
+
+    /// The `request_rows` the last message was, if it was admitted: the
+    /// caller owes it an end ([`Self::settle_rows`]).
+    pub fn take_asked_rows(&mut self) -> Option<AskedRows> {
+        self.asked_rows.take()
+    }
+
+    /// Settle one admitted `request_rows`. Rows wait for a turn that can send a
+    /// descriptor ([`Self::deliver_rows`]); any other terminal is in the
+    /// returned settlement's frame, for the caller to send.
+    pub fn settle_rows(
+        &mut self,
+        asked: &AskedRows,
+        end: RowsEnd,
+        standing: ConnectionStanding,
+        tree: Option<&TreeSlot>,
+        now: Instant,
+    ) -> SettledRows {
+        let mut settled = self.chokepoint.settle_rows(asked, end, standing, tree, now);
+        if let Some(fd) = settled.fd.take() {
+            let frame = std::mem::take(&mut settled.frame);
+            self.rows_ready.push_back((frame, fd));
+        }
+        settled
+    }
+
+    /// How many `rows_ready` wait here for their turn.
+    pub fn rows_ready(&self) -> usize {
+        self.rows_ready.len()
+    }
+
+    /// Send the rows that are ready. For a turn in which the embedder can send
+    /// a descriptor.
+    pub fn deliver_rows<F>(&mut self, send: &mut F) -> Result<(), TransportError>
+    where
+        F: FnMut(&[u8], Option<BorrowedFd<'_>>) -> Result<(), TransportError>,
+    {
+        while let Some((frame, fd)) = self.rows_ready.pop_front() {
+            send(&frame, Some(fd.as_fd()))?;
+        }
         Ok(())
     }
 
@@ -10160,9 +10291,18 @@ pub(crate) mod tests {
     /// before the chokepoint) and an `expected_epoch` the view never had
     /// (after the chokepoint has judged the grant). Both `invalid_argument`.
     #[test]
-    fn node_id_zero_and_an_epoch_ahead_of_the_view_are_fatal() {
+    fn node_requests_no_correct_client_sends_are_fatal() {
         let _fd = crate::capture::tests::fd_lock();
         let verifier = demo_verifier();
+        let rows = |node_id, first, count| {
+            view::requests::RequestRows {
+                cookie: 0,
+                node_id,
+                first,
+                count,
+            }
+            .encode(6)
+        };
         for (frame, what) in [
             (
                 pointer::requests::ClickNode {
@@ -10197,6 +10337,10 @@ pub(crate) mod tests {
                 .encode(7),
                 "expected_epoch",
             ),
+            (rows(0, 0, 1), "node_id 0"),
+            (rows(2, 0, 0), "count"),
+            (rows(2, 0, 4097), "count"),
+            (rows(2, u32::MAX, 1), "last position"),
         ] {
             let (mut server, mut core, mut client, mut shared) = granted_rig(&verifier, 0, 0);
             latch(&mut shared, tree_of(1, "form"));

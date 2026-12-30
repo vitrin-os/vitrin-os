@@ -182,6 +182,46 @@ fn golden_observe_tree_carries_its_reserved_options_word() {
 }
 
 #[test]
+fn golden_request_rows_and_its_two_terminals() {
+    // header: object_id=5 | size=24 | opcode=2 | fd_count=0, then cookie=9,
+    // node_id=5, first=7000 (0x1b58), count=200.
+    let frame = gen::vitrin_view::requests::RequestRows {
+        cookie: 9,
+        node_id: 5,
+        first: 7000,
+        count: 200,
+    }
+    .encode(5);
+    assert_eq!(
+        frame,
+        [5, 0, 0, 0, 24, 0, 2, 0, 9, 0, 0, 0, 5, 0, 0, 0, 0x58, 0x1b, 0, 0, 200, 0, 0, 0]
+    );
+
+    // rows_ready declares its fd second; it is in the header's count and
+    // never in the body: cookie=9, size=70, version=3.
+    let (reader, _writer) = std::io::pipe().unwrap();
+    let frame = gen::vitrin_view::events::RowsReady {
+        cookie: 9,
+        fd: reader.into(),
+        size: 70,
+        version: 3,
+    }
+    .encode(5);
+    assert_eq!(
+        frame,
+        [5, 0, 0, 0, 20, 0, 2, 1, 9, 0, 0, 0, 70, 0, 0, 0, 3, 0, 0, 0]
+    );
+
+    // rows_unavailable: cookie=9, reason=timed_out (2).
+    let frame = gen::vitrin_view::events::RowsUnavailable {
+        cookie: 9,
+        reason: gen::vitrin_view::RowsFailure::TimedOut,
+    }
+    .encode(5);
+    assert_eq!(frame, [5, 0, 0, 0, 16, 0, 3, 0, 9, 0, 0, 0, 2, 0, 0, 0]);
+}
+
+#[test]
 fn golden_tree_ready_fd_header_and_epoch_version() {
     let (reader, writer) = std::io::pipe().unwrap();
     let frame = gen::vitrin_view::events::TreeReady {

@@ -2476,6 +2476,74 @@ that gives no positions it has only what the rows say to go by. Windows that
 share nothing but rows of one text are not joined on that. A row whose node the
 tree lost is not noticed there, nor is one passed in a pattern that repeats.
 
+### D-056 — An app hands over rows it has not drawn when it is asked, and never sends them unasked; a cookie pairs the answer, the grant is judged again at delivery, and such a row can be read and not acted on
+
+**Status:** accepted (2026-12-29), append-only. **Executes** the P2.5.7 row of
+[02-phase-2-semantic-epochs.md](02-phase-2-semantic-epochs.md) §2 E2.5
+([#416](https://github.com/vitrin-os/vitrin-os/issues/416)). That `observe` is
+enough, that an app need not take part, and that the shape comes before the
+freeze (P2.9.2) are the issue's own. The rest was decided while building it.
+
+**The question.** D-055 reads a long list by scrolling it. The app has the rows
+as data all the time. How is it asked, and what stops an app that hangs, lies or
+answers too much from costing anybody else?
+
+**Decision 1: binding version 2 is the offer, and the empty tree is the "no".**
+`vitrin_semantic_manager_v1` at version 2 says the client understands
+`rows_requested`. It then answers each one, for a list it does not hand over with
+the empty tree. A capability request was rejected: which lists an app can hand
+over changes while it runs, so the agent would have to be ready for a "no" anyway.
+Version 2 also lets a client write `position_in_set` and `size_of_set` in its
+trees, which its rows need.
+
+**Decision 2: a `cookie` pairs request and answer.** The other answers of a view
+come in request order. If these did, an app that hangs would hold back every
+answer behind its own. So `request_rows` is outside the order and outside the
+`sync` barrier. `vitrin_grant.refused` carries no cookie, which is why the
+chokepoint's refusal is sent when the request is processed: a `sync` behind it
+tells whether the use was admitted. Everything that goes wrong later is
+`rows_unavailable` with the cookie, `internal` included.
+
+**Decision 3: the core owns the deadline, and an overdue app is not asked
+again.** The core gives an app 5 seconds, says `timed_out`, and until the app has
+answered, whatever else it would be asked on that view is `timed_out` at once.
+Without that, a hung app would be sent more and more, and each agent would wait
+out the same silence. The shim has no clock of its own, and an SDK without one is
+safe.
+
+**Decision 4: the grant is judged twice.** The use is admitted when it is asked,
+and spends a `once` grant then. When the rows are there it is judged again, and a
+grant revoked or expired in between delivers nothing.
+
+**Decision 5: the rows are their own payload, never part of the view's tree.**
+They have ids from `0x80000000` up, which no tree uses, and no bounds. An act
+that names one is `stale`, whatever the epoch it carries. Merging them into the
+tree was rejected: every observer of the view would get rows that one asked for,
+and a tree would hold nodes that are not on screen. A row that is drawn later is a
+new node with a new id.
+
+**Decision 6: an answer is held to a tree's rules and to the question, twice.**
+The shim checks it before it relays it, and a bad one is the protocol error
+`invalid_tree` on the app's own connection. The core checks again on a thread of
+its own, so that no frame waits for rows. More rows than were asked for, a node
+that is no row, or one with bounds is refused whole.
+
+**Decision 7: in the SDK `rows()` asks first, and `find_row()` does not ask.** An
+app that says no is scrolled as before. An app that can be asked and does not
+answer raises `RowsTimedOut`: scrolling instead would move the person's screen
+for a caller that may have asked with that in mind, and the app is hung. A row is
+looked for to act on it, and for that it has to be on screen, so `find_row()`
+still turns the wheel. A list can change between the tree and an answer, or
+between two answers, and nothing on the wire says so. So `rows()` asks once more
+for the row it has at each seam, and stops as `changed` when another row stands
+there. Once a call has taken as much from an app as a tree may hold, it stops as
+`full`.
+
+**What this entry does not do.** It makes no toolkit hand its rows over: the one
+app that does is `examples/native-demo`. The accessibility bridge asks its apps
+nothing. An app cannot say how long its answer will take, and an agent cannot
+take an ask back.
+
 ---
 
 ## Part B — Open questions (PRD §20), with owners and decide-by gates

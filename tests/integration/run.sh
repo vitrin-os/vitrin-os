@@ -326,6 +326,13 @@ PROPERTY_GATES=(
                                 # here with VITRIN_SKIP_FIREFOX_GATE=1); its Qt
                                 # Quick case needs the toolkit pins and runs in
                                 # the semantic-coverage job.
+  test_real_native_rows.py      # P2.5.7 (#416): the native demo's list of 10,000
+                                # rows. One SDK call with `observe` alone gets
+                                # rows 7,000 to 7,199 from the app, the frame is
+                                # byte-identical before and after and nothing is
+                                # asked for on the pointer; an app that never
+                                # answers is a typed error, and another client
+                                # goes on observing meanwhile.
   test_nested_window.py         # GHSA-f7q5-r4r3-36xq: the shipped `--nested`
                                 # binary in a real X11 window (Xvfb, software
                                 # EGL), judged by the X screen's own pixels: a

@@ -2,8 +2,8 @@
 """The semantic tree's enums in `vitrin_os.protocol`, pinned to the IDL.
 
 Same design as `test_verb_parity.py`, for the same reason (D8): the SDK's
-`NodeRole`, `NodeState`, `NodeProperty`, `TreeFormat`, `TreeFlags` and
-`ObserveOptions` are transcriptions, and nothing else notices when the IDL
+`NodeRole`, `NodeState`, `NodeProperty`, `TreeFormat`, `TreeFlags`,
+`ObserveOptions` and `RowsFailure` are transcriptions, and nothing else notices when the IDL
 appends an entry they do not have. A role the SDK lacks is worse than a
 missing name: `decode_tree` rejects a payload carrying a role it does not
 know, so a stale `NodeRole` would turn every tree with the new role into
@@ -40,6 +40,7 @@ PAIRS: dict[str, type[enum.Enum]] = {
     "tree_format": protocol.TreeFormat,
     "tree_flags": protocol.TreeFlags,
     "observe_options": protocol.ObserveOptions,
+    "rows_failure": protocol.RowsFailure,
 }
 
 

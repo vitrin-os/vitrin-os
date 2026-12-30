@@ -209,13 +209,15 @@
     own schedule without deadlocking against an unrelated pending prompt.
 
     TERMINALS THAT WAIT. An admitted designation ask (request_file,
-    request_dir) waits on the human, and an admitted request_connect on the
-    far end. Neither participates in the sync barrier: done confirms the
+    request_dir) waits on the human, an admitted request_connect on the
+    far end, and an admitted request_rows on the app. None of them
+    participates in the sync barrier: done confirms the
     request was processed, and may arrive before its terminal, and before
     any later terminal that has to wait behind that one. Only requests of
     the same kind wait behind it, as vitrin_powerbox.request_file and
     vitrin_egress.request_connect state; every other terminal may overtake
-    it.
+    it. Behind a request_rows nothing waits, not even another one: its own
+    terminals carry the cookie it was sent with.
 
     SCENE AUTHORITY. Two kinds of authority over the shared scene are kept
     distinct, and only one of them is purchasable. ARRANGEMENT - which
@@ -683,7 +685,8 @@
         tree describes the surface, or the whole frame when that is not
         known (vitrin_shim_surface.mark_described); an
         observe_tree serves the subtree rooted at the node and nothing
-        outside it, whole or as a delta; a pointer move outside those
+        outside it, whole or as a delta; a request_rows of a node that is
+        not in the subtree refuses "not_granted"; a pointer move outside those
         rectangles, a button or scroll unless the grant's own last
         admitted move is inside them now, and a type unless the tree's one
         focused node is in the subtree each refuse "not_granted" and
@@ -1878,6 +1881,70 @@
       <arg name="options" type="uint" enum="observe_options" summary="observe_options bits; undefined bits MUST be zero"/>
     </request>
 
+    <request name="request_rows" since="2">
+      <description summary="ask the app for a range of a list's rows, drawn or not">
+        A tree holds the rows an app has drawn. This asks the app itself for
+        count rows, from first on, of the list, table or tree that the node
+        node_id is, and the app hands them over from its own data: nothing
+        on screen moves and nothing is acted on. Whether an app can be asked
+        is the app's choice (docs/protocol/15-vitrin-semantic-v1.md); a
+        client that hears not_offered reads the list as it would without
+        this request.
+
+        AUTHORITY. It is a use of the observe verb through the same
+        enforcement chokepoint as capture_frame and observe_tree, under the
+        same rate bucket, and like them it is never refused preempted or
+        consent_held. Under a node: grant the container must be in the
+        granted subtree; any other node_id, one that no longer exists
+        included, is refused not_granted. The rows an app hands over are
+        beside the token charged to the grant by their nodes, against the
+        bound observe_tree states for the nodes compared: a grant past it is
+        refused rate_limited with the time to wait.
+
+        THREE TERMINALS, exactly one per request, never coalesced:
+
+        - rows_ready(cookie, ...): the app handed rows over;
+        - rows_unavailable(cookie, reason): the use was admitted, and there
+          is no answer to give;
+        - vitrin_grant.refused(observe, ...): the chokepoint withheld the
+          use, or the grant ended (expired, revoked) while the app was being
+          asked, and then no rows are delivered. It means the authority was
+          withheld and never that the app did not answer.
+
+        WHAT WAITS, AND HOW ANSWERS PAIR. An admitted request_rows waits on
+        the app, so like request_connect it does not participate in the sync
+        barrier, and unlike it nothing waits behind it: terminals of several
+        may come in any order, and each of the two events above carries the
+        cookie of its request. refused carries none. The chokepoint's own
+        refusal is sent when the request is processed, in request order with
+        every other request on the connection, so a done that arrives with
+        no refused before it says that the use was admitted. After that only
+        the end of the grant refuses it, and that refuses every later use of
+        the grant alike.
+
+        BOUNDS. The server MUST answer within a bounded time whatever the
+        app does, and MUST bound the requests in flight, per connection and
+        per view; past a bound it answers rows_unavailable(busy) and asks
+        the app nothing. An app that let one ask run out is asked nothing
+        more until it has answered that one, and until then every
+        request_rows on its view that it would be asked about is answered
+        timed_out at once. The reference core gives an app 5 seconds, and
+        lets a connection have 4 unanswered and a view 16.
+
+        node_id 0, a count that is not 1 to 4096, and a first and count
+        whose sum is over 0xffffffff are fatal invalid_argument: a client
+        could have known. A node_id the view's tree does not hold is not,
+        because the tree moves on: it is answered gone.
+
+        cookie is the client's own number, echoed. The server does not read
+        it, and a client that has one request_rows in flight may send any.
+      </description>
+      <arg name="cookie" type="uint" summary="echoed in rows_ready or rows_unavailable"/>
+      <arg name="node_id" type="uint" summary="core-owned id of the list, table or tree, as observe_tree serves it; nonzero"/>
+      <arg name="first" type="uint" summary="position_in_set of the first row asked for, from 0"/>
+      <arg name="count" type="uint" summary="how many rows are asked for, 1 to 4096"/>
+    </request>
+
     <event name="tree_ready" since="2">
       <description summary="one semantic tree of the view, in a fresh sealed memfd">
         The success reply to observe_tree. fd is a fresh memfd holding
@@ -1910,6 +1977,54 @@
       <arg name="size" type="uint" summary="payload length in bytes"/>
       <arg name="version" type="uint" summary="the view's epoch value at which this tree was current; 0 for no tree stored"/>
       <arg name="flags" type="uint" enum="tree_flags" summary="how to read the payload: a full tree or a delta, and whether it carries synthetic nodes"/>
+    </event>
+
+    <event name="rows_ready" since="2">
+      <description summary="rows an app handed over, in a fresh sealed memfd">
+        The success reply to request_rows. fd is a fresh memfd holding size
+        bytes, sealed and copied exactly as tree_ready's is. The payload is
+        always a full tree in the format canonical_v1
+        (docs/protocol/12-semantic-nodes.md), of at least one node.
+
+        Its root stands for the container asked about and may carry the
+        list's total (size_of_set or row_count). The root's children are the
+        rows, at most count of them, in order and without a gap: the n-th,
+        counted from 0, has the position_in_set first + n. Fewer than count
+        is no error: the list ends there, or the app handed over what it
+        could, and the client asks again from where the answer stopped. A
+        root with no children says the app has no row to hand over from
+        first on.
+
+        THE ROWS ARE NOT DRAWN, and the payload marks them so twice. No node
+        has bounds. And every node id is 0x80000000 or above, a range from
+        which the server never names a node of a tree: such an id tells the
+        nodes of this one payload apart and nothing else. It is not a node
+        of the view, so no request can act on it: a click_node, reveal_node
+        or type_into that names one is answered as for any node that is not
+        in the tree. To act on a row, bring it on screen and use the node it
+        then has in a tree.
+
+        The rows are the app's words about its own data, as every tree is.
+        version is the view's epoch value when the server took the answer
+        from the app. The app may have changed its rows without drawing, so
+        it does not say that a tree of that version agrees with them.
+      </description>
+      <arg name="cookie" type="uint" summary="the request_rows this answers"/>
+      <arg name="fd" type="fd" summary="fresh sealed memfd holding the rows' payload; ownership transfers to the receiver"/>
+      <arg name="size" type="uint" summary="payload length in bytes"/>
+      <arg name="version" type="uint" summary="the view's epoch value when the server took the app's answer"/>
+    </event>
+
+    <event name="rows_unavailable" since="2">
+      <description summary="an admitted request_rows that brought no rows">
+        A terminal of request_rows: the use was admitted, and no rows come.
+        Like connect_failed, it is never an authority answer: every one of
+        those is vitrin_grant.refused. The grant, the view and the
+        connection stay as they were, and the client may ask again, except
+        on a "once" grant, which the admission spent.
+      </description>
+      <arg name="cookie" type="uint" summary="the request_rows this answers"/>
+      <arg name="reason" type="uint" enum="rows_failure" summary="why there are no rows"/>
     </event>
 
     <enum name="format">
@@ -1993,6 +2108,19 @@
         append as new entries with immutable values.
       </description>
       <entry name="accept_synthetic" value="1" summary="reserved for E2.4: the observer accepts synthetic nodes in the reply"/>
+    </enum>
+
+    <enum name="rows_failure">
+      <description summary="why an admitted request_rows brought no rows">
+        Nothing here is a decision about a grant: those are
+        vitrin_grant.refusal's. Value 0 is invalid. Entries are appended,
+        never renumbered, like every enum here.
+      </description>
+      <entry name="not_offered" value="1" summary="the app does not hand over the rows of this node, or of any: read the list another way"/>
+      <entry name="timed_out" value="2" summary="the app did not answer in time, or still owes an answer that ran out"/>
+      <entry name="busy" value="3" summary="too many request_rows of this connection or on this view are unanswered; ask again when one is"/>
+      <entry name="gone" value="4" summary="the node is not in the view's tree, or left it (or the view lost its surface) while the app was asked"/>
+      <entry name="internal" value="5" summary="this server failed while it carried the admitted use out; neither the grant nor the app is at fault"/>
     </enum>
 
     <enum name="node_role">
@@ -3460,6 +3588,52 @@
       </description>
     </request>
 
+    <request name="push_rows" since="2">
+      <description summary="answer one request_rows with the app's rows">
+        Hands the core the rows an app gave for one request_rows event. It is
+        not surface state: no commit applies it, it changes no tree, and it
+        does not move the view's epoch. Exactly one push_rows or decline_rows
+        answers each request_rows; answers may come in any order, and one
+        that comes after the core stopped waiting is still owed.
+
+        fd, size and format are push_tree's, and the payload is held to the
+        same bounds and full-tree rules. It has at least one node, and:
+
+        - no node has bounds and none carries the state synthetic;
+        - the root stands for the container: its source_key is the one the
+          event named;
+        - the root's children are the rows, at most count of them, each with
+          a row role (row, list_item, list_box_option, tree_item) and with
+          the position_in_set first + n for the n-th, counted from 0.
+
+        Ids are the payload's own: the core replaces them before it serves
+        the rows (vitrin_view.rows_ready). A payload that breaks any of this
+        is the log-and-close condition invalid_tree, whoever wrote it, so a
+        shim checks what its app gives it first. A serial that names no
+        request_rows event still unanswered is bad_order. The core reads the
+        payload as it reads a tree, off the thread that serves everyone and
+        within the same rate of nodes, counted apart from the trees of the
+        connection so that rows never hold up a commit.
+      </description>
+      <arg name="serial" type="uint" summary="the serial of the request_rows event this answers"/>
+      <arg name="fd" type="fd" summary="sealed memfd holding the rows' payload"/>
+      <arg name="size" type="uint" summary="payload length in bytes"/>
+      <arg name="format" type="uint" enum="vitrin_view.tree_format" summary="the payload's serialization"/>
+    </request>
+
+    <request name="decline_rows" since="2">
+      <description summary="answer one request_rows: the app offers no rows">
+        The other answer to a request_rows event: the app does not hand over
+        the rows of that node. A shim sends it at once when it cannot ask -
+        the tree is its accessibility bridge's, the app never offered rows,
+        or the window that held the node is not in front any more - and when
+        the app itself says so. The core answers the agent not_offered, or
+        gone if the node has left the tree. A serial that names no
+        request_rows event still unanswered is bad_order.
+      </description>
+      <arg name="serial" type="uint" summary="the serial of the request_rows event this answers"/>
+    </request>
+
     <event name="frame_done">
       <description summary="frame pacing callback">
         The frame-callback relay: sent after a commit's content has been
@@ -3500,6 +3674,28 @@
       </description>
       <arg name="buffer_id" type="uint" summary="the cookie given in attach"/>
       <arg name="status" type="uint" enum="buffer_status" summary="disposition of that attach"/>
+    </event>
+
+    <event name="request_rows" since="2">
+      <description summary="ask the app for a range of a list's rows">
+        The delivery half of vitrin_view.request_rows. The shim asks its app
+        for count rows from first on of one container, and answers with one
+        push_rows or one decline_rows carrying serial. It replays no input
+        and changes nothing on screen.
+
+        THE CONTAINER IS NAMED BY ITS source_key, in lowercase hex, exactly
+        as vitrin_shim_seat.reveal_node names a node and for the same
+        reason. first and count are in vitrin_view.request_rows's ranges.
+
+        The shim owes the answer for as long as its app does, and sets no
+        time of its own: the core stops waiting by itself. The core MUST NOT
+        have more than 16 of these unanswered on one surface, and MUST NOT
+        send another while one whose time ran out is unanswered.
+      </description>
+      <arg name="serial" type="uint" summary="names this ask; strictly increasing on one connection"/>
+      <arg name="source_key" type="string" summary="the container's source_key, in lowercase hex (max 510 bytes)"/>
+      <arg name="first" type="uint" summary="position_in_set of the first row asked for, from 0"/>
+      <arg name="count" type="uint" summary="how many rows are asked for, 1 to 4096"/>
     </event>
 
     <enum name="kind">
@@ -4833,7 +5029,7 @@
         three, not the first and not a departure from every other
         reply-bearing request in this document. vitrin_powerbox got there
         first, at P2.6.5, on an argument of its own, and its request_file
-        and request_dir are the first two of the three requests in this
+        and request_dir are the first two of the requests in this
         document that carry a three-terminal set. Stated first because a
         client must handle all three:
 
@@ -4866,7 +5062,8 @@
         transient failure retries forever against a wall. The cost is
         named rather than hidden, and it is SHARED rather than unique:
         three-terminal requests are a small family - request_file,
-        request_dir and this one - against two on capture_frame and launch
+        request_dir, this one and vitrin_view.request_rows, whose third arm
+        is the app's non-answer - against two on capture_frame and launch
         and one apiece on sync and request_grant. The powerbox pair
         reached three first and for an unrelated argument (two answerers,
         the chokepoint and the human, where this request's third arm is

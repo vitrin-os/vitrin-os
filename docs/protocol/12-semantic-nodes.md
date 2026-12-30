@@ -314,6 +314,17 @@ asks a list for `ChildCount` before its children, and reads one of over 4096 in
 parts, a tree going up after each part: one Qt call for the 1,000,000 rows of a
 list took 9.8 seconds, in which the app did nothing else.
 
+**Asking for them.** An app that hands its own tree to its shim may also hand
+over rows it has not drawn, when an agent asks with
+[`vitrin_view.request_rows`](06-vitrin_view.md#request_rows-since-2) (P2.5.7).
+They come in this same payload, as a full tree of their own whose root stands
+for the list ([`rows_ready`](06-vitrin_view.md#rows_ready-since-2)). Two things
+mark them as not drawn, and a reader needs no third: no node of it has bounds,
+and every id in it is `0x80000000` or above. **The core never gives a node of a
+view's tree an id from that half of the range**, so an act that names such a row
+finds no node, and a row is acted on only once it is on screen and has a node in
+a tree.
+
 ### The source key
 
 `source_key` is the shim's own name for the **source node** a record was
@@ -325,7 +336,10 @@ source key is one piece of evidence for that decision. It is not an id, and no
 principal names a node by it: an agent uses the core's id. The core hands the
 key back, unread, to the shim that sent it, when an agent asks for the node to
 be brought into view
-([`vitrin_shim_seat.reveal_node`](11-vitrin_shim_seat.md#reveal_node), P2.3.9).
+([`vitrin_shim_seat.reveal_node`](11-vitrin_shim_seat.md#reveal_node), P2.3.9)
+or for rows of the list that the node is
+([`vitrin_shim_surface.request_rows`](10-vitrin_shim_surface.md#request_rows-since-2),
+P2.5.7).
 
 - **Opaque, compared only for equality.** A reader MUST NOT parse it. Two
   records carry the same source node exactly when their keys are equal byte
@@ -346,7 +360,8 @@ be brought into view
   key on two records of one payload. A core that receives a duplicate treats
   every record carrying it as keyless. It does not reject the payload,
   because a keyless record is still a valid record. A node without a usable
-  key cannot be named to the shim, so a `reveal_node` of it reaches no app.
+  key cannot be named to the shim, so a `reveal_node` or a `request_rows` of it
+  reaches no app.
 - **What it promises, and what it does not.** An equal key says the toolkit
   still holds the same object. It does not say the object still shows the
   same element: a toolkit that reuses an object for another element, or an
@@ -700,6 +715,7 @@ What it means for this schema in particular:
 | 2 | P2.2.2: [the delta payload](#the-delta-payload) (`VTRD`): splice, remove, insert and patch ops in canonical order, the rules a reader applies them under, and the four resync triggers `observe_tree` makes normative; `tree_flags` `delta` defined |
 | 2 | P2.2.9: [a text over 4096 bytes](#a-text-over-4096-bytes) is served whole, in `text_run` children, where the shim cut it to its first 4096 bytes and nothing said so. No value, bound or rule of the payload changed |
 | 2 | P2.1.12: `node_property` `position_in_set`, `size_of_set`, `row_count` and `children_omitted` (`0x8002`): [rows that are not in the tree](#rows-that-are-not-in-the-tree). A reader that does not know them skips them |
+| 2 | P2.5.7: ids from `0x80000000` up are kept for rows an app hands over without drawing them; no node of a view's tree has one. The payload is unchanged |
 
 ## License
 

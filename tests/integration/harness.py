@@ -1605,8 +1605,8 @@ class Core:
     def entries(self) -> list[dict]:
         """The flight recorder's entries, parsed.
 
-        Call after the core has exited: `run_ended` is written at shutdown,
-        and a test reading mid-run sees a footer-less file.
+        `run_ended` is written at shutdown, so a test reading mid-run sees a
+        footer-less file: every entry the core had finished writing by then.
 
         Cached on first read after exit, because the log lives *inside* the
         runtime tree this object deletes on cleanup — and the natural way to
@@ -1618,14 +1618,19 @@ class Core:
         if self._entries is None:
             if not self.recorder.exists():
                 return []
-            parsed = [
-                json.loads(line)
-                for line in self.recorder.read_text().splitlines()
-                if line.strip()
-            ]
-            # Only freeze once the run is over; a mid-run read is a
-            # legitimate snapshot but must not become the cached answer.
-            if self.proc is not None and self.proc.poll() is not None:
+            # Asked before the read: a core that ends in between wrote more
+            # than was read, and that must not become the cached answer.
+            over = self.proc is not None and self.proc.poll() is not None
+            raw = self.recorder.read_bytes()
+            if not over:
+                # The core hands each line to one write(2), but a reader can
+                # see such a write stop at a page boundary. What follows the
+                # last newline of a running core is a line still being
+                # written: the next read has it whole. After the exit nothing
+                # finishes it, and it fails below.
+                raw = raw[: raw.rfind(b"\n") + 1]
+            parsed = [json.loads(line) for line in raw.split(b"\n") if line.strip()]
+            if over:
                 self._entries = parsed
             return parsed
         return self._entries

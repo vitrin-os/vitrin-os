@@ -576,6 +576,14 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq libxml2-utils
           xmllint --noout --relaxng protocol/vitrin-v0.rng protocol/vitrin-v0.xml
 
+      - name: The schema still refuses each illegal document
+        # The step above says the schema accepts vitrin-v0.xml, and a schema
+        # that accepts everything passes it. This breaks a copy of the XML one
+        # rule at a time and requires each to be refused. It also fails when an
+        # edit to the XML leaves a mutation matching nothing, which stood on
+        # main unseen until #454 because nothing ran this script.
+        run: bash protocol/test-mutations.sh
+
       - name: Install Rust (pinned toolchain + components from rust-toolchain.toml)
         # Installed from rust-toolchain.toml for the reasons documented on
         # the rust job's install step (single source of truth for version

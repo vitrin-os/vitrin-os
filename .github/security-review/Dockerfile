@@ -51,15 +51,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # its Smithay backends -- the same two the `rust` job in ci.yml installs.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-         build-essential ca-certificates curl git python3 python3-venv \
+         build-essential ca-certificates curl git python3 python3-venv rustup \
          libxkbcommon-dev libpixman-1-dev \
     && rm -rf /var/lib/apt/lists/*
-
-# rustup with no default toolchain: the pin in rust-toolchain.toml is the only
-# toolchain this tree is built with, and `rustup toolchain install` below
-# reads it, exactly as ci.yml does.
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-      | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
 
 COPY . /src
 WORKDIR /src
@@ -68,7 +62,14 @@ WORKDIR /src
 # One script, so the two lists cannot drift apart.
 RUN bash shim/ci/install-deps.sh && rm -rf /var/lib/apt/lists/*
 
-RUN rustup toolchain install && rustup show active-toolchain
+# rustup is Ubuntu's package, which apt checks against the archive's signature;
+# the installer script at sh.rustup.rs would be run unchecked. The pin in
+# rust-toolchain.toml is the only toolchain this tree is built with. It is
+# passed by name, as the `semantic-coverage` job in ci.yml does, because
+# Ubuntu's rustup is older than 1.28, the first to read that file unasked.
+RUN rustup toolchain install --no-self-update --profile minimal \
+         "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" \
+    && rustup show active-toolchain
 
 # The root workspace, and every test binary in it, compiled now so that
 # running them later needs no download.

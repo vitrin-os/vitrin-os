@@ -41,9 +41,10 @@
  * the mock core's, which the script redirected to the core's log; a line
  * written there is a line spliced into another process's evidence
  * (gesture_probe.c records the observed splice at length). The file named by
- * `--out` is this process's alone, and every line is fsync'd so the script can
- * read it LIVE and sequence "the app has the descriptor" against the shim's
- * own ledger without waiting for anyone to exit.
+ * `--out` is this process's alone, and every line is one unbuffered write, so
+ * the script can read it LIVE and sequence "the app has the descriptor"
+ * against the shim's own ledger without waiting for anyone to exit. The mock
+ * core reads it live too, to pace a bulk run (`--designate-paced-by`).
  *
  * THE MISBEHAVIOUR FLAGS, and the relay rule each one exists to measure:
  *
@@ -125,9 +126,12 @@ struct opts {
 
 static int g_out = -1;
 
-/* One record, one line, one write, one fsync: the script tails this file while
- * this process is still running, and a line that reaches the page cache but
- * not the file's readable length is a race the script would lose. */
+/* One record, one line, one write, and no fsync. The script and the mock core
+ * read this file while this process is still running, and a write that has
+ * returned is already visible to every reader on the host; an fsync adds only
+ * survival of a power cut, which no reader here needs. It costs a disk flush
+ * per line, about 12 ms measured on one ext4 disk, which made this process the
+ * slow reader of issue #354 wherever TMPDIR is not a tmpfs. */
 static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void say(const char *fmt, ...) {
 	char line[1024];
@@ -155,7 +159,6 @@ static void say(const char *fmt, ...) {
 		p += w;
 		left -= (size_t)w;
 	}
-	fsync(g_out);
 }
 
 /* The errno spellings the shim's ledger uses (ledger.c's table), so a script

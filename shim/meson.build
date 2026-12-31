@@ -1066,9 +1066,10 @@ test(
   depends: [shim_exe, mock_core, designation_client],
   # Eight runs, each a shim bring-up the script polls for plus a teardown the
   # mock core's shutdown ladder bounds at about a second; the thousand-count
-  # run adds count x interval (1000 x 1 ms) and the backpressure run a few
-  # hundred sends more. Measured under 20 s on a laptop; the budget is for a
-  # CI runner at a fraction of that speed, not for the body.
+  # run adds a thousand sends paced on the client's reading, and the
+  # backpressure run a few hundred sends more. Measured under 20 s on a
+  # laptop; the budget is for a CI runner at a fraction of that speed, not for
+  # the body.
   timeout: 120,
 )
 

@@ -107,13 +107,17 @@
  * schedule: `--designate-count N` of them, `--designate-interval-ms MS` apart,
  * in `--designate-mode read|read_write` on a `--designate-kind file|dir`, the
  * first (and any send with a `--designate-when-exists PATH` of its own) held
- * back until a trigger file the script creates exists. Each send opens PATH
- * afresh and prints an `EV designation ...` line naming the id, kind, mode,
- * basename and the subject's `(st_dev, st_ino)`, which is what the relay's
- * acceptance script matches against the receiving client's own fstat. The
- * send is blocking (see the struct comment), so a stalled shim stalls this
- * process rather than losing a designation. `--smuggle-fd` is the hostile
- * variant: the same descriptor on a frame whose signature declares none.
+ * back until a trigger file the script creates exists. `--designate-paced-by
+ * OUT` paces the schedule on the receiving client: OUT is the client's own
+ * account (designation_client.c's `--out`), and a send waits while
+ * `--designate-max-unread N` (default 1) designations have no `RX` line in OUT
+ * yet. Each send opens PATH afresh and prints an `EV designation ...` line
+ * naming the id, kind, mode, basename and the subject's `(st_dev, st_ino)`,
+ * which is what the relay's acceptance script matches against the receiving
+ * client's own fstat. The send is blocking (see the struct comment), so a
+ * stalled shim stalls this process rather than losing a designation.
+ * `--smuggle-fd` is the hostile variant: the same descriptor on a frame whose
+ * signature declares none.
  */
 #define _GNU_SOURCE
 
@@ -312,6 +316,26 @@ struct core {
 	 * poll timeout (50 ms) and nothing else. */
 	const char *designate_trigger[MAX_DESIGNATION_TRIGGERS];
 	int designate_triggers;
+	/* `--designate-paced-by OUT`: the closed loop. `designate_interval_ms`
+	 * alone is an OPEN one -- it sends on the clock whether or not anyone is
+	 * reading -- and the relay drops a client whose queue fills, so a run
+	 * longer than that queue is a race between this process and the client,
+	 * decided by the host (issue #354). With a path here, a send waits while
+	 * `designate_max_unread` designations have no receipt from the client yet.
+	 * Kept well below what the queue holds, that is a client which keeps up on
+	 * any host, and only the relay can end its connection; kept above 1, the
+	 * relay still has to queue, in order, behind a client that is a few behind.
+	 *
+	 * Read incrementally: `receipts` counts the complete lines that start with
+	 * DESIGNATION_RECEIPT, `receipt_col` is the position in the line being
+	 * read, or -1 once that line cannot be one. Opened on first use, which is
+	 * after the client created it (the shim spawns the client; the first send
+	 * waits for no receipt). */
+	const char *designate_paced_by;
+	uint64_t designate_max_unread;
+	int receipts_fd;
+	uint64_t receipts;
+	int receipt_col;
 
 	/* --smuggle-fd: send the descriptor on a frame whose SIGNATURE has none,
 	 * with the header's own `fd_count` set to 1 so the transport hands it up
@@ -548,13 +572,49 @@ static void send_designation(struct core *c) {
 	c->designated++;
 }
 
+/* How designation_client.c starts the line it writes for each designation it
+ * received. */
+#define DESIGNATION_RECEIPT "RX "
+
+/* Whether the paced client is close enough behind for another send. Always
+ * true without `--designate-paced-by`. A line counts once its newline is there,
+ * so a line caught half-written is counted on the next look. */
+static bool client_keeps_up(struct core *c) {
+	if (c->designate_paced_by == NULL ||
+			c->designated - c->receipts < c->designate_max_unread) {
+		return true;
+	}
+	if (c->receipts_fd < 0) {
+		c->receipts_fd = open(c->designate_paced_by, O_RDONLY | O_CLOEXEC);
+		if (c->receipts_fd < 0) {
+			return false; /* no account yet, so no receipt; looked at again */
+		}
+	}
+	const int want = (int)strlen(DESIGNATION_RECEIPT);
+	char buf[4096];
+	ssize_t n;
+	while ((n = read(c->receipts_fd, buf, sizeof(buf))) > 0) {
+		for (ssize_t i = 0; i < n; i++) {
+			if (buf[i] == '\n') {
+				c->receipts += c->receipt_col == want;
+				c->receipt_col = 0;
+			} else if (c->receipt_col >= 0 && c->receipt_col < want) {
+				c->receipt_col = buf[i] == DESIGNATION_RECEIPT[c->receipt_col]
+					? c->receipt_col + 1 : -1;
+			}
+		}
+	}
+	return c->designated - c->receipts < c->designate_max_unread;
+}
+
 /* The schedule, evaluated once per loop iteration. Arms the next send when
  * its trigger (if it has one) exists, then sends every designation that is
  * due -- in a loop, so an interval shorter than the poll granularity still
  * delivers the count asked for rather than one per iteration. Returns the
  * milliseconds until the next armed send is due, or -1 when nothing is armed,
  * which is what clamps the main loop's poll timeout: a send due in 1 ms must
- * not wait behind a 50 ms poll. */
+ * not wait behind a 50 ms poll. A send that is due but held back by
+ * `--designate-paced-by` is looked at again in 1 ms. */
 static int64_t pump_designations(struct core *c) {
 	if (c->designate_path == NULL || c->smuggle_fd || c->designated >= c->designate_count) {
 		return -1;
@@ -570,6 +630,9 @@ static int64_t pump_designations(struct core *c) {
 		c->designate_at_ms = now_ms() + c->designate_after_ms;
 	}
 	while (c->designated < c->designate_count && now_ms() >= c->designate_at_ms) {
+		if (!client_keeps_up(c)) {
+			return 1;
+		}
 		send_designation(c);
 		if (c->failures > 0) {
 			return -1;
@@ -1832,6 +1895,7 @@ static void usage(void) {
 		"                 [--designate-mode read|read_write]\n"
 		"                 [--designate-kind file|dir]\n"
 		"                 [--designate-when-exists PATH]...\n"
+		"                 [--designate-paced-by OUT] [--designate-max-unread N]\n"
 		"                 [--smuggle-fd]\n"
 		"                 -- SHIM_ARGV...\n");
 	exit(2);
@@ -1847,6 +1911,8 @@ int main(int argc, char **argv) {
 	vitrin_powerbox_kind_t designate_kind = VITRIN_POWERBOX_KIND_FILE;
 	const char *designate_trigger[MAX_DESIGNATION_TRIGGERS];
 	int designate_triggers = 0;
+	const char *designate_paced_by = NULL;
+	uint64_t designate_max_unread = 1;
 	bool smuggle_fd = false;
 	uint32_t width = 800, height = 600;
 	uint64_t want_frames = 0;
@@ -1913,6 +1979,10 @@ int main(int argc, char **argv) {
 				usage();
 			}
 			designate_trigger[designate_triggers++] = argv[++i];
+		} else if (strcmp(argv[i], "--designate-paced-by") == 0 && i + 1 < argc) {
+			designate_paced_by = argv[++i];
+		} else if (strcmp(argv[i], "--designate-max-unread") == 0 && i + 1 < argc) {
+			designate_max_unread = strtoull(argv[++i], NULL, 10);
 		} else if (strcmp(argv[i], "--smuggle-fd") == 0) {
 			smuggle_fd = true;
 		} else if (strcmp(argv[i], "--tree-out") == 0 && i + 1 < argc) {
@@ -1979,6 +2049,10 @@ int main(int argc, char **argv) {
 			"--designate-*-ms delays non-negative\n");
 		return 2;
 	}
+	if (designate_max_unread == 0) {
+		fprintf(stderr, "mock-core: --designate-max-unread must be >= 1\n");
+		return 2;
+	}
 	if (designate_triggers > 0 && (uint64_t)designate_triggers > designate_count) {
 		fprintf(stderr, "mock-core: more --designate-when-exists triggers (%d) than "
 			"designations (%llu); a trigger gates the send of its own index\n",
@@ -2043,6 +2117,9 @@ int main(int argc, char **argv) {
 		c->designate_trigger[i] = designate_trigger[i];
 	}
 	c->designate_triggers = designate_triggers;
+	c->designate_paced_by = designate_paced_by;
+	c->designate_max_unread = designate_max_unread;
+	c->receipts_fd = -1;
 	c->designate_at_ms = -1; /* armed below, once the run's clock exists */
 	c->input_due_ms = -1; /* armed by the Nth commit, not by the clock */
 
@@ -2141,7 +2218,8 @@ int main(int argc, char **argv) {
 	if (c->designate_path != NULL && !c->smuggle_fd && c->designated < c->designate_count) {
 		fail(c, "the run ended after %llu of %llu designations -- raise --run-ms "
 		        "above --designate-after-ms plus count x interval, or create the "
-		        "--designate-when-exists trigger the next send is waiting for",
+		        "--designate-when-exists trigger the next send is waiting for, or "
+		        "find out why the --designate-paced-by client stopped receiving",
 			(unsigned long long)c->designated, (unsigned long long)c->designate_count);
 	}
 	if (c->smuggle_fd && !c->smuggled) {
@@ -2161,6 +2239,9 @@ int main(int argc, char **argv) {
 	}
 	if (c->designate_fd >= 0) {
 		close(c->designate_fd);
+	}
+	if (c->receipts_fd >= 0) {
+		close(c->receipts_fd);
 	}
 
 	int status = 0;

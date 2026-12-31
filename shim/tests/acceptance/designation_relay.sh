@@ -60,6 +60,16 @@
 #       own table is flat too. The after-census is POLLED (bounded at 2 s):
 #       the client's RX line can precede the shim's close of its own copy by
 #       microseconds, and a census that raced it would fail a correct relay.
+#       The sends are PACED ON THE CLIENT: a send waits while BULK_UNREAD of
+#       them have no RX line yet. A relay that drops a connection whose queue
+#       filled is right to (that is (G)), so a sender running on the clock would
+#       make this arm a race between the mock core and the client, decided by
+#       the host (issue #354). Paced, the client is never far enough behind to
+#       fill the queue, and a connection that ends early was ended by a fault in
+#       the relay. Up to that bound the sends go back to back, so messages do
+#       queue: their order is compared too, and a relay that drops a client for
+#       being a few behind fails here. ((G) cannot see that one: it does not say
+#       how many were queued before the drop.)
 #
 #   (E) THE SOCKET ACCEPTS NOTHING. An app that writes on it gets closed --
 #       the client observes EOF -- and the ledger records `wrote_and_closed`
@@ -99,8 +109,8 @@
 # HOW THE ORDERING IS SEQUENCED. The ledger (`--globals-log`) is read LIVE
 # only for `designation-*` records, which ledger.c flushes on write for
 # exactly this purpose; everything else is sequenced on the client's `--out`
-# file (fsync per line) and the mock core's `EV` lines. The baseline census is
-# taken after the client's READY line and BEFORE the mock core may send: the
+# file (one write per line) and the mock core's `EV` lines. The baseline census
+# is taken after the client's READY line and BEFORE the mock core may send: the
 # mock core waits for a trigger file (`--designate-when-exists`) the script
 # creates only after the census, which turns "before the send" from a sleep
 # into a fact. Every census asserts `/proc/<shim>/fd` exists at that moment
@@ -125,9 +135,13 @@ VIEW_H="${VIEW_H:-300}"
 # core once its assertions are done, so this only bounds a run whose
 # assertions never complete (and meson's own timeout bounds the whole script).
 RUN_MS="${RUN_MS:-60000}"
-# (D): a thousand, one millisecond apart, so the relay is measured at a rate
-# no human produces and the census has something to be flat across.
+# (D): a thousand, back to back except that no more than BULK_UNREAD may be
+# waiting for the client, so the relay is measured at a rate no human produces
+# and the census has something to be flat across. BULK_UNREAD is far below what
+# the kernel's queue holds (the note at G_COUNT: a few hundred), so a client this
+# close behind has kept up, whatever the host's speed.
 BULK_COUNT="${BULK_COUNT:-1000}"
+BULK_UNREAD="${BULK_UNREAD:-32}"
 # (G): enough sends to fill the kernel's queue behind a connection that never
 # reads. The bound is NOT `net.unix.max_dgram_qlen`: that check is skipped for
 # a peer connected back to the sender, which a SEQPACKET connection is. The
@@ -433,6 +447,11 @@ $(grep '^START' "$APP_OUT" || echo '(no START line)')"
 assert_relayed_records() {
 	local want="$1" kind="$2" mode="$3"
 	local n
+	# POLLED, for the census's reason: the shim writes its record and then its
+	# log line AFTER the send that the client's RX line answers, so a look taken
+	# right after DONE can precede both. The log line is the later of the two.
+	wait_for 5 "the shim's log to name the relayed disposition $want time(s)" bash -c \
+		'[[ "$(grep -c "and was relayed to the connected app" "$1" || true)" -ge "$2" ]]' _ "$SHIM_LOG" "$want"
 	n="$(count_records "designation-relay: .* kind=$kind mode=$mode name_len=14 outcome=relayed$")"
 	[[ "$n" -eq "$want" ]] || fail "[$TAG] expected $want relayed records (kind=$kind mode=$mode), ledger has $n:
 $(grep 'designation-relay' "$LEDGER" | head -n 5)"
@@ -513,11 +532,18 @@ end_run
 ok "[$TAG] (C+) write on a read_write designation succeeds, reads back, and reached the disk"
 
 # =============================================================================
-echo "== (D) $BULK_COUNT designations at 1 ms: census flat =="
-start_run bulk --designate-count "$BULK_COUNT" --designate-interval-ms 1 -- --expect "$BULK_COUNT"
+echo "== (D) $BULK_COUNT designations, at most $BULK_UNREAD unread: census flat =="
+start_run bulk --designate-count "$BULK_COUNT" --designate-paced-by "$TOP/bulk/app.out" \
+	--designate-max-unread "$BULK_UNREAD" -- --expect "$BULK_COUNT"
 take_baseline
 touch "$TRIGGER"
-wait_for 45 "the client's DONE n=$BULK_COUNT line" grep -qs "^DONE n=$BULK_COUNT " "$APP_OUT"
+# Any DONE, then the count: the client also says DONE when its connection ends
+# early, and that is a finding to name at once rather than a timeout.
+wait_for 45 "the client's DONE line" grep -qs '^DONE n=' "$APP_OUT"
+grep -q "^DONE n=$BULK_COUNT " "$APP_OUT" \
+	|| fail "[$TAG] the connection ended before $BULK_COUNT designations, though the client never had more than $BULK_UNREAD unread:
+$(grep '^CLOSED\|^DONE' "$APP_OUT")
+$(grep '^designation-client: \|outcome=send_failed' "$LEDGER" | tail -n 5)"
 assert_delivery_matches "$BULK_COUNT"
 assert_relayed_records "$BULK_COUNT" file read
 census_settles "$BASE_N"
@@ -550,8 +576,9 @@ grep -q "socket:\[$CONN_INO\]" "$AFTER" && fail "[$TAG] the shim still holds the
 DROPPED_N="$(census_count "$AFTER")"
 touch "$TRIGGER2"
 wait_for 15 "the second designation's no_client record" grep -qs "^designation-relay: seq=[0-9]* designation_id=$(( FIRST_ID + 1 )) kind=file mode=read name_len=14 outcome=no_client$" "$LEDGER"
-grep -q "designation $(( FIRST_ID + 1 )) arrived (file, read-only, name 14 bytes) and was CLOSED, not relayed: no app is connected" "$SHIM_LOG" \
-	|| fail "[$TAG] the shim log does not name the no-client disposition for the second designation"
+# Polled: the shim logs this line just after the record waited for above.
+wait_for 5 "the shim log to name the no-client disposition for the second designation" \
+	grep -qs "designation $(( FIRST_ID + 1 )) arrived (file, read-only, name 14 bytes) and was CLOSED, not relayed: no app is connected" "$SHIM_LOG"
 [[ "$(grep -c '^EV designation ' "$CORE_LOG")" -eq 2 ]] || fail "[$TAG] the mock core did not send exactly two designations"
 census_settles "$DROPPED_N"
 end_run

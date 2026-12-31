@@ -43,9 +43,7 @@ jobs:
           # the identity, the URL is only where the bytes are found: change it
           # together with the version, and take it from the release page, not
           # from the error below, which reports whatever was served.
-          # TODO(#299): not filled in yet. No file matches this value, so the
-          # build stops here until it is.
-          MDBOOK_SHA256: "TODO"
+          MDBOOK_SHA256: "3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7"
         run: |
           set -euo pipefail
           url="https://github.com/rust-lang/mdBook/releases/download"

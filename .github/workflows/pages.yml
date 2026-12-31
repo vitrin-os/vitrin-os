@@ -39,12 +39,28 @@ jobs:
       - name: Install mdBook
         env:
           MDBOOK_VERSION: "0.5.4"
+          # The sha256 of that release's x86_64-unknown-linux-gnu.tar.gz. It is
+          # the identity, the URL is only where the bytes are found: change it
+          # together with the version, and take it from the release page, not
+          # from the error below, which reports whatever was served.
+          # TODO(#299): not filled in yet. No file matches this value, so the
+          # build stops here until it is.
+          MDBOOK_SHA256: "TODO"
         run: |
           set -euo pipefail
           url="https://github.com/rust-lang/mdBook/releases/download"
           url="$url/v${MDBOOK_VERSION}/mdbook-v${MDBOOK_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          tarball="${RUNNER_TEMP}/mdbook.tar.gz"
+          curl -fsSL -o "$tarball" "$url"
+          # Before tar reads a byte of it: what this binary renders is what
+          # the public site says.
+          got="$(sha256sum "$tarball" | cut -d' ' -f1)"
+          if [ "$got" != "$MDBOOK_SHA256" ]; then
+            echo "::error::$url has sha256 $got, and MDBOOK_SHA256 pins $MDBOOK_SHA256. Nothing was extracted."
+            exit 1
+          fi
           mkdir -p "$HOME/.local/bin"
-          curl -fsSL "$url" | tar -xz -C "$HOME/.local/bin"
+          tar -xzf "$tarball" -C "$HOME/.local/bin"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Build the book

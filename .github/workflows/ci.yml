@@ -79,9 +79,12 @@ name: CI
 #                 crates/xtask/src/limits.rs.
 #   deny          the TCB dependency budget (plan risk R7, issue #201):
 #                 `cargo deny check` against the checked-in deny.toml --
-#                 advisories, bans (an itemised multiple-versions decision,
-#                 not a blanket allow), licences derived from the NOTICE
-#                 path map, and sources. Blocking, like codegen-diff.
+#                 bans (an itemised multiple-versions decision, not a
+#                 blanket allow), licences derived from the NOTICE path map,
+#                 sources, and advisories. Blocking, like codegen-diff. A
+#                 pull request fails only for an advisory it brings; the ones
+#                 already on main are .github/workflows/dependency-audit.yml's,
+#                 once a day (issue #422).
 #   workflow-lint actionlint and zizmor over every workflow, and
 #                 .github/workflows/actions.lock against the actions they
 #                 call: a `uses:` the lock does not hold is a red build.
@@ -890,21 +893,26 @@ jobs:
     permissions:
       contents: read
     # Blocking, in the same posture as codegen-diff above, because that is
-    # what plan risk R7's mitigation claims and what issue #201 asks for. The
-    # accepted cost is stated rather than discovered later: the advisories
-    # check reads the RustSec database live, so a newly published advisory
-    # against a crate already in the graph can turn `main` red with no PR
-    # having touched anything. That is the intended behaviour of a dependency
-    # budget -- the alternative is a check that only notices supply-chain
-    # problems the day someone happens to edit Cargo.toml -- and the response
-    # is an `[advisories] ignore` entry in deny.toml carrying a reachability
-    # argument and an exit condition, which is a reviewable decision, or a
-    # dependency change, which is a fix.
+    # what plan risk R7's mitigation claims and what issue #201 asks for.
+    #
+    # The advisories check reads the RustSec database live, so its verdict on
+    # an unchanged tree moves by itself. Run bare here, it turned every open
+    # pull request red on the day an advisory was published for a crate already
+    # in the graph (issue #422). So a pull request is compared with its base and
+    # answers only for what it adds, and `main` is checked once a day by
+    # dependency-audit.yml, which keeps an issue of what it finds. A push to
+    # `main` is not asked here: the daily run answers for it, a commit that no
+    # pull request carried included. The response to an advisory is the same in
+    # both places: an `[advisories] ignore` entry in deny.toml carrying a
+    # reachability argument and an exit condition, which is a reviewable
+    # decision, or a dependency change, which is a fix.
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+          # A pull request's merge commit and its first parent, the base.
+          fetch-depth: 2
 
       - name: Install Rust (pinned toolchain + components from rust-toolchain.toml)
         # Installed from rust-toolchain.toml for the reasons documented on
@@ -916,38 +924,28 @@ jobs:
         uses: Swatinem/rust-cache@v2.9.3
 
       - name: Install cargo-deny (pinned)
-        # The project's own release binary, held to a sha256 on every run. It
-        # used to be `cargo install --locked`, which compiled it whenever the
-        # cache missed and ran whatever the cache returned when it did not. No
-        # installer action for it: this is the job that guards the trusted
-        # core's supply chain, and curl, sha256sum and tar are enough.
-        #
-        # The VERSION is pinned on the same reasoning as rust-toolchain.toml
-        # and the smithay pin: a cargo-deny minor release can add checks or
-        # change config schema, and the resulting red build would have
-        # nothing to do with the PR that hit it. What is deliberately NOT
-        # pinned is the advisory database -- it is fetched fresh every run,
-        # which is the whole point of the advisories check.
-        env:
-          CARGO_DENY_VERSION: "0.20.2"
-          # Change it together with the version, and take it from the release
-          # page, not from the error a mismatch prints.
-          CARGO_DENY_SHA256: "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f"
-        run: |
-          url="https://github.com/EmbarkStudios/cargo-deny/releases/download"
-          url="$url/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
-          bash .github/cargo-tools/install.sh cargo-deny "$CARGO_DENY_SHA256" "$url"
+        # The version and its sha256 are in the script, because
+        # dependency-audit.yml installs the same one.
+        run: bash .github/cargo-tools/cargo-deny.sh
 
-      - name: cargo deny check
-        # Runs all four checks (advisories, bans, licenses, sources) against
-        # the configuration in deny.toml, which resolves the graph with
+      - name: cargo deny check bans licenses sources
+        # Against the configuration in deny.toml, which resolves the graph with
         # `all-features = true` for the two Linux targets this project
         # supports. No apt packages are needed and none are installed: this
         # step resolves cargo metadata and never compiles vitrin-core, so the
         # feature-gated system libraries (libgbm/libinput/libudev/libseat
         # under `drm-backend`) are irrelevant here -- unlike the compile-check
         # slices in the `rust` job.
-        run: cargo deny check
+        run: cargo deny check bans licenses sources
+
+      - name: advisories.py's self-test
+        if: always()
+        run: python3 -m unittest discover -s .github/cargo-tools
+
+      - name: cargo deny check advisories, against the base
+        # `always()`, so one run reports this and the three checks above.
+        if: always() && github.event_name == 'pull_request'
+        run: python3 .github/cargo-tools/advisories.py change
 
   workflow-lint:
     name: workflow-lint (actionlint, zizmor, the actions lock)

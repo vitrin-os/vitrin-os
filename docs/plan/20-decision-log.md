@@ -2556,6 +2556,26 @@ sign-off pending**, and are marked so on D-047's precedent. It widens
 decision entry. **It is a direction and builds nothing:** no code, no wire
 message, no verb bit.
 
+> **SIGNED 2026-12-31: THE OWNER SIGNED DECISIONS 3 TO 7, ALL FIVE, AS WRITTEN.**
+> The entry's own text is left as it was accepted, so three things in it are to
+> be read with this block:
+>
+> - *"Owner sign-off pending"* in the status above is spent. *"DERIVED"* on each
+>   of the five still says where the decision came from, and no longer that it
+>   waits for anyone.
+> - Decision 6's *"Until then #167 and #170 still wait"* is spent. The sign-off is
+>   the owner's clause that
+>   [13-workstream-agent-integration.md](13-workstream-agent-integration.md) §5
+>   asked for on §7.2 and §7.6. [#170](https://github.com/vitrin-os/vitrin-os/issues/170)
+>   still follows [#167](https://github.com/vitrin-os/vitrin-os/issues/167).
+> - Decision 7's condition on #167 is met: it may start before M2b.
+>
+> **What the signature does not open.** Q20 and Q21 stay open, and no
+> `root_equivalent` act and no whole command is served until Q20 is answered. If
+> the specifications do not let a machine check an authenticator the way decision
+> 5 needs, decision 5 is reopened, signed or not. E3.9 to E3.11 keep their place
+> in Phase 3, and nothing here is built yet.
+
 **The owner's words, translated.** *"Another thing this gives us is that even
 where there is no GUI, the shell's authority is granular, and the authority of
 agents, machines and humans is managed with modern identity management. So the

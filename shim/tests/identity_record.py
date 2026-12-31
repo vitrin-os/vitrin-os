@@ -20,7 +20,15 @@ has to live with.
 WHICH DUMP IS A STEP. The page sets #marker's text to
 "corpus:TRACE:STEP" in the same task as the step's mutation, and waits
 STEP_MS (3 s) before the next. The dump kept for a step is the last one
-whose marker names it: the tree as it stood just before the next step began.
+whose marker names it and that was at least CUT_S old when the next marker
+came: the tree as it stood just before the next step began.
+
+WHY NOT SIMPLY THE LAST ONE. Firefox announces one task's changes one by one,
+and the marker's is the last of them, so the shim can push a tree in between:
+the nodes the next step removes are gone and the marker still names this step.
+Until 2026-12-31 that dump was kept, and the corpus read as if the collector
+lost nodes the page still had (row Cid, one step before the page removes it).
+The recorder prints each step it dropped such a dump from.
 
 Usage (inside the shim's dev image; see the corpus README):
   identity_record.py SHIM NORMALIZE FIREFOX OUTDIR CLASS
@@ -38,7 +46,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PAGE = os.path.join(HERE, "firefox", "pages", "identity-corpus.html")
 PROFILE_TEMPLATE = os.path.join(HERE, "firefox", "profile.user.js")
 MARKER = re.compile(rb'text="corpus:([^:"]+):(\d+)"')
+LABEL = re.compile(rb' desc="t:')
 LIMIT_S = float(os.environ.get("LIMIT", "400"))
+#: A dump younger than this when the next step's marker shows is that step's.
+CUT_S = 0.5
 
 # test_real_semantic_firefox.py's environment and its one added preference.
 ENV = {
@@ -74,7 +85,8 @@ def main():
          "--no-remote", "file://%s#%s" % (PAGE, cls)],
         env=env, stdout=log, stderr=subprocess.STDOUT)
 
-    kept = {}   # (trace, step) -> the last dump that showed it
+    seen = {}   # (trace, step) -> [(when it was first read, dump)], oldest first
+    ended = {}  # (trace, step) -> when the marker after it was first read
     order = []
     start = time.monotonic()
     try:
@@ -93,12 +105,17 @@ def main():
             m = MARKER.search(dump)
             if m:
                 key = (m.group(1).decode(), int(m.group(2)))
+                now = time.monotonic()
+                if key not in seen and order:
+                    ended.setdefault(order[-1], now)
                 if key[0] == "end":
                     break
                 if key[0] != "boot":
-                    if key not in kept:
+                    if key not in seen:
                         order.append(key)
-                    kept[key] = dump
+                        seen[key] = []
+                    if not seen[key] or seen[key][-1][1] != dump:
+                        seen[key].append((now, dump))
             time.sleep(0.1)
     finally:
         proc.terminate()
@@ -107,6 +124,19 @@ def main():
         except subprocess.TimeoutExpired:
             proc.kill()
         shutil.copy(os.path.join(rt, "shim.log"), os.path.join(outdir, cls + ".shim.log"))
+
+    kept = {}
+    for key in order:
+        old = [d for t, d in seen[key] if ended[key] - t >= CUT_S]
+        if not old:
+            sys.exit("identity-record %s: %s:%d has no dump older than %.1fs"
+                     % (cls, key[0], key[1], CUT_S))
+        kept[key] = old[-1]
+        last = seen[key][-1][1]
+        if last != kept[key]:
+            print("identity-record %s: %s:%d dropped the next step's start, %d labelled nodes "
+                  "for %d" % (cls, key[0], key[1], len(LABEL.findall(last)),
+                              len(LABEL.findall(kept[key]))))
 
     for trace, step in order:
         d = os.path.join(outdir, cls, trace)

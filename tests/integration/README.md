@@ -674,7 +674,11 @@ cannot silently drift.
 - **Entry point:** `tests/integration/run.sh`, invoked by CI as
   `bash tests/integration/run.sh`. Exit `0` = pass, anything else = fail.
 - **Budget:** the `run.sh` step is capped at **10 minutes**
-  (`timeout-minutes: 10` — the P1.9.1 acceptance criterion). CI runs
+  (`timeout-minutes: 10` — the P1.9.1 acceptance criterion). The whole suite
+  came to 498–602 s, so CI runs it as **two jobs at once**, each half under
+  its own cap: `VITRIN_SUITE_PART=1/2` and `2/2`. `run.sh`'s `PART_2` lists
+  the second half; the first is every other module, so a new one runs in part
+  1 without being assigned. Unset, `run.sh` runs everything. CI runs
   `cargo build --workspace` beforehand as an untimed warm-up step, so
   `run.sh` reuses the already-built binaries rather than budgeting for a
   cold compile.

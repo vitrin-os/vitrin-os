@@ -105,8 +105,9 @@ name: CI
 #   sdk           the pure-Python wire client's unit tests (P1.8.x) against
 #                 its scripted mock server -- no vitrind involved; the live
 #                 pairing is the integration job's business.
-#   integration   vitrind --headless + scripted Python SDK tests, suite
-#                 hard-capped at 10 minutes. Dormant until
+#   integration   vitrind --headless + scripted Python SDK tests, in two
+#                 jobs at once, each half of the suite hard-capped at 10
+#                 minutes. Dormant until
 #                 tests/integration/run.sh lands
 #                 (needs P1.3.x headless + P1.8.x SDK); hosts the M1.5
 #                 gates: demo job (P1.8.4), goldens (P1.9.2), and (since
@@ -1890,8 +1891,17 @@ jobs:
         run: python -m pytest sdk/python/tests -q -rs
 
   integration:
-    name: integration (vitrind --headless + SDK tests)
+    name: integration ${{ matrix.part }}/2 (vitrind --headless + SDK tests)
     runs-on: ubuntu-latest
+    # Two jobs, because the suite outgrew one 10-minute step: 498-602 s, and a
+    # pull request that touched only prose went red with every test green
+    # (Actions run 52777335462). run.sh owns which module is in which part.
+    # The native demo and the Firefox gates below run in part 1 only: the
+    # suite's native-demo modules are in part 1 and need the demo's binary.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     # The P1.9.1 "< 10 minutes" acceptance criterion is enforced on the
     # suite step below (timeout-minutes: 10). The job-level cap is wider
     # for one reason only: the first activated run builds the workspace
@@ -2183,7 +2193,7 @@ jobs:
         # digest, unchanged=100, refused=0). A COMPONENT check: the core is
         # ★P2.5.5's gate, in the suite below, which runs the binary this
         # step leaves at examples/native-demo/target/release/.
-        if: hashFiles('tests/integration/run.sh') != ''
+        if: matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
         env:
           VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
         run: |
@@ -2285,8 +2295,8 @@ jobs:
 
       - name: Run headless integration suite
         if: hashFiles('tests/integration/run.sh') != ''
-        # The P1.9.1 acceptance criterion, machine-enforced: the suite
-        # completes in < 10 minutes or this step fails.
+        # The P1.9.1 acceptance criterion, machine-enforced: each half of the
+        # suite completes in < 10 minutes or this step fails.
         timeout-minutes: 10
         # VITRIN_C_SHIM_BIN activates the M1.2 real-app gate (P1.9.6): with it
         # set, test_real_app.py runs the real chain and, being CI, FAILS rather
@@ -2296,6 +2306,9 @@ jobs:
         # own cross-track test, deliberately -- one knob for "a real C shim is
         # available here".
         env:
+          # The denominator is the matrix's real size, not a literal: a matrix
+          # cut down to one job says 1/1, which run.sh refuses.
+          VITRIN_SUITE_PART: ${{ matrix.part }}/${{ strategy.job-total }}
           VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
           # ...and this makes the line above load-bearing rather than hopeful.
           # Setting VITRIN_C_SHIM_BIN only means the ladder CAN run; it does not
@@ -2345,7 +2358,7 @@ jobs:
       # fetches the browser and runs, so the render + globals-ledger criteria
       # are held in CI rather than only on a developer machine.
       - name: Cache the pinned Firefox ESR
-        if: hashFiles('tests/integration/run.sh') != ''
+        if: matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
         uses: actions/cache@v4
         with:
           # Keyed on the pin: a new firefox-esr.pin (a deliberate ESR bump)
@@ -2383,7 +2396,7 @@ jobs:
         # cited for proved nothing. So the run is teed and `Ran N` is read back
         # with N >= 1 required -- the shell's `--min-tests`, unittest having no
         # equivalent of its own.
-        if: hashFiles('tests/integration/run.sh') != ''
+        if: matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
         env:
           VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
         run: |
@@ -2419,7 +2432,7 @@ jobs:
         # `-p 'test_real_semantic_firefox.py'` is a name filter that prints
         # `Ran 0 tests` and `OK` when it matches nothing, so `Ran N` is read
         # back with N >= 1 required.
-        if: hashFiles('tests/integration/run.sh') != ''
+        if: matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
         env:
           VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
         run: |
@@ -2445,7 +2458,7 @@ jobs:
         # publishes. M2.3's measurement gate. Same browser, same
         # FAIL-not-skip rule and same `Ran N >= 1` bound as the step above,
         # and the seventh filtered step (the `rust` job's list names them).
-        if: hashFiles('tests/integration/run.sh') != ''
+        if: matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
         env:
           VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
           VITRIN_DELTA_SIZE_OUT: ${{ runner.temp }}/semantic-deltas.json
@@ -2476,7 +2489,7 @@ jobs:
         # numbers. M2.3's correctness gate. Same browser, same
         # FAIL-not-skip rule and same `Ran N >= 1` bound as the steps above,
         # and the eighth filtered step (the `rust` job's list names them).
-        if: hashFiles('tests/integration/run.sh') != ''
+        if: matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
         env:
           VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
         run: |
@@ -2505,7 +2518,7 @@ jobs:
         # milestone gate (M2.4's is ★P2.3.7). Same browser, same
         # FAIL-not-skip rule and same `Ran N >= 1` bound as the steps above,
         # and the ninth filtered step (the `rust` job's list names them).
-        if: hashFiles('tests/integration/run.sh') != ''
+        if: matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
         env:
           VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
           VITRIN_IN_TRANSITION_OUT: ${{ runner.temp }}/epoch-transition.json
@@ -2530,7 +2543,7 @@ jobs:
         # `node:` grant holds a pixel of it. Prints the share of captures
         # redacted whole. Same browser, same FAIL-not-skip rule and same
         # `Ran N >= 1` bound as the steps above.
-        if: hashFiles('tests/integration/run.sh') != ''
+        if: matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
         env:
           VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
         run: |
@@ -2554,7 +2567,7 @@ jobs:
         # drawn names the list, and a list the page says nothing of reads as
         # unknown. A property gate, not a milestone gate. Same browser, same
         # FAIL-not-skip rule and `Ran N >= 1` as the steps above; one boot.
-        if: hashFiles('tests/integration/run.sh') != ''
+        if: matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
         timeout-minutes: 8
         env:
           VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
@@ -2576,7 +2589,7 @@ jobs:
       - name: Install GTK 4 for the reveal gate and the whole-list gate
         # The distribution's own GTK 4 and its introspection data; the Python
         # bindings came with the shim's build dependencies.
-        if: hashFiles('tests/integration/run.sh') != ''
+        if: matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
         run: sudo apt-get install -y -qq gir1.2-gtk-4.0 python3-gi
 
       - name: "Reveal an off-screen node, P2.3.9 (real vitrind -> real vitrin-shim -> Firefox, GTK 4 -> SDK click)"
@@ -2589,7 +2602,7 @@ jobs:
         # Same browser, same FAIL-not-skip rule as the steps above, and
         # `Ran N >= 3`: one test per app. The three take under two minutes,
         # most of it booting Firefox and the wait of the third.
-        if: hashFiles('tests/integration/run.sh') != ''
+        if: matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
         timeout-minutes: 10
         env:
           VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
@@ -2619,7 +2632,7 @@ jobs:
         # test is collected here, skips, and runs in `semantic-coverage`. Three
         # reads of each kind of list, about 40 s each in Firefox and 15 s in
         # GTK 4: some seven minutes.
-        if: hashFiles('tests/integration/run.sh') != ''
+        if: matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
         timeout-minutes: 15
         env:
           VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
@@ -2640,7 +2653,7 @@ jobs:
           echo "Whole-list gate: ${ran} test(s) actually ran"
 
       - name: Keep the transition measurement
-        if: always() && hashFiles('tests/integration/run.sh') != ''
+        if: always() && matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
         uses: actions/upload-artifact@v4
         with:
           name: epoch-transition
@@ -2658,7 +2671,7 @@ jobs:
         # primary gate. Same browser, same FAIL-not-skip rule and same
         # `Ran N >= 1` bound as the steps above, and the tenth filtered
         # step (the `rust` job's list names them).
-        if: hashFiles('tests/integration/run.sh') != ''
+        if: matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
         env:
           VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
           VITRIN_EPOCH_CAS_OUT: ${{ runner.temp }}/epoch-cas.json
@@ -2678,7 +2691,7 @@ jobs:
           echo "Epoch/CAS gate: ${ran} test(s) actually ran"
 
       - name: Keep the epoch/CAS measurement
-        if: always() && hashFiles('tests/integration/run.sh') != ''
+        if: always() && matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
         uses: actions/upload-artifact@v4
         with:
           name: epoch-cas
@@ -2686,7 +2699,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Keep the delta-size measurement
-        if: always() && hashFiles('tests/integration/run.sh') != ''
+        if: always() && matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
         uses: actions/upload-artifact@v4
         with:
           name: semantic-deltas
@@ -2702,7 +2715,7 @@ jobs:
         # FAIL-not-skip rule and same `Ran N >= 1` bound as the steps above.
         # About eleven minutes, and none of them can be saved: the length is
         # part of what is measured.
-        if: hashFiles('tests/integration/run.sh') != ''
+        if: matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
         timeout-minutes: 20
         env:
           VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
@@ -2723,7 +2736,7 @@ jobs:
           echo "Egress prompt count: ${ran} test(s) actually ran"
 
       - name: Keep the egress prompt count
-        if: always() && hashFiles('tests/integration/run.sh') != ''
+        if: always() && matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
         uses: actions/upload-artifact@v4
         with:
           name: egress-prompts
@@ -2738,7 +2751,7 @@ jobs:
         # same `Ran N >= 1` bound as the steps above. The two packages are
         # what makes GSettings load dconf at all: the backend, and the desktop
         # schemas GTK looks up before it asks for one.
-        if: hashFiles('tests/integration/run.sh') != ''
+        if: matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
         timeout-minutes: 8
         env:
           VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
@@ -2766,7 +2779,7 @@ jobs:
         # The way to green is a decision, never a wider policy by default: a
         # ruling there, or a grant with its named row in
         # crates/vitrin-realm-init/src/widening.rs.
-        if: hashFiles('tests/integration/run.sh') != ''
+        if: matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
         timeout-minutes: 15
         env:
           VITRIN_C_SHIM_BIN: ${{ runner.temp }}/shim-build/vitrin-shim
@@ -2782,7 +2795,7 @@ jobs:
           exit "$status"
 
       - name: Keep the a11y confinement measurement
-        if: always() && hashFiles('tests/integration/run.sh') != ''
+        if: always() && matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
         uses: actions/upload-artifact@v4
         with:
           name: a11y-confinement

@@ -5,7 +5,8 @@
 #
 # Contract (normative copy: tests/integration/README.md): bash, exit 0 =
 # pass. CI invokes this as `bash tests/integration/run.sh` with a warm
-# `cargo build --workspace` already done, under a 10-minute cap.
+# `cargo build --workspace` already done, under a 10-minute cap, once for each
+# half of the suite (VITRIN_SUITE_PART, below).
 #
 # # What this suite is for
 #
@@ -430,6 +431,46 @@ if [ ${#unlisted[@]} -ne 0 ]; then
   exit 1
 fi
 
+# ---- Which half of the suite: VITRIN_SUITE_PART=1/2 or 2/2 -----------------
+#
+# Unset (a developer, the default): every module, in one run. CI sets it, and
+# runs the two halves as two jobs at once: whole, the suite took 498-602 s of
+# its 600 s cap, and a pull request that touched only prose went red with all
+# 250 tests green (Actions run 52777335462).
+#
+# Only part 2 is a list. Part 1 is everything else, so a module nobody assigned
+# runs in part 1 and none can fall between the two. To rebalance, move a name
+# here: these three took 294 s of 578 on Actions run 52887475385.
+PART_2=(
+  test_real_ssh_localhost.py    # 133 s
+  test_recorder_bounds.py       # 82 s
+  test_nested_window.py         # 79 s
+)
+all_modules=("${MILESTONE_GATES[@]}" "${PROPERTY_GATES[@]}" "${SUPPORTING_MODULES[@]}")
+part_1=()
+for gate in "${all_modules[@]}"; do
+  case " ${PART_2[*]} " in
+    *" $gate "*) ;;
+    *) part_1+=("$gate") ;;
+  esac
+done
+# A PART_2 name that is in no list above would run nowhere and be missed nowhere.
+if [ $((${#part_1[@]} + ${#PART_2[@]})) -ne ${#all_modules[@]} ]; then
+  echo "ERROR: PART_2 names a module that is not in exactly one of the three lists: ${PART_2[*]}" >&2
+  exit 1
+fi
+case "${VITRIN_SUITE_PART:-}" in
+  "") selected=("${all_modules[@]}") ;;
+  1/2) selected=("${part_1[@]}") ;;
+  2/2) selected=("${PART_2[@]}") ;;
+  *)
+    echo "ERROR: VITRIN_SUITE_PART='$VITRIN_SUITE_PART' is not 1/2 or 2/2 (or unset, for the whole suite)." >&2
+    echo "       In CI the denominator is the number of jobs the matrix really has, so" >&2
+    echo "       this is also what a matrix that lost a half looks like." >&2
+    exit 1
+    ;;
+esac
+
 # The binaries this suite drives. CI builds them in an untimed warm-up step;
 # a developer running this locally may not have, so build rather than fail
 # with a confusing "no such file". `--workspace` matches CI exactly, plus two
@@ -596,7 +637,15 @@ if sys.version_info < (3, 11):
 EOF
 
 echo "==> $("$PY" --version), vitrind $(target/debug/vitrind --version 2>/dev/null || echo '(no --version)')"
-echo "==> running headless integration suite"
+if [ -n "${VITRIN_SUITE_PART:-}" ]; then
+  echo "==> running part $VITRIN_SUITE_PART of the headless integration suite (${#selected[@]} of ${#all_modules[@]} modules)"
+  echo "    This run alone is NOT the suite: the other part is a run of its own."
+  # By name: `discover` takes one pattern, and the names are the lists' own.
+  collect=("${selected[@]%.py}")
+else
+  echo "==> running headless integration suite"
+  collect=(discover -s tests/integration -p 'test_*.py')
+fi
 
 # `-v` because a CI log that says only "6 tests passed" cannot tell you
 # *which* acceptance criterion regressed when one later fails.
@@ -609,8 +658,8 @@ LOG="$(mktemp -t vitrin-integration-XXXXXX.log)"
 trap 'rm -f "$LOG"' EXIT
 
 set +e
-PYTHONPATH="$REPO/sdk/python/src" VITRIN_REPO="$REPO" \
-  "$PY" -m unittest discover -s tests/integration -p 'test_*.py' -v 2>&1 | tee "$LOG"
+PYTHONPATH="$REPO/sdk/python/src:$REPO/tests/integration" VITRIN_REPO="$REPO" \
+  "$PY" -m unittest "${collect[@]}" -v 2>&1 | tee "$LOG"
 status=${PIPESTATUS[0]}
 set -e
 
@@ -650,7 +699,7 @@ fi
 # per collected test, so a skipped module still satisfies this: the question
 # here is "was it collected", and "did it skip" is the census above.
 uncollected=()
-for gate in "${MILESTONE_GATES[@]}" "${PROPERTY_GATES[@]}" "${SUPPORTING_MODULES[@]}"; do
+for gate in "${selected[@]}"; do
   grep -q "${gate%.py}\." "$LOG" || uncollected+=("$gate")
 done
 if [ ${#uncollected[@]} -ne 0 ]; then

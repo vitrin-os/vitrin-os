@@ -537,6 +537,9 @@ class RealActuationCrossRealm(IntegrationTest):
         # Both apps are the same program at the same view size, so one
         # location serves both.
         cx, cy = self._locate_target(shown)
+        # But not one wait: each app draws its first frame in its own time, and
+        # a click into a realm that has not drawn yet is refused `NoSurface`.
+        self._locate_target(hidden)
 
         # No app has been clicked yet.
         log = self.work / "core.log"

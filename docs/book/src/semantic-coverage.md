@@ -28,8 +28,8 @@ run of each app, with a long text in the form and two long lists beside it.
 | actionable nodes | 35 | 95 | 17 | 11 | 13 |
 | live-update latency | ≤ 500 ms | ≤ 500 ms | ≤ 500 ms | > 5000 ms | ≤ 500 ms |
 | long text served whole | 438000/438000 | 438000/438000 | 438000/438000 | 438000/438000 | 438000/438000 |
-| off-screen node revealed | 5/5, 0 by wheel | 5/5, 0 by wheel | 5/5, 5 by wheel | 0/5, 0 by wheel | 5/5, 5 by wheel |
-| virtualized list read whole | 500/500 | 20/500 | 500/500 | 43/500 | 500/500 |
+| off-screen node revealed | 5/5, 0 by wheel | 5/5, 0 by wheel | 5/5, 5 by wheel | 5/5, 5 by wheel | 5/5, 5 by wheel |
+| virtualized list read whole | 500/500 | 500/500 | 500/500 | 43/500 | 500/500 |
 
 ## What each row measures
 

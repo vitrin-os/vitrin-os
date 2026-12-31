@@ -235,6 +235,21 @@ def _region(tree: Tree, node: Node, size: tuple[int, int]) -> Bounds | None:
     return region
 
 
+def _reach(tree: Tree, region: Bounds) -> Bounds | None:
+    """The part of ``region`` the pointer may stand in: under a ``node:``
+    grant, only what is in the granted node, which is the tree's root.
+
+    Chromium gives the application above its window a size of 0x0. An
+    application is no widget and has no place, so that says nothing.
+    """
+    root = tree.root
+    if root is None or root.bounds is None:
+        return region
+    if root.role is NodeRole.APPLICATION and not (root.bounds.width and root.bounds.height):
+        return region
+    return _cut(region, root.bounds)
+
+
 def in_view(tree: Tree, node: Node, size: tuple[int, int]) -> bool:
     """Whether ``node`` is in view, by this module's meaning of it, in a view
     of ``size`` (width, height)."""
@@ -468,9 +483,7 @@ def plan_step(
         distance = _off(goal.x, goal.width, region.x, region.width)
     if not distance:
         return None
-    # Under a `node:` grant the pointer may stand only in the granted node.
-    root = tree.root
-    reach = _cut(region, root.bounds) if root is not None and root.bounds else region
+    reach = _reach(tree, region)
     spots = _spots(tree, node, reach) if reach else []
     if not spots:
         return None

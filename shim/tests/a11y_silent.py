@@ -31,6 +31,15 @@ And a fifth, measured on 2026-12-29 (a11y.h, FOCUS LEFT WITHOUT A WORD):
          focus only on the node the collector does not know yet;
   hold   as `focus`, and the app is slow to say what became of the node the
          focus left, until `answer`;
+  retext what an element says is in a child of its own, which is replaced: the
+         children are announced, and the element's own text is not (Chromium
+         159, measured 2026-12-31; a11y.h, TEXT IN THE CHILDREN);
+  fill   a list of ROWS rows is added, of which those outside the window say
+         that they are not visible;
+  scroll its rows move by half of them, and nothing is sent, neither their places
+         nor which of them can be seen now (Qt 6's item views, measured
+         2026-12-29; a11y.h, STATES OF WHAT MOVED);
+  clear  that list goes again, and is announced;
   crowd  CROWD nodes are added and each says that it is focused, which no
          toolkit does and a hostile app can.
 
@@ -86,6 +95,8 @@ ROOT = PREFIX + "root"
 OBJ = "\ufffc"
 FOCUSED = 1 << 12  # AT-SPI's state, in GetState's first word
 CROWD = 300
+VISIBLE = 1 << 30 | 1 << 25  # ... and SHOWING
+ROWS, ROW_H, VIEW_H = 150, 20, 480
 
 INTROSPECTION = Gio.DBusNodeInfo.new_for_xml("""<node>
 <interface name="org.a11y.atspi.Accessible">
@@ -128,7 +139,7 @@ class App:
     """The replayed chrome: a toolbar of buttons and a hypertext box."""
 
     VERBS = ("swap", "embed", "move", "move draw", "focus", "arrive", "hold", "answer",
-             "crowd")
+             "retext", "fill", "scroll", "clear", "crowd")
 
     def __init__(self, conn):
         self.conn = conn
@@ -139,6 +150,8 @@ class App:
         self.focused = None
         self.slow, self.owed = None, []  # `hold`: whose GetState waits, and the calls
         self.crowded = set()
+        self.rows = "none"
+        self.item = None
         self.on_scroll_to = lambda path, kind: True  # whether to answer it
         self.late, self.late_told = None, False
         root = self.add(None, "root", 75, "replay")
@@ -201,7 +214,10 @@ class App:
                 self.owed.append(inv)
                 return
             focused = FOCUSED if path == self.focused or path in self.crowded else 0
-            inv.return_value(GLib.Variant("(au)", ([0x43080100 | focused, 0],)))
+            states = 0x43080100 | focused
+            if n["parent"] == self.rows and not -ROW_H < n["ext"][1] < VIEW_H:
+                states &= ~VISIBLE
+            inv.return_value(GLib.Variant("(au)", ([states, 0],)))
         elif method == "GetInterfaces":
             ifaces = ["org.a11y.atspi.Accessible"]
             if n["text"] is not None:
@@ -294,6 +310,43 @@ class App:
         self.slow, owed, self.owed = None, self.owed, []
         for inv in owed:
             inv.return_value(GLib.Variant("(au)", ([0x43080100, 0],)))
+
+    def retext(self):
+        """The item says something else: its leaf is replaced (Chromium)."""
+        old = self.item and self.nodes[self.item]["kids"][0]
+        n = 1 + int(self.nodes[old]["name"].split()[1]) if old else 1
+        if old is None:
+            self.item = self.add(self.frame, None, 32, "", text="Contact 1")
+            self.add(self.item, None, 116, "Contact 1")
+            self.emit(self.frame, "ChildrenChanged", "add", len(self.nodes[self.frame]["kids"]) - 1,
+                      0, GLib.Variant("(so)", (self.me, self.item)))
+            return
+        self.forget(old)
+        self.nodes[self.item]["text"] = "Contact %d" % n
+        new = self.add(self.item, None, 116, "Contact %d" % n)
+        self.emit(self.item, "ChildrenChanged", "remove", 0, 0,
+                  GLib.Variant("(so)", (self.me, old)))
+        self.emit(self.item, "ChildrenChanged", "add", 0, 0,
+                  GLib.Variant("(so)", (self.me, new)))
+
+    def fill(self):
+        self.rows = self.add(self.frame, None, 31, "Messages", ext=[0, 0, 640, VIEW_H])
+        for i in range(ROWS):
+            self.add(self.rows, None, 32, "Message %d" % i, ext=[0, ROW_H * i, 600, ROW_H])
+        self.emit(self.frame, "ChildrenChanged", "add", len(self.nodes[self.frame]["kids"]) - 1, 0,
+                  GLib.Variant("(so)", (self.me, self.rows)))
+
+    def scroll(self):
+        for row in self.nodes[self.rows]["kids"]:
+            self.nodes[row]["ext"][1] -= ROWS // 2 * ROW_H
+
+    def clear(self):
+        """The list goes, and is announced, so that no later walk is over it."""
+        at = self.nodes[self.frame]["kids"].index(self.rows)
+        gone, self.rows = self.rows, "none"
+        self.forget(gone)
+        self.emit(self.frame, "ChildrenChanged", "remove", at, 0,
+                  GLib.Variant("(so)", (self.me, gone)))
 
     def crowd(self):
         """Fields that all say they have the focus, and go on saying it."""
@@ -465,9 +518,9 @@ def main():
         # FOCUS LEFT WITHOUT A WORD: one node is focused in a fresh walk after
         # each of these and of the one at the end, and the mirror has to hold
         # no other.
-        def focus(verb, what):
+        def focus(verb, what, timeout=10.0):
             send(ctx, verb, state)
-            header, _ = conv.converge(ctx, conn, what)
+            header, _ = conv.converge(ctx, conn, what, timeout)
             print("OK: %s: converged" % what)
             return header
 
@@ -503,6 +556,25 @@ def main():
                 conv.fail("the tree was pushed again with nothing changed", ctx)
         print("OK: 2 s with nothing moved: no push")
         header = focus("arrive", "a field added with the focus in it")
+
+        # TEXT IN THE CHILDREN.
+        focus("retext", "an item with its text in a child")
+        focus("retext", "another text in it, announced as another child only")
+
+        # STATES OF WHAT MOVED: every row moves, and only the ones that were or
+        # are in the window are asked for their states, twice each.
+        focus("fill", "a list of %d rows" % ROWS, timeout=30.0)
+        time.sleep(1.0)  # the late re-read of the new rows
+        pre, _ = conv.converge(ctx, conn, "the same, at rest")
+        focus("scroll", "a scroll that says nothing, its rows' visibility neither", timeout=30.0)
+        header = settle(ctx, pre, ROWS, "the scroll")
+        header, _ = conv.converge(ctx, conn, "the same, at rest")
+        cost, shown = header["restates"] - pre["restates"], VIEW_H // ROW_H
+        if not 2 * shown <= cost <= 4 * (shown + 1):
+            conv.fail("%d rows moved, %d of them into the window: %d reads of states"
+                      % (ROWS, shown, cost), ctx)
+        print("OK: %d rows moved, %d reads of their states" % (ROWS, cost))
+        focus("clear", "the list gone")
 
         # The work a crowd makes grows with the crowd and not with its square:
         # one read for each other focused node at each gain would be 44,850.

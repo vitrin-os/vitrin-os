@@ -133,6 +133,17 @@
  * frames come). The core, not this file, says what an actuation aimed at a
  * node in transition gets.
  *
+ * STATES OF WHAT MOVED. A place can decide a state. Qt 6.12's item views work
+ * out whether a row is visible when they are asked, from where it is, and send
+ * nothing when that changes (qtbase, src/widgets/accessible/itemviews.cpp):
+ * measured 2026-12-29 on a QListWidget of 500 rows, each row a scroll brought
+ * into view stayed hidden in the mirror, and one that left it would have stayed
+ * visible. So a node found somewhere else is asked for its states again, and
+ * once more when it has settled, because the first answer may be of a place it
+ * only passed. Quiet, and only for a node that was on the shim's output or is
+ * now: a list has all of its rows move at each turn of the wheel, and what is
+ * asked for is bounded by what the screen holds and not by the rows.
+ *
  * DESCRIBED (GHSA-mfwp-6fhv-hw52). The core cuts a node: grant's capture from
  * the tree's bounds, so it has to know whether they fit the pixels it holds,
  * and by MOVED WITHOUT A WORD they do not between a frame that moved a node
@@ -264,6 +275,15 @@
  * recorded here for P2.1.8's coverage matrix (#330), which measures real
  * apps, and the fixture sidesteps them on purpose (tests/a11y_fixture.c
  * and tests/a11y_converge.py say how).
+ *
+ * TEXT IN THE CHILDREN. The text of an element may be what its children say.
+ * When a page puts another text in one, Chromium 159 replaces the leaf that
+ * holds it and says so with children-changed, and sends no text-changed for the
+ * element: measured 2026-12-31 with dbus-monitor on the private bus. The mirror
+ * then had a list's rows with the text they had before a scroll, each over a
+ * child with the new one. So a node with a text whose children changed has it
+ * read again. Not quiet, so that no tree is pushed with the two apart, and one
+ * read at a time for a node, by the ordering argument above.
  *
  * TEXT PAST THE MIRROR (P2.2.9). A text over 4096 bytes is pushed whole, as
  * runs whose cuts each node keeps from push to push (a11y_runs.h). The mirror
@@ -458,6 +478,7 @@ struct vitrin_a11y {
 	bool described_said; /* ... and upstream.c has been told, since the last push */
 	uint64_t transitions; /* nodes a sweep marked in transition (IN TRANSITION) */
 	uint64_t settled;    /* ... and nodes a sweep found settled again */
+	uint64_t restates;   /* reads of a moved node's states (STATES OF WHAT MOVED) */
 	uint64_t walks;     /* root walks started: one per root per embed */
 	uint64_t pushes;    /* coalesced pushes */
 	uint64_t trees;     /* ... normalized and staged as push_tree (P2.1.5) */

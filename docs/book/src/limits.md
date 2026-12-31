@@ -2132,10 +2132,8 @@ toolkits say they did and scroll nothing, so the core reports no outcome at all.
 The Python SDK looks where the element is afterwards and turns the mouse wheel
 when it has not moved, which scrolls the person's view like any wheel. Four
 things follow. An app that takes neither gives an error, and the view stays
-where the attempts left it. Qt 6's own list ends there too: the wheel brings the
-row into view, but Qt does not announce that it is no longer hidden, the shim
-does not ask again, and the tree goes on calling it hidden. The
-[semantic coverage matrix](semantic-coverage.md) has the count for each toolkit.
+where the attempts left it. The [semantic coverage matrix](semantic-coverage.md)
+has the count for each toolkit.
 The SDK recognises a scrolling area by what the tree calls it, so an element
 hidden under the edge of an area the tree calls a plain container counts as in
 view. Where the tree names no scrolling area at all, as in Qt 6 and AccessKit
@@ -2168,9 +2166,7 @@ may load more while it is read. In a list that gives no positions, what the SDK
 sees after a turn is joined to what it saw before by what the rows say, so where
 many rows say the same it can stop early, and a row whose element is missing from
 the tree goes unnoticed. It does not work in Qt's QML lists, which do
-not tell the accessibility bus of the rows a scroll brings, and not in Chromium,
-whose tree gives the whole window no size, so the SDK finds no place in it to
-turn the wheel: it stops at the 20 rows the page has drawn. What could not be
+not tell the accessibility bus of the rows a scroll brings. What could not be
 read is named, and a result says "complete" only when the app's own count was
 met. When the app gives no count the SDK can only see that the list scrolls no
 further, and it says "unknown". A person's touch ends a read, but a short one can

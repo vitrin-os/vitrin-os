@@ -168,7 +168,15 @@ void vitrin_tree_put(struct vitrin_tree_buf *b, const struct vitrin_tree_node *n
  * `separator` is ARIA's separator, which AccessKit calls `splitter`), and
  * to `unknown` when nothing does. What the adapter collapsed, this cannot
  * split again: an AT-SPI `landmark` is a `region`, whichever landmark it
- * was. */
+ * was.
+ *
+ * CHROMIUM'S MANY ALERTS are its own. It sends ARIA's alert as `notification`
+ * and alertdialog as `alert`, as the adapter does, and the table reads both
+ * right. But each icon of its toolbar also holds an empty `notification`, there
+ * to be announced from: 53 of the 323 nodes of a page with no alert in it
+ * (159.0.8154.112, 2026-12-31). All 53 are hidden, by AT-SPI's states and so
+ * by node_state, and have no name, so a search for an alert that wants one on
+ * screen leaves out `hidden`. */
 static const uint32_t role_map[] = {
 	[0] = VITRIN_VIEW_NODE_ROLE_UNKNOWN, /* invalid */
 	[1] = VITRIN_VIEW_NODE_ROLE_LABEL, /* accelerator_label */

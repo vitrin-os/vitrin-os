@@ -70,6 +70,7 @@ static void on_signal(int sig) {
 }
 
 struct client {
+	bool no_pong; /* --no-pong: an app too busy to answer a ping */
 	struct wl_display *display;
 	struct wl_compositor *compositor;
 	struct wl_shm *shm;
@@ -372,8 +373,11 @@ static const struct wl_seat_listener seat_listener = {
 /* ---- surface bring-up ------------------------------------------------ */
 
 static void wm_base_ping(void *data, struct xdg_wm_base *base, uint32_t serial) {
-	(void)data;
-	xdg_wm_base_pong(base, serial);
+	struct client *c = data;
+	printf("IN ping\n");
+	if (!c->no_pong) {
+		xdg_wm_base_pong(base, serial);
+	}
 }
 
 static const struct xdg_wm_base_listener wm_base_listener = {.ping = wm_base_ping};
@@ -479,13 +483,16 @@ static int64_t now_ms(void) {
 int main(int argc, char **argv) {
 	int run_ms = 4000;
 	int inset = 0;
+	bool no_pong = false;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--run-ms") == 0 && i + 1 < argc) {
 			run_ms = atoi(argv[++i]);
 		} else if (strcmp(argv[i], "--inset") == 0 && i + 1 < argc) {
 			inset = atoi(argv[++i]);
+		} else if (strcmp(argv[i], "--no-pong") == 0) {
+			no_pong = true;
 		} else {
-			fprintf(stderr, "usage: input-echo-client [--run-ms MS] [--inset N]\n");
+			fprintf(stderr, "usage: input-echo-client [--run-ms MS] [--inset N] [--no-pong]\n");
 			return 2;
 		}
 	}
@@ -493,7 +500,7 @@ int main(int argc, char **argv) {
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 
-	struct client c = {.width = 320, .height = 240, .inset = inset};
+	struct client c = {.width = 320, .height = 240, .inset = inset, .no_pong = no_pong};
 	c.xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
 	if (c.xkb == NULL) {
 		fprintf(stderr, "no xkb context\n");

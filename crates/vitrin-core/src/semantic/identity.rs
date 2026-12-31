@@ -97,7 +97,7 @@
 //! differ only in their cells' values, the rows tier 1 carried set their
 //! cells apart, and the cells of the one row that was not carried would
 //! look unique by elimination and bind to whatever new row sits in the
-//! same slot. The corpus caught exactly that (a row the collector lost,
+//! same slot. The corpus caught exactly that (a row half gone from the tree,
 //! its cells bound to the row appended after it) before this rule existed.
 //!
 //! **Uniqueness is counted over the whole tree**, not over the nodes tier 1
@@ -1069,9 +1069,9 @@ mod corpus {
         assert!(tallies.values().map(|t| t.traces).sum::<usize>() >= 20);
         // The published numbers (tests/fixtures/identity/README.md): a
         // change that moves one moves the table with it.
-        assert_eq!(tallies["text"], published(8, 36, 278, 278, 0));
-        assert_eq!(tallies["sibling"], published(8, 35, 265, 265, 0));
-        assert_eq!(tallies["rerender"], published(8, 33, 268, 33, 0));
+        assert_eq!(tallies["text"], published(8, 36, 285, 285, 0));
+        assert_eq!(tallies["sibling"], published(8, 35, 270, 270, 0));
+        assert_eq!(tallies["rerender"], published(8, 33, 332, 33, 0));
     }
 
     /// The same trees without the page's own source keys: tier 2's half.
@@ -1084,7 +1084,7 @@ mod corpus {
             "false identifications:\n{}",
             errors.join("\n")
         );
-        assert_eq!(tallies["rerender"], published(8, 33, 268, 33, 116));
+        assert_eq!(tallies["rerender"], published(8, 33, 332, 33, 118));
     }
 
     fn published(

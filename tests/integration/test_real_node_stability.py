@@ -503,12 +503,9 @@ class RealNodeStability(FirefoxRealm):
         key = (picked.role.name.lower(), picked.name)
         old = self._view_rect(obs.tree, picked)
 
-        # A wheel turned before any press did not scroll the page in the
-        # realm (the delta-size session's scrolls all come after its clicks),
-        # so the page's marker paragraph, which does nothing, is pressed first.
-        marker = [n for n in obs.tree if n.value == "browse:load:0"][0]
-        self.click(whole, obs.tree, marker)
-        obs = self.settle(whole, lambda t_: True, QUIET_S, STEP_S, "the tree after a press")
+        # The realm's first input is this move and the wheel right behind it,
+        # which Firefox lost until the shim had it read the move first
+        # (shim/include/seat.h, A SCROLL WAITS FOR THE MOVE).
         win = [n for n in obs.tree.find_all("window") if n.bounds is not None][0]
         whole.pointer.move(*self.view_point(obs.tree, win))
         whole.pointer.scroll(Axis.VERTICAL, 120 * SCROLL_NOTCHES)

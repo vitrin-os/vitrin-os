@@ -71,13 +71,10 @@ class ListRows(FirefoxRealm):
             warnings.simplefilter("error")
             self.assertIsNotNone(tree.find("list_item", "Contact 20"))
 
-        # Two notches down; how far that is, the browser says. A wheel turned
-        # before any press may not scroll the page (test_real_node_stability.py),
-        # so the row, which does nothing, is pressed first.
-        self.click(agent, tree, tree.find("list_item", "Contact 5"))
-        self.settle(
-            agent, lambda t: contacts(t) == said(0), 1.0, 60.0, "the lists after a press"
-        )
+        # Two notches down; how far that is, the browser says. The realm's first
+        # input, and right behind the move: the shim has Firefox read the move
+        # before the wheel (shim/include/seat.h, A SCROLL WAITS FOR THE MOVE).
+        agent.pointer.move(*self.view_point(tree, tree.find("list_item", "Contact 5")))
         agent.pointer.scroll(Axis.VERTICAL, 240)
         after = self.settle(
             agent,

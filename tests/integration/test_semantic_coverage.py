@@ -177,7 +177,12 @@ DEFINITIONS = (
      "the node count of the app's settled tree as `observe_tree` serves it to an agent. "
      "Settled: the same node count, multiset of roles and count of named nodes in "
      f"{SETTLED_LOOKS} observations in a row, {SETTLE_S:g} s apart. 0: no tree within {LIMIT_S:g} s."),
-    ("roles-mapped", "nodes whose role is not `unknown`, over all nodes."),
+    (
+        "roles-mapped",
+        "nodes whose role is not `unknown`, over all nodes. It counts that a role was "
+        "given, not that it helps: 53 of Chromium's are `alert`, empty and `hidden`, which "
+        "its toolbar's icons keep to announce from.",
+    ),
     ("names-present", "nodes with a non-empty name, over all nodes."),
     ("actionable nodes",
      "nodes whose role is one of: " + ", ".join(f"`{r}`" for r in sorted(ACTIONABLE_ROLES))

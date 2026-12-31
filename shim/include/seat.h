@@ -321,6 +321,12 @@ const char *vitrin_origin_name(struct vitrin_origin o);
  * pointer has five buttons a human can hold; both caps are generous. */
 #define VITRIN_MAX_PRESSED_BUTTONS 8
 
+/* How long, and how many bytes of events, a scroll that follows a move may
+ * hold back (A SCROLL WAITS FOR THE MOVE, below). An app answers a ping when it
+ * next reads its socket; one busy for longer than this is not waited for. */
+#define VITRIN_SEAT_HOLD_MS 1000
+#define VITRIN_SEAT_MAX_HELD (256u * 1024u)
+
 /* Slots in the per-opcode delivery counter: one per `vitrin_shim_seat` event,
  * derived from the generated header's LAST event opcode rather than written
  * as a literal.
@@ -431,6 +437,15 @@ struct vitrin_seat_replay {
 	 * whether it was a scroll: a scroll shares a frame with scrolls only. */
 	bool frame_pending;
 	bool frame_scrolls;
+	/* A SCROLL WAITS FOR THE MOVE, below vitrin_seat_handle_event. */
+	bool moved;   /* a motion or an enter went out since the last scroll's wait */
+	bool holding; /* a scroll, and all that came after it, is in `held` */
+	uint8_t *held; /* wire frames, each behind its length (a size_t) */
+	size_t held_len, held_cap;
+	uint32_t hold_serial; /* of the ping whose answer ends the hold */
+	struct wl_client *hold_client; /* compared, never followed */
+	struct wl_protocol_logger *hold_logger;
+	struct wl_event_source *hold_timer, *hold_idle;
 
 	/* ---- the two version-2 pointer extensions (WS-E.4.2, issue #222) ----
 	 *
@@ -527,7 +542,23 @@ bool vitrin_seat_keyboard_focus_is(struct vitrin_shim *s, struct wlr_surface *su
  * There is deliberately no `vitrin_seat_replay_motion(x, y, origin)` in
  * this header, nor any other per-event export. Replay is reachable only by
  * decoding a wire event, so no caller anywhere in the shim can inject input
- * that never carried an origin tag (B2, argument 1 above). */
+ * that never carried an origin tag (B2, argument 1 above).
+ *
+ * A SCROLL WAITS FOR THE MOVE before it. Firefox ESR 140.12 hears the pointer
+ * twice: a listener of its own takes a wheel turn the moment it is read, and
+ * GDK 3 queues the enter and the motions for later. Read together, the turn is
+ * judged where the pointer was BEFORE the move: at 0,0 when it had just come
+ * in, which is the browser's own frame, and nothing scrolls. An agent's first
+ * move and scroll, sent one right after the other, lost the turn in 29 of 45
+ * fresh boots (2026-12-31), without a word. A fixed delay is no cure: 50 ms
+ * lost one in six on a loaded machine.
+ *
+ * So a scroll that follows a move is held until the app has answered an
+ * xdg_wm_base.ping sent after that move, and every event behind it is held
+ * with it, in order. The app then reads the scroll only after it has read the
+ * move. At most VITRIN_SEAT_HOLD_MS and VITRIN_SEAT_MAX_HELD bytes of events
+ * are held: an app that does not answer gets them as it did before, and so
+ * does one with no xdg surface under the pointer. */
 void vitrin_seat_handle_event(struct vitrin_shim *s, const uint8_t *frame, size_t len);
 
 /* End the current pointer event batch: emit `wl_pointer.frame` if any

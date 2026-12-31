@@ -152,6 +152,11 @@ name: CI
 # never a CI dependency (§7 R1). Jobs grow with each landing epic -- extend
 # this file in the PR that lands the surface a job tests.
 
+# Every job names its runner image. `ubuntu-latest` moved to 26.04 on
+# 2026-12-01 with no commit here, and broke kernel-matrix.yml: the kernel,
+# its sysctls and the C toolchain are inputs to what these jobs measure.
+# Moving to the next image is a change of its own.
+
 on:
   push:
     branches: [main]
@@ -179,7 +184,7 @@ env:
 jobs:
   rust:
     name: rust (fmt, clippy, tests debug+release)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # Explicit budget (the GitHub default is 360 minutes): a looping proptest
     # regression or a wedged linker should fail in minutes, not hold the
     # job -- and, on main, the concurrency queue -- for hours.
@@ -273,7 +278,7 @@ jobs:
       - name: Grant unprivileged user namespaces, so the confinement tests RUN
         # Nine tests in crates/vitrin-core/src/spawn.rs spawn a REAL confined
         # realm, and each is guarded so a host that cannot confine skips rather
-        # than fails. On a stock `ubuntu-latest` that guard always fires:
+        # than fails. On a stock `ubuntu-26.04` that guard always fires:
         # `apparmor_restrict_unprivileged_userns=1` permits the unshare and
         # denies the capabilities it should confer, so the realm's first mount
         # answers EACCES.
@@ -561,7 +566,7 @@ jobs:
     # byte-identical to what its generator emits, so hand-editing a GENERATED
     # file fails the build. They share a job because they share the toolchain
     # install and the cargo cache, and because they fail for the same reason.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -864,7 +869,7 @@ jobs:
 
   deny:
     name: deny (TCB dependency budget - plan risk R7)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     # Blocking, in the same posture as codegen-diff above, because that is
     # what plan risk R7's mitigation claims and what issue #201 asks for. The
@@ -929,7 +934,7 @@ jobs:
 
   drm-compile-check:
     name: drm-compile-check (COMPILE ONLY - no display controller is touched)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     # **This job compiles the bare-metal backend and runs its device-free unit
     # tests. It does not, and cannot, exercise it.** A GitHub runner has no DRM
@@ -1074,7 +1079,7 @@ jobs:
 
   drm-vm:
     name: drm-vm (vitrind --drm in a QEMU guest, a virtual machine and not hardware)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # The one job that RUNS `vitrind --drm`: test_real_ransomware.py's
     # picker-spoofing input half, which needs a display controller, a seat and
     # somebody at the keyboard. `integration` skips it for want of all three.
@@ -1156,7 +1161,7 @@ jobs:
 
   shim:
     name: shim (C header, golden frames, Meson; no Rust)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # A plain distro container, not the runner image: hosted runners ship a
     # Rust toolchain, so only a clean container can prove the acceptance
     # criterion that the shim side builds WITHOUT Rust -- i.e. the
@@ -1406,7 +1411,7 @@ jobs:
   # fixture that does not build or reports another version fails the job.
   a11y-toolkits:
     name: a11y-toolkits (GTK 4, Qt 6, Chromium, GPUI through the real shim)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     container: ubuntu:26.04
     # A cold cache builds the GPUI fixture from source (about 620 crates).
     timeout-minutes: 75
@@ -1464,7 +1469,7 @@ jobs:
     # (VITRIN_TOOLKITS_RUNNER), and the container is allowed to make the
     # namespaces a realm is.
     name: semantic-coverage (the five-toolkit matrix, regenerated and diffed)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     container:
       image: ubuntu:26.04
       options: >-
@@ -1592,7 +1597,7 @@ jobs:
 
   wlcs-advisory:
     name: "wlcs-advisory (xdg-shell + seat, ADVISORY: never blocks a PR)"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # ADVISORY, per issue #47 ("never blocks PRs"), enforced by TWO
     # independent mechanisms on purpose (either alone is one bad rebase
     # away from silently starting to gate merges -- see shim/wlcs/
@@ -1683,7 +1688,7 @@ jobs:
 
   vkms-advisory:
     name: "vkms-advisory (virtual KMS capability probe, ADVISORY: never blocks a PR)"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # ADVISORY, per issue #220 decision 4, on the wlcs-advisory precedent above
     # and enforced by the SAME TWO independent mechanisms, for the same reason
     # (either alone is one bad rebase away from silently gating merges):
@@ -1739,7 +1744,7 @@ jobs:
 
   conformance:
     name: conformance (real C shim against the real Rust core)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # The one job that holds BOTH toolchains, and the only reason it exists.
     # Every other check on the shim wire has a peer written by the same hand
     # in the same language: the `rust` job validates the core against
@@ -1818,7 +1823,7 @@ jobs:
 
   sdk:
     name: sdk (Python ${{ matrix.python }} wire-client unit tests)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -1892,7 +1897,7 @@ jobs:
 
   integration:
     name: integration ${{ matrix.part }}/2 (vitrind --headless + SDK tests)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # Two jobs, because the suite outgrew one 10-minute step: 498-602 s, and a
     # pull request that touched only prose went red with every test green
     # (Actions run 52777335462). run.sh owns which module is in which part.
@@ -1942,7 +1947,7 @@ jobs:
       # which the landing PR edits in-place and therefore cannot miss):
       # tests/integration/run.sh (bash, exit 0 = pass) spawns
       # `vitrind --headless` and drives it with the scripted Python SDK
-      # tests (runner python3 is 3.12, satisfying the SDK's >=3.11 floor,
+      # tests (runner python3 is 3.14, satisfying the SDK's >=3.11 floor,
       # D8). The guard is the test entry point itself -- NOT
       # crates/vitrin-core -- because the vitrind skeleton (P1.2.x, in
       # flight on a sibling branch) predates --headless and the SDK, and
@@ -2262,7 +2267,7 @@ jobs:
           exit 0
 
       - name: Grant unprivileged user namespaces, and say what that costs
-        # The step above measures a stock `ubuntu-latest`, and the measurement
+        # The step above measures a stock `ubuntu-26.04`, and the measurement
         # is: `apparmor_restrict_unprivileged_userns=1`, so the unshare is
         # permitted, the capabilities it should confer are stripped, and the
         # first mount inside the namespace answers EACCES. `vitrind` therefore
@@ -2275,10 +2280,10 @@ jobs:
         #
         # What it costs, said here because a sysctl in CI is exactly the kind
         # of thing that quietly becomes a lie: **after this step, this runner
-        # is no longer a stock `ubuntu-latest` image.** (Named by its runner
-        # label, not by a distribution release: the diagnostic above reads
-        # `uname`, three sysctls and AppArmor's state, and never opens
-        # /etc/os-release, so no release number here would be a measurement.)
+        # is no longer a stock `ubuntu-26.04` image.** (That is the runner
+        # label this job asks for: the diagnostic above reads `uname`, three
+        # sysctls and AppArmor's state, and never opens /etc/os-release, so
+        # it is not a release this job measured.)
         # Nothing downstream of it
         # may be cited as evidence about how vitrind behaves on a default
         # desktop install, and in particular issue #281's multi-kernel matrix
@@ -2848,8 +2853,8 @@ jobs:
   # therefore a red job, not a green one.
   # =====================================================================
   apparmor-profile:
-    name: apparmor profile (stock ubuntu-latest -- NO sysctl)
-    runs-on: ubuntu-latest
+    name: apparmor profile (stock ubuntu-26.04 -- NO sysctl)
+    runs-on: ubuntu-26.04
     # Wider than the integration job's suite budget because this job builds
     # the workspace AND the wlroots subproject cold on its first run, and then
     # boots a core repeatedly: a baseline spawn, a profiled spawn, the
@@ -2884,7 +2889,7 @@ jobs:
           value="$(cat "$knob" 2>/dev/null || echo '<absent>')"
           echo "$knob = $value"
           if [ "$value" != "1" ]; then
-            echo "::error title=this job measured nothing::${knob} reads '${value}', not '1'. This job exists to run on a STOCK ubuntu-latest, where that knob is 1 and vitrind therefore cannot start without an AppArmor profile (issue #286). At any other value this runner already grants unprivileged user namespaces, so loading packaging/apparmor/vitrind would change nothing and every step below would pass without the profile doing any work. Either (a) some step in THIS job now sets the sysctl -- delete it, the rust and integration jobs are where that belongs -- or (b) the runner image genuinely stopped restricting, which is news: re-measure, and re-derive issue #286 and every sentence in docs/book/src/limits.md that rests on it."
+            echo "::error title=this job measured nothing::${knob} reads '${value}', not '1'. This job exists to run on a STOCK ubuntu-26.04, where that knob is 1 and vitrind therefore cannot start without an AppArmor profile (issue #286). At any other value this runner already grants unprivileged user namespaces, so loading packaging/apparmor/vitrind would change nothing and every step below would pass without the profile doing any work. Either (a) some step in THIS job now sets the sysctl -- delete it, the rust and integration jobs are where that belongs -- or (b) the runner image genuinely stopped restricting, which is news: re-measure, and re-derive issue #286 and every sentence in docs/book/src/limits.md that rests on it."
             exit 1
           fi
           mkdir -p "${RUNNER_TEMP}"
@@ -3500,7 +3505,7 @@ jobs:
     # nested mapping, per the same YAML gotcha the shim job's "Headless
     # acceptance" step names call out.
     name: "fuzz-smoke (cargo-fuzz: protocol_decode, ipc_framing, tree_decode)"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # Cold (no Swatinem/rust-cache hit yet): compiling libfuzzer-sys plus
     # this workspace's two decoder crates, once per target, can run
     # a couple of minutes before the first `-max_total_time` second is even

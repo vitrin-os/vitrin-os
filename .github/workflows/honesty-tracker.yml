@@ -51,7 +51,7 @@ permissions:
 jobs:
   report:
     name: "open known-limit issues cited on no published surface (ADVISORY)"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4

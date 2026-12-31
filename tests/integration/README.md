@@ -490,7 +490,7 @@ about it and no suite's coverage claim includes it. Same posture as
 evidence for no milestone.
 
 Its one caller is the `apparmor-profile` job in `.github/workflows/ci.yml`,
-which runs on a `ubuntu-latest` runner it does not modify. The question that
+which runs on a `ubuntu-26.04` runner it does not modify. The question that
 job exists for cannot be answered by starting the core: `vitrind` does not
 create the user namespace, it `execve`s `vitrin-realm-init`, which does. So an
 AppArmor grant that does not survive that exec would fix the core's startup and
@@ -708,9 +708,9 @@ cannot silently drift.
   3 minutes of its 10-minute cap either way, so **no timeout moves**, and R2.8
   needs no `ci-docs` change beyond this record. CI runs 50024275907,
   50033049733, 50039790856 and 50039819336.
-- **Environment:** GPU-less `ubuntu-latest` runner — pixman rendering + shm
+- **Environment:** GPU-less `ubuntu-26.04` runner — pixman rendering + shm
   buffers only (plan §6 D3); nested mode is never a CI dependency (§7 R1).
-  Toolchain from `rust-toolchain.toml`; runner `python3` is 3.12 (satisfies
+  Toolchain from `rust-toolchain.toml`; runner `python3` is 3.14 (satisfies
   the SDK's `>=3.11` floor, D8).
 - **Python dependencies: none.** Stdlib only, `unittest` rather than pytest,
   SDK imported off `PYTHONPATH`. The job installs no Python packages and the

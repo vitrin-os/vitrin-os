@@ -1041,7 +1041,7 @@ and the claim is gone rather than softened. If you are checking this page
 against reality, check the header's URLs — that is what they are there for.
 
 The instrument is the `apparmor-profile` job in `.github/workflows/ci.yml`. It
-runs on a `ubuntu-latest` runner it does **not** modify — the only job in that
+runs on a `ubuntu-26.04` runner it does **not** modify — the only job in that
 workflow that never touches `kernel.apparmor_restrict_unprivileged_userns` —
 and it **fails rather than skips** if that knob is not `1` when it starts, so
 it cannot quietly measure nothing. It re-reads the knob after setup and fails

@@ -9,7 +9,7 @@
 #  (/sys/module/apparmor/parameters/enabled = N, Arch, kernel 7.1.8), so its
 #  author never parsed, loaded, attached or observed it. The instrument that
 #  answers for it is the `apparmor-profile` job in .github/workflows/ci.yml,
-#  which runs on a stock `ubuntu-latest` -- deliberately WITHOUT the
+#  which runs on a stock `ubuntu-26.04` -- deliberately WITHOUT the
 #  `kernel.apparmor_restrict_unprivileged_userns=0` sysctl the `rust` and
 #  `integration` jobs take -- installs this file, loads it, spawns a real
 #  realm, and then REMOVES the profile and requires the spawn to fail again.

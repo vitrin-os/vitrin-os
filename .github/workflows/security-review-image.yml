@@ -59,7 +59,7 @@ permissions:
 jobs:
   image:
     name: build the review image, then use it with no network
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # The build compiles the whole workspace, the fuzz targets and wlroots
     # from cold. The bound is here so a wedged build fails the job instead of
     # holding a runner for six hours.

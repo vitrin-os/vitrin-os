@@ -75,7 +75,7 @@ permissions:
 jobs:
   measure:
     name: boot five kernels and hold the rows to them
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # Five TCG boots took ~14s on the development box; the download dominates.
     # The bound is here so a hung guest fails the job instead of burning an
     # hour -- collect.sh has its own per-boot timeout inside it as well.

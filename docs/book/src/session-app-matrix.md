@@ -134,7 +134,7 @@ Clients this repository wrote. Nobody daily drives them, and **the strongest evi
 
 **What these rows over-claim if read quickly:**
 
-- **weston-terminal** — a real third-party Wayland client with a mock-free gate — stronger evidence than any weak-bar row above — but nobody daily drives it, so it says nothing about a desktop. The cited gate runs on `ubuntu-latest` against apt's `weston` (`shim/ci/install-deps.sh`), whose version this page does not record.
+- **weston-terminal** — a real third-party Wayland client with a mock-free gate — stronger evidence than any weak-bar row above — but nobody daily drives it, so it says nothing about a desktop. The cited gate runs on `ubuntu-26.04` against apt's `weston` (`shim/ci/install-deps.sh`), whose version this page does not record.
 - **gtk-entry-probe** — this is a GTK3 **fixture**, not nautilus, gimp or inkscape, and it must not be cited as evidence for those three. No GTK4 or Qt6 fixture exists.
 - **clipboard-peer** — the repository's own precedent for how to record a substitution honestly: #213 names alacritty and Firefox, neither of which can be made in CI to put a *known* string on a clipboard without a human's mouse, so a toolkit-free client stands in and the README says so. Not asserted: that a real chord on real hardware produces any of it.
 - **solid-client** — `solid-client` commits `wl_shm` buffers and is not a desktop application. On the date of this run no desktop application had ever reached bare metal; two did on 2026-08-11, by hand, and their rows are above. The second run's own open list notes the shim never emits dmabuf, so the zero-copy scanout path is dead code against every real application either way.

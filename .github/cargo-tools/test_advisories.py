@@ -27,6 +27,7 @@ import pathlib
 import subprocess
 import tempfile
 import unittest
+import urllib.parse
 from unittest import mock
 
 import advisories
@@ -37,7 +38,11 @@ REPORT = pathlib.Path(__file__).with_name("testdata") / "cargo-deny-0.20.2.jsonl
 #: line, and the database an id and the crate it is about per line.
 CARGO = '''#!/usr/bin/env python3
 import json, os, pathlib, sys
-if os.environ.get("REGISTRY") == "down":
+if sys.argv[1:] != "deny --format json check --hide-inclusion-graph advisories".split():
+    sys.exit(f"error: not the command the comparison rests on: {sys.argv[1:]}")
+outages = pathlib.Path(os.environ["OUTAGES"])
+if left := int(outages.read_text()):
+    outages.write_text(str(left - 1))
     sys.exit("error: failed to fetch advisory database")
 accepted = pathlib.Path("deny.toml").read_text().split()
 errors = 0
@@ -117,6 +122,9 @@ class Change(unittest.TestCase):
         self.repo.mkdir()
         self.database = pathlib.Path(work.name, "database")
         self.database.touch()
+        #: How many more times the advisory database does not answer.
+        self.outages = pathlib.Path(work.name, "outages")
+        self.outages.write_text("0")
         cargo = pathlib.Path(work.name, "bin", "cargo")
         cargo.parent.mkdir()
         cargo.write_text(CARGO)
@@ -124,6 +132,7 @@ class Change(unittest.TestCase):
         env = {
             "PATH": f"{cargo.parent}:{os.environ['PATH']}",
             "DATABASE": str(self.database),
+            "OUTAGES": str(self.outages),
             "GIT_CONFIG_GLOBAL": "/dev/null",
             "GIT_CONFIG_SYSTEM": "/dev/null",
         }
@@ -144,6 +153,7 @@ class Change(unittest.TestCase):
 
     def commit(self, files):
         for name, text in files.items():
+            pathlib.Path(name).parent.mkdir(parents=True, exist_ok=True)
             pathlib.Path(name).write_text(text)
         self.git("add", ".")
         self.git("commit", "--quiet", "--message", "x")
@@ -155,15 +165,23 @@ class Change(unittest.TestCase):
         self.git("checkout", "--quiet", "main")
         self.git("merge", "--quiet", "--no-ff", "--no-edit", "change")
 
-    def run_change(self):
+    def command(self, *args):
+        """The command line, as the workflows call it."""
         out = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            code = advisories.change("HEAD^1")
+        with (
+            mock.patch("sys.argv", ["advisories.py", *args]),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            return advisories.main(), out.getvalue()
+
+    def run_change(self):
+        code, out = self.command("change")
         left = subprocess.run(
             ("git", "worktree", "list"), stdout=subprocess.PIPE, text=True, check=True
         )
         self.assertEqual(len(left.stdout.splitlines()), 1, "the base's checkout stays behind")
-        return code, out.getvalue()
+        return code, out
 
     def test_an_unrelated_change_stays_green_when_an_advisory_is_published(self):
         """Issue #422's acceptance criterion."""
@@ -172,7 +190,8 @@ class Change(unittest.TestCase):
         self.database.write_text("RUSTSEC-2026-0001 foo\n")
         code, out = self.run_change()
         self.assertEqual(code, 0, out)
-        self.assertIn("Already on the base, and not this change's to fix: RUSTSEC-2026-0001", out)
+        self.assertIn("::warning::Already on the base", out)
+        self.assertIn("RUSTSEC-2026-0001", out)
         self.assertNotIn("::error::", out)
 
     def test_a_change_fails_for_what_it_brings_and_only_for_that(self):
@@ -198,23 +217,52 @@ class Change(unittest.TestCase):
         self.assertIn("::error::This change brings RUSTSEC-2026-0001", out)
         self.assertNotIn("RUSTSEC-2026-0002", out)
 
-    def test_an_audit_that_did_not_run_fails_only_a_change_it_could_have_failed(self):
-        with mock.patch.dict(os.environ, {"REGISTRY": "down"}):
-            self.pull_request({"README.md": "two"})
-            code, out = self.run_change()
-            self.assertEqual(code, 0)
-            self.assertIn("::warning::The advisory audit did not run", out)
-            pathlib.Path("crates").mkdir()
-            self.pull_request({"crates/Cargo.toml": "x"})
-            code, out = self.run_change()
-            self.assertEqual(code, advisories.DID_NOT_RUN)
-            self.assertIn("::error::The advisory audit did not run", out)
+    def test_one_outage_is_tried_again(self):
+        self.database.write_text("RUSTSEC-2026-0002 new\n")
+        self.pull_request({"Cargo.lock": "foo 1.0.0\nnew 3.0.0\n"})
+        self.outages.write_text("1")
+        self.assertEqual(self.run_change()[0], advisories.BRINGS)
+
+    def test_an_audit_that_did_not_run_does_not_fail_an_unrelated_change(self):
+        self.pull_request({"README.md": "two"})
+        self.outages.write_text("99")
+        code, out = self.run_change()
+        self.assertEqual(code, 0)
+        self.assertIn("::warning::The advisory audit did not run", out)
+
+    def test_an_audit_that_did_not_run_fails_a_change_to_what_it_reads(self):
+        for name in (
+            "Cargo.toml", "crates/x/Cargo.toml", "Cargo.lock", "deny.toml", ".cargo/config.toml",
+            "rust-toolchain.toml", ".github/cargo-tools/cargo-deny.sh",
+        ):
+            with self.subTest(name):
+                self.outages.write_text("0")
+                self.pull_request({name: "changed 1.0.0\n"})
+                self.outages.write_text("99")
+                code, out = self.run_change()
+                self.assertEqual(code, advisories.DID_NOT_RUN)
+                self.assertIn("::error::The advisory audit did not run", out)
+
+    def test_the_report_on_main(self):
+        self.database.write_text("RUSTSEC-2026-0001 foo\n")
+        code, out = self.command("report")
+        self.assertEqual(code, 0, "an advisory is the issue's to tell, not a red run")
+        path = pathlib.Path("report.json")
+        path.write_text(out)
+        self.assertEqual([f.id for f in advisories.load(str(path))], ["RUSTSEC-2026-0001"])
+        self.assertEqual(advisories.load(str(path))[0].versions, ("1.0.0",))
+        self.outages.write_text("99")
+        self.assertEqual(self.command("report"), (advisories.DID_NOT_RUN, ""))
 
     def test_a_base_that_is_not_there_is_not_a_base_without_advisories(self):
         self.database.write_text("RUSTSEC-2026-0001 foo\n")
+        self.assertEqual(self.command("change")[0], advisories.DID_NOT_RUN)
+
+    def test_an_annotation_is_one_line(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            self.assertEqual(advisories.change("HEAD^1"), advisories.DID_NOT_RUN)
+            advisories.annotate("error", "100%\r\n::warning::x")
+        self.assertEqual(out.getvalue(), "::error::100%25%0D%0A::warning::x\n")
 
 
 class GitHub:
@@ -223,12 +271,23 @@ class GitHub:
     def __init__(self, *issues):
         self.issues = list(issues)
         self.calls = []
+        self.epic_answers = True
 
     def __call__(self, method, path, body=None):
-        if method != "GET":
-            self.calls.append((method, path, body))
         if method == "GET":
-            return [issue for issue in self.issues if issue["state"] == "open"]
+            query = urllib.parse.parse_qs(path.removeprefix("issues?"))
+            return [
+                issue for issue in self.issues
+                if [issue["state"]] == query["state"]
+                and query["creator"] == ["github-actions[bot]"]
+            ]
+        self.calls.append((method, path, body))
+        if path.endswith("/sub_issues"):
+            if not self.epic_answers:
+                raise subprocess.CalledProcessError(1, "gh")
+            child = next(i for i in self.issues if i["id"] == body["sub_issue_id"])
+            child["parent_issue_url"] = path.removesuffix("/sub_issues")
+            return {}
         if (method, path) == ("POST", "issues"):
             number = 500 + len(self.issues)
             self.issues.append(issue(number, body["body"]))
@@ -240,7 +299,7 @@ class GitHub:
 
 def issue(number, body, login=advisories.AUTHOR):
     return {"number": number, "id": number * 1000, "state": "open", "body": body,
-            "user": {"login": login}, "html_url": f"https://example.invalid/{number}"}
+            "user": {"login": login}, "parent_issue_url": None, "html_url": f"https://example.invalid/{number}"}
 
 
 class KeepIssue(unittest.TestCase):
@@ -278,27 +337,29 @@ class KeepIssue(unittest.TestCase):
         self.assertEqual(github.issues[0]["state"], "closed")
         self.assertEqual(len(github.issues), 1)
 
-    def test_an_issue_somebody_else_opened_is_left_alone(self):
-        github = GitHub(issue(7, advisories.issue_body([finding(1)]), login="somebody"))
-        self.assertIn(("POST", "issues"), self.keep(github, finding(1)))
-        self.assertNotIn("issues/7", " ".join(path for _, path, _ in github.calls))
+    def test_a_link_to_the_epic_that_failed_is_made_by_the_next_run(self):
+        github = GitHub()
+        github.epic_answers = False
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.keep(github, finding(1))
+        github.epic_answers = True
+        link = [("POST", f"issues/{advisories.EPIC}/sub_issues")]
+        self.assertEqual(self.keep(github, finding(1)), link)
+        self.assertEqual(self.keep(github, finding(1)), [])
+
+    def test_an_issue_that_is_not_this_ones_is_left_alone(self):
+        ours = advisories.issue_body([finding(1)])
+        for other in (issue(7, ours, login="somebody"), issue(7, "Another workflow's"),
+                      issue(7, None), {**issue(7, ours), "state": "closed"}):
+            with self.subTest(other):
+                github = GitHub(other)
+                self.assertIn(("POST", "issues"), self.keep(github, finding(1)))
+                self.assertNotIn("issues/7", " ".join(path for _, path, _ in github.calls))
 
     def test_text_from_the_database_stays_text(self):
         line = advisories.item(finding(1, title="`x` by @somebody\n\n## fixes #1"))
         self.assertIn("`'x' by @somebody ## fixes #1`", line)
         self.assertEqual(len(line.splitlines()), 1)
-
-    def test_a_report_survives_the_step_between(self):
-        with tempfile.TemporaryDirectory() as work:
-            path = pathlib.Path(work, "report.json")
-            with (
-                mock.patch.object(advisories, "audit", lambda _: [finding(1)]),
-                mock.patch("sys.argv", ["advisories.py", "report"]),
-                contextlib.redirect_stdout(io.StringIO()) as out,
-            ):
-                self.assertEqual(advisories.main(), 0)
-            path.write_text(out.getvalue())
-            self.assertEqual(advisories.load(str(path)), [finding(1)])
 
     def test_gh_is_given_the_request(self):
         with tempfile.TemporaryDirectory() as work:

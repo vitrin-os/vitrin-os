@@ -11,7 +11,8 @@ This runs the same check and puts what it finds where it belongs (issue #422):
         For a pull request (ci.yml, the `deny` job). Fails only for an advisory
         that BASE does not have. BASE is HEAD^1 unless named: CI checks a pull
         request out merged into its base, and the first parent is that base.
-        To ask the same of a branch: `advisories.py change origin/main`.
+        To ask the same of a branch that is not merged yet, name the commit it
+        left main at: `advisories.py change "$(git merge-base origin/main HEAD)"`.
 
     advisories.py report
         For main (dependency-audit.yml). Prints everything the check finds, as
@@ -209,7 +210,9 @@ def change(base: str) -> int:
     brought = [finding for finding in findings if finding.id not in known]
     for finding in findings:
         if finding not in brought:
-            print(f"Already on the base, and not this change's to fix: {finding}")
+            # Seen on the pull request, because it may lean on the crate more than
+            # the base does. That does not fail it: the advisory is the base's.
+            annotate("warning", f"Already on the base, so it does not fail this change: {finding}")
     for finding in brought:
         annotate("error", f"This change brings {finding}")
     if not brought:
@@ -298,6 +301,10 @@ def open_issue() -> dict | None:
     return None
 
 
+def link_to_epic(issue: dict) -> None:
+    github("POST", f"issues/{EPIC}/sub_issues", {"sub_issue_id": issue["id"]})
+
+
 def keep_issue(findings: list[Finding]) -> None:
     issue = open_issue()
     if issue is None:
@@ -310,12 +317,12 @@ def keep_issue(findings: list[Finding]) -> None:
             "labels": [LABEL],
         })
         print(f"Opened {issue['html_url']}")
-        github("POST", f"issues/{EPIC}/sub_issues", {"sub_issue_id": issue["id"]})
+        link_to_epic(issue)
         return
 
     comments = f"issues/{issue['number']}/comments"
     if not findings:
-        github("POST", comments, {"body": "The daily audit finds no open advisory on `main`."})
+        github("POST", comments, {"body": "The audit finds no open advisory on `main` any more."})
         github("PATCH", f"issues/{issue['number']}",
                {"state": "closed", "state_reason": "completed"})
         print(f"Closed {issue['html_url']}")
@@ -331,6 +338,9 @@ def keep_issue(findings: list[Finding]) -> None:
     # GitHub may hand the text back with its own line ends.
     if body.split() != issue["body"].split():
         github("PATCH", f"issues/{issue['number']}", {"body": body})
+    if not issue.get("parent_issue_url"):
+        # The run that opened it failed in between.
+        link_to_epic(issue)
     print(f"{issue['html_url']} says what the audit found")
 
 

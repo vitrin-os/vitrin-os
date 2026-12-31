@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# Check `main` for RustSec advisories once a day, and keep one open issue of
-# what is found (issue #422).
+# Check `main` for RustSec advisories once a day and whenever its dependencies
+# change, and keep one open issue of what is found (issue #422).
 #
 # WHY THIS IS NOT IN ci.yml
 # -------------------------
@@ -33,7 +33,12 @@ on:
   # published hole in the trusted core without being told.
   schedule:
     - cron: "37 5 * * *"
-  # On demand: after changing a dependency or deny.toml on main.
+  # A commit on main that moved a dependency: the issue follows a fix at once,
+  # and what no pull request was asked about (a direct push, a base branch
+  # changed after its check) does not wait for the night.
+  push:
+    branches: [main]
+    paths: ["**/Cargo.toml", "Cargo.lock", "deny.toml"]
   workflow_dispatch:
 
 permissions: {}

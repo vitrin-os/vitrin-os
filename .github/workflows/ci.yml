@@ -83,8 +83,8 @@ name: CI
 #                 blanket allow), licences derived from the NOTICE path map,
 #                 sources, and advisories. Blocking, like codegen-diff. A
 #                 pull request fails only for an advisory it brings; the ones
-#                 already on main are .github/workflows/dependency-audit.yml's,
-#                 once a day (issue #422).
+#                 already on main are .github/workflows/dependency-audit.yml's
+#                 (issue #422).
 #   workflow-lint actionlint and zizmor over every workflow, and
 #                 .github/workflows/actions.lock against the actions they
 #                 call: a `uses:` the lock does not hold is a red build.
@@ -899,13 +899,12 @@ jobs:
     # an unchanged tree moves by itself. Run bare here, it turned every open
     # pull request red on the day an advisory was published for a crate already
     # in the graph (issue #422). So a pull request is compared with its base and
-    # answers only for what it adds, and `main` is checked once a day by
-    # dependency-audit.yml, which keeps an issue of what it finds. A push to
-    # `main` is not asked here: the daily run answers for it, a commit that no
-    # pull request carried included. The response to an advisory is the same in
-    # both places: an `[advisories] ignore` entry in deny.toml carrying a
-    # reachability argument and an exit condition, which is a reviewable
-    # decision, or a dependency change, which is a fix.
+    # answers only for what it adds. `main` is dependency-audit.yml's, once a
+    # day and on every push that moves a dependency, and it keeps an issue of
+    # what it finds; so a push to `main` is not asked here. The response to an
+    # advisory is the same in both places: an `[advisories] ignore` entry in
+    # deny.toml carrying a reachability argument and an exit condition, which is
+    # a reviewable decision, or a dependency change, which is a fix.
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1

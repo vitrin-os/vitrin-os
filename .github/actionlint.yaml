@@ -1,0 +1,5 @@
+# actionlint 1.7.12 is older than this runner image and calls the label
+# unknown. Delete the entry once a release knows it.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04

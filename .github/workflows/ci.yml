@@ -82,6 +82,9 @@ name: CI
 #                 advisories, bans (an itemised multiple-versions decision,
 #                 not a blanket allow), licences derived from the NOTICE
 #                 path map, and sources. Blocking, like codegen-diff.
+#   workflow-lint actionlint and zizmor over every workflow, and
+#                 .github/workflows/actions.lock against the actions they
+#                 call: a `uses:` the lock does not hold is a red build.
 #   drm-compile-check
 #                 COMPILE ONLY: the bare-metal DRM/KMS backend (WS-E.3.2,
 #                 issue #218) type-checked with `--features drm-backend`
@@ -946,6 +949,63 @@ jobs:
         # slices in the `rust` job.
         run: cargo deny check
 
+  workflow-lint:
+    name: workflow-lint (actionlint, zizmor, the actions lock)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    # Reads every workflow, not only this one. Blocking, and red only for what
+    # the change itself did: zizmor runs without its online audits, and the
+    # lock is compared with the actions' own repositories only when the change
+    # touches .github/. An action whose tag moved, or that got an advisory, is
+    # not the fault of a pull request about something else. The runner checks
+    # the lock again when any job starts.
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          # A pull request's merge commit and its first parent, the base.
+          fetch-depth: 2
+
+      - name: actionlint (and shellcheck over every `run:`)
+        # By digest: the lock covers actions, not images. The image brings its
+        # own shellcheck. .github/actionlint.yaml is its configuration.
+        uses: docker://rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 # 1.7.12
+        with:
+          args: -color
+
+      - name: zizmor
+        if: always()
+        uses: zizmorcore/zizmor-action@v0.9.2
+        with:
+          version: "1.33.1"
+          online-audits: false
+          # Findings go to this log and this job's result. Code scanning would
+          # need a token that can write security events.
+          advanced-security: false
+
+      - name: Choose how far to check actions.lock
+        # `--fail-on-warning` because a container image without a digest is
+        # only a warning, and neither linter reports one.
+        id: lock
+        if: always()
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          mode=--verify-local
+          if [ "$EVENT" = pull_request ] && ! git diff --quiet HEAD^1 HEAD -- .github; then
+            mode="--verify --fail-on-warning"
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+      - name: actions.lock names every action the workflows call
+        if: always()
+        uses: github/gh-actions-lock@verify/v0.5.1
+        with:
+          args: ${{ steps.lock.outputs.mode }}
+
   drm-compile-check:
     name: drm-compile-check (COMPILE ONLY - no display controller is touched)
     runs-on: ubuntu-26.04
@@ -1165,11 +1225,13 @@ jobs:
         timeout-minutes: 8
         run: |
           [ ! -e /dev/kvm ] || sudo chmod 666 /dev/kvm
+          modules="$KERNEL_ROOT/usr/lib/modules/$KERNEL_RELEASE"
+          [ -d "$modules" ] || modules="$KERNEL_ROOT/lib/modules/$KERNEL_RELEASE"
           python3 tests/drm-vm/run.py \
             --core-bin target/release/vitrind \
             --shim-bin "${RUNNER_TEMP}/shim-build/vitrin-shim" \
             --kernel "$KERNEL_ROOT/boot/vmlinuz-$KERNEL_RELEASE" \
-            --modules "$(ls -d "$KERNEL_ROOT"/{usr/,}lib/modules/"$KERNEL_RELEASE" 2>/dev/null | head -n 1)"
+            --modules "$modules"
 
       - name: Upload the screens and the guest's console
         if: always()
@@ -3496,6 +3558,7 @@ jobs:
             echo ""
             echo "| key | value |"
             echo "|---|---|"
+            # shellcheck disable=SC2016 # Markdown backticks, not a command
             sed -n 's/^RESULT \([^=]*\)=\(.*\)$/| `\1` | `\2` |/p' "$results" 2>/dev/null
             echo ""
           } >> "$GITHUB_STEP_SUMMARY"

@@ -165,6 +165,12 @@ Four decisions this task settled (issue #35 listed the first two as open):
   the scroll of a frame that also has a motion (`seat.h`). `mock_core.c` writes
   consecutive script events in one socket write so "arrived together" is a
   fact in the test rather than a race with the scheduler.
+- **A scroll waits for the move before it.** Firefox judges a wheel turn it
+  reads together with a move at the place the pointer had before the move, so
+  an agent's first move and scroll often scrolled nothing. A scroll that follows
+  a move is held, with everything behind it, until the app has answered an
+  `xdg_wm_base.ping` sent after the move, for at most a second (`seat.h`,
+  acceptance check **L**).
 - **What the generated keymap suppresses, and what `text` refuses to send.**
   The normative modifier-suppression rule ("modifiers already applied are
   never applied twice") needs **two** xkbcommon mechanisms neutralised, and

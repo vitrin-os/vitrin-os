@@ -35,6 +35,7 @@
 #include <wlr/types/wlr_relative_pointer_v1.h>
 #include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_seat.h>
+#include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/box.h>
 #include <wlr/util/log.h>
 
@@ -789,6 +790,7 @@ static void replay_motion(struct vitrin_seat_replay *r, struct vitrin_origin ori
 		double sy = ly - r->surface_oy;
 		wlr_seat_pointer_notify_motion(s->seat, now_msec(), sx, sy);
 		r->frame_pending = true;
+		r->moved = true;
 		r->delivered[VITRIN_SHIM_SEAT_EVT_MOTION_OPCODE]++;
 		trace(r, origin, "motion", true, "grab",
 			"view=%.3f,%.3f surface=%.3f,%.3f", vx, vy, sx, sy);
@@ -840,6 +842,7 @@ static void replay_motion(struct vitrin_seat_replay *r, struct vitrin_origin ori
 		wlr_seat_pointer_notify_motion(s->seat, now_msec(), sx, sy);
 		r->frame_pending = true;
 	}
+	r->moved = true;
 	r->delivered[VITRIN_SHIM_SEAT_EVT_MOTION_OPCODE]++;
 	trace(r, origin, "motion", true, surface != focused ? "enter" : "ok",
 		"view=%.3f,%.3f surface=%.3f,%.3f", vx, vy, sx, sy);
@@ -1545,11 +1548,159 @@ static void replay_reveal_node(struct vitrin_seat_replay *r, struct vitrin_origi
 
 /* ---- the entry point -------------------------------------------------- */
 
-/* THE replay entry point (seat.h, B2 argument 1): the origin tag is
+static void replay_frame(struct vitrin_shim *s, const uint8_t *frame, size_t len);
+
+/* ---- a scroll after a move (seat.h, A SCROLL WAITS FOR THE MOVE) ---- */
+
+static void hold_end(struct vitrin_seat_replay *r) {
+	if (r->hold_logger != NULL) {
+		wl_protocol_logger_destroy(r->hold_logger);
+		r->hold_logger = NULL;
+	}
+	if (r->hold_idle != NULL) {
+		wl_event_source_remove(r->hold_idle);
+		r->hold_idle = NULL;
+	}
+	if (r->hold_timer != NULL) {
+		wl_event_source_timer_update(r->hold_timer, 0);
+	}
+	r->holding = false;
+}
+
+/* Keep one wire frame for later, as the bytes the core sent: its origin tag
+ * is read from them when it is replayed, as any other's is. */
+static bool hold_frame(struct vitrin_seat_replay *r, const uint8_t *frame, size_t len) {
+	size_t need = r->held_len + sizeof(len) + len;
+	if (need > VITRIN_SEAT_MAX_HELD) {
+		return false;
+	}
+	if (need > r->held_cap) {
+		size_t cap = need * 2;
+		uint8_t *grown = realloc(r->held, cap);
+		if (grown == NULL) {
+			return false;
+		}
+		r->held = grown;
+		r->held_cap = cap;
+	}
+	memcpy(r->held + r->held_len, &len, sizeof(len));
+	memcpy(r->held + r->held_len + sizeof(len), frame, len);
+	r->held_len = need;
+	return true;
+}
+
+/* Replay what was held, in order. A scroll in it that follows a move in it
+ * starts the next hold, and what is behind that one is held on. */
+static void hold_release(struct vitrin_seat_replay *r) {
+	struct vitrin_shim *s = r->shim;
+	hold_end(r);
+	r->moved = false;
+	uint8_t *held = r->held;
+	size_t held_len = r->held_len;
+	r->held = NULL;
+	r->held_len = r->held_cap = 0;
+	for (size_t at = 0; at < held_len;) {
+		size_t len;
+		memcpy(&len, held + at, sizeof(len));
+		at += sizeof(len);
+		vitrin_seat_handle_event(s, held + at, len);
+		at += len;
+	}
+	free(held);
+	vitrin_seat_frame_boundary(s);
+}
+
+static void on_hold_idle(void *data) {
+	struct vitrin_seat_replay *r = data;
+	r->hold_idle = NULL; /* an idle source is gone once it has run */
+	hold_release(r);
+}
+
+static int on_hold_timeout(void *data) {
+	struct vitrin_seat_replay *r = data;
+	if (r->holding) {
+		wlr_log(WLR_INFO, "seat-replay: the app did not answer a ping within %d ms; "
+				  "the scroll it held back goes out", VITRIN_SEAT_HOLD_MS);
+		hold_release(r);
+	}
+	return 0;
+}
+
+/* wlroots takes the pong and tells no one, so it is seen here, as it comes in.
+ * The logger exists only while a scroll is held. */
+static void on_hold_message(void *data, enum wl_protocol_logger_type direction,
+		const struct wl_protocol_logger_message *m) {
+	struct vitrin_seat_replay *r = data;
+	if (direction != WL_PROTOCOL_LOGGER_REQUEST || r->hold_idle != NULL ||
+			strcmp(wl_resource_get_class(m->resource), "xdg_wm_base") != 0 ||
+			strcmp(m->message->name, "pong") != 0 ||
+			wl_resource_get_client(m->resource) != r->hold_client ||
+			m->arguments[0].u != r->hold_serial) {
+		return;
+	}
+	/* Not from in here: the logger may not be destroyed while it is called. */
+	r->hold_idle = wl_event_loop_add_idle(r->shim->loop, on_hold_idle, r);
+}
+
+/* Ping the app under the pointer and hold what comes until it answers. False
+ * when it cannot be asked: the scroll then goes out at once. */
+static bool hold_begin(struct vitrin_seat_replay *r) {
+	struct vitrin_shim *s = r->shim;
+	struct wlr_surface *focused = s->seat->pointer_state.focused_surface;
+	struct wlr_xdg_surface *xdg = focused == NULL ? NULL :
+		wlr_xdg_surface_try_from_wlr_surface(wlr_surface_get_root_surface(focused));
+	if (xdg == NULL || xdg->client == NULL || xdg->client->resource == NULL) {
+		return false;
+	}
+	if (r->hold_timer == NULL) {
+		r->hold_timer = wl_event_loop_add_timer(s->loop, on_hold_timeout, r);
+	}
+	if (r->hold_timer == NULL) {
+		return false;
+	}
+	r->hold_logger = wl_display_add_protocol_logger(s->display, on_hold_message, r);
+	if (r->hold_logger == NULL) {
+		return false;
+	}
+	vitrin_seat_frame_boundary(s); /* the move is whole before the ping */
+	r->hold_client = xdg->client->client;
+	/* A serial of its own, not wlr_xdg_surface_ping's: that one sends nothing
+	 * while an earlier ping is out, and an answer to an earlier one says
+	 * nothing about this move. wlroots ignores a pong it did not ask for. */
+	r->hold_serial = wl_display_next_serial(s->display);
+	xdg_wm_base_send_ping(xdg->client->resource, r->hold_serial);
+	wl_event_source_timer_update(r->hold_timer, VITRIN_SEAT_HOLD_MS);
+	r->holding = true;
+	return true;
+}
+
+void vitrin_seat_handle_event(struct vitrin_shim *s, const uint8_t *frame, size_t len) {
+	struct vitrin_seat_replay *r = &s->replay;
+	vitrin_frame_header_t hdr;
+	if (!r->holding && r->moved && r->keyboard != NULL &&
+			vitrin_frame_header_decode(frame, len, &hdr) == VITRIN_DECODE_OK &&
+			hdr.opcode == VITRIN_SHIM_SEAT_EVT_SCROLL_OPCODE) {
+		hold_begin(r);
+	}
+	if (r->holding) {
+		if (hold_frame(r, frame, len)) {
+			return;
+		}
+		wlr_log(WLR_ERROR, "seat-replay: no room to hold more input behind a scroll; "
+				   "it goes out before the app has answered");
+		hold_release(r);
+		if (r->holding && hold_frame(r, frame, len)) {
+			return; /* a later scroll in it is being held now */
+		}
+	}
+	replay_frame(s, frame, len);
+}
+
+/* THE replay step (seat.h, B2 argument 1): the origin tag is
  * constructed here, from a decoder-validated wire value, and immediately
  * handed to a replay helper as a mandatory by-value parameter. Every helper
  * above is static, so this is the only way input can enter the app. */
-void vitrin_seat_handle_event(struct vitrin_shim *s, const uint8_t *frame, size_t len) {
+static void replay_frame(struct vitrin_shim *s, const uint8_t *frame, size_t len) {
 	struct vitrin_seat_replay *r = &s->replay;
 	vitrin_frame_header_t hdr;
 	if (vitrin_frame_header_decode(frame, len, &hdr) != VITRIN_DECODE_OK) {
@@ -1816,6 +1967,14 @@ bool vitrin_seat_init(struct vitrin_shim *s) {
 
 void vitrin_seat_finish(struct vitrin_shim *s) {
 	struct vitrin_seat_replay *r = &s->replay;
+	hold_end(r);
+	if (r->hold_timer != NULL) {
+		wl_event_source_remove(r->hold_timer);
+		r->hold_timer = NULL;
+	}
+	free(r->held);
+	r->held = NULL;
+	r->held_len = r->held_cap = 0;
 	if (r->keyboard != NULL) {
 		wlr_log(WLR_INFO,
 			"seat replay down: motion=%llu button=%llu scroll=%llu key=%llu text=%llu "

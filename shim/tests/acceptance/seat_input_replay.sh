@@ -55,6 +55,9 @@
 #         (K) pointer events that arrive in one wire batch share one
 #             `wl_pointer.frame`; ones that do not, do not. A scroll shares
 #             one with scrolls only.
+#         (L) a scroll that follows a move goes out only once the app has
+#             answered a ping sent after the move, and what follows it waits
+#             behind it; an app that never answers still gets all of it.
 #
 # Requires: vitrin-shim, mock-core, input-echo-client (all built by
 # `meson compile -C build`); gtk-entry-probe for (C), which is built only
@@ -757,6 +760,39 @@ want="motion frame axis axis frame motion button button frame "
 [[ "$groups" == *"$want" ]] \
 	|| fail "[k3] a move, two scrolls, a move and a click in one wire batch came as: $groups"
 ok "in one batch, scrolls and other pointer events take a frame each"
+
+echo
+echo "== (L) a scroll waits until the app has read the move before it =="
+# Firefox judges a wheel turn it reads together with a move at the place before
+# the move (seat.h). The move here is the pointer's first, the case that lost
+# the turn, and the second scroll follows no move, so it waits for nothing.
+cat >"$RUNTIME_DIR/l.script" <<EOF
+delay 400
+motion 100 100 emulated
+scroll vertical -120 emulated
+button 272 pressed emulated
+button 272 released emulated
+key 0x61 pressed emulated
+key 0x61 released emulated
+delay 1600
+scroll vertical -120 emulated
+delay 400
+EOF
+order() {
+	sed -n 's/^IN \(ping\|pointer_enter\|pointer_axis\|pointer_button\|key\)\( .*\)\{0,1\}$/\1/p' "$APP_LOG" \
+		| tr '\n' ' '
+}
+want="pointer_enter ping pointer_axis pointer_button pointer_button key key pointer_axis "
+run_scenario l "$RUNTIME_DIR/l.script" timeout 12 "$ECHO_CLIENT" --run-ms 4000 --inset "$INSET"
+[[ "$(order)" == "$want" ]] || fail "[l] expected: $want
+saw: $(order)"
+grep -q 'did not answer a ping' "$SHIM_LOG" && fail "[l] the shim did not see the app's answer"
+ok "a scroll after a move goes out behind the app's answer, and the rest behind it"
+run_scenario l2 "$RUNTIME_DIR/l.script" timeout 12 "$ECHO_CLIENT" --run-ms 4000 --inset "$INSET" --no-pong
+[[ "$(order)" == "$want" ]] || fail "[l2] with an app that answers no ping, expected: $want
+saw: $(order)"
+grep -q 'did not answer a ping' "$SHIM_LOG" || fail "[l2] the shim never gave up waiting"
+ok "an app that answers no ping gets the same events, in the same order"
 
 echo
 echo "PASS: all P1.6.3 seat-input-replay acceptance checks green"

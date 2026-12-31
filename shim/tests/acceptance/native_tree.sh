@@ -29,7 +29,7 @@
 #       decline every time: the client bound version 1, which has no such
 #       event, and sees nothing of it.
 #
-#   (B) THE REFUSALS. Twenty-seven malformed requests, each on a connection
+#   (B) THE REFUSALS. Twenty-eight malformed requests, each on a connection
 #       of its own whose surface is the front toplevel's, each answered with
 #       the protocol error page 15 names (`BAD ... result=ok`), and none of
 #       them reaching the core. Then one more connection sets a good tree and
@@ -268,14 +268,17 @@ $(grep '^semantic-rows' "$LEDGER")"
 ok "rows of a version 1 client's tree were declined every time, and the client saw nothing"
 
 ASK=()
-echo "== (B) twenty-seven malformed requests: each refused on the app, none upstream =="
+echo "== (B) twenty-eight malformed requests: each refused on the app, none upstream =="
 run_scenario bad --bad
 grep -q '^SUMMARY status=done' "$APP_LOG" || fail "the refusals were not as page 15 names them:
 $(grep -E '^(BAD .*result=wrong|SUMMARY|FAIL)' "$APP_LOG")
 $(dump)"
 n_bad="$(grep -c '^BAD .*result=ok' "$APP_LOG")"
-(( n_bad == 27 )) || fail "expected 27 refused cases, saw $n_bad"
+(( n_bad == 28 )) || fail "expected 28 refused cases, saw $n_bad"
 ok "all $n_bad refused with the protocol error page 15 names"
+[[ "$(grep -c '^semantic-tree: .*outcome=refused error=no_surface ' "$LEDGER")" == 1 ]] || fail "the ledger does not \
+name the one no_surface:
+$(dump)"
 
 good="$(field "$(grep '^GOOD ' "$APP_LOG")" digest)"
 empty="$(field "$(grep '^EMPTY ' "$APP_LOG")" digest)"

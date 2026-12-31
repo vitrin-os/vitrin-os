@@ -442,8 +442,16 @@ class RealLaunch(IntegrationTest):
             conn = core.connect()
             grant = whole_realm_grant(conn, verbs=("realm.launch",), realm=TEMPLATE)
 
+            def descriptors() -> dict[int, str]:
+                return fd_targets_of(core.pid)
+
             def settled() -> bool:
-                return len(children_of(core.pid)) == 1
+                # The process first, then the core's record of it: a realm is
+                # dead a moment before the core has reaped it and closed what
+                # it held, and that includes the realm's lock.
+                return len(children_of(core.pid)) == 1 and not any(
+                    f"/{TEMPLATE}." in target for target in descriptors().values()
+                )
 
             def launch(count: int) -> None:
                 done = 0
@@ -456,9 +464,13 @@ class RealLaunch(IntegrationTest):
 
             # A few first, so whatever the core opens lazily is open.
             launch(3)
-            before = fd_targets_of(core.pid)
+            before = descriptors()
             launch(launches)
-            after = fd_targets_of(core.pid)
+            # Waited for, not read once: the record's descriptors are not all
+            # closed in one instant. A leaked one is still there at the end.
+            deadline = time.monotonic() + 5.0
+            while len(after := descriptors()) > len(before) and time.monotonic() < deadline:
+                time.sleep(0.05)
             self.assertLessEqual(
                 len(after), len(before),
                 f"{launches} realms that exited left descriptors in the core: {after}",

@@ -590,7 +590,7 @@ static int run_sequence(void) {
 /* ==== --bad ========================================================== */
 
 enum bad_kind { BAD_TREE, BAD_FORMAT, BAD_UNSEALED, BAD_SHORT, BAD_NOT_MEMFD, BAD_TOO_LARGE,
-	BAD_EXISTS };
+	BAD_NO_SURFACE, BAD_EXISTS };
 
 struct bad_case {
 	const char *name;
@@ -600,6 +600,7 @@ struct bad_case {
 };
 
 #define SURF "vitrin_semantic_surface_v1"
+#define E_SURFACE VITRIN_SEMANTIC_SURFACE_V1_ERROR_NO_SURFACE
 #define E_FORMAT VITRIN_SEMANTIC_SURFACE_V1_ERROR_INVALID_FORMAT
 #define E_FD VITRIN_SEMANTIC_SURFACE_V1_ERROR_INVALID_FD
 #define E_TREE VITRIN_SEMANTIC_SURFACE_V1_ERROR_INVALID_TREE
@@ -631,6 +632,7 @@ static const struct bad_case bad_cases[] = {
 	{"two_parents", BAD_TREE, SURF, E_TREE},
 	{"root_is_child", BAD_TREE, SURF, E_TREE},
 	{"cycle", BAD_TREE, SURF, E_TREE},
+	{"no_surface", BAD_NO_SURFACE, SURF, E_SURFACE},
 	{"exists", BAD_EXISTS, "vitrin_semantic_manager_v1",
 		VITRIN_SEMANTIC_MANAGER_V1_ERROR_SURFACE_EXISTS},
 };
@@ -814,6 +816,17 @@ static bool run_bad(const struct bad_case *c) {
 		}
 		break;
 	}
+	case BAD_NO_SURFACE:
+		/* A good tree, on an object that outlived its surface. The surface's
+		 * role objects go first, as xdg-shell requires. */
+		tree_window(&t, "x", false);
+		fd = memfd_with(t.p, t.len, true);
+		size = (uint32_t)t.len;
+		xdg_toplevel_destroy(a.toplevel);
+		xdg_surface_destroy(a.xdg_surface);
+		wl_surface_destroy(a.surface);
+		a.surface = NULL;
+		break;
 	case BAD_EXISTS:
 		vitrin_semantic_manager_v1_get_semantic_surface(a.manager, a.surface);
 		break;
@@ -823,7 +836,9 @@ static bool run_bad(const struct bad_case *c) {
 		close(fd);
 	}
 	free(t.p);
-	wl_surface_commit(a.surface);
+	if (a.surface != NULL) {
+		wl_surface_commit(a.surface);
+	}
 	return refused(&a, c->name, c->want_iface, c->want_code);
 }
 

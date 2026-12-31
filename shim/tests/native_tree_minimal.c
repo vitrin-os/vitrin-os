@@ -4,7 +4,7 @@
  * or tests/semantic_client.c, and meson holds it to at most 300 lines.
  * SPDX-License-Identifier: MPL-2.0
  * Contract (tests/acceptance/native_tree.sh's header): --sequence --out FILE runs
- * seven commits; --bad --out FILE runs the page's 27 set_tree cases (section 3),
+ * seven commits; --bad --out FILE runs the page's 28 set_tree cases (section 3),
  * then a good tree and its destroy. Digests: FNV-1a 64 of the payload. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -195,7 +195,7 @@ static int sequence(FILE *out) {
 }
 
 /* ---- --bad: the page's section 3, one connection per case --------------- */
-static const struct { const char *name; int manager; uint32_t code; } BAD[27] = {
+static const struct { const char *name; int manager; uint32_t code; } BAD[28] = {
 	{ "second-surface", 1, 0 }, { "format-zero", 0, 1 }, { "format-two", 0, 1 },
 	{ "fd-pipe", 0, 2 }, { "fd-unsealed", 0, 2 }, { "fd-no-write-seal", 0, 2 }, { "fd-short", 0, 2 },
 	{ "magic", 0, 3 }, { "header-format", 0, 3 }, { "over-16mib", 0, 3 }, { "trailing-byte", 0, 3 },
@@ -204,6 +204,7 @@ static const struct { const char *name; int manager; uint32_t code; } BAD[27] = 
 	{ "states-descending", 0, 3 }, { "state-unknown", 0, 3 }, { "role-unknown", 0, 3 },
 	{ "name-not-utf8", 0, 3 }, { "name-too-long", 0, 3 }, { "property-unknown", 0, 3 },
 	{ "confidence", 0, 3 }, { "key-duplicate", 0, 3 }, { "synthetic", 0, 3 },
+	{ "surface-destroyed", 0, 0 },
 };
 
 /* Send case i's request on the window connect_window made. */
@@ -236,6 +237,7 @@ static void send_bad(int i) {
 		btn->np = 3; btn->pr[0] = name; btn->pr[1] = zero; btn->pr[2] = key; break;
 	case 25: btn->pr[1].v = "a"; break;
 	case 26: btn->ns = 1; btn->st[0] = 0x8001; break;
+	case 27: xdg_toplevel_destroy(C.top), xdg_surface_destroy(C.xs), wl_surface_destroy(C.s); break;
 	}
 	encode(&t, n, count, root);
 	if (i == 7) t.p[3] = 'X';                               /* VTRX */
@@ -253,7 +255,7 @@ static void send_bad(int i) {
 
 static int bad(FILE *out) {
 	int ok = 1;
-	for (int i = 0; i < 27; i++) {
+	for (int i = 0; i < 28; i++) {
 		connect_window(), send_bad(i), wl_display_roundtrip(C.d);
 		const struct wl_interface *iface = NULL; uint32_t id = 0, code = 0;
 		if (wl_display_get_error(C.d) == EPROTO) code = wl_display_get_protocol_error(C.d, &iface, &id);

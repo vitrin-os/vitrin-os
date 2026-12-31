@@ -10298,8 +10298,7 @@ mod tests {
 
         fn recv(&mut self, rig: &mut Rig) -> vitrin_ipc::Message {
             rig.pump(Duration::from_millis(60));
-            let msg = self.link().recv_message().expect("the core has said it");
-            msg.expect("the core keeps the link")
+            recv_pumped(rig, self.link()).expect("the core keeps the link")
         }
 
         /// The next thing the core says that is not a lookup.
@@ -10376,7 +10375,7 @@ mod tests {
         let mut client = egress_petitioner(rig, expiry_ms, persistence);
         let ask = proxy.hear_lookup(rig);
         proxy.answer_lookup(rig, ask, "example.com");
-        assert_eq!(await_resolution(&mut client), Outcome::Granted);
+        assert_eq!(await_resolution(rig, &mut client), Outcome::Granted);
         let endpoint = NetEndpoint {
             host: "example.com".into(),
             port: 443,
@@ -10440,8 +10439,8 @@ mod tests {
         }
     }
 
-    fn expect_egress_refusal(client: &mut Connection, code: Refusal) {
-        let msg = client.recv_message().unwrap().expect("a refusal");
+    fn expect_egress_refusal(rig: &mut Rig, client: &mut Connection, code: Refusal) {
+        let msg = recv_pumped(rig, client).expect("a refusal");
         let (id, refused) = vitrin_grant::events::Refused::decode(&msg.bytes, msg.fd).unwrap();
         assert_eq!((id, refused.verb, refused.code), (4, Verb::EGRESS, code));
     }
@@ -10489,7 +10488,7 @@ mod tests {
             ToCore::Connected { ask: first },
             Some(theirs.as_fd()),
         );
-        let msg = client.recv_message().unwrap().expect("a connected");
+        let msg = recv_pumped(&mut rig, &mut client).expect("a connected");
         let (_, event) = vitrin_protocol::generated::vitrin_egress::events::Connected::decode(
             &msg.bytes, msg.fd,
         )
@@ -10507,7 +10506,7 @@ mod tests {
         };
         assert!(rig.host.runtime.kernel.grants.revoke(row));
         assert_eq!(proxy.hear(&mut rig), ToProxy::Ended { grant });
-        expect_egress_refusal(&mut client, Refusal::Revoked);
+        expect_egress_refusal(&mut rig, &mut client, Refusal::Revoked);
 
         // The proxy had it connected by then. Nobody gets it, and the link
         // is none the worse.
@@ -10603,7 +10602,7 @@ mod tests {
             let decision = Decision { petition, choice };
             grab.borrow_mut().queue_decision(decision);
             rig.pump(Duration::from_millis(200));
-            await_resolution_at(&mut client, grant)
+            await_resolution_at(rig, &mut client, grant)
         };
 
         let denied = answer(&mut rig, &mut proxy, 4, Choice::Deny);
@@ -10670,7 +10669,7 @@ mod tests {
         }
         let grant = row.as_u64();
         assert_eq!(proxy.hear(&mut rig), ToProxy::Ended { grant });
-        expect_egress_refusal(&mut client, Refusal::Revoked);
+        expect_egress_refusal(&mut rig, &mut client, Refusal::Revoked);
         let panel = rig.host.runtime.kernel.grants_panel.as_ref();
         assert_eq!(panel.expect("still up").rows().count(), 0);
 
@@ -10713,10 +10712,10 @@ mod tests {
         connected(&mut proxy, &mut rig, slow);
         rig.pump(Duration::from_millis(60));
         for _ in 0..crate::egress::MAX_OPENING {
-            let msg = client.recv_message().unwrap().expect("a connected");
+            let msg = recv_pumped(&mut rig, &mut client).expect("a connected");
             assert!(msg.fd.is_some());
         }
-        expect_egress_refusal(&mut client, Refusal::Internal);
+        expect_egress_refusal(&mut rig, &mut client, Refusal::Internal);
 
         // They come out of the principals' share of the table as well.
         rig.host.runtime.principal_fd_ceiling = 3;
@@ -10726,7 +10725,7 @@ mod tests {
         };
         connected(&mut proxy, &mut rig, ask);
         rig.pump(Duration::from_millis(60));
-        expect_egress_refusal(&mut client, Refusal::Internal);
+        expect_egress_refusal(&mut rig, &mut client, Refusal::Internal);
     }
 
     /// The clock ends a grant as surely as a revocation, and the proxy hears
@@ -10770,9 +10769,9 @@ mod tests {
 
         proxy.link = None;
         rig.pump(Duration::from_millis(60));
-        expect_egress_refusal(&mut client, Refusal::Internal);
+        expect_egress_refusal(&mut rig, &mut client, Refusal::Internal);
         request_connect(&mut rig, &mut client);
-        expect_egress_refusal(&mut client, Refusal::Internal);
+        expect_egress_refusal(&mut rig, &mut client, Refusal::Internal);
 
         let before = proxy.realm;
         proxy.accept(&mut rig);
@@ -10819,11 +10818,11 @@ mod tests {
             assert_eq!(proxy.lookups, looked_up, "an address leads to itself");
         }
         request_connect_to(&mut rig, &mut client, &b);
-        expect_egress_refusal(&mut client, Refusal::NotGranted);
+        expect_egress_refusal(&mut rig, &mut client, Refusal::NotGranted);
         request_connect(&mut rig, &mut client);
         let ask = proxy.hear_lookup(&mut rig);
         proxy.answer_lookup(&mut rig, ask, "example.com");
-        expect_egress_refusal(&mut client, Refusal::NotGranted);
+        expect_egress_refusal(&mut rig, &mut client, Refusal::NotGranted);
 
         // Of a name that leads to both, only the pinned one is connected to.
         proxy.zone.insert("example.com", vec![B, A]);
@@ -10891,12 +10890,18 @@ mod tests {
         let ask = proxy.hear_lookup(&mut rig);
         let reason = Failure::ResolutionFailed;
         proxy.say(&mut rig, ToCore::Failed { ask, reason }, None);
-        assert_eq!(await_resolution(&mut client), Outcome::Unavailable);
+        assert_eq!(
+            await_resolution(&mut rig, &mut client),
+            Outcome::Unavailable
+        );
 
         // And one with no proxy at all has no one to wait for.
         rig.host.runtime.kernel.egress = Egress::new(None);
         let mut client = egress_petitioner(&mut rig, 0, Persistence::WhileRunning);
-        assert_eq!(await_resolution(&mut client), Outcome::Unavailable);
+        assert_eq!(
+            await_resolution(&mut rig, &mut client),
+            Outcome::Unavailable
+        );
     }
 
     /// The end of a use's lookup is the use's: a name with no address fails as
@@ -10927,7 +10932,7 @@ mod tests {
         let ask = proxy.hear_lookup(&mut rig);
         proxy.say(&mut rig, ToCore::Failed { ask, reason }, None);
         rig.pump(Duration::from_millis(60));
-        let msg = client.recv_message().unwrap().expect("a connect_failed");
+        let msg = recv_pumped(&mut rig, &mut client).expect("a connect_failed");
         let (_, failed) = vitrin_protocol::generated::vitrin_egress::events::ConnectFailed::decode(
             &msg.bytes, msg.fd,
         )
@@ -10936,7 +10941,7 @@ mod tests {
         request_connect(&mut rig, &mut client);
         let ask = proxy.hear_lookup(&mut rig);
         proxy.say(&mut rig, ToCore::Faulted { ask }, None);
-        expect_egress_refusal(&mut client, Refusal::Internal);
+        expect_egress_refusal(&mut rig, &mut client, Refusal::Internal);
 
         let entries = rig.entries();
         let uses = crate::recorder::tests::of_kind(&entries, "use_decision");
@@ -10980,7 +10985,47 @@ mod tests {
 
     /// A client that speaks the wire the way an agent does.
     fn agent(socket: &std::path::Path) -> Connection {
-        Connection::connect(socket).expect("connect to the core socket")
+        let client = Connection::connect(socket).expect("connect to the core socket");
+        // [`recv_pumped`] is how a test reads. This is for one that reads by
+        // itself: it fails where it would have hung the run.
+        rustix::net::sockopt::set_socket_timeout(
+            &client,
+            rustix::net::sockopt::Timeout::Recv,
+            Some(Duration::from_secs(5)),
+        )
+        .expect("bound the client's reads");
+        client
+    }
+
+    /// The next frame the core sends `client`, running the loop until it
+    /// comes; `None` once the core has hung up.
+    ///
+    /// The core runs on this thread, so a read that blocks stops the only
+    /// thing that could answer it. A pump of a fixed length before the read
+    /// is no way out: on a loaded machine it ends before the reply is
+    /// written, and the read then waits for ever.
+    fn recv_pumped(rig: &mut Rig, client: &mut Connection) -> Option<vitrin_ipc::Message> {
+        let turn = Duration::from_millis(5);
+        rustix::net::sockopt::set_socket_timeout(
+            &*client,
+            rustix::net::sockopt::Timeout::Recv,
+            Some(turn),
+        )
+        .expect("bound the client's reads");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match client.recv_message() {
+                Ok(next) => return next,
+                Err(vitrin_ipc::TransportError::Io(e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("client receive: {e}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the core sent this client nothing for 30 s"
+            );
+            rig.pump(turn);
+        }
     }
 
     fn send_preamble(client: &mut Connection) {
@@ -11022,22 +11067,18 @@ mod tests {
             .expect("request_grant");
     }
 
-    /// Read frames until a `vitrin_grant.resolved` arrives, returning its
-    /// outcome. Blocking: every caller has already pumped the loop long
-    /// enough that the bytes are in the socket.
-    fn await_resolution(client: &mut Connection) -> Outcome {
-        await_resolution_at(client, GRANT_ID)
+    /// Run the loop until a `vitrin_grant.resolved` arrives, returning its
+    /// outcome.
+    fn await_resolution(rig: &mut Rig, client: &mut Connection) -> Outcome {
+        await_resolution_at(rig, client, GRANT_ID)
     }
 
     /// The same, for a grant at an arbitrary wire id — a session with more
     /// than one realm has more than one grant, at ids climbing above the
     /// watermark.
-    fn await_resolution_at(client: &mut Connection, grant_id: u32) -> Outcome {
+    fn await_resolution_at(rig: &mut Rig, client: &mut Connection, grant_id: u32) -> Outcome {
         for _ in 0..32 {
-            let msg = client
-                .recv_message()
-                .expect("client receive")
-                .expect("the core must not have hung up");
+            let msg = recv_pumped(rig, client).expect("the core must not have hung up");
             // Object id as well as opcode: opcodes are per-interface, so
             // matching on the opcode alone would decode some other
             // interface's event as a resolution.
@@ -11070,10 +11111,7 @@ mod tests {
             .expect("capture_frame");
         rig.pump(Duration::from_millis(200));
         for _ in 0..32 {
-            let msg = client
-                .recv_message()
-                .expect("client receive")
-                .expect("the core must not have hung up");
+            let msg = recv_pumped(rig, client).expect("the core must not have hung up");
             if msg.header.object_id != view_id {
                 continue;
             }
@@ -11089,6 +11127,26 @@ mod tests {
             return bytes;
         }
         panic!("no frame_ready arrived on view {view_id}");
+    }
+
+    /// A reply the core has not written yet is waited for, however little the
+    /// loop has run: on a busy machine a client reads this early. A read that
+    /// only blocks hangs here for ever.
+    #[test]
+    fn a_reply_the_core_has_not_written_yet_is_waited_for() {
+        let _fd = crate::capture::tests::fd_lock();
+        let mut rig = Rig::new(
+            "late-reply",
+            ConsentPolicyArg {
+                policy: crate::petitions::ConsentPolicy::AutoApprove,
+                config: PetitionConfig::default(),
+            },
+        );
+        rig.start_realm(&["--serve"]);
+        let mut client = agent(&rig.socket);
+        send_preamble(&mut client);
+        send_petition(&mut client);
+        assert_eq!(await_resolution(&mut rig, &mut client), Outcome::Granted);
     }
 
     /// **Acceptance criterion 3.** A pending petition resolves `timed_out`
@@ -11125,7 +11183,7 @@ mod tests {
         rig.pump(Duration::from_millis(2500));
 
         assert_eq!(
-            await_resolution(&mut client),
+            await_resolution(&mut rig, &mut client),
             Outcome::TimedOut,
             "the armed sweep must resolve an unanswered petition and tell the agent"
         );
@@ -11212,7 +11270,7 @@ mod tests {
         rig.pump(Duration::from_millis(400));
 
         assert_eq!(
-            await_resolution(&mut client),
+            await_resolution(&mut rig, &mut client),
             Outcome::Granted,
             "auto-approve grants the demo principal's petition"
         );
@@ -11309,7 +11367,7 @@ mod tests {
         send_petition(&mut client);
         rig.pump(Duration::from_millis(400));
         assert_eq!(
-            await_resolution(&mut client),
+            await_resolution(&mut rig, &mut client),
             Outcome::Granted,
             "the surviving core must still serve new agents after refusing a second core"
         );
@@ -11405,9 +11463,7 @@ mod tests {
         );
         rig.host.runtime.principal_fd_ceiling = 3;
         let mut refused = agent(&rig.socket);
-        let hung_up = std::thread::spawn(move || refused.recv_message());
-        rig.pump_until(Duration::from_secs(20), |_| hung_up.is_finished());
-        assert!(matches!(hung_up.join().unwrap(), Ok(None)));
+        assert!(recv_pumped(&mut rig, &mut refused).is_none());
         assert_eq!(rig.host.runtime.connection_count(), 0);
 
         rig.host.runtime.principal_fd_ceiling = RawFd::MAX;
@@ -12784,7 +12840,7 @@ mod tests {
         send_preamble(&mut client);
         send_petition(&mut client);
         rig.pump(Duration::from_millis(400));
-        assert_eq!(await_resolution(&mut client), Outcome::Granted);
+        assert_eq!(await_resolution(&mut rig, &mut client), Outcome::Granted);
 
         let now = Instant::now();
         assert_eq!(rig.host.runtime.kernel.grants.rows(now).count(), 1);
@@ -12883,10 +12939,7 @@ mod tests {
         use vitrin_protocol::generated::vitrin_consent::{events::State, ConsentState};
         let mut saw_shown = false;
         for _ in 0..32 {
-            let msg = client
-                .recv_message()
-                .expect("client receive")
-                .expect("the core must not have hung up");
+            let msg = recv_pumped(&mut rig, &mut client).expect("the core must not have hung up");
             if msg.header.object_id == 5 && msg.header.opcode == State::OPCODE {
                 let (_, event) = State::decode(&msg.bytes, msg.fd).expect("decode consent state");
                 if event.state == ConsentState::Shown {
@@ -14120,7 +14173,7 @@ mod tests {
              raise alone, silently converts a granted petition into a timed_out refusal"
         );
         assert_eq!(
-            await_resolution(&mut client),
+            await_resolution(&mut rig, &mut client),
             Outcome::Granted,
             "...and the agent must be told, so it stops waiting on a petition already decided"
         );
@@ -14153,7 +14206,7 @@ mod tests {
         rig.pump(Duration::from_millis(400));
 
         assert_eq!(
-            await_resolution(&mut client),
+            await_resolution(&mut rig, &mut client),
             Outcome::Granted,
             "a human Allow must grant the petition and tell the agent"
         );
@@ -14192,7 +14245,7 @@ mod tests {
         rig.pump(Duration::from_millis(400));
 
         assert_eq!(
-            await_resolution(&mut client),
+            await_resolution(&mut rig, &mut client),
             Outcome::Denied,
             "a human Deny must refuse the petition and tell the agent"
         );
@@ -14246,7 +14299,7 @@ mod tests {
         send_petition(&mut clients[3]);
         rig.pump(Duration::from_millis(400));
         assert!(grab.borrow().raised().is_none());
-        assert_eq!(await_resolution(&mut clients[3]), Outcome::Busy);
+        assert_eq!(await_resolution(&mut rig, &mut clients[3]), Outcome::Busy);
     }
 
     /// **A raised prompt does not keep the frame dirty.** Re-raising the
@@ -14475,7 +14528,7 @@ mod tests {
         send_preamble(&mut client);
         send_petition(&mut client);
         rig.pump(Duration::from_millis(200));
-        assert_eq!(await_resolution(&mut client), Outcome::Granted);
+        assert_eq!(await_resolution(&mut rig, &mut client), Outcome::Granted);
 
         // A second realm handle and a second grant, at ids above the
         // watermark.
@@ -14510,7 +14563,7 @@ mod tests {
             .expect("request_grant realm-b");
         rig.pump(Duration::from_millis(200));
         assert_eq!(
-            await_resolution_at(&mut client, 10),
+            await_resolution_at(&mut rig, &mut client, 10),
             Outcome::Granted,
             "the second realm's petition must be granted"
         );
@@ -15156,7 +15209,7 @@ mod tests {
         send_petition_for(&mut client, max_verbs());
         rig.pump(Duration::from_millis(400));
         assert_eq!(
-            await_resolution(&mut client),
+            await_resolution(rig, &mut client),
             Outcome::Granted,
             "the rig's auto-approve policy must grant the maximum served verb set; \
              a refusal here means a verb left SERVED_VERB_BITS and this whole test file \
@@ -15621,7 +15674,7 @@ mod tests {
         send_preamble_as(&mut watcher, OTHER_IDENTITY, OTHER_TOKEN, "realm-a");
         send_petition_for(&mut watcher, Verb::OBSERVE);
         rig.pump(Duration::from_millis(400));
-        assert_eq!(await_resolution(&mut watcher), Outcome::Granted);
+        assert_eq!(await_resolution(&mut rig, &mut watcher), Outcome::Granted);
 
         // Focus first: the sprite is drawn only for the realm on the output
         // (D-019, amended by WS-E.1.3), so the holder's actuation has to be
@@ -15820,7 +15873,7 @@ mod tests {
         send_petition_for(&mut second, Verb::LAYOUT_ARRANGE);
         rig.pump(Duration::from_millis(400));
         assert_eq!(
-            await_resolution(&mut second),
+            await_resolution(&mut rig, &mut second),
             Outcome::LayoutHeld,
             "a second live layout_arrange holder must be refused layout_held, not busy \
              (the consent-fatigue valve) and not granted"
@@ -15834,7 +15887,7 @@ mod tests {
         send_petition_for(&mut third, Verb::LAYOUT_FOCUS);
         rig.pump(Duration::from_millis(400));
         assert_eq!(
-            await_resolution(&mut third),
+            await_resolution(&mut rig, &mut third),
             Outcome::Granted,
             "layout_focus carries no single-holder rule: focus is a momentary act, not a \
              standing arrangement, and several principals may hold it"
@@ -15912,7 +15965,7 @@ mod tests {
             choice: Choice::Allow(PersistenceRung::WhileRunning),
         });
         rig.pump(Duration::from_millis(400));
-        assert_eq!(await_resolution(&mut client), Outcome::Granted);
+        assert_eq!(await_resolution(&mut rig, &mut client), Outcome::Granted);
         mint_layout_facets(&mut client);
         rig.pump(Duration::from_millis(200));
 
@@ -15940,7 +15993,7 @@ mod tests {
             rig.pump(Duration::from_millis(300));
             let mut found = None;
             for _ in 0..256 {
-                let Ok(Some(msg)) = client.recv_message() else {
+                let Some(msg) = recv_pumped(rig, client) else {
                     break;
                 };
                 if msg.header.object_id == GRANT_ID && msg.header.opcode == Refused::OPCODE {
@@ -16064,7 +16117,7 @@ mod tests {
         });
         rig.pump(Duration::from_millis(400));
         assert_eq!(
-            await_resolution(&mut watcher),
+            await_resolution(&mut rig, &mut watcher),
             Outcome::Granted,
             "fixture check: the grant must be real, or `not_granted` would mask the gate"
         );
@@ -16121,7 +16174,7 @@ mod tests {
                 | Verb::DESIGNATE_FILE,
         );
         rig.pump(Duration::from_millis(400));
-        assert_eq!(await_resolution(&mut client), Outcome::Granted);
+        assert_eq!(await_resolution(&mut rig, &mut client), Outcome::Granted);
         mint_layout_facets(&mut client);
         client
             .send_message(
@@ -16135,7 +16188,7 @@ mod tests {
         send_preamble_as(&mut other, OTHER_IDENTITY, OTHER_TOKEN, "realm-b");
         send_petition_for(&mut other, Verb::ACTUATE_POINTER);
         rig.pump(Duration::from_millis(400));
-        assert_eq!(await_resolution(&mut other), Outcome::Granted);
+        assert_eq!(await_resolution(&mut rig, &mut other), Outcome::Granted);
 
         let point = |client: &mut Connection| {
             client
@@ -16299,7 +16352,7 @@ mod tests {
             let mut found = None;
             let mut attention = 0usize;
             for _ in 0..256 {
-                let Ok(Some(msg)) = client.recv_message() else {
+                let Some(msg) = recv_pumped(rig, client) else {
                     break;
                 };
                 if msg.header.object_id == GRANT_ID && msg.header.opcode == Refused::OPCODE {
@@ -16506,7 +16559,7 @@ mod tests {
             rig.pump(Duration::from_millis(300));
             let mut found = None;
             for _ in 0..512 {
-                let Ok(Some(msg)) = client.recv_message() else {
+                let Some(msg) = recv_pumped(rig, client) else {
                     break;
                 };
                 if msg.header.object_id == GRANT_ID && msg.header.opcode == Refused::OPCODE {
@@ -16616,7 +16669,7 @@ mod tests {
             choice: Choice::Allow(PersistenceRung::WhileRunning),
         });
         rig.pump(Duration::from_millis(400));
-        assert_eq!(await_resolution(&mut client), Outcome::Granted);
+        assert_eq!(await_resolution(&mut rig, &mut client), Outcome::Granted);
         mint_layout_facets(&mut client);
         rig.pump(Duration::from_millis(200));
 
@@ -16656,7 +16709,7 @@ mod tests {
         rig.pump(Duration::from_millis(300));
         let mut found = None;
         for _ in 0..256 {
-            let Ok(Some(msg)) = client.recv_message() else {
+            let Some(msg) = recv_pumped(&mut rig, &mut client) else {
                 break;
             };
             if msg.header.object_id == GRANT_ID && msg.header.opcode == Refused::OPCODE {
@@ -16723,7 +16776,7 @@ mod tests {
         send_petition_for(&mut watcher, Verb::OBSERVE);
         rig.pump(Duration::from_millis(400));
         assert_eq!(
-            await_resolution(&mut watcher),
+            await_resolution(&mut rig, &mut watcher),
             Outcome::Granted,
             "fixture: the observer's grant must be real, or silence proves nothing"
         );
@@ -16751,7 +16804,7 @@ mod tests {
         rig.pump(Duration::from_millis(300));
         let mut heard = 0usize;
         for _ in 0..256 {
-            let Ok(Some(msg)) = watcher.recv_message() else {
+            let Some(msg) = recv_pumped(&mut rig, &mut watcher) else {
                 break;
             };
             if msg.header.object_id == 2
@@ -16840,8 +16893,8 @@ mod tests {
         send_preamble_as(&mut in_b, OTHER_IDENTITY, OTHER_TOKEN, "realm-b");
         send_petition_for(&mut in_b, Verb::ACTUATE_POINTER);
         rig.pump(Duration::from_millis(400));
-        assert_eq!(await_resolution(&mut in_a), Outcome::Granted);
-        assert_eq!(await_resolution(&mut in_b), Outcome::Granted);
+        assert_eq!(await_resolution(&mut rig, &mut in_a), Outcome::Granted);
+        assert_eq!(await_resolution(&mut rig, &mut in_b), Outcome::Granted);
 
         let cookie = std::cell::Cell::new(9100u32);
         let next_refusal = |rig: &mut Rig, client: &mut Connection| -> Option<Refusal> {
@@ -16856,7 +16909,7 @@ mod tests {
             rig.pump(Duration::from_millis(200));
             let mut found = None;
             for _ in 0..256 {
-                let Ok(Some(msg)) = client.recv_message() else {
+                let Some(msg) = recv_pumped(rig, client) else {
                     break;
                 };
                 if msg.header.object_id == GRANT_ID && msg.header.opcode == Refused::OPCODE {
@@ -17051,7 +17104,7 @@ mod tests {
             choice: Choice::Deny,
         });
         rig.pump(Duration::from_millis(400));
-        assert_eq!(await_resolution(&mut client), Outcome::Denied);
+        assert_eq!(await_resolution(&mut rig, &mut client), Outcome::Denied);
 
         // The mint is still legal — refusing it would turn a structural mint
         // into an authority oracle.
@@ -17061,7 +17114,7 @@ mod tests {
 
         let mut refusal = None;
         for _ in 0..32 {
-            let Ok(Some(msg)) = client.recv_message() else {
+            let Some(msg) = recv_pumped(&mut rig, &mut client) else {
                 break;
             };
             if msg.header.object_id == GRANT_ID && msg.header.opcode == Refused::OPCODE {
@@ -17280,7 +17333,7 @@ mod tests {
         send_preamble_as(&mut client, OTHER_IDENTITY, OTHER_TOKEN, "realm-a");
         send_petition_for(&mut client, Verb::OBSERVE | Verb::ACTUATE_POINTER);
         rig.pump(Duration::from_millis(400));
-        assert_eq!(await_resolution(&mut client), Outcome::Granted);
+        assert_eq!(await_resolution(rig, &mut client), Outcome::Granted);
         client
     }
 
@@ -17289,7 +17342,7 @@ mod tests {
     fn observe_button(rig: &mut Rig, client: &mut Connection) -> (u32, u32) {
         observe_tree(client);
         rig.pump(Duration::from_millis(200));
-        match next_tree_terminal(client) {
+        match next_tree_terminal(rig, client) {
             TreeTerminal::Tree { bytes, version } => {
                 let tree = vitrin_protocol::tree::Tree::decode(&bytes).expect("the tree reads");
                 (tree.root, version)
@@ -17313,12 +17366,9 @@ mod tests {
     }
 
     /// The next `stale` on the agent's grant, skipping anything else.
-    fn next_stale(client: &mut Connection) -> vitrin_grant::events::Stale {
+    fn next_stale(rig: &mut Rig, client: &mut Connection) -> vitrin_grant::events::Stale {
         for _ in 0..32 {
-            let msg = client
-                .recv_message()
-                .expect("client receive")
-                .expect("the core must not have hung up");
+            let msg = recv_pumped(rig, client).expect("the core must not have hung up");
             if (msg.header.object_id, msg.header.opcode)
                 == (GRANT_ID, vitrin_grant::events::Stale::OPCODE)
             {
@@ -17402,7 +17452,7 @@ mod tests {
         assert!(now > observed, "the fullscreen moved realm-a's epoch");
         send_click_node(&mut agent, button, observed);
         rig.pump(Duration::from_millis(200));
-        let stale = next_stale(&mut agent);
+        let stale = next_stale(&mut rig, &mut agent);
         assert_eq!(
             (
                 stale.verb,
@@ -17455,7 +17505,7 @@ mod tests {
             .bump_epoch(crate::semantic::EpochCause::Geometry);
         send(&mut agent);
         rig.pump(Duration::from_millis(200));
-        assert_eq!(next_stale(&mut agent).node_id, button);
+        assert_eq!(next_stale(&mut rig, &mut agent).node_id, button);
 
         let entries = rig.entries();
         let decisions = crate::recorder::tests::of_kind(&entries, "use_decision");
@@ -17513,7 +17563,7 @@ mod tests {
         assert!(now > observed, "losing the output moved realm-a's epoch");
         send_click_node(&mut agent, button, observed);
         rig.pump(Duration::from_millis(200));
-        let stale = next_stale(&mut agent);
+        let stale = next_stale(&mut rig, &mut agent);
         assert_eq!((stale.node_id, stale.current_epoch), (button, now));
 
         // Control: the output is already on realm-b, so a second focus
@@ -18339,14 +18389,11 @@ mod tests {
     /// handle, decoding whichever it is. A `tree_ready`'s memfd is checked
     /// sealed before it is read: an unsealed fd would be a live buffer, not
     /// the copy the IDL promises.
-    fn next_tree_terminal(client: &mut Connection) -> TreeTerminal {
+    fn next_tree_terminal(rig: &mut Rig, client: &mut Connection) -> TreeTerminal {
         use std::os::unix::fs::FileExt;
         use vitrin_protocol::generated::vitrin_view::events::TreeReady;
         for _ in 0..32 {
-            let msg = client
-                .recv_message()
-                .expect("client receive")
-                .expect("the core must not have hung up");
+            let msg = recv_pumped(rig, client).expect("the core must not have hung up");
             match (msg.header.object_id, msg.header.opcode) {
                 (TREE_VIEW_ID, TreeReady::OPCODE) => {
                     let (_, ready) =
@@ -18394,12 +18441,12 @@ mod tests {
         send_preamble(&mut client);
         send_observe_petition(&mut client, 0);
         rig.pump(Duration::from_millis(400));
-        assert_eq!(await_resolution(&mut client), Outcome::Granted);
+        assert_eq!(await_resolution(&mut rig, &mut client), Outcome::Granted);
 
         observe_tree(&mut client);
         rig.pump(Duration::from_millis(200));
         assert_eq!(
-            next_tree_terminal(&mut client),
+            next_tree_terminal(&mut rig, &mut client),
             TreeTerminal::Tree {
                 bytes: vitrin_mock_shim::synthetic_tree(0),
                 version: stored_version(&rig),
@@ -18412,7 +18459,7 @@ mod tests {
         observe_tree(&mut client);
         rig.pump(Duration::from_millis(200));
         assert_eq!(
-            next_tree_terminal(&mut client),
+            next_tree_terminal(&mut rig, &mut client),
             TreeTerminal::Tree {
                 bytes: vitrin_mock_shim::synthetic_tree(0),
                 version: stored_version(&rig),
@@ -18431,7 +18478,7 @@ mod tests {
         send_preamble(&mut client);
         send_observe_petition(&mut client, 0);
         rig.pump(Duration::from_millis(400));
-        assert_eq!(await_resolution(&mut client), Outcome::Granted);
+        assert_eq!(await_resolution(&mut rig, &mut client), Outcome::Granted);
 
         // Control: the same grant was serving the tree a moment ago, so the
         // refusal below is the revocation's doing and nothing else's.
@@ -18439,7 +18486,7 @@ mod tests {
         rig.pump(Duration::from_millis(200));
         let stored = stored_version(&rig);
         assert!(matches!(
-            next_tree_terminal(&mut client),
+            next_tree_terminal(&mut rig, &mut client),
             TreeTerminal::Tree { version, .. } if version == stored
         ));
 
@@ -18454,7 +18501,7 @@ mod tests {
         rig.pump(Duration::from_millis(200));
         for _ in 0..2 {
             assert_eq!(
-                next_tree_terminal(&mut client),
+                next_tree_terminal(&mut rig, &mut client),
                 TreeTerminal::Refused {
                     verb: Verb::OBSERVE,
                     code: vitrin_grant::Refusal::Revoked,
@@ -18486,7 +18533,7 @@ mod tests {
         send_preamble(&mut client);
         send_observe_petition(&mut client, 1);
         rig.pump(Duration::from_millis(400));
-        assert_eq!(await_resolution(&mut client), Outcome::Granted);
+        assert_eq!(await_resolution(&mut rig, &mut client), Outcome::Granted);
 
         // One token at 1/s: the first is served, the burst behind it is not.
         for _ in 0..3 {
@@ -18494,14 +18541,14 @@ mod tests {
         }
         rig.pump(Duration::from_millis(200));
         assert_eq!(
-            next_tree_terminal(&mut client),
+            next_tree_terminal(&mut rig, &mut client),
             TreeTerminal::Tree {
                 bytes: vitrin_mock_shim::synthetic_tree(0),
                 version: stored_version(&rig),
             }
         );
         for _ in 0..2 {
-            match next_tree_terminal(&mut client) {
+            match next_tree_terminal(&mut rig, &mut client) {
                 TreeTerminal::Refused {
                     verb,
                     code,
@@ -18540,7 +18587,7 @@ mod tests {
         send_preamble(&mut client);
         send_observe_petition(&mut client, 0);
         rig.pump(Duration::from_millis(400));
-        assert_eq!(await_resolution(&mut client), Outcome::Granted);
+        assert_eq!(await_resolution(rig, &mut client), Outcome::Granted);
         client
     }
 
@@ -18572,14 +18619,8 @@ mod tests {
     fn next_rows_terminal(rig: &mut Rig, client: &mut Connection) -> RowsTerminal {
         use std::os::unix::fs::FileExt;
         use vitrin_protocol::generated::vitrin_view::events::{RowsReady, RowsUnavailable};
-        let wait = Duration::from_millis(20);
-        let timeout = rustix::net::sockopt::Timeout::Recv;
-        rustix::net::sockopt::set_socket_timeout(&*client, timeout, Some(wait)).unwrap();
-        for _ in 0..500 {
-            rig.pump(wait);
-            let Ok(Some(msg)) = client.recv_message() else {
-                continue;
-            };
+        for _ in 0..32 {
+            let msg = recv_pumped(rig, client).expect("the core must not have hung up");
             match (msg.header.object_id, msg.header.opcode) {
                 (TREE_VIEW_ID, RowsReady::OPCODE) => {
                     let (_, ready) = RowsReady::decode(&msg.bytes, msg.fd).unwrap();
@@ -18695,7 +18736,7 @@ mod tests {
             observe_tree(served);
             rig.pump(Duration::from_millis(100));
             assert!(matches!(
-                next_tree_terminal(served),
+                next_tree_terminal(&mut rig, served),
                 TreeTerminal::Tree { .. }
             ));
         }
@@ -18711,7 +18752,7 @@ mod tests {
         observe_tree(&mut other);
         rig.pump(Duration::from_millis(100));
         assert!(matches!(
-            next_tree_terminal(&mut other),
+            next_tree_terminal(&mut rig, &mut other),
             TreeTerminal::Tree { .. }
         ));
     }
@@ -18779,7 +18820,7 @@ mod tests {
         send_preamble(&mut client);
         send_observe_petition(&mut client, 0);
         rig.pump(Duration::from_millis(400));
-        assert_eq!(await_resolution(&mut client), Outcome::Granted);
+        assert_eq!(await_resolution(&mut rig, &mut client), Outcome::Granted);
 
         let realm = RealmId::new(crate::realm::WELL_KNOWN_REALM_ID);
         close_realm(&mut rig.host, &realm, DeathCause::ConnectionClosed);
@@ -18794,7 +18835,7 @@ mod tests {
         observe_tree(&mut client);
         rig.pump(Duration::from_millis(200));
         assert_eq!(
-            next_tree_terminal(&mut client),
+            next_tree_terminal(&mut rig, &mut client),
             TreeTerminal::Refused {
                 verb: Verb::OBSERVE,
                 code: vitrin_grant::Refusal::NoSurface,
@@ -18814,10 +18855,10 @@ mod tests {
         send_preamble(&mut client);
         send_observe_petition(&mut client, 0);
         rig.pump(Duration::from_millis(400));
-        assert_eq!(await_resolution(&mut client), Outcome::Granted);
+        assert_eq!(await_resolution(&mut rig, &mut client), Outcome::Granted);
         observe_tree(&mut client);
         rig.pump(Duration::from_millis(200));
-        let TreeTerminal::Tree { bytes, .. } = next_tree_terminal(&mut client) else {
+        let TreeTerminal::Tree { bytes, .. } = next_tree_terminal(&mut rig, &mut client) else {
             panic!("the live grant must be served");
         };
 
@@ -18938,7 +18979,7 @@ mod tests {
             send_preamble(client);
             send_observe_petition(client, 0);
             rig.pump(Duration::from_millis(400));
-            assert_eq!(await_resolution(client), Outcome::Granted);
+            assert_eq!(await_resolution(&mut rig, client), Outcome::Granted);
         }
         let mut live: Vec<GrantId> = rig
             .host
@@ -18983,7 +19024,7 @@ mod tests {
         }
         rig.pump(Duration::from_millis(200));
         for (at, client) in clients.iter_mut().enumerate() {
-            let terminal = next_tree_terminal(client);
+            let terminal = next_tree_terminal(&mut rig, client);
             if at == 1 {
                 assert_eq!(
                     terminal,

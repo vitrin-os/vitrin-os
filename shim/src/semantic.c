@@ -658,10 +658,11 @@ static struct semantic_surface *record_for(struct wlr_surface *surface) {
 }
 
 static void drop_asks(struct semantic_surface *rec, const char *why);
+static void orphan(struct wl_resource *resource, struct vitrin_shim *s);
 
 static void record_destroy(struct semantic_surface *rec) {
 	if (rec->resource != NULL) {
-		wl_resource_set_user_data(rec->resource, NULL);
+		orphan(rec->resource, rec->shim);
 	}
 	drop_asks(rec, "surface_destroyed");
 	struct vitrin_semantic *m = &rec->shim->semantic;
@@ -919,9 +920,9 @@ enum payload_of { SET_TREE, SET_ROWS };
 static void post_refusal(struct wl_resource *resource, enum payload_of request, uint32_t code,
 		const char *error, const char *rule, uint32_t size) {
 	struct semantic_surface *rec = surface_from_resource(resource);
-	if (rec != NULL && request == SET_TREE) {
+	if (request == SET_TREE) {
 		vitrin_ledger_semantic_refused(rec->shim, error, rule, size);
-	} else if (rec != NULL) {
+	} else {
 		vitrin_ledger_rows_refused(rec->shim, error, rule, size);
 	}
 	wl_resource_post_error(resource, code, "%s: %s", error, rule);
@@ -1007,25 +1008,10 @@ static bool payload_passed(struct wl_resource *resource, enum payload_of request
 	return c == VITRIN_SEMANTIC_OK;
 }
 
-/* The record of an object whose wl_surface still exists, or NULL with the
- * app's error posted. */
-static struct semantic_surface *live_record(struct wl_resource *resource) {
-	struct semantic_surface *rec = surface_from_resource(resource);
-	if (rec == NULL) {
-		wl_resource_post_error(resource, VITRIN_SEMANTIC_SURFACE_V1_ERROR_NO_SURFACE,
-			"the wl_surface was destroyed");
-	}
-	return rec;
-}
-
 static void surface_handle_set_tree(struct wl_client *client, struct wl_resource *resource,
 		int32_t fd, uint32_t size, uint32_t format) {
 	(void)client;
-	struct semantic_surface *rec = live_record(resource);
-	if (rec == NULL) {
-		close(fd);
-		return;
-	}
+	struct semantic_surface *rec = surface_from_resource(resource);
 	uint8_t *bytes = take_payload(resource, SET_TREE, fd, size, format);
 	if (bytes == NULL) {
 		return;
@@ -1053,11 +1039,7 @@ static void surface_handle_set_tree(struct wl_client *client, struct wl_resource
 static void surface_handle_set_rows(struct wl_client *client, struct wl_resource *resource,
 		uint32_t serial, int32_t fd, uint32_t size, uint32_t format) {
 	(void)client;
-	struct semantic_surface *rec = live_record(resource);
-	if (rec == NULL) {
-		close(fd);
-		return;
-	}
+	struct semantic_surface *rec = surface_from_resource(resource);
 	struct rows_ask *ask = find_ask(rec, serial);
 	if (ask == NULL) {
 		close(fd);
@@ -1106,13 +1088,45 @@ static const struct vitrin_semantic_surface_v1_interface surface_impl = {
  * commit clears the surface's tree. */
 static void surface_resource_destroy(struct wl_resource *resource) {
 	struct semantic_surface *rec = surface_from_resource(resource);
-	if (rec == NULL) {
-		return;
-	}
 	rec->resource = NULL;
 	drop_asks(rec, "object_destroyed");
 	free(rec->pending.bytes);
 	rec->pending = (struct tree_state){.changed = true, .native = false};
+}
+
+/* An object that outlived its wl_surface has no record: its user data is the
+ * shim, and every request but destroy is no_surface. */
+static void orphan_handle_set_tree(struct wl_client *client, struct wl_resource *resource,
+		int32_t fd, uint32_t size, uint32_t format) {
+	(void)client;
+	(void)format;
+	close(fd);
+	vitrin_ledger_semantic_refused(wl_resource_get_user_data(resource), "no_surface",
+		"surface_destroyed", size);
+	wl_resource_post_error(resource, VITRIN_SEMANTIC_SURFACE_V1_ERROR_NO_SURFACE,
+		"no_surface: the wl_surface was destroyed");
+}
+
+static void orphan_handle_set_rows(struct wl_client *client, struct wl_resource *resource,
+		uint32_t serial, int32_t fd, uint32_t size, uint32_t format) {
+	(void)client;
+	(void)serial;
+	(void)format;
+	close(fd);
+	vitrin_ledger_rows_refused(wl_resource_get_user_data(resource), "no_surface",
+		"surface_destroyed", size);
+	wl_resource_post_error(resource, VITRIN_SEMANTIC_SURFACE_V1_ERROR_NO_SURFACE,
+		"no_surface: the wl_surface was destroyed");
+}
+
+static const struct vitrin_semantic_surface_v1_interface orphan_impl = {
+	.destroy = surface_handle_destroy,
+	.set_tree = orphan_handle_set_tree,
+	.set_rows = orphan_handle_set_rows,
+};
+
+static void orphan(struct wl_resource *resource, struct vitrin_shim *s) {
+	wl_resource_set_implementation(resource, &orphan_impl, s, NULL);
 }
 
 static void manager_handle_destroy(struct wl_client *client, struct wl_resource *resource) {

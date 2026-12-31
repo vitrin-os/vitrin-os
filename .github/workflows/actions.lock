@@ -13,6 +13,8 @@ workflows:
         - 'zizmorcore/zizmor-action@v0.9.2'
     '.github/workflows/dco.yml':
         - 'actions/checkout@v7.0.1'
+    '.github/workflows/dependency-audit.yml':
+        - 'actions/checkout@v7.0.1'
     '.github/workflows/honesty-tracker.yml':
         - 'actions/checkout@v7.0.1'
     '.github/workflows/kernel-matrix.yml':

@@ -913,14 +913,11 @@ jobs:
         uses: Swatinem/rust-cache@v2.9.3
 
       - name: Install cargo-deny (pinned)
-        # Built from source with `--locked` rather than pulled from a
-        # binary-installer action. Two reasons, both about what this job is:
-        # it is the job that guards the trusted core's supply chain, so
-        # introducing a new third-party action (and a new binary-download
-        # path) to run it would be self-defeating; and `--locked` means the
-        # tool's own dependency resolution is the one its authors tested.
-        # Swatinem/rust-cache caches ~/.cargo/bin, so the compile is paid on
-        # a cache miss, not on every run.
+        # The project's own release binary, held to a sha256 on every run. It
+        # used to be `cargo install --locked`, which compiled it whenever the
+        # cache missed and ran whatever the cache returned when it did not. No
+        # installer action for it: this is the job that guards the trusted
+        # core's supply chain, and curl, sha256sum and tar are enough.
         #
         # The VERSION is pinned on the same reasoning as rust-toolchain.toml
         # and the smithay pin: a cargo-deny minor release can add checks or
@@ -929,14 +926,14 @@ jobs:
         # pinned is the advisory database -- it is fetched fresh every run,
         # which is the whole point of the advisories check.
         env:
-          # The workflow-wide `RUSTFLAGS: -D warnings` is this workspace's
-          # standard for OUR code and must not be applied to a third-party
-          # tool we merely install: a warning in cargo-deny or in any of its
-          # ~200 dependencies would fail this job for a reason that has
-          # nothing to do with the dependency budget. Cleared for this step
-          # only.
-          RUSTFLAGS: ""
-        run: cargo install cargo-deny --locked --version 0.20.2
+          CARGO_DENY_VERSION: "0.20.2"
+          # Change it together with the version, and take it from the release
+          # page, not from the error a mismatch prints.
+          CARGO_DENY_SHA256: "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f"
+        run: |
+          url="https://github.com/EmbarkStudios/cargo-deny/releases/download"
+          url="$url/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          bash .github/cargo-tools/install.sh cargo-deny "$CARGO_DENY_SHA256" "$url"
 
       - name: cargo deny check
         # Runs all four checks (advisories, bans, licenses, sources) against
@@ -3601,14 +3598,27 @@ jobs:
           # workspace's, which every other job populates.
           workspaces: "fuzz -> target"
 
-      - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz --locked
+      - name: Install cargo-fuzz (pinned)
+        # As the `deny` job installs cargo-deny, and for the same reasons.
+        #
+        # This binary is built for musl, and cargo-fuzz builds a target for the
+        # platform it was itself built for unless told otherwise. That is why
+        # every `cargo fuzz` below names the gnu target: the pinned toolchain
+        # has no other, and a contributor's `cargo install`ed copy needs no
+        # flag.
+        env:
+          CARGO_FUZZ_VERSION: "0.13.2"
+          CARGO_FUZZ_SHA256: "b5b704018b63e0f151c17a057ac53b5111e1db545d1b9f72fee79f08a545931c"
+        run: |
+          url="https://github.com/rust-fuzz/cargo-fuzz/releases/download"
+          url="$url/${CARGO_FUZZ_VERSION}/cargo-fuzz-${CARGO_FUZZ_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          bash .github/cargo-tools/install.sh cargo-fuzz "$CARGO_FUZZ_SHA256" "$url"
 
       - name: cargo fuzz build (--sanitizer none; see fuzz/README.md "Why --sanitizer none")
         run: |
-          cargo fuzz build --sanitizer none protocol_decode
-          cargo fuzz build --sanitizer none ipc_framing
-          cargo fuzz build --sanitizer none tree_decode
+          cargo fuzz build --sanitizer none --target x86_64-unknown-linux-gnu protocol_decode
+          cargo fuzz build --sanitizer none --target x86_64-unknown-linux-gnu ipc_framing
+          cargo fuzz build --sanitizer none --target x86_64-unknown-linux-gnu tree_decode
 
       - name: Seed-corpus reachability (fuzz/ is its own workspace, so `cargo test` must be run in it)
         # WS-E.2.1 (#213). `fuzz/` is deliberately NOT a member of the root
@@ -3637,7 +3647,7 @@ jobs:
           for target in protocol_decode ipc_framing tree_decode; do
             for seed in fuzz/corpus/"$target"/*; do
               echo "== replaying $seed =="
-              cargo fuzz run --sanitizer none "$target" "$seed"
+              cargo fuzz run --sanitizer none --target x86_64-unknown-linux-gnu "$target" "$seed"
             done
           done
 
@@ -3654,6 +3664,6 @@ jobs:
           for target in protocol_decode ipc_framing tree_decode; do
             scratch="${RUNNER_TEMP}/fuzz-scratch-${target}"
             mkdir -p "$scratch"
-            cargo fuzz run --sanitizer none "$target" "$scratch" fuzz/corpus/"$target" -- \
+            cargo fuzz run --sanitizer none --target x86_64-unknown-linux-gnu "$target" "$scratch" fuzz/corpus/"$target" -- \
               -max_total_time=60 -print_final_stats=1
           done

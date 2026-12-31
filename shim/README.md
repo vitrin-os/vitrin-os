@@ -493,7 +493,7 @@ rung is P2.6.9's. `native_tree.sh` (P2.5.2) runs
 reads exactly one `push_tree` per commit whose tree changed and none for one
 that did not, each after its frame's attach and damage and right before its
 commit, a 65536-deep chain whole, and the empty tree after a destroy; and each
-of 27 malformed requests is a protocol error on the app's connection with
+of 28 malformed requests is a protocol error on the app's connection with
 nothing relayed. It then has the mock core ask for rows the client has not drawn
 (P2.5.7): they arrive as the client's bytes under the ask's serial, with no
 commit; an ask the client cannot be put, or cannot answer any more, is one

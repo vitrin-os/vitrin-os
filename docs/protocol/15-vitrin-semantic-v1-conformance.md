@@ -152,8 +152,8 @@ The empty tree is the header alone:
 ## 3. What a shim refuses
 
 A conforming shim answers each of these with the error named, on the object
-named, and relays nothing of the request. The shim checks in this order:
-`format` first, before the fd is read; then `size` against the 16 MiB bound,
+named, and relays nothing of the request. The shim checks in this order: the
+`wl_surface` first, which must still exist; then `format`, before the fd is read; then `size` against the 16 MiB bound,
 also before the fd is read; then the fd; then the payload. A client that keeps
 §1 and §2 never meets any of them. The names are the ones the reference client
 prints.
@@ -187,6 +187,7 @@ prints.
 | 25 | `confidence` | B, with `confidence` (`0x8000`, one zero byte) on the button, between `name` and `source_key` | surface `invalid_tree` (3) |
 | 26 | `key-duplicate` | B, with the button's `source_key` "a" | surface `invalid_tree` (3) |
 | 27 | `synthetic` | B, with the button's states `[0x8001]` | surface `invalid_tree` (3) |
+| 28 | `surface-destroyed` | B, after destroying the `wl_surface` (its `xdg_toplevel` and `xdg_surface` first) | surface `no_surface` (0) |
 
 A `set_rows` meets the same errors, in the same order, once its serial has been
 checked. Its cases, on an object of version 2 that was asked for `count` 3 rows
@@ -194,24 +195,18 @@ from `first` 5 of the list whose `source_key` is "list":
 
 | # | Name | What the client sends | Error |
 |---|---|---|---|
-| 28 | `rows-unasked` | a good answer, with a serial it was never sent | surface `invalid_serial` (4) |
-| 29 | `rows-twice` | the good answer, twice | surface `invalid_serial` (4) |
-| 30 | `rows-bounds` | the good answer, with bounds on one row | surface `invalid_tree` (3) |
-| 31 | `rows-too-many` | rows 5 to 8, one more than `count` | surface `invalid_tree` (3) |
-| 32 | `rows-gap` | rows 5 and 7 | surface `invalid_tree` (3) |
-| 33 | `rows-wrong-root` | the good answer, with the root's `source_key` "other" | surface `invalid_tree` (3) |
-| 34 | `rows-not-a-row` | the good answer, with a `button` for a row | surface `invalid_tree` (3) |
-| 35 | `rows-over-16mib` | the good answer and zero bytes up to 16 MiB + 1 in all | surface `invalid_tree` (3) |
+| 29 | `rows-unasked` | a good answer, with a serial it was never sent | surface `invalid_serial` (4) |
+| 30 | `rows-twice` | the good answer, twice | surface `invalid_serial` (4) |
+| 31 | `rows-bounds` | the good answer, with bounds on one row | surface `invalid_tree` (3) |
+| 32 | `rows-too-many` | rows 5 to 8, one more than `count` | surface `invalid_tree` (3) |
+| 33 | `rows-gap` | rows 5 and 7 | surface `invalid_tree` (3) |
+| 34 | `rows-wrong-root` | the good answer, with the root's `source_key` "other" | surface `invalid_tree` (3) |
+| 35 | `rows-not-a-row` | the good answer, with a `button` for a row | surface `invalid_tree` (3) |
+| 36 | `rows-over-16mib` | the good answer and zero bytes up to 16 MiB + 1 in all | surface `invalid_tree` (3) |
 
 "Manager" is `vitrin_semantic_manager_v1` and "surface" is
 `vitrin_semantic_surface_v1`. Cases 24 to 27 are page 15's three rules of this
-protocol's own; the rest are the payload page's.
-
-One error of the XML has no case here: `no_surface` (0), which `set_tree` meets
-once its `wl_surface` has been destroyed (page 15's error table). The reference
-shim raises it, but no test exercises it yet: `native_tree.sh` counts its cases
-against the refusals the shim's ledger records, and the shim does not ledger
-this one.
+protocol's own, and case 28 is its error table's; the rest are the payload page's.
 
 ## 4. What a client can count on
 

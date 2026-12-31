@@ -55,8 +55,8 @@ none:
 - **E3.11** (an agent's terminal in a realm) follows on a gate of its own. M3 does
   not wait for it.
 - **[#167](https://github.com/vitrin-os/vitrin-os/issues/167), the OIDC verifier,
-  may start before M2b,** once the owner has signed D-057's decision 6. It is WS-D's, it touches no semantic code, and E3.9
-  stands on it.
+  may start before M2b:** the owner signed D-057's decision 6 on 2026-12-31. It is
+  WS-D's, it touches no semantic code, and E3.9 stands on it.
 
 The diagram in §2 is not redrawn: M3a sits between M2b and M3 in the engineering
 lane, and no other lane is keyed to it.

@@ -355,7 +355,7 @@ above and M3's exit evidence do not change.
 They need nothing from the semantic chain: no tree, no epoch, no network session.
 E3.11 comes after them, and M3 does not wait for it. The OIDC verifier
 ([#167](https://github.com/vitrin-os/vitrin-os/issues/167), WS-D) comes before
-E3.9 and may start before M2b, once the owner has signed D-057's decision 6.
+E3.9 and may start before M2b: the owner signed D-057's decision 6 on 2026-12-31.
 
 No issue exists for any of the three. Each epic's issues are cut when it starts
 (D-047 decision 2).

@@ -265,6 +265,9 @@ class RealInputSwitch(IntegrationTest):
         # Both apps are the same program at the same view size, so one
         # location serves both.
         cx, cy = self._locate_target(first)
+        # But not one wait: each app draws its first frame in its own time, and
+        # a click into a realm that has not drawn yet is refused `NoSurface`.
+        self._locate_target(second)
 
         # (1) THE AGENT, INTO THE HIDDEN REALM. `realm-0` is on screen; this
         # grant names `second`. Before #212 the core refused this `internal`
@@ -479,6 +482,9 @@ class RealInputSwitch(IntegrationTest):
         # Both apps are the same program at the same view size, so one
         # location serves both realms.
         cx, cy = self._locate_target(actor)
+        # `second` has to have drawn too, or the focus change below is refused
+        # `NoSurface`.
+        self._locate_target(holder)
 
         def buttons():
             return [

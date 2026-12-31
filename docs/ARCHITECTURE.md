@@ -53,9 +53,10 @@ vitrin-os/
 │                      #   parse untrusted bytes before any identity or grant check (P1.9.3, #46)
 ├── site/              # the hand-written landing page `.github/workflows/pages.yml` publishes, no build step
 ├── .github/           # CI workflows (`ci.yml`, `dco.yml`, `pages.yml`, `kernel-matrix.yml`,
-│                      #   `honesty-tracker.yml`, `security-review-image.yml`) with `actions.lock`, the commit
-│                      #   behind every action they call, issue/PR templates, the ADVISORY vkms rung (#220),
-│                      #   `cargo-tools/install.sh`, and `security-review/Dockerfile`, the offline review image
+│                      #   `honesty-tracker.yml`, `dependency-audit.yml`, `security-review-image.yml`) with
+│                      #   `actions.lock`, the commit behind every action they call, issue/PR templates, the
+│                      #   ADVISORY vkms rung (#220), `cargo-tools/` (the pinned cargo-deny and who answers for an
+│                      #   advisory, #422), and `security-review/Dockerfile`, the offline review image
 └── assets/            # the project's marks — TRADEMARKS, deliberately outside the license map (`TRADEMARK.md`)
 ```
 

@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Check `main` for RustSec advisories once a day and whenever its dependencies
+# change, and keep one open issue of what is found (issue #422).
+#
+# WHY THIS IS NOT IN ci.yml
+# -------------------------
+# An advisory is published on somebody else's schedule. Asked on a pull request,
+# "does this tree have an advisory?" turns every open one red on the day a new
+# one appears, whatever it changes. So ci.yml's `deny` job asks a pull request
+# only which advisories it BRINGS, and the rest of the question is asked here.
+# The bans, licences and sources of deny.toml change only when a file here does,
+# and stay in ci.yml.
+#
+# WHAT A FAILURE HERE MEANS
+# -------------------------
+# Not that there is an advisory: that run is green, and the issue is what tells.
+# Red means nobody knows. Read the failing STEP:
+#
+#   * `audit`: cargo-deny gave no verdict, usually because the advisory database
+#     or crates.io did not answer. Run it again.
+#   * `issue`: GitHub refused to open or change the issue. The audit's findings
+#     are in the step before it.
+#
+# The issue is opened by the first run that finds something, rewritten when the
+# list changes, and closed by the first run that finds nothing. Closing it by
+# hand while the advisories stand only opens another the next day: accept them
+# in deny.toml instead, with a reason.
+name: dependency-audit
+
+on:
+  # Daily, at a minute nobody else picks. A week would be a long time to carry a
+  # published hole in the trusted core without being told.
+  schedule:
+    - cron: "37 5 * * *"
+  # A commit on main that moved a dependency: the issue follows a fix at once,
+  # and what no pull request was asked about (a direct push, a base branch
+  # changed after its check) does not wait for the night.
+  push:
+    branches: [main]
+    paths: ["**/Cargo.toml", "Cargo.lock", "deny.toml"]
+  workflow_dispatch:
+
+permissions: {}
+
+# One at a time: two runs at once could each open the issue.
+concurrency:
+  group: dependency-audit
+  cancel-in-progress: false
+
+jobs:
+  main:
+    name: advisories open on main
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          # main, whichever branch a run by hand is started from.
+          ref: main
+          persist-credentials: false
+
+      - name: Install Rust (pinned toolchain + components from rust-toolchain.toml)
+        # For `cargo metadata`, which cargo-deny resolves the graph with.
+        # Nothing of this repository or its dependencies is built in this job.
+        run: rustup toolchain install && rustup show active-toolchain
+
+      - name: Install cargo-deny (pinned)
+        run: bash .github/cargo-tools/cargo-deny.sh
+
+      - name: audit
+        run: python3 .github/cargo-tools/advisories.py report | tee "$RUNNER_TEMP/advisories.json"
+        shell: bash
+
+      - name: issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/cargo-tools/advisories.py issue "$RUNNER_TEMP/advisories.json"

@@ -8,9 +8,14 @@
 # now, BEFORE the DRM backend (issue #218) draws on it, precisely so the budget
 # is not a document written to fit what already shipped.
 #
-# Run it exactly as CI does:
+# Run it:
 #
 #     cargo deny check
+#
+# CI asks the same in two places. Bans, licences and sources are held on every
+# pull request. An advisory fails only the pull request that brings it, and
+# `main` is checked once a day, because the advisory database moves without a
+# commit here (issue #422, `.github/cargo-tools/advisories.py`).
 #
 # The rule this file exists to enforce, in one line: **nothing enters the
 # trusted core's dependency graph without a written reason in this file or in

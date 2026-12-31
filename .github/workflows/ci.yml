@@ -162,8 +162,9 @@ on:
     branches: [main]
   pull_request:
 
-permissions:
-  contents: read
+# Nothing here; each job asks for what it uses, so a job that one day needs a
+# write does not hand it to the others.
+permissions: {}
 
 concurrency:
   # Superseded pushes to a PR cancel the in-flight run. Pushes to main are
@@ -189,6 +190,8 @@ jobs:
     # regression or a wedged linker should fail in minutes, not hold the
     # job -- and, on main, the concurrency queue -- for hours.
     timeout-minutes: 30
+    permissions:
+      contents: read
     env:
       # ---- what this runner is DECLARED able to do (issue #288) -----------
       #
@@ -250,6 +253,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust (pinned toolchain + components from rust-toolchain.toml)
         # rust-toolchain.toml is the single source of truth for the version
@@ -568,9 +573,13 @@ jobs:
     # install and the cargo cache, and because they fail for the same reason.
     runs-on: ubuntu-26.04
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Validate IDL against the RELAX NG schema
         # The scanner parses with roxmltree and performs its own semantic
@@ -871,6 +880,8 @@ jobs:
     name: deny (TCB dependency budget - plan risk R7)
     runs-on: ubuntu-26.04
     timeout-minutes: 20
+    permissions:
+      contents: read
     # Blocking, in the same posture as codegen-diff above, because that is
     # what plan risk R7's mitigation claims and what issue #201 asks for. The
     # accepted cost is stated rather than discovered later: the advisories
@@ -885,6 +896,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust (pinned toolchain + components from rust-toolchain.toml)
         # Installed from rust-toolchain.toml for the reasons documented on
@@ -936,6 +949,8 @@ jobs:
     name: drm-compile-check (COMPILE ONLY - no display controller is touched)
     runs-on: ubuntu-26.04
     timeout-minutes: 20
+    permissions:
+      contents: read
     # **This job compiles the bare-metal backend and runs its device-free unit
     # tests. It does not, and cannot, exercise it.** A GitHub runner has no DRM
     # device, no seat and no panel, so nothing here says the backend sets a
@@ -953,6 +968,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust (pinned toolchain + components from rust-toolchain.toml)
         run: rustup toolchain install && rustup show active-toolchain
@@ -1091,9 +1108,13 @@ jobs:
     # GPU is virtio-gpu, the renderer is Mesa's software one. Evidence about
     # hardware is still docs/drm-bringup.md, by hand and dated.
     timeout-minutes: 25
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust (pinned toolchain + components from rust-toolchain.toml)
         run: rustup toolchain install && rustup show active-toolchain
@@ -1181,6 +1202,8 @@ jobs:
     # cancels exactly the runs whose evidence would have said "the mirror,
     # not the shim". The rust job already runs under 30.
     timeout-minutes: 25
+    permissions:
+      contents: read
     steps:
       - name: Install C toolchain and git
         # git first, so the checkout step clones instead of falling back to
@@ -1191,6 +1214,8 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Assert no Rust toolchain is present
         # Machine-checks the "shim job has no Rust toolchain installed"
@@ -1415,6 +1440,8 @@ jobs:
     container: ubuntu:26.04
     # A cold cache builds the GPUI fixture from source (about 620 crates).
     timeout-minutes: 75
+    permissions:
+      contents: read
     steps:
       - name: Install C toolchain and git
         run: |
@@ -1423,6 +1450,8 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Meson + wlroots subproject build dependencies
         run: bash shim/ci/install-deps.sh
@@ -1478,6 +1507,8 @@ jobs:
         --security-opt apparmor=unconfined
         --security-opt systempaths=unconfined
     timeout-minutes: 90
+    permissions:
+      contents: read
     steps:
       - name: Install C toolchain and git
         run: |
@@ -1486,6 +1517,8 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Meson + wlroots subproject build dependencies
         run: bash shim/ci/install-deps.sh
@@ -1606,9 +1639,13 @@ jobs:
     #   2. shim/wlcs/run-advisory.sh itself always exits 0.
     continue-on-error: true
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: "Install wlcs (universe package: runner binary + headers + wlcs.pc)"
         id: install-wlcs
@@ -1714,9 +1751,13 @@ jobs:
     # "advisory" in the name itself.
     continue-on-error: true
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install the probe's build dependencies
         # libdrm/gbm/egl/gles headers only -- the probe is ~200 lines of C and
@@ -1760,9 +1801,13 @@ jobs:
     # deliberately NOT folded into the `shim` job, whose standing acceptance
     # criterion is that no Rust toolchain is on PATH.
     timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust (pinned toolchain + components from rust-toolchain.toml)
         run: rustup toolchain install && rustup show active-toolchain
@@ -1825,6 +1870,8 @@ jobs:
     name: sdk (Python ${{ matrix.python }} wire-client unit tests)
     runs-on: ubuntu-26.04
     timeout-minutes: 10
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -1836,6 +1883,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Python ${{ matrix.python }}
         uses: actions/setup-python@v5
@@ -1937,9 +1986,13 @@ jobs:
     # (51640562797), and its session is ten minutes long by issue #199's own
     # words; the two it compares run side by side. Its own cap is 20.
     timeout-minutes: 75
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # ---- Headless integration suite: activates the moment
       # tests/integration/run.sh lands. ---------------------------------
@@ -2860,9 +2913,13 @@ jobs:
     # boots a core repeatedly: a baseline spawn, a profiled spawn, the
     # real-app gate's own two, and the lever's two.
     timeout-minutes: 40
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: "PRECONDITION: this runner must still restrict unprivileged userns"
         # The first of the three steps allowed to fail, and it fails BEFORE
@@ -3511,9 +3568,13 @@ jobs:
     # a couple of minutes before the first `-max_total_time` second is even
     # spent. Warm, this job is fast -- the budget below is for the cold case.
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust (pinned toolchain + components from rust-toolchain.toml)
         # Same pin as every other job (single source of truth, see the

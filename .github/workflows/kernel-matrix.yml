@@ -69,8 +69,7 @@ on:
   schedule:
     - cron: "17 4 1 * *"
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   measure:
@@ -80,8 +79,12 @@ jobs:
     # The bound is here so a hung guest fails the job instead of burning an
     # hour -- collect.sh has its own per-boot timeout inside it as well.
     timeout-minutes: 45
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: install qemu, and the two libraries vitrind links
         # No KVM on a hosted runner, so every boot is TCG. That is a schedule

@@ -19,10 +19,7 @@ on:
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
-permissions:
-  contents: read
-  pages: write
-  id-token: write
+permissions: {}
 
 # One deploy at a time; let an in-flight run finish rather than cancelling
 # it, so a half-published site is never the end state.
@@ -33,8 +30,15 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    # Runs mdBook over the tree, and cannot publish: only `deploy` can.
+    permissions:
+      contents: read
+      pages: read # configure-pages reads the site's settings
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install mdBook
         env:
@@ -116,6 +120,10 @@ jobs:
   deploy:
     needs: build
     runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      pages: write # create the deployment
+      id-token: write # prove to Pages which workflow made it
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

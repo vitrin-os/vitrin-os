@@ -53,8 +53,7 @@ on:
     - cron: "41 5 * * 1"
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   image:
@@ -64,8 +63,12 @@ jobs:
     # from cold. The bound is here so a wedged build fails the job instead of
     # holding a runner for six hours.
     timeout-minutes: 90
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Free runner disk (the image holds a debug build, a fuzz build and wlroots)
         run: |

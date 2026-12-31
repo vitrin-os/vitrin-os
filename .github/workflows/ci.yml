@@ -82,6 +82,9 @@ name: CI
 #                 advisories, bans (an itemised multiple-versions decision,
 #                 not a blanket allow), licences derived from the NOTICE
 #                 path map, and sources. Blocking, like codegen-diff.
+#   workflow-lint actionlint and zizmor over every workflow, and
+#                 .github/workflows/actions.lock against the actions they
+#                 call: a `uses:` the lock does not hold is a red build.
 #   drm-compile-check
 #                 COMPILE ONLY: the bare-metal DRM/KMS backend (WS-E.3.2,
 #                 issue #218) type-checked with `--features drm-backend`
@@ -152,13 +155,23 @@ name: CI
 # never a CI dependency (§7 R1). Jobs grow with each landing epic -- extend
 # this file in the PR that lands the surface a job tests.
 
+# Every job names its runner image. `ubuntu-latest` moved to 26.04 on
+# 2026-12-01 with no commit here, and broke kernel-matrix.yml: the kernel,
+# its sysctls and the C toolchain are inputs to what these jobs measure.
+# Moving to the next image is a change of its own.
+#
+# Every `uses:` names an exact release, and .github/workflows/actions.lock
+# holds the commit each one is. After editing a `uses:`, run `gh actions-lock`
+# and commit the lock with it (CONTRIBUTING.md, "Changing a workflow").
+
 on:
   push:
     branches: [main]
   pull_request:
 
-permissions:
-  contents: read
+# Nothing here; each job asks for what it uses, so a job that one day needs a
+# write does not hand it to the others.
+permissions: {}
 
 concurrency:
   # Superseded pushes to a PR cancel the in-flight run. Pushes to main are
@@ -179,11 +192,13 @@ env:
 jobs:
   rust:
     name: rust (fmt, clippy, tests debug+release)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # Explicit budget (the GitHub default is 360 minutes): a looping proptest
     # regression or a wedged linker should fail in minutes, not hold the
     # job -- and, on main, the concurrency queue -- for hours.
     timeout-minutes: 30
+    permissions:
+      contents: read
     env:
       # ---- what this runner is DECLARED able to do (issue #288) -----------
       #
@@ -244,7 +259,9 @@ jobs:
       VITRIN_C_SHIM_CONFORMANCE_SKIP: "1"
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust (pinned toolchain + components from rust-toolchain.toml)
         # rust-toolchain.toml is the single source of truth for the version
@@ -257,7 +274,7 @@ jobs:
         run: rustup toolchain install && rustup show active-toolchain
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
 
       - name: Install native link deps (libxkbcommon + libpixman for the vitrind Smithay backends)
         # vitrin-core's Smithay backends link two system libraries the runner
@@ -273,7 +290,7 @@ jobs:
       - name: Grant unprivileged user namespaces, so the confinement tests RUN
         # Nine tests in crates/vitrin-core/src/spawn.rs spawn a REAL confined
         # realm, and each is guarded so a host that cannot confine skips rather
-        # than fails. On a stock `ubuntu-latest` that guard always fires:
+        # than fails. On a stock `ubuntu-26.04` that guard always fires:
         # `apparmor_restrict_unprivileged_userns=1` permits the unshare and
         # denies the capabilities it should confer, so the realm's first mount
         # answers EACCES.
@@ -561,11 +578,15 @@ jobs:
     # byte-identical to what its generator emits, so hand-editing a GENERATED
     # file fails the build. They share a job because they share the toolchain
     # install and the cargo cache, and because they fail for the same reason.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Validate IDL against the RELAX NG schema
         # The scanner parses with roxmltree and performs its own semantic
@@ -592,7 +613,7 @@ jobs:
         run: rustup toolchain install && rustup show active-toolchain
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
 
       - name: cargo xtask codegen --check
         # Regenerates into a scratch dir and diffs against the checked-in
@@ -864,8 +885,10 @@ jobs:
 
   deny:
     name: deny (TCB dependency budget - plan risk R7)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
+    permissions:
+      contents: read
     # Blocking, in the same posture as codegen-diff above, because that is
     # what plan risk R7's mitigation claims and what issue #201 asks for. The
     # accepted cost is stated rather than discovered later: the advisories
@@ -879,7 +902,9 @@ jobs:
     # dependency change, which is a fix.
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust (pinned toolchain + components from rust-toolchain.toml)
         # Installed from rust-toolchain.toml for the reasons documented on
@@ -888,17 +913,14 @@ jobs:
         run: rustup toolchain install && rustup show active-toolchain
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
 
       - name: Install cargo-deny (pinned)
-        # Built from source with `--locked` rather than pulled from a
-        # binary-installer action. Two reasons, both about what this job is:
-        # it is the job that guards the trusted core's supply chain, so
-        # introducing a new third-party action (and a new binary-download
-        # path) to run it would be self-defeating; and `--locked` means the
-        # tool's own dependency resolution is the one its authors tested.
-        # Swatinem/rust-cache caches ~/.cargo/bin, so the compile is paid on
-        # a cache miss, not on every run.
+        # The project's own release binary, held to a sha256 on every run. It
+        # used to be `cargo install --locked`, which compiled it whenever the
+        # cache missed and ran whatever the cache returned when it did not. No
+        # installer action for it: this is the job that guards the trusted
+        # core's supply chain, and curl, sha256sum and tar are enough.
         #
         # The VERSION is pinned on the same reasoning as rust-toolchain.toml
         # and the smithay pin: a cargo-deny minor release can add checks or
@@ -907,14 +929,14 @@ jobs:
         # pinned is the advisory database -- it is fetched fresh every run,
         # which is the whole point of the advisories check.
         env:
-          # The workflow-wide `RUSTFLAGS: -D warnings` is this workspace's
-          # standard for OUR code and must not be applied to a third-party
-          # tool we merely install: a warning in cargo-deny or in any of its
-          # ~200 dependencies would fail this job for a reason that has
-          # nothing to do with the dependency budget. Cleared for this step
-          # only.
-          RUSTFLAGS: ""
-        run: cargo install cargo-deny --locked --version 0.20.2
+          CARGO_DENY_VERSION: "0.20.2"
+          # Change it together with the version, and take it from the release
+          # page, not from the error a mismatch prints.
+          CARGO_DENY_SHA256: "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f"
+        run: |
+          url="https://github.com/EmbarkStudios/cargo-deny/releases/download"
+          url="$url/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          bash .github/cargo-tools/install.sh cargo-deny "$CARGO_DENY_SHA256" "$url"
 
       - name: cargo deny check
         # Runs all four checks (advisories, bans, licenses, sources) against
@@ -927,10 +949,69 @@ jobs:
         # slices in the `rust` job.
         run: cargo deny check
 
+  workflow-lint:
+    name: workflow-lint (actionlint, zizmor, the actions lock)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    # Reads every workflow, not only this one. Blocking, and red only for what
+    # the change itself did: zizmor runs without its online audits, and the
+    # lock is compared with the actions' own repositories only when the change
+    # touches .github/. An action whose tag moved, or that got an advisory, is
+    # not the fault of a pull request about something else. The runner checks
+    # the lock again when any job starts.
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          # A pull request's merge commit and its first parent, the base.
+          fetch-depth: 2
+
+      - name: actionlint (and shellcheck over every `run:`)
+        # By digest: the lock covers actions, not images. The image brings its
+        # own shellcheck. .github/actionlint.yaml is its configuration.
+        uses: docker://rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 # 1.7.12
+        with:
+          args: -color
+
+      - name: zizmor
+        if: always()
+        uses: zizmorcore/zizmor-action@v0.9.2
+        with:
+          version: "1.33.1"
+          online-audits: false
+          # Findings go to this log and this job's result. Code scanning would
+          # need a token that can write security events.
+          advanced-security: false
+
+      - name: Choose how far to check actions.lock
+        # `--fail-on-warning` because a container image without a digest is
+        # only a warning, and neither linter reports one.
+        id: lock
+        if: always()
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          mode=--verify-local
+          if [ "$EVENT" = pull_request ] && ! git diff --quiet HEAD^1 HEAD -- .github; then
+            mode="--verify --fail-on-warning"
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+      - name: actions.lock names every action the workflows call
+        if: always()
+        uses: github/gh-actions-lock@verify/v0.5.1
+        with:
+          args: ${{ steps.lock.outputs.mode }}
+
   drm-compile-check:
     name: drm-compile-check (COMPILE ONLY - no display controller is touched)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
+    permissions:
+      contents: read
     # **This job compiles the bare-metal backend and runs its device-free unit
     # tests. It does not, and cannot, exercise it.** A GitHub runner has no DRM
     # device, no seat and no panel, so nothing here says the backend sets a
@@ -947,13 +1028,15 @@ jobs:
     # its own job keeps that machine-enforced.
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust (pinned toolchain + components from rust-toolchain.toml)
         run: rustup toolchain install && rustup show active-toolchain
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
 
       - name: Install the bare-metal dev packages
         # What each is for, because "install five -dev packages" hides that
@@ -1074,7 +1157,7 @@ jobs:
 
   drm-vm:
     name: drm-vm (vitrind --drm in a QEMU guest, a virtual machine and not hardware)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # The one job that RUNS `vitrind --drm`: test_real_ransomware.py's
     # picker-spoofing input half, which needs a display controller, a seat and
     # somebody at the keyboard. `integration` skips it for want of all three.
@@ -1086,15 +1169,19 @@ jobs:
     # GPU is virtio-gpu, the renderer is Mesa's software one. Evidence about
     # hardware is still docs/drm-bringup.md, by hand and dated.
     timeout-minutes: 25
+    permissions:
+      contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust (pinned toolchain + components from rust-toolchain.toml)
         run: rustup toolchain install && rustup show active-toolchain
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
 
       - name: Install the shim's build dependencies (the bare-metal set is among them)
         run: sudo bash shim/ci/install-deps.sh
@@ -1138,15 +1225,17 @@ jobs:
         timeout-minutes: 8
         run: |
           [ ! -e /dev/kvm ] || sudo chmod 666 /dev/kvm
+          modules="$KERNEL_ROOT/usr/lib/modules/$KERNEL_RELEASE"
+          [ -d "$modules" ] || modules="$KERNEL_ROOT/lib/modules/$KERNEL_RELEASE"
           python3 tests/drm-vm/run.py \
             --core-bin target/release/vitrind \
             --shim-bin "${RUNNER_TEMP}/shim-build/vitrin-shim" \
             --kernel "$KERNEL_ROOT/boot/vmlinuz-$KERNEL_RELEASE" \
-            --modules "$(ls -d "$KERNEL_ROOT"/{usr/,}lib/modules/"$KERNEL_RELEASE" 2>/dev/null | head -n 1)"
+            --modules "$modules"
 
       - name: Upload the screens and the guest's console
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: drm-vm
           path: |
@@ -1156,17 +1245,18 @@ jobs:
 
   shim:
     name: shim (C header, golden frames, Meson; no Rust)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # A plain distro container, not the runner image: hosted runners ship a
     # Rust toolchain, so only a clean container can prove the acceptance
     # criterion that the shim side builds WITHOUT Rust -- i.e. the
     # checked-in generated header is sufficient on its own (the P1.1.2
     # contract). The container tag also pins the C dependency set at the
-    # distro level. Once the shim exists and pins its wlroots API target,
-    # this becomes a GHCR-hosted image with that exact wlroots prebuilt
-    # (Dockerfile in-repo, rebuilt when it changes) -- decision recorded in
-    # P1.9.1, deferred until P1.6.1 fixes the version.
-    container: ubuntu:24.04
+    # distro level; the digest is there because that tag moves. Once the
+    # shim exists and pins its wlroots API target, this becomes a
+    # GHCR-hosted image with that exact wlroots prebuilt (Dockerfile
+    # in-repo, rebuilt when it changes) -- decision recorded in P1.9.1,
+    # deferred until P1.6.1 fixes the version.
+    container: ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
     # 25, not the 15 this job ran under for its first year. The healthy
     # runtime is ~5 minutes, of which the dependency install is ~1; but the
     # install is the one step whose duration the repo does not control, and
@@ -1176,6 +1266,8 @@ jobs:
     # cancels exactly the runs whose evidence would have said "the mirror,
     # not the shim". The rust job already runs under 30.
     timeout-minutes: 25
+    permissions:
+      contents: read
     steps:
       - name: Install C toolchain and git
         # git first, so the checkout step clones instead of falling back to
@@ -1185,7 +1277,9 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc git ca-certificates
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Assert no Rust toolchain is present
         # Machine-checks the "shim job has no Rust toolchain installed"
@@ -1402,14 +1496,17 @@ jobs:
   # the shim as a mapped, non-empty tree. A job of its own because it
   # downloads about 300 MB of toolkits the shim job does not need. The
   # container is the GTK 4 pin's distribution image (VITRIN_TOOLKITS_RUNNER):
-  # fetch.sh fails if the two ever disagree. Nothing here is skipped: a
+  # fetch.sh fails if the two ever disagree. `semantic-coverage` below runs in
+  # the same image, so the two digests move together. Nothing here is skipped: a
   # fixture that does not build or reports another version fails the job.
   a11y-toolkits:
     name: a11y-toolkits (GTK 4, Qt 6, Chromium, GPUI through the real shim)
-    runs-on: ubuntu-latest
-    container: ubuntu:26.04
+    runs-on: ubuntu-26.04
+    container: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
     # A cold cache builds the GPUI fixture from source (about 620 crates).
     timeout-minutes: 75
+    permissions:
+      contents: read
     steps:
       - name: Install C toolchain and git
         run: |
@@ -1417,7 +1514,9 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc git ca-certificates
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Meson + wlroots subproject build dependencies
         run: bash shim/ci/install-deps.sh
@@ -1426,7 +1525,7 @@ jobs:
         run: bash shim/tests/toolkits/install-deps.sh
 
       - name: Cache the pinned toolkits (keyed on the pin itself)
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: shim/.toolkits
           key: a11y-toolkits-${{ hashFiles('shim/tests/toolkits/toolkits.pin', 'shim/tests/toolkits/fetch.sh', 'shim/tests/toolkits/gpui_form/**') }}
@@ -1444,7 +1543,7 @@ jobs:
 
       - name: Upload the coverage matrix's fixture input
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: a11y-toolkits
           path: ${{ runner.temp }}/shim-build/a11y-toolkits.json
@@ -1464,15 +1563,17 @@ jobs:
     # (VITRIN_TOOLKITS_RUNNER), and the container is allowed to make the
     # namespaces a realm is.
     name: semantic-coverage (the five-toolkit matrix, regenerated and diffed)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     container:
-      image: ubuntu:26.04
+      image: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
       options: >-
         --cap-add SYS_ADMIN
         --security-opt seccomp=unconfined
         --security-opt apparmor=unconfined
         --security-opt systempaths=unconfined
     timeout-minutes: 90
+    permissions:
+      contents: read
     steps:
       - name: Install C toolchain and git
         run: |
@@ -1480,7 +1581,9 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc git ca-certificates curl xz-utils util-linux
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Meson + wlroots subproject build dependencies
         run: bash shim/ci/install-deps.sh
@@ -1498,7 +1601,7 @@ jobs:
           rustup show active-toolchain
 
       - name: Cache the pinned toolkits (the a11y-toolkits job's key)
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: shim/.toolkits
           key: a11y-toolkits-${{ hashFiles('shim/tests/toolkits/toolkits.pin', 'shim/tests/toolkits/fetch.sh', 'shim/tests/toolkits/gpui_form/**') }}
@@ -1584,7 +1687,7 @@ jobs:
 
       - name: Upload the regenerated page
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: semantic-coverage
           path: ${{ runner.temp }}/semantic-coverage.md
@@ -1592,7 +1695,7 @@ jobs:
 
   wlcs-advisory:
     name: "wlcs-advisory (xdg-shell + seat, ADVISORY: never blocks a PR)"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # ADVISORY, per issue #47 ("never blocks PRs"), enforced by TWO
     # independent mechanisms on purpose (either alone is one bad rebase
     # away from silently starting to gate merges -- see shim/wlcs/
@@ -1601,9 +1704,13 @@ jobs:
     #   2. shim/wlcs/run-advisory.sh itself always exits 0.
     continue-on-error: true
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: "Install wlcs (universe package: runner binary + headers + wlcs.pc)"
         id: install-wlcs
@@ -1664,7 +1771,7 @@ jobs:
 
       - name: Upload results
         if: steps.install-wlcs.outputs.found == 'true' && always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: wlcs-advisory-results
           path: ${{ runner.temp }}/wlcs-advisory-out/
@@ -1683,7 +1790,7 @@ jobs:
 
   vkms-advisory:
     name: "vkms-advisory (virtual KMS capability probe, ADVISORY: never blocks a PR)"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # ADVISORY, per issue #220 decision 4, on the wlcs-advisory precedent above
     # and enforced by the SAME TWO independent mechanisms, for the same reason
     # (either alone is one bad rebase away from silently gating merges):
@@ -1709,9 +1816,13 @@ jobs:
     # "advisory" in the name itself.
     continue-on-error: true
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install the probe's build dependencies
         # libdrm/gbm/egl/gles headers only -- the probe is ~200 lines of C and
@@ -1731,7 +1842,7 @@ jobs:
 
       - name: Upload results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: vkms-advisory-results
           path: ${{ runner.temp }}/vkms-advisory-out/
@@ -1739,7 +1850,7 @@ jobs:
 
   conformance:
     name: conformance (real C shim against the real Rust core)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # The one job that holds BOTH toolchains, and the only reason it exists.
     # Every other check on the shim wire has a peer written by the same hand
     # in the same language: the `rust` job validates the core against
@@ -1755,15 +1866,19 @@ jobs:
     # deliberately NOT folded into the `shim` job, whose standing acceptance
     # criterion is that no Rust toolchain is on PATH.
     timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust (pinned toolchain + components from rust-toolchain.toml)
         run: rustup toolchain install && rustup show active-toolchain
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
 
       - name: Install native link deps (libxkbcommon + libpixman for the vitrind backends)
         run: sudo apt-get update -qq && sudo apt-get install -y -qq libxkbcommon-dev libpixman-1-dev
@@ -1818,8 +1933,10 @@ jobs:
 
   sdk:
     name: sdk (Python ${{ matrix.python }} wire-client unit tests)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -1830,10 +1947,12 @@ jobs:
         python: ["3.11", "3.13"]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Python ${{ matrix.python }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: ${{ matrix.python }}
 
@@ -1892,7 +2011,7 @@ jobs:
 
   integration:
     name: integration ${{ matrix.part }}/2 (vitrind --headless + SDK tests)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # Two jobs, because the suite outgrew one 10-minute step: 498-602 s, and a
     # pull request that touched only prose went red with every test green
     # (Actions run 52777335462). run.sh owns which module is in which part.
@@ -1932,9 +2051,13 @@ jobs:
     # (51640562797), and its session is ten minutes long by issue #199's own
     # words; the two it compares run side by side. Its own cap is 20.
     timeout-minutes: 75
+    permissions:
+      contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       # ---- Headless integration suite: activates the moment
       # tests/integration/run.sh lands. ---------------------------------
@@ -1942,7 +2065,7 @@ jobs:
       # which the landing PR edits in-place and therefore cannot miss):
       # tests/integration/run.sh (bash, exit 0 = pass) spawns
       # `vitrind --headless` and drives it with the scripted Python SDK
-      # tests (runner python3 is 3.12, satisfying the SDK's >=3.11 floor,
+      # tests (runner python3 is 3.14, satisfying the SDK's >=3.11 floor,
       # D8). The guard is the test entry point itself -- NOT
       # crates/vitrin-core -- because the vitrind skeleton (P1.2.x, in
       # flight on a sibling branch) predates --headless and the SDK, and
@@ -2087,7 +2210,7 @@ jobs:
 
       - name: Cache cargo
         if: hashFiles('tests/integration/run.sh') != ''
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
         with:
           # The default saves only on job success: a first activated run
           # whose suite step fails (or overruns its 10-minute cap) would
@@ -2262,7 +2385,7 @@ jobs:
           exit 0
 
       - name: Grant unprivileged user namespaces, and say what that costs
-        # The step above measures a stock `ubuntu-latest`, and the measurement
+        # The step above measures a stock `ubuntu-26.04`, and the measurement
         # is: `apparmor_restrict_unprivileged_userns=1`, so the unshare is
         # permitted, the capabilities it should confer are stripped, and the
         # first mount inside the namespace answers EACCES. `vitrind` therefore
@@ -2275,10 +2398,10 @@ jobs:
         #
         # What it costs, said here because a sysctl in CI is exactly the kind
         # of thing that quietly becomes a lie: **after this step, this runner
-        # is no longer a stock `ubuntu-latest` image.** (Named by its runner
-        # label, not by a distribution release: the diagnostic above reads
-        # `uname`, three sysctls and AppArmor's state, and never opens
-        # /etc/os-release, so no release number here would be a measurement.)
+        # is no longer a stock `ubuntu-26.04` image.** (That is the runner
+        # label this job asks for: the diagnostic above reads `uname`, three
+        # sysctls and AppArmor's state, and never opens /etc/os-release, so
+        # it is not a release this job measured.)
         # Nothing downstream of it
         # may be cited as evidence about how vitrind behaves on a default
         # desktop install, and in particular issue #281's multi-kernel matrix
@@ -2359,7 +2482,7 @@ jobs:
       # are held in CI rather than only on a developer machine.
       - name: Cache the pinned Firefox ESR
         if: matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           # Keyed on the pin: a new firefox-esr.pin (a deliberate ESR bump)
           # invalidates the cache and re-fetches, exactly as intended.
@@ -2654,7 +2777,7 @@ jobs:
 
       - name: Keep the transition measurement
         if: always() && matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: epoch-transition
           path: ${{ runner.temp }}/epoch-transition.json
@@ -2692,7 +2815,7 @@ jobs:
 
       - name: Keep the epoch/CAS measurement
         if: always() && matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: epoch-cas
           path: ${{ runner.temp }}/epoch-cas.json
@@ -2700,7 +2823,7 @@ jobs:
 
       - name: Keep the delta-size measurement
         if: always() && matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: semantic-deltas
           path: ${{ runner.temp }}/semantic-deltas.json
@@ -2737,7 +2860,7 @@ jobs:
 
       - name: Keep the egress prompt count
         if: always() && matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: egress-prompts
           path: ${{ runner.temp }}/egress-prompts.json
@@ -2796,7 +2919,7 @@ jobs:
 
       - name: Keep the a11y confinement measurement
         if: always() && matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: a11y-confinement
           path: ${{ runner.temp }}/a11y-confinement
@@ -2848,16 +2971,20 @@ jobs:
   # therefore a red job, not a green one.
   # =====================================================================
   apparmor-profile:
-    name: apparmor profile (stock ubuntu-latest -- NO sysctl)
-    runs-on: ubuntu-latest
+    name: apparmor profile (stock ubuntu-26.04 -- NO sysctl)
+    runs-on: ubuntu-26.04
     # Wider than the integration job's suite budget because this job builds
     # the workspace AND the wlroots subproject cold on its first run, and then
     # boots a core repeatedly: a baseline spawn, a profiled spawn, the
     # real-app gate's own two, and the lever's two.
     timeout-minutes: 40
+    permissions:
+      contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: "PRECONDITION: this runner must still restrict unprivileged userns"
         # The first of the three steps allowed to fail, and it fails BEFORE
@@ -2884,7 +3011,7 @@ jobs:
           value="$(cat "$knob" 2>/dev/null || echo '<absent>')"
           echo "$knob = $value"
           if [ "$value" != "1" ]; then
-            echo "::error title=this job measured nothing::${knob} reads '${value}', not '1'. This job exists to run on a STOCK ubuntu-latest, where that knob is 1 and vitrind therefore cannot start without an AppArmor profile (issue #286). At any other value this runner already grants unprivileged user namespaces, so loading packaging/apparmor/vitrind would change nothing and every step below would pass without the profile doing any work. Either (a) some step in THIS job now sets the sysctl -- delete it, the rust and integration jobs are where that belongs -- or (b) the runner image genuinely stopped restricting, which is news: re-measure, and re-derive issue #286 and every sentence in docs/book/src/limits.md that rests on it."
+            echo "::error title=this job measured nothing::${knob} reads '${value}', not '1'. This job exists to run on a STOCK ubuntu-26.04, where that knob is 1 and vitrind therefore cannot start without an AppArmor profile (issue #286). At any other value this runner already grants unprivileged user namespaces, so loading packaging/apparmor/vitrind would change nothing and every step below would pass without the profile doing any work. Either (a) some step in THIS job now sets the sysctl -- delete it, the rust and integration jobs are where that belongs -- or (b) the runner image genuinely stopped restricting, which is news: re-measure, and re-derive issue #286 and every sentence in docs/book/src/limits.md that rests on it."
             exit 1
           fi
           mkdir -p "${RUNNER_TEMP}"
@@ -3002,7 +3129,7 @@ jobs:
         run: rustup toolchain install && rustup show active-toolchain
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
         with:
           # Same reasoning as the integration job: a red first run must still
           # bank the build, or every retry is equally cold.
@@ -3431,6 +3558,7 @@ jobs:
             echo ""
             echo "| key | value |"
             echo "|---|---|"
+            # shellcheck disable=SC2016 # Markdown backticks, not a command
             sed -n 's/^RESULT \([^=]*\)=\(.*\)$/| `\1` | `\2` |/p' "$results" 2>/dev/null
             echo ""
           } >> "$GITHUB_STEP_SUMMARY"
@@ -3500,15 +3628,19 @@ jobs:
     # nested mapping, per the same YAML gotcha the shim job's "Headless
     # acceptance" step names call out.
     name: "fuzz-smoke (cargo-fuzz: protocol_decode, ipc_framing, tree_decode)"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # Cold (no Swatinem/rust-cache hit yet): compiling libfuzzer-sys plus
     # this workspace's two decoder crates, once per target, can run
     # a couple of minutes before the first `-max_total_time` second is even
     # spent. Warm, this job is fast -- the budget below is for the cold case.
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust (pinned toolchain + components from rust-toolchain.toml)
         # Same pin as every other job (single source of truth, see the
@@ -3521,7 +3653,7 @@ jobs:
         run: rustup toolchain install && rustup show active-toolchain
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
         with:
           # fuzz/ is its own workspace with its own lockfile and target dir
           # (fuzz/target, cargo-fuzz's default) -- named explicitly so this
@@ -3529,14 +3661,27 @@ jobs:
           # workspace's, which every other job populates.
           workspaces: "fuzz -> target"
 
-      - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz --locked
+      - name: Install cargo-fuzz (pinned)
+        # As the `deny` job installs cargo-deny, and for the same reasons.
+        #
+        # This binary is built for musl, and cargo-fuzz builds a target for the
+        # platform it was itself built for unless told otherwise. That is why
+        # every `cargo fuzz` below names the gnu target: the pinned toolchain
+        # has no other, and a contributor's `cargo install`ed copy needs no
+        # flag.
+        env:
+          CARGO_FUZZ_VERSION: "0.13.2"
+          CARGO_FUZZ_SHA256: "b5b704018b63e0f151c17a057ac53b5111e1db545d1b9f72fee79f08a545931c"
+        run: |
+          url="https://github.com/rust-fuzz/cargo-fuzz/releases/download"
+          url="$url/${CARGO_FUZZ_VERSION}/cargo-fuzz-${CARGO_FUZZ_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          bash .github/cargo-tools/install.sh cargo-fuzz "$CARGO_FUZZ_SHA256" "$url"
 
       - name: cargo fuzz build (--sanitizer none; see fuzz/README.md "Why --sanitizer none")
         run: |
-          cargo fuzz build --sanitizer none protocol_decode
-          cargo fuzz build --sanitizer none ipc_framing
-          cargo fuzz build --sanitizer none tree_decode
+          cargo fuzz build --sanitizer none --target x86_64-unknown-linux-gnu protocol_decode
+          cargo fuzz build --sanitizer none --target x86_64-unknown-linux-gnu ipc_framing
+          cargo fuzz build --sanitizer none --target x86_64-unknown-linux-gnu tree_decode
 
       - name: Seed-corpus reachability (fuzz/ is its own workspace, so `cargo test` must be run in it)
         # WS-E.2.1 (#213). `fuzz/` is deliberately NOT a member of the root
@@ -3565,7 +3710,7 @@ jobs:
           for target in protocol_decode ipc_framing tree_decode; do
             for seed in fuzz/corpus/"$target"/*; do
               echo "== replaying $seed =="
-              cargo fuzz run --sanitizer none "$target" "$seed"
+              cargo fuzz run --sanitizer none --target x86_64-unknown-linux-gnu "$target" "$seed"
             done
           done
 
@@ -3582,6 +3727,6 @@ jobs:
           for target in protocol_decode ipc_framing tree_decode; do
             scratch="${RUNNER_TEMP}/fuzz-scratch-${target}"
             mkdir -p "$scratch"
-            cargo fuzz run --sanitizer none "$target" "$scratch" fuzz/corpus/"$target" -- \
+            cargo fuzz run --sanitizer none --target x86_64-unknown-linux-gnu "$target" "$scratch" fuzz/corpus/"$target" -- \
               -max_total_time=60 -print_final_stats=1
           done

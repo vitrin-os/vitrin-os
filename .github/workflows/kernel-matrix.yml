@@ -69,19 +69,22 @@ on:
   schedule:
     - cron: "17 4 1 * *"
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   measure:
     name: boot five kernels and hold the rows to them
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # Five TCG boots took ~14s on the development box; the download dominates.
     # The bound is here so a hung guest fails the job instead of burning an
     # hour -- collect.sh has its own per-boot timeout inside it as well.
     timeout-minutes: 45
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: install qemu, and the two libraries vitrind links
         # No KVM on a hosted runner, so every boot is TCG. That is a schedule
@@ -135,7 +138,7 @@ jobs:
 
       - name: upload the rows and the page for review
         if: inputs.mode == 'collect'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: kernel-matrix-rows
           path: |
@@ -147,7 +150,7 @@ jobs:
         # Always, including on failure: the boot log IS the evidence, and a
         # failure with no log is a failure nobody can diagnose from here.
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: kernel-matrix-boot-logs
           path: target/kernel-matrix/logs/

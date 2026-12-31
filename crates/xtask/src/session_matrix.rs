@@ -1564,7 +1564,7 @@ const EXECUTIONS: &[Execution] = &[
         caveat: Some(
             "a real third-party Wayland client with a mock-free gate — stronger evidence than any \
              weak-bar row above — but nobody daily drives it, so it says nothing about a desktop. \
-             The cited gate runs on `ubuntu-latest` against apt's `weston` \
+             The cited gate runs on `ubuntu-26.04` against apt's `weston` \
              (`shim/ci/install-deps.sh`), whose version this page does not record.",
         ),
     },

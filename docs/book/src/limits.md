@@ -1041,7 +1041,7 @@ and the claim is gone rather than softened. If you are checking this page
 against reality, check the header's URLs — that is what they are there for.
 
 The instrument is the `apparmor-profile` job in `.github/workflows/ci.yml`. It
-runs on a `ubuntu-latest` runner it does **not** modify — the only job in that
+runs on a `ubuntu-26.04` runner it does **not** modify — the only job in that
 workflow that never touches `kernel.apparmor_restrict_unprivileged_userns` —
 and it **fails rather than skips** if that knob is not `1` when it starts, so
 it cannot quietly measure nothing. It re-reads the knob after setup and fails
@@ -1053,7 +1053,8 @@ real-app confinement gate, then **removes the profile and requires the spawn to
 fail again**.
 
 What it reported on kernel `6.17.0-1022-azure` with
-`apparmor_restrict_unprivileged_userns=1` and no sysctl touched:
+`apparmor_restrict_unprivileged_userns=1` and no sysctl touched, on 2026-08-15
+and so on the image `ubuntu-latest` named before it moved to 26.04:
 
 | | baseline | with the profile |
 |---|---|---|

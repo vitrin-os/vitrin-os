@@ -628,7 +628,7 @@ if [ -n "${VITRIN_LANDLOCK:-}" ]; then
   echo ""
 fi
 
-# `python3` on the runner is 3.12, clearing the SDK's >= 3.11 floor (D8).
+# `python3` on the runner is 3.14, clearing the SDK's >= 3.11 floor (D8).
 PY="${PYTHON:-python3}"
 "$PY" - <<'EOF'
 import sys

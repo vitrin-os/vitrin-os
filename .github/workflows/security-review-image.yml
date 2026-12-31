@@ -53,19 +53,22 @@ on:
     - cron: "41 5 * * 1"
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   image:
     name: build the review image, then use it with no network
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # The build compiles the whole workspace, the fuzz targets and wlroots
     # from cold. The bound is here so a wedged build fails the job instead of
     # holding a runner for six hours.
     timeout-minutes: 90
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Free runner disk (the image holds a debug build, a fuzz build and wlroots)
         run: |

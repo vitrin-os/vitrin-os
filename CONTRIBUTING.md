@@ -158,6 +158,25 @@ in [`rust-toolchain.toml`](rust-toolchain.toml) — the pin is exact because
 `codegen --check` compares output byte-for-byte and that depends on
 rustfmt's exact decisions.
 
+### Changing a workflow
+
+Every `uses:` in `.github/workflows/` names an exact release, and
+`.github/workflows/actions.lock` holds the commit behind each one. The lock is
+generated: after adding or editing a `uses:`, run
+[`gh actions-lock`](https://github.com/github/gh-actions-lock) and commit what
+it writes. A lock that shows a new commit under an unchanged tag means the tag
+moved; find out why before you accept it. The lock does not hold container
+images, so an image a workflow names carries a digest.
+
+The `workflow-lint` job checks the lock and runs two linters, which you can run
+first:
+
+```sh
+gh actions-lock --verify --fail-on-warning
+actionlint                                # runs shellcheck too, if installed
+zizmor --no-online-audits .
+```
+
 ## What gets a change rejected
 
 Only a few things, and none of them are about style:

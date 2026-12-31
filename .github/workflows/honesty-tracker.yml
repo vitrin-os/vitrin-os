@@ -44,17 +44,20 @@ on:
   schedule:
     - cron: "23 5 * * 1"
 
-permissions:
-  contents: read
-  issues: read
+permissions: {}
 
 jobs:
   report:
     name: "open known-limit issues cited on no published surface (ADVISORY)"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: "cargo xtask limits-check --tracker"
         env:

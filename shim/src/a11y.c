@@ -119,6 +119,8 @@ struct vitrin_a11y_node {
 	uint64_t late_at; /* ... due then (CLOCK_MONOTONIC ms); 0 until first read */
 	bool refreshing; /* a climb is re-reading it whole; cleared at its child list */
 	bool rechecking; /* its child list is being re-read (a11y.h, SILENT REMOVALS) */
+	bool retexting;  /* its text is being re-read (a11y.h, TEXT IN THE CHILDREN) */
+	bool restate;    /* asked for its states on its way (a11y.h, STATES OF WHAT MOVED) */
 	bool moving;     /* in transition: a sweep found it moved (a11y.h, IN TRANSITION) */
 	unsigned still;  /* ... and sweeps since, in a row, that found it where it was */
 };
@@ -634,6 +636,30 @@ static void set_role(struct vitrin_shim *s, struct vitrin_a11y_node *n, uint32_t
 static void refetch(struct vitrin_shim *s, struct vitrin_a11y_node *n, enum read_kind kind) {
 	s->a11y.refetches++;
 	issue(s, n->bus, n->path, kind);
+}
+
+/* `n`'s children changed, and with them its text, if it has one (a11y.h, TEXT
+ * IN THE CHILDREN). None while one is on its way, as in recheck. */
+static void retext(struct vitrin_shim *s, struct vitrin_a11y_node *n) {
+	if (n->retexting || !n->text_iface || !(n->have & HAVE_TEXT)) {
+		return;
+	}
+	n->retexting = true;
+	refetch(s, n, R_TEXT);
+}
+
+/* Whether any of a rectangle is on the shim's output, which no surface of the
+ * app's is seen past. */
+static bool on_output(const struct vitrin_shim *s, const int32_t e[4]) {
+	return e[2] > 0 && e[3] > 0 && e[0] < (int64_t)s->cfg.width &&
+	       e[1] < (int64_t)s->cfg.height && (int64_t)e[0] + e[2] > 0 &&
+	       (int64_t)e[1] + e[3] > 0;
+}
+
+/* Ask a node that moved for its states (a11y.h, STATES OF WHAT MOVED). */
+static void ask_moved(struct vitrin_shim *s, const struct vitrin_a11y_node *n, bool sweep) {
+	s->a11y.restates++;
+	enqueue_read(s, n->bus, n->path, R_STATES, 0, 0, true, sweep);
 }
 
 /* The focus came to a node since the last call: if the mirror holds more than
@@ -1195,6 +1221,8 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 		n->rechecking = false; /* count_reply may set it again */
 	} else if (c->kind == R_KIDS) {
 		n->refreshing = false;
+	} else if (c->kind == R_TEXT) {
+		n->retexting = false;
 	}
 	if (sd_bus_message_is_method_error(m, NULL)) {
 		const sd_bus_error *e = sd_bus_message_get_error(m);
@@ -1359,8 +1387,8 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 			if (!(n->have & HAVE_STATES) || memcmp(st, n->states, sizeof(st)) != 0) {
 				memcpy(n->states, st, sizeof(st));
 				a->gen++;
-			} else if (c->kind == R_FOCUS) {
-				return; /* still focused: nothing new costs no push */
+			} else if (c->quiet) {
+				return; /* nothing new costs no push */
 			}
 		}
 		n->have |= HAVE_STATES;
@@ -1421,6 +1449,10 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 		r = sd_bus_message_read(m, "(iiii)", &e[0], &e[1], &e[2], &e[3]);
 		bool moved = r > 0 && (!n->extents_ok || memcmp(e, n->ext, sizeof(e)) != 0);
 		if (moved) {
+			if (n->extents_ok && (on_output(s, n->ext) || on_output(s, e))) {
+				ask_moved(s, n, c->sweep);
+				n->restate = c->sweep;
+			}
 			memcpy(n->ext, e, sizeof(e));
 			n->extents_ok = true;
 			a->gen++;
@@ -1447,6 +1479,10 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 				n->still = 0;
 				marked = true;
 				a->settled++;
+				if (n->restate) {
+					n->restate = false;
+					ask_moved(s, n, true);
+				}
 			}
 			if (marked) {
 				a->gen++;
@@ -1845,11 +1881,15 @@ static int on_event(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) 
 				 * app never sent (a11y.h, SILENT REMOVALS). */
 				recheck(s, still);
 			}
+			if (still != NULL) {
+				retext(s, still);
+			}
 			free(nb);
 			free(np);
 		} else {
 			n->distrust = true;
 			refetch(s, n, kids_read(n));
+			retext(s, n);
 		}
 	} else if (strcmp(member, "StateChanged") == 0) {
 		if (!(n->have & HAVE_STATES)) {
@@ -2033,7 +2073,7 @@ void vitrin_a11y_surface_mapped(struct vitrin_shim *s) {
  *   # a11y-mirror gen=.. pending=.. signals=.. applied=.. ignored=..
  *     refetches=.. settles=.. lates=.. rechecks=.. silent_drops=.. walks=..
  *     pushes=.. errors=.. relayouts=.. moved=.. transitions=.. settled=..
- *     (one line)
+ *     restates=.. (one line)
  *   then, for each embedded root in (bus, path) byte order, its subtree in
  *   child order, one node per line, indented two spaces per level:
  *   <bus> <path> role=<u> states=<8 hex>.<8 hex> name=<q> desc=<q> text=<q|->
@@ -2144,7 +2184,8 @@ static void write_dump(struct vitrin_shim *s) {
 	fprintf(f,
 		"# a11y-mirror gen=%llu pending=%u signals=%llu applied=%llu ignored=%llu "
 		"refetches=%llu settles=%llu lates=%llu rechecks=%llu silent_drops=%llu walks=%llu "
-		"pushes=%llu errors=%llu relayouts=%llu moved=%llu transitions=%llu settled=%llu\n",
+		"pushes=%llu errors=%llu relayouts=%llu moved=%llu transitions=%llu settled=%llu "
+		"restates=%llu\n",
 		(unsigned long long)a->gen, a->pending, (unsigned long long)a->signals,
 		(unsigned long long)a->applied, (unsigned long long)a->ignored,
 		(unsigned long long)a->refetches, (unsigned long long)a->settles,
@@ -2153,7 +2194,8 @@ static void write_dump(struct vitrin_shim *s) {
 		(unsigned long long)a->walks,
 		(unsigned long long)a->pushes, (unsigned long long)a->errors,
 		(unsigned long long)a->relayouts, (unsigned long long)a->moved,
-		(unsigned long long)a->transitions, (unsigned long long)a->settled);
+		(unsigned long long)a->transitions, (unsigned long long)a->settled,
+		(unsigned long long)a->restates);
 	struct vitrin_a11y_plug roots[VITRIN_A11Y_MAX_PLUGS];
 	size_t n_roots = b->n_plugs;
 	memcpy(roots, b->plugs, n_roots * sizeof(roots[0]));

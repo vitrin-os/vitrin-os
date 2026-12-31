@@ -447,6 +447,11 @@ $(grep '^START' "$APP_OUT" || echo '(no START line)')"
 assert_relayed_records() {
 	local want="$1" kind="$2" mode="$3"
 	local n
+	# POLLED, for the census's reason: the shim writes its record and then its
+	# log line AFTER the send that the client's RX line answers, so a look taken
+	# right after DONE can precede both. The log line is the later of the two.
+	wait_for 5 "the shim's log to name the relayed disposition $want time(s)" bash -c \
+		'[[ "$(grep -c "and was relayed to the connected app" "$1" || true)" -ge "$2" ]]' _ "$SHIM_LOG" "$want"
 	n="$(count_records "designation-relay: .* kind=$kind mode=$mode name_len=14 outcome=relayed$")"
 	[[ "$n" -eq "$want" ]] || fail "[$TAG] expected $want relayed records (kind=$kind mode=$mode), ledger has $n:
 $(grep 'designation-relay' "$LEDGER" | head -n 5)"
@@ -571,8 +576,9 @@ grep -q "socket:\[$CONN_INO\]" "$AFTER" && fail "[$TAG] the shim still holds the
 DROPPED_N="$(census_count "$AFTER")"
 touch "$TRIGGER2"
 wait_for 15 "the second designation's no_client record" grep -qs "^designation-relay: seq=[0-9]* designation_id=$(( FIRST_ID + 1 )) kind=file mode=read name_len=14 outcome=no_client$" "$LEDGER"
-grep -q "designation $(( FIRST_ID + 1 )) arrived (file, read-only, name 14 bytes) and was CLOSED, not relayed: no app is connected" "$SHIM_LOG" \
-	|| fail "[$TAG] the shim log does not name the no-client disposition for the second designation"
+# Polled: the shim logs this line just after the record waited for above.
+wait_for 5 "the shim log to name the no-client disposition for the second designation" \
+	grep -qs "designation $(( FIRST_ID + 1 )) arrived (file, read-only, name 14 bytes) and was CLOSED, not relayed: no app is connected" "$SHIM_LOG"
 [[ "$(grep -c '^EV designation ' "$CORE_LOG")" -eq 2 ]] || fail "[$TAG] the mock core did not send exactly two designations"
 census_settles "$DROPPED_N"
 end_run

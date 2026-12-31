@@ -156,6 +156,10 @@ name: CI
 # 2026-12-01 with no commit here, and broke kernel-matrix.yml: the kernel,
 # its sysctls and the C toolchain are inputs to what these jobs measure.
 # Moving to the next image is a change of its own.
+#
+# Every `uses:` names an exact release, and .github/workflows/actions.lock
+# holds the commit each one is. After editing a `uses:`, run `gh actions-lock`
+# and commit the lock with it (CONTRIBUTING.md, "Changing a workflow").
 
 on:
   push:
@@ -252,7 +256,7 @@ jobs:
       VITRIN_C_SHIM_CONFORMANCE_SKIP: "1"
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -267,7 +271,7 @@ jobs:
         run: rustup toolchain install && rustup show active-toolchain
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
 
       - name: Install native link deps (libxkbcommon + libpixman for the vitrind Smithay backends)
         # vitrin-core's Smithay backends link two system libraries the runner
@@ -577,7 +581,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -606,7 +610,7 @@ jobs:
         run: rustup toolchain install && rustup show active-toolchain
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
 
       - name: cargo xtask codegen --check
         # Regenerates into a scratch dir and diffs against the checked-in
@@ -895,7 +899,7 @@ jobs:
     # dependency change, which is a fix.
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -906,7 +910,7 @@ jobs:
         run: rustup toolchain install && rustup show active-toolchain
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
 
       - name: Install cargo-deny (pinned)
         # Built from source with `--locked` rather than pulled from a
@@ -967,7 +971,7 @@ jobs:
     # its own job keeps that machine-enforced.
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -975,7 +979,7 @@ jobs:
         run: rustup toolchain install && rustup show active-toolchain
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
 
       - name: Install the bare-metal dev packages
         # What each is for, because "install five -dev packages" hides that
@@ -1112,7 +1116,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -1120,7 +1124,7 @@ jobs:
         run: rustup toolchain install && rustup show active-toolchain
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
 
       - name: Install the shim's build dependencies (the bare-metal set is among them)
         run: sudo bash shim/ci/install-deps.sh
@@ -1172,7 +1176,7 @@ jobs:
 
       - name: Upload the screens and the guest's console
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: drm-vm
           path: |
@@ -1188,11 +1192,12 @@ jobs:
     # criterion that the shim side builds WITHOUT Rust -- i.e. the
     # checked-in generated header is sufficient on its own (the P1.1.2
     # contract). The container tag also pins the C dependency set at the
-    # distro level. Once the shim exists and pins its wlroots API target,
-    # this becomes a GHCR-hosted image with that exact wlroots prebuilt
-    # (Dockerfile in-repo, rebuilt when it changes) -- decision recorded in
-    # P1.9.1, deferred until P1.6.1 fixes the version.
-    container: ubuntu:24.04
+    # distro level; the digest is there because that tag moves. Once the
+    # shim exists and pins its wlroots API target, this becomes a
+    # GHCR-hosted image with that exact wlroots prebuilt (Dockerfile
+    # in-repo, rebuilt when it changes) -- decision recorded in P1.9.1,
+    # deferred until P1.6.1 fixes the version.
+    container: ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
     # 25, not the 15 this job ran under for its first year. The healthy
     # runtime is ~5 minutes, of which the dependency install is ~1; but the
     # install is the one step whose duration the repo does not control, and
@@ -1213,7 +1218,7 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc git ca-certificates
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -1432,12 +1437,13 @@ jobs:
   # the shim as a mapped, non-empty tree. A job of its own because it
   # downloads about 300 MB of toolkits the shim job does not need. The
   # container is the GTK 4 pin's distribution image (VITRIN_TOOLKITS_RUNNER):
-  # fetch.sh fails if the two ever disagree. Nothing here is skipped: a
+  # fetch.sh fails if the two ever disagree. `semantic-coverage` below runs in
+  # the same image, so the two digests move together. Nothing here is skipped: a
   # fixture that does not build or reports another version fails the job.
   a11y-toolkits:
     name: a11y-toolkits (GTK 4, Qt 6, Chromium, GPUI through the real shim)
     runs-on: ubuntu-26.04
-    container: ubuntu:26.04
+    container: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
     # A cold cache builds the GPUI fixture from source (about 620 crates).
     timeout-minutes: 75
     permissions:
@@ -1449,7 +1455,7 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc git ca-certificates
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -1460,7 +1466,7 @@ jobs:
         run: bash shim/tests/toolkits/install-deps.sh
 
       - name: Cache the pinned toolkits (keyed on the pin itself)
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: shim/.toolkits
           key: a11y-toolkits-${{ hashFiles('shim/tests/toolkits/toolkits.pin', 'shim/tests/toolkits/fetch.sh', 'shim/tests/toolkits/gpui_form/**') }}
@@ -1478,7 +1484,7 @@ jobs:
 
       - name: Upload the coverage matrix's fixture input
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: a11y-toolkits
           path: ${{ runner.temp }}/shim-build/a11y-toolkits.json
@@ -1500,7 +1506,7 @@ jobs:
     name: semantic-coverage (the five-toolkit matrix, regenerated and diffed)
     runs-on: ubuntu-26.04
     container:
-      image: ubuntu:26.04
+      image: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
       options: >-
         --cap-add SYS_ADMIN
         --security-opt seccomp=unconfined
@@ -1516,7 +1522,7 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc git ca-certificates curl xz-utils util-linux
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -1536,7 +1542,7 @@ jobs:
           rustup show active-toolchain
 
       - name: Cache the pinned toolkits (the a11y-toolkits job's key)
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: shim/.toolkits
           key: a11y-toolkits-${{ hashFiles('shim/tests/toolkits/toolkits.pin', 'shim/tests/toolkits/fetch.sh', 'shim/tests/toolkits/gpui_form/**') }}
@@ -1622,7 +1628,7 @@ jobs:
 
       - name: Upload the regenerated page
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: semantic-coverage
           path: ${{ runner.temp }}/semantic-coverage.md
@@ -1643,7 +1649,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -1706,7 +1712,7 @@ jobs:
 
       - name: Upload results
         if: steps.install-wlcs.outputs.found == 'true' && always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: wlcs-advisory-results
           path: ${{ runner.temp }}/wlcs-advisory-out/
@@ -1755,7 +1761,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -1777,7 +1783,7 @@ jobs:
 
       - name: Upload results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: vkms-advisory-results
           path: ${{ runner.temp }}/vkms-advisory-out/
@@ -1805,7 +1811,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -1813,7 +1819,7 @@ jobs:
         run: rustup toolchain install && rustup show active-toolchain
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
 
       - name: Install native link deps (libxkbcommon + libpixman for the vitrind backends)
         run: sudo apt-get update -qq && sudo apt-get install -y -qq libxkbcommon-dev libpixman-1-dev
@@ -1882,12 +1888,12 @@ jobs:
         python: ["3.11", "3.13"]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
       - name: Install Python ${{ matrix.python }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: ${{ matrix.python }}
 
@@ -1990,7 +1996,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -2145,7 +2151,7 @@ jobs:
 
       - name: Cache cargo
         if: hashFiles('tests/integration/run.sh') != ''
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
         with:
           # The default saves only on job success: a first activated run
           # whose suite step fails (or overruns its 10-minute cap) would
@@ -2417,7 +2423,7 @@ jobs:
       # are held in CI rather than only on a developer machine.
       - name: Cache the pinned Firefox ESR
         if: matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           # Keyed on the pin: a new firefox-esr.pin (a deliberate ESR bump)
           # invalidates the cache and re-fetches, exactly as intended.
@@ -2712,7 +2718,7 @@ jobs:
 
       - name: Keep the transition measurement
         if: always() && matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: epoch-transition
           path: ${{ runner.temp }}/epoch-transition.json
@@ -2750,7 +2756,7 @@ jobs:
 
       - name: Keep the epoch/CAS measurement
         if: always() && matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: epoch-cas
           path: ${{ runner.temp }}/epoch-cas.json
@@ -2758,7 +2764,7 @@ jobs:
 
       - name: Keep the delta-size measurement
         if: always() && matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: semantic-deltas
           path: ${{ runner.temp }}/semantic-deltas.json
@@ -2795,7 +2801,7 @@ jobs:
 
       - name: Keep the egress prompt count
         if: always() && matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: egress-prompts
           path: ${{ runner.temp }}/egress-prompts.json
@@ -2854,7 +2860,7 @@ jobs:
 
       - name: Keep the a11y confinement measurement
         if: always() && matrix.part == 1 && hashFiles('tests/integration/run.sh') != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: a11y-confinement
           path: ${{ runner.temp }}/a11y-confinement
@@ -2917,7 +2923,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -3064,7 +3070,7 @@ jobs:
         run: rustup toolchain install && rustup show active-toolchain
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
         with:
           # Same reasoning as the integration job: a red first run must still
           # bank the build, or every retry is equally cold.
@@ -3572,7 +3578,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -3587,7 +3593,7 @@ jobs:
         run: rustup toolchain install && rustup show active-toolchain
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
         with:
           # fuzz/ is its own workspace with its own lockfile and target dir
           # (fuzz/target, cargo-fuzz's default) -- named explicitly so this

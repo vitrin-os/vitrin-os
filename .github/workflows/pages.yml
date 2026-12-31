@@ -36,7 +36,7 @@ jobs:
       contents: read
       pages: read # configure-pages reads the site's settings
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -112,10 +112,13 @@ jobs:
           [ "$missing" -eq 0 ] && echo "All internal links resolve."
           exit "$missing"
 
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/configure-pages@v6.0.0
+      - uses: actions/upload-pages-artifact@v5.0.1
         with:
           path: _site
+          # Since v4 of this action the default drops dotfiles, and .nojekyll
+          # above is one.
+          include-hidden-files: true
 
   deploy:
     needs: build
@@ -129,4 +132,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5.0.1

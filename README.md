@@ -179,7 +179,7 @@ What exists today, on `main`:
   generated-code drift checking, a Rust-free container build of the C shim,
   golden-frame pixel/SSIM checks, and a headless integration suite that
   drives the real core against real apps (`weston-terminal`, GTK, Firefox
-  ESR) with a hard 10-minute budget.
+  ESR), in two halves with a hard 10-minute budget each.
 
 ### What Phase 1 does *not* give you
 

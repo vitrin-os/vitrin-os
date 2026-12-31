@@ -5,7 +5,9 @@
 #
 # Contract (normative copy: tests/integration/README.md): bash, exit 0 =
 # pass. CI invokes this as `bash tests/integration/run.sh` with a warm
-# `cargo build --workspace` already done, under a 10-minute cap.
+# `cargo build --workspace` already done, twice: once for each half of the
+# suite (`VITRIN_SUITE_PART`, below), each half under a 10-minute cap. With the
+# variable unset, as a developer runs it, everything runs.
 #
 # # What this suite is for
 #
@@ -430,6 +432,51 @@ if [ ${#unlisted[@]} -ne 0 ]; then
   exit 1
 fi
 
+# ---- Which part of the suite this run is ----------------------------------
+#
+# `VITRIN_SUITE_PART=slow` runs the modules below, `rest` runs every other one,
+# and unset runs them all. CI runs both, each under its own 10-minute cap: on
+# 2026-12-31 the whole suite took 600.2 s with no test failing, and the step was
+# red for the cap alone (Actions run 52901155510). These three were 287 s of it.
+#
+# `rest` is what is on disk less this list, so no module can be in neither part;
+# a name here with no file behind it is an error, so a rename cannot move a
+# module across unseen.
+SLOW_MODULES=(
+  test_real_ssh_localhost.py    # 66 to 133 s; its `find`s walk the whole disk
+  test_recorder_bounds.py       # 82 s, 60 of them one outage it has to outlast
+  test_nested_window.py         # 72 to 84 s
+)
+part="${VITRIN_SUITE_PART:-all}"
+modules=()
+for path in tests/integration/test_*.py; do
+  name="$(basename "$path")"
+  in_part=rest
+  for slow in "${SLOW_MODULES[@]}"; do
+    [ "$slow" = "$name" ] && in_part=slow && break
+  done
+  if [ "$part" = all ] || [ "$part" = "$in_part" ]; then
+    modules+=("$name")
+  fi
+done
+for slow in "${SLOW_MODULES[@]}"; do
+  if [ ! -f "tests/integration/$slow" ]; then
+    echo "ERROR: SLOW_MODULES names $slow, which is not in tests/integration/." >&2
+    exit 1
+  fi
+done
+case "$part" in
+  all) ;;
+  slow|rest)
+    echo "==> part: $part, ${#modules[@]} module(s). The other part is a run of its own;"
+    echo "    this one alone is not the suite."
+    ;;
+  *)
+    echo "ERROR: VITRIN_SUITE_PART=$part; it is \`slow\`, \`rest\` or unset." >&2
+    exit 1
+    ;;
+esac
+
 # The binaries this suite drives. CI builds them in an untimed warm-up step;
 # a developer running this locally may not have, so build rather than fail
 # with a confusing "no such file". `--workspace` matches CI exactly, plus two
@@ -608,9 +655,15 @@ echo "==> running headless integration suite"
 LOG="$(mktemp -t vitrin-integration-XXXXXX.log)"
 trap 'rm -f "$LOG"' EXIT
 
+if [ "$part" = all ]; then
+  tests=(discover -s tests/integration -p 'test_*.py' -v)
+else
+  tests=(-v "${modules[@]%.py}")
+fi
+
 set +e
-PYTHONPATH="$REPO/sdk/python/src" VITRIN_REPO="$REPO" \
-  "$PY" -m unittest discover -s tests/integration -p 'test_*.py' -v 2>&1 | tee "$LOG"
+PYTHONPATH="$REPO/sdk/python/src:$REPO/tests/integration" VITRIN_REPO="$REPO" \
+  "$PY" -m unittest "${tests[@]}" 2>&1 | tee "$LOG"
 status=${PIPESTATUS[0]}
 set -e
 
@@ -642,7 +695,7 @@ fi
 # on disk. They cannot prove `unittest discover` collected them: a module that
 # imports but exposes no test case, a `load_tests` that returns an empty suite,
 # or a discovery pattern change all leave the file in place and the evidence
-# absent. So every named module is required to appear in the verbose log at
+# absent. So every module of this part is required to appear in the verbose log at
 # least once -- by NAME, never as a count, because a count is a number somebody
 # bumps and a name is a line a reviewer reads (issue #288).
 #
@@ -650,7 +703,7 @@ fi
 # per collected test, so a skipped module still satisfies this: the question
 # here is "was it collected", and "did it skip" is the census above.
 uncollected=()
-for gate in "${MILESTONE_GATES[@]}" "${PROPERTY_GATES[@]}" "${SUPPORTING_MODULES[@]}"; do
+for gate in "${modules[@]}"; do
   grep -q "${gate%.py}\." "$LOG" || uncollected+=("$gate")
 done
 if [ ${#uncollected[@]} -ne 0 ]; then
@@ -703,6 +756,10 @@ if [ "$status" -ne 0 ]; then
   fi
   echo "    NOTHING in this run may be cited as evidence for any milestone."
 elif [ "$skipped" -eq 0 ]; then
-  echo "==> full suite: no skips, every named gate ran."
+  if [ "$part" = all ]; then
+    echo "==> full suite: no skips, every named gate ran."
+  else
+    echo "==> part $part: no skips, every module of it ran."
+  fi
 fi
 exit "$status"

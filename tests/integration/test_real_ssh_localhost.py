@@ -216,6 +216,7 @@ class RealSshLocalhost(EgressRealm):
             if os.environ.get("VITRIN_REQUIRE_REAL_APPS") == "1":
                 self.fail(f"{reason}, and VITRIN_REQUIRE_REAL_APPS=1 asks for it")
             self.skipTest(reason)
+        self.walks: list[float] = []
         super().setUp()
 
     def boot(self, **options: object) -> None:
@@ -235,7 +236,11 @@ class RealSshLocalhost(EgressRealm):
     def in_realm(self, *argv: str) -> dict:
         """One program in the realm, with what it wrote as text. `find` walks the
         host's `/usr` there, so this waits longer than the probe itself does."""
-        return self.said(self.report(self.order(run=list(argv)), timeout=130))
+        began = time.monotonic()
+        report = self.said(self.report(self.order(run=list(argv)), timeout=130))
+        if argv[0] == "find":
+            self.walks.append(time.monotonic() - began)
+        return report
 
     @staticmethod
     def said(report: dict) -> dict:
@@ -438,13 +443,19 @@ class RealSshLocalhost(EgressRealm):
 
         # Claim 3, at the shipped default and over the whole mount view.
         self.assert_own_sockets(*self.mount_points(), listeners=[])
+        began = time.monotonic()
         self.assert_finds(find, str(self.live.socket), bus)
+        waited = time.monotonic() - began
         self.live.terminate()
         self.boot(egress_proxy=None, landlock="off")
         self.assert_own_sockets(listeners=[])
         self.assert_find_could_look(str(self.live.socket), bus)
         print(f"[ssh-localhost] claim 3: in the realm, exactly {sorted(OWN_SOCKETS)}; "
               f"outside, {self.live.socket.name} and {bus}")
+        # Most of this gate's time, and the part that differs between machines.
+        print(f"[ssh-localhost] claim 3: each find in the realm took "
+              f"{', '.join(f'{walk:.1f}' for walk in self.walks)} s, and the one outside was "
+              f"waited for {waited:.1f} s more")
 
     # -- claims 4 and 5 -----------------------------------------------------
 

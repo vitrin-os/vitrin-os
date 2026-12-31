@@ -14,7 +14,8 @@
 #  `integration` jobs take -- installs this file, loads it, spawns a real
 #  realm, and then REMOVES the profile and requires the spawn to fail again.
 #
-#  What it reported on kernel 6.17.0-1022-azure, first green run 2026-08-15:
+#  What it reported on kernel 6.17.0-1022-azure, first green run 2026-08-15,
+#  on the image `ubuntu-latest` named before it moved to 26.04:
 #  apparmor.label unconfined -> `vitrind (unconfined)`, mount.in_userns
 #  restricted-by-policy(errno=13) -> available, tier none -> per-uid, realm
 #  spawn refused-as-expected -> ok, realapp=pass over 8 executed assertions,

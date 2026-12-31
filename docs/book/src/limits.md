@@ -1053,7 +1053,8 @@ real-app confinement gate, then **removes the profile and requires the spawn to
 fail again**.
 
 What it reported on kernel `6.17.0-1022-azure` with
-`apparmor_restrict_unprivileged_userns=1` and no sysctl touched:
+`apparmor_restrict_unprivileged_userns=1` and no sysctl touched, on 2026-08-15
+and so on the image `ubuntu-latest` named before it moved to 26.04:
 
 | | baseline | with the profile |
 |---|---|---|

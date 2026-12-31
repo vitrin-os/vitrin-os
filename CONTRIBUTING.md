@@ -165,8 +165,8 @@ Every `uses:` in `.github/workflows/` names an exact release, and
 generated: after adding or editing a `uses:`, run
 [`gh actions-lock`](https://github.com/github/gh-actions-lock) and commit what
 it writes. A lock that shows a new commit under an unchanged tag means the tag
-moved; find out why before you accept it. Container images are not in the lock,
-so they carry a digest.
+moved; find out why before you accept it. The lock does not hold container
+images, so an image a workflow names carries a digest.
 
 The `workflow-lint` job checks the lock and runs two linters, which you can run
 first:

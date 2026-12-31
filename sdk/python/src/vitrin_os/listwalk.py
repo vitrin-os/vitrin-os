@@ -76,6 +76,7 @@ from .viewport import (
     _above,
     _cut,
     _is_run,
+    _reach,
     _region,
     _spots,
     _view,
@@ -1006,10 +1007,8 @@ class _Walk:
     def _shown(self, window: _Window) -> Bounds | None:
         """The part of the view the window's rows are in."""
         region = _region(window.tree, window.listed, self._size)
-        root = window.tree.root
-        if region and root is not None and root.bounds:
-            # Under a `node:` grant the pointer may stand only in that node.
-            region = _cut(region, root.bounds)
+        if region:
+            region = _reach(window.tree, region)
         boxes = [cell.box for cell in window.run]
         left = min(box.x for box in boxes)
         right = max(box.x + box.width for box in boxes)

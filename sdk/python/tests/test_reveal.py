@@ -161,7 +161,7 @@ SIZE = (400, 308)
 LIST = Bounds(0, 20, 400, 200)
 ROW_H = 20
 ROWS = 40
-WINDOW_ID, LIST_ID, BELOW_ID, SPIN_ID = 1, 2, 3, 4
+WINDOW_ID, LIST_ID, BELOW_ID, SPIN_ID, APP_ID = 1, 2, 3, 4, 5
 ROW_IDS = 100  # row n is node 100 + n, its button 200 + n
 BUTTON_IDS = 200
 
@@ -216,6 +216,8 @@ class App:
         self.removes = how.get("removes", False)
         self.scoped = how.get("scoped", False)
         self.spin = how.get("spin", False)
+        #: Over the window is the application, with a size of 0x0 (Chromium).
+        self.sizeless = how.get("sizeless", False)
         #: The grant's token bucket: uses left, and its size and refill a second.
         self.budget = how.get("budget")
         self.rate = how.get("rate", 20.0)
@@ -308,6 +310,9 @@ class App:
             "Mail (3)",
             [LIST_ID, *(spec[0] for spec in extra)],
         )
+        if self.sizeless:
+            over = (APP_ID, NodeRole.APPLICATION, Bounds(0, 0, 0, 0), "Browser", [WINDOW_ID])
+            return _tree([over, window, listing, *specs, *extra], APP_ID)
         return _tree([window, listing, *specs, *extra], WINDOW_ID)
 
     def _latch(self) -> Tree:
@@ -413,6 +418,13 @@ def test_one_click_reaches_a_far_row_through_the_app_without_the_wheel(monkeypat
     assert [entry[0] for entry in app.log] == ["reveal", "click"]
     assert app.log[0] == ("reveal", node.id, epoch)
     assert app.log[1][2] > epoch, "the click is compared at the version it came into view at"
+
+
+def test_an_application_without_a_size_leaves_the_wheel_its_place(monkeypatch) -> None:
+    app = App(monkeypatch, sizeless=True)
+    node, epoch = _button(app, 30)
+    app.click(node, expected_epoch=epoch)
+    assert app.pressed == ["Row 30"] and app.did("scroll")
 
 
 @pytest.mark.parametrize("px_per_notch", [7, 53, 77, 190])

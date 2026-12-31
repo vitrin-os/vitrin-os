@@ -51,7 +51,7 @@ from vitrin_os.tree import _count_rows
 VIEW = Bounds(0, 0, 400, 300)
 BAND = 8  # the view is this much higher than the window, which is in its middle
 LIST = Bounds(0, 20, 400, 200)
-WINDOW_ID, BOX_ID, LIST_ID, BELOW_ID, CHROME_ID, PAGE_ID = range(1, 7)
+WINDOW_ID, BOX_ID, LIST_ID, BELOW_ID, CHROME_ID, PAGE_ID, APP_ID = range(1, 8)
 HAND_S = 0.5  # how long the core holds an act off after a hand was there
 
 
@@ -85,6 +85,8 @@ class App:
         #: The list's own node is all of its rows high, as on the web, and
         #: nothing says that the box around it scrolls.
         self.web = how.get("web", False)
+        #: Over the window is the application, with a size of 0x0 (Chromium).
+        self.sizeless = how.get("sizeless", False)
         self.px_per_notch = how.get("px_per_notch", 77)
         self.whole_notches = how.get("whole_notches", False)
         self.page_at_most = how.get("page_at_most", False)
@@ -234,6 +236,8 @@ class App:
                 _plain(CHROME_ID, NodeRole.SCROLL_VIEW, VIEW, (PAGE_ID,)),
                 _plain(PAGE_ID, NodeRole.ROOT_WEB_AREA, VIEW, (BOX_ID, BELOW_ID)),
             ]
+        if self.sizeless:
+            above.insert(0, _plain(APP_ID, NodeRole.APPLICATION, Bounds(0, 0, 0, 0), (WINDOW_ID,)))
         below = [_plain(BELOW_ID, NodeRole.BUTTON, Bounds(0, 220, 400, 80), ())]
         if self.scoped:
             above, below = [listed], []
@@ -653,6 +657,7 @@ LISTS = {
         "reuses": True,
         "late_places": 0.4,
     },
+    "chromium": {"web": True, "sizeless": True, "over": 6, "reuses": True, "late_places": 0.2},
     "web, silent": {"web": True, "places": False, "total": False, "page_at_most": True},
     "a table's count alone": {"places": False},
 }

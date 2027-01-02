@@ -925,7 +925,7 @@ red. `VITRIN_LANDLOCK=off bash tests/integration/run.sh` still exists as the
 no-ruleset control; that run announces itself as a control, is not the shipped
 default, and is evidence for no milestone.
 
-Four things survive the namespaces, and each is published rather than left
+Five things survive the namespaces, and each is published rather than left
 to be found:
 
 - **The realm keeps your supplementary groups.** `video`, `render`, `input`,
@@ -953,6 +953,15 @@ to be found:
   again, and the log says how many. An app that never gives the space back can
   still stop it. `--recorder PATH` on a filesystem no realm can write to is the
   way out of that.
+- **The realm reads your `/etc`, as it was when the realm started.** It is bound
+  read-only, and what your account may read there, an app may read. Left out are
+  `resolv.conf`, what it links to if that is in `/etc` too, and every other file
+  in `/etc` with `resolv.conf` in its name
+  ([#434](https://github.com/vitrin-os/vitrin-os/issues/434)). Each remaining
+  entry is bound on its own, so a realm that is already running does not see a
+  file you add to `/etc` itself, and keeps the old one where a new one is renamed
+  over it, as `useradd` and most package managers do. What changes inside a
+  directory of `/etc` it does see. Starting the realm again brings it up to date.
 - **`--isolation=off` is exactly the old, unconfined path**, and it exists so
   the confinement gates can run their positive controls. It has to be named
   on the command line; nothing selects it implicitly, and a session running
@@ -1336,11 +1345,11 @@ of a confined realm, exists only when you start it and pass its socket to
   eight petitions at once and then one every ten seconds. A petition for a
   template counts as one, because its names are the ones you wrote. A session
   without `--egress-proxy` looks nothing up.
-- **An app cannot look a name up itself, but may read which server you use.** A
-  confined realm has no route to any DNS server. Its `/etc` is the host's,
-  though, so where `/etc/resolv.conf` is a plain file rather than a link into
-  `/run`, the app can read it
-  ([#434](https://github.com/vitrin-os/vitrin-os/issues/434)).
+- **An app cannot look a name up itself.** A confined realm has no route to any
+  DNS server, and no `/etc/resolv.conf` to say which one you use. That is one
+  file and its copies in `/etc`, not everything that may name the server: a
+  network manager's own configuration there, or a file in `/usr` that
+  `resolv.conf` links to, an app may read where your account may.
 - **A template saves you prompts only for the hosts written in it.** An
   `[[egress_template]]` in `realm.toml` is a list of at most 16 `host:port`
   entries, with no wildcard, that an agent can ask for with one prompt. A page

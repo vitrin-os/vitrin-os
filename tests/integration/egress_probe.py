@@ -15,7 +15,8 @@ rename so neither side reads half a file. Orders run side by side, each on its
 own thread. The kinds:
 
 * `{"run": ARGV}`: one program, with this process's environment, which is the
-  one the core composed. The report has its exit status and what it wrote.
+  one the core composed. The report has its exit status and what it wrote. It is
+  killed after `RUN_S`, or with `"within": S` after S seconds.
 * `{"ask": [HOST, PORT], "count": N}`: one HTTP `CONNECT` after another through
   the address in this process's own `https_proxy`, each on a connection of its
   own. With `"at": T` they begin at the instant T; with `"flat_out": F` they are
@@ -51,11 +52,15 @@ from collections.abc import Callable
 #: Slow enough that the proxy never spaces the connections out itself.
 GAP_S = 0.025
 
+#: How long a program may take where its order does not say.
+RUN_S = 120
+
 
 def run(order: dict) -> dict:
     started = time.monotonic()
     done = subprocess.run(
-        order["run"], stdin=subprocess.DEVNULL, capture_output=True, timeout=120
+        order["run"], stdin=subprocess.DEVNULL, capture_output=True,
+        timeout=order.get("within", RUN_S),
     )
     return {
         "started": started,

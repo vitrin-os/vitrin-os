@@ -6597,9 +6597,17 @@ mod tests {
     /// `every_floor_mechanism_refuses_when_its_probe_fails`'s to assert.
     #[test]
     fn run_session_fails_below_the_isolation_floor_before_anything_starts() {
+        // In a process of its own, because it moves `XDG_RUNTIME_DIR`: tests
+        // that read that variable twice and compare run on the shared pool.
+        crate::capture::tests::run_fd_isolated(
+            "tests::run_session_fails_below_the_isolation_floor_before_anything_starts",
+            floor_refusals_fail_and_leave_nothing,
+        );
+    }
+
+    fn floor_refusals_fail_and_leave_nothing() {
         use spawn::isolation::tests::{full_report, report_missing};
 
-        let _fd = crate::capture::tests::fd_lock();
         let (dir, realm, log) = scratch_session("floor");
         let (registry_dir, registry) = scratch_registry(&[DEMO_PRINCIPAL]);
         // Every input but the report is one a session starts on, so the
@@ -6607,6 +6615,7 @@ mod tests {
         // directory is a scratch one for the reason the test above gives.
         let runtime_dir = dir.join("xdg");
         std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::env::set_var("XDG_RUNTIME_DIR", &runtime_dir);
         let start = |report| {
             let ran = std::cell::Cell::new(false);
             let code = run_session_on(
@@ -6637,24 +6646,12 @@ mod tests {
             (code, ran.get())
         };
 
-        let previous = std::env::var_os("XDG_RUNTIME_DIR");
-        std::env::set_var("XDG_RUNTIME_DIR", &runtime_dir);
-        let refused: Vec<_> = spawn::isolation::FLOOR
-            .iter()
-            .map(|&mechanism| {
-                let (code, ran) = start(report_missing(mechanism));
-                let left_behind = log.exists() || runtime_dir.join("vitrin-0").exists();
-                (mechanism, code, ran, left_behind)
-            })
-            .collect();
-        let (admitted, admitted_ran) = start(full_report());
-        match previous {
-            Some(value) => std::env::set_var("XDG_RUNTIME_DIR", value),
-            None => std::env::remove_var("XDG_RUNTIME_DIR"),
-        }
-
-        assert!(!refused.is_empty(), "FLOOR is empty, so nothing was tried");
-        for (mechanism, code, ran, left_behind) in refused {
+        assert!(
+            !spawn::isolation::FLOOR.is_empty(),
+            "FLOOR is empty, so nothing below would be tried"
+        );
+        for &mechanism in spawn::isolation::FLOOR {
+            let (code, ran) = start(report_missing(mechanism));
             assert!(
                 is_failure(code),
                 "a machine missing {mechanism} was refused with an exit status that is not a \
@@ -6662,17 +6659,15 @@ mod tests {
             );
             assert!(!ran, "a machine missing {mechanism} reached the backend");
             assert!(
-                !left_behind,
+                !log.exists() && !runtime_dir.join("vitrin-0").exists(),
                 "a machine missing {mechanism} left a log or a runtime tree behind"
             );
         }
         // The same session on a machine with everything does start, so the
         // failures above are the floor's and not this fixture's.
-        assert!(!is_failure(admitted), "a fully capable machine was refused");
-        assert!(
-            admitted_ran,
-            "a fully capable machine never ran its backend"
-        );
+        let (code, ran) = start(full_report());
+        assert!(!is_failure(code), "a fully capable machine was refused");
+        assert!(ran, "a fully capable machine never ran its backend");
 
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&registry_dir).ok();

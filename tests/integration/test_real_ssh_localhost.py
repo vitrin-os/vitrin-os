@@ -116,6 +116,7 @@ import threading
 import time
 import unittest
 
+from egress_probe import RUN_S
 from egress_realm import PROBE, PYTHON, REALM_ENV, REST_S, EgressRealm, Outside, ms
 from harness import (
     IN_REALM_A11Y_BUS,
@@ -147,6 +148,10 @@ OWN_SOCKETS = {
     IN_REALM_A11Y_BUS,
     f"{IN_REALM_RUNTIME_DIR}/designation.sock",
 }
+#: How long one `find` over a realm's whole view may take. It walks the host's
+#: `/usr`, so a cold disk sets the time: 95 s was seen in CI, and under 2 s for
+#: the walks after it. Nothing is claimed about it, and CI caps the whole suite.
+WALK_S = 300
 #: Where the core has the proxy listen, inside the realm.
 DOOR = REALM_ENV["https_proxy"].removeprefix("http://")
 
@@ -232,10 +237,18 @@ class RealSshLocalhost(EgressRealm):
         tier = re.search(r"^\s*tier=(\S+)", said, re.M)[1]
         print(f"\n[ssh-localhost] measured on kernel {kernel}, isolation tier {tier}")
 
-    def in_realm(self, *argv: str) -> dict:
-        """One program in the realm, with what it wrote as text. `find` walks the
-        host's `/usr` there, so this waits longer than the probe itself does."""
-        return self.said(self.report(self.order(run=list(argv)), timeout=130))
+    def in_realm(self, *argv: str, within: float = RUN_S) -> dict:
+        """One program in the realm, with what it wrote as text. This waits longer
+        than the probe does, so a program that is too slow is the probe's to name."""
+        order = self.order(run=list(argv), within=within)
+        return self.said(self.report(order, timeout=within + 10))
+
+    def walk(self, *argv: str) -> dict:
+        """One `find` over the realm's whole view, and how long it took."""
+        found = self.in_realm("find", "/", *argv, within=WALK_S)
+        print(f"[ssh-localhost] claim 3: a find over the realm's view took "
+              f"{found['ended'] - found['started']:.1f} s of the {WALK_S} s it may")
+        return found
 
     @staticmethod
     def said(report: dict) -> dict:
@@ -330,7 +343,7 @@ class RealSshLocalhost(EgressRealm):
 
     def assert_own_sockets(self, *starts: str, listeners: list[str]) -> None:
         """Claim 3, in the realm that is up now."""
-        found = self.in_realm("find", "/", *starts, "-type", "s")
+        found = self.walk(*starts, "-type", "s")
         self.assertEqual(set(found["stdout"].split()), OWN_SOCKETS, found["stderr"])
         tcp = self.in_realm("ss", "-tlnH")
         self.assertEqual(tcp["status"], 0, tcp["stderr"])
@@ -339,7 +352,7 @@ class RealSshLocalhost(EgressRealm):
     def assert_find_could_look(self, *on_the_host: str) -> None:
         """What `find` cannot see: a socket in a directory it may enter and not
         list, which who knows its name can still connect to."""
-        hidden = self.in_realm("find", "/", "-type", "d", "-executable", "!", "-readable")
+        hidden = self.walk("-type", "d", "-executable", "!", "-readable")
         self.assertEqual(
             [d for d in hidden["stdout"].splitlines() if not d.startswith(("/etc/", "/usr/"))], []
         )

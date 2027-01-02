@@ -396,6 +396,9 @@ SUPPORTING_MODULES=(
   test_denials.py               # the parser and the rulings behind
                                 # `landlock-denials.sh --check` (#336); starts
                                 # no core
+  test_egress_probe.py          # how long the egress gates' probe gives a
+                                # program, and the ssh-localhost gate its walks
+                                # of the disk; starts no core
 )
 missing=()
 for gate in "${MILESTONE_GATES[@]}" "${PROPERTY_GATES[@]}" "${SUPPORTING_MODULES[@]}"; do

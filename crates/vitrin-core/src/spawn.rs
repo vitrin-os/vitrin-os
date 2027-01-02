@@ -320,7 +320,7 @@
 //!   write terminal escape sequences to the operator's terminal.
 //! - **At `default`, a per-realm log file** inside the realm's own runtime
 //!   directory, named in a startup log line and tailed into the core's stderr
-//!   when a realm dies during bring-up. The reason is that `close_range`
+//!   when a realm dies during bring-up (below). The reason is that `close_range`
 //!   starts at 3 by construction, so descriptors 1 and 2 cross *both*
 //!   `execve`s untouched -- and on a bare-DRM session they are open
 //!   descriptors on `/dev/ttyN`. **A mount table has no say over a device
@@ -331,7 +331,40 @@
 //!   trades against -- "a shim that cannot say why it failed to start is
 //!   undebuggable" -- is answered rather than accepted: the helper writes the
 //!   failing mount entry and its errno to that file, and a bring-up failure
-//!   puts the tail of it both in the core's log and in the refusal itself.
+//!   puts the tail of it in the core's log, and in the refusal itself when the
+//!   spawn is what failed.
+//!
+//! # The tail of a dead realm's log: when, and how much
+//!
+//! **When: the realm is over and it never showed anything** (issue #284). What
+//! the core sees of such a death is a broken pipe or an end of stream,
+//! whatever caused it; the cause is in the realm's log. There are three places
+//! it can happen, and each repeats the tail:
+//!
+//! - the helper's handshake fails ([`launch_confined`]);
+//! - the shim is gone before `configure` reaches it
+//!   ([`SpawnedRealm::start_shim_session`]);
+//! - the realm dies later, with the session up ([`crate::lifecycle`]).
+//!
+//! "Showed anything" is [`ShimServer::has_shown_something`], and it is not the
+//! same as "committed a buffer": the shim commits its own black background
+//! before the app has a window.
+//!
+//! **How much: at most the last [`REALM_LOG_TAIL_LINES`] (64) lines, and at most
+//! [`REALM_LOG_TAIL_BYTES`] (16 KiB) of them.** Bounded because the realm wrote
+//! it, and its output was moved off this terminal to keep it from flooding it.
+//! 64 because the app's last words are not the last lines. A shim that outlives
+//! its app closes with a block of its own, one line for each global it offered
+//! and a few summaries: 21 lines and 4.7 KB, measured with a client that
+//! connected and died. A tail of one 24-line screen would be that block and
+//! nothing else. 64 lines hold it and leave two thirds for the app, which is
+//! room for a stack trace. The byte bound is the same figure at 256 bytes a
+//! line, and is what holds when a line has no end.
+//!
+//! The core reads the file by name, from a directory the realm can write, after
+//! the realm's code has run. So what is there by then may be anything the app
+//! could put there: [`RealmLog::last_words`] follows no symlink, waits for no
+//! FIFO, and lets no control character through to the terminal.
 //!
 //! # SECURITY POSTURE -- READ THIS BEFORE BELIEVING ANY OF THE ABOVE
 //!
@@ -487,7 +520,7 @@ pub mod isolation;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::num::NonZeroU16;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
@@ -796,6 +829,15 @@ impl GuardedChild {
             .expect("the child is present until released")
     }
 
+    /// Kill and reap the process now, for a caller that has to read what it
+    /// left behind before it gives up. The guard then finds it collected.
+    fn end(&mut self) {
+        if let Some(child) = self.0.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
     /// Hand the process on to an owner that will reap it, disarming the
     /// guard. Consumes `self`, so it cannot be released twice.
     fn release(mut self) -> Child {
@@ -1080,6 +1122,9 @@ pub(crate) struct SpawnedRealm {
     /// verified ([`verify_listener`]) to be in the realm's network namespace.
     /// `None` without [`Confinement::egress`].
     egress_listener: Option<OwnedFd>,
+    /// Where the realm's stdout and stderr go, or `None` at
+    /// `--isolation=off`, where they are the core's own.
+    log: Option<RealmLog>,
     /// This realm's exclusive `flock`, held for as long as the realm is
     /// live so no second core can decide this realm's runtime directory is
     /// stale and delete it (module docs). Never read -- its existence *is*
@@ -1160,6 +1205,7 @@ impl SpawnedRealm {
             child: self.child.release(),
             runtime_dir: self.runtime_dir,
             connection: self.connection,
+            log: self.log,
             realm_lock: self._realm_lock,
         }
     }
@@ -1178,6 +1224,11 @@ impl SpawnedRealm {
     /// empty kernel socket buffer on a freshly created pair, so it cannot
     /// park the compositor. Everything after it belongs to the event loop's
     /// non-blocking path.
+    ///
+    /// A failure is a shim that died between its `execve` and here -- a
+    /// missing shared library is over this soon -- and all the error can say
+    /// is "broken pipe". So the realm is put down and the end of its log is
+    /// repeated before the error is returned.
     pub fn start_shim_session(
         &mut self,
         geom: crate::view::ViewGeometry,
@@ -1187,7 +1238,16 @@ impl SpawnedRealm {
             geom,
         });
         let conn = &mut self.connection;
-        server.send_configure(&mut |bytes: &[u8]| conn.send_message(bytes, None))?;
+        if let Err(err) = server.send_configure(&mut |bytes: &[u8]| conn.send_message(bytes, None))
+        {
+            // First: what a process still has to say is in the file only once
+            // the process is gone.
+            self.child.end();
+            if let Some(log) = &self.log {
+                log.repeat_last_words(self.realm_id.as_str());
+            }
+            return Err(err);
+        }
         Ok(server)
     }
 }
@@ -1201,6 +1261,8 @@ pub(crate) struct SpawnedParts {
     pub child: Child,
     pub runtime_dir: PathBuf,
     pub connection: Connection,
+    /// The realm's log, for the tail a death in bring-up owes the operator.
+    pub log: Option<RealmLog>,
     /// The realm's exclusive `flock`, held until the realm is fully torn
     /// down. Never read; its existence is the effect (see [`SpawnedRealm`]).
     pub realm_lock: fs::File,
@@ -1902,6 +1964,7 @@ where
         connection: core_side,
         isolation,
         egress_listener: None,
+        log: None,
         // The realm is now live, and the lock that proved it was free
         // becomes the lock that says it is taken -- held until this struct
         // drops (or the process dies, which the kernel handles).
@@ -2010,22 +2073,24 @@ where
     // descriptors on `/dev/ttyN`. **A mount table has no say over a device
     // that arrived as a descriptor**, so the `/dev` closure could not be
     // claimed honestly with them inherited.
-    let log_path = runtime_dir.join(REALM_LOG_NAME);
-    let log = fs::File::create(&log_path).map_err(|e| SpawnError::RuntimeDir {
-        path: log_path.clone(),
+    let log = RealmLog {
+        path: runtime_dir.join(REALM_LOG_NAME),
+    };
+    let log_out = fs::File::create(&log.path).map_err(|e| SpawnError::RuntimeDir {
+        path: log.path.clone(),
         detail: format!("cannot open the realm's log file: {e}"),
     })?;
-    let log_err = log.try_clone().map_err(|e| SpawnError::RuntimeDir {
-        path: log_path.clone(),
+    let log_err = log_out.try_clone().map_err(|e| SpawnError::RuntimeDir {
+        path: log.path.clone(),
         detail: format!("cannot duplicate the realm's log file: {e}"),
     })?;
     tracing::info!(
         realm = realm_id,
-        log = %log_path.display(),
+        log = %log.path.display(),
         "the realm's stdout and stderr go to this file, not to this terminal: at \
          --isolation=default they would otherwise be inherited descriptors on the operator's \
-         tty, which no mount flag can revoke. The core tails it if the realm dies during \
-         bring-up"
+         tty, which no mount flag can revoke. If the realm dies before it has shown anything, \
+         the core repeats the last {REALM_LOG_TAIL_LINES} lines of it here"
     );
 
     // P6. Unchanged from the unconfined path.
@@ -2117,7 +2182,7 @@ where
     }
     cmd.current_dir(&runtime_dir);
     cmd.stdin(Stdio::from(cfg_child));
-    cmd.stdout(Stdio::from(log));
+    cmd.stdout(Stdio::from(log_out));
     cmd.stderr(Stdio::from(log_err));
 
     // P10. The existing closure, verbatim. It is the single reason the config
@@ -2210,7 +2275,11 @@ where
             // The refusal must leave no process: `GuardedChild::drop` kills
             // and reaps the supervisor, PDEATHSIG takes PID 1 with it, and the
             // pid namespace dying takes the app.
-            return Err(tail_realm_log(&log_path, realm_id, err));
+            //
+            // Ended here rather than by that drop, which would come after the
+            // log is read: a helper that is still running has not finished it.
+            child.end();
+            return Err(log.explain(realm_id, err));
         }
     };
 
@@ -2295,6 +2364,7 @@ where
         connection: core_side,
         isolation,
         egress_listener: handshake.egress_listener,
+        log: Some(log),
         _realm_lock: guard.keep(),
     })
 }
@@ -2342,48 +2412,122 @@ fn refuse_a_rung_no_test_is_published_as_entering(rung: u32) {
 /// The realm's `stdout`/`stderr` file, inside its own runtime directory.
 const REALM_LOG_NAME: &str = "realm.log";
 
-/// How many trailing bytes of a realm's log the core repeats into its own
-/// stderr when the realm dies during bring-up.
-///
-/// Bounded rather than unbounded: the log is written by the confined child,
-/// so it is attacker-controlled content being echoed into the operator's
-/// terminal. 4 KiB is enough for a dynamic-linker error and a backtrace, and
-/// small enough that a realm cannot flood the terminal by failing to start.
-const REALM_LOG_TAIL: u64 = 4096;
+/// The most lines of a dead realm's log the core repeats into its own output.
+/// The module docs say why this many.
+const REALM_LOG_TAIL_LINES: usize = 64;
 
+/// The most bytes of it, for a log whose lines are long or never end.
+const REALM_LOG_TAIL_BYTES: usize = 16 * 1024;
+
+/// What every repeated line starts with. The realm chose the rest of the line,
+/// so without a mark it could write one that reads as the core's own.
+const REALM_LOG_MARK: &str = "    | ";
+
+/// A confined realm's stdout and stderr, as the core reads them back.
+///
 /// "A shim that cannot say why it failed to start is undebuggable" -- the
 /// objection the module docs raise against redirecting diagnostics, answered
-/// rather than accepted. On a bring-up failure the core repeats the tail of
-/// the realm's log into its own stderr, so the operator sees the reason in
-/// the place they were already looking.
-fn tail_realm_log(path: &Path, realm_id: &str, err: SpawnError) -> SpawnError {
-    let Ok(text) = fs::read(path) else {
-        return err;
-    };
-    let from = text.len().saturating_sub(REALM_LOG_TAIL as usize);
-    let tail = String::from_utf8_lossy(&text[from..]);
-    let tail = sanitise_for_terminal(tail.trim_end());
-    let tail = tail.trim_end();
-    if tail.trim().is_empty() {
-        return err;
+/// rather than accepted: when the realm dies before it has shown anything, the
+/// end of this file is repeated where the operator is already looking.
+///
+/// A path and not an open descriptor: a realm's descriptors are a counted cost
+/// ([`crate::realm::MAX_FDS_PER_REALM`]), and this one would be held for a
+/// realm's whole life to be read at most once.
+#[derive(Debug)]
+pub(crate) struct RealmLog {
+    path: PathBuf,
+}
+
+impl RealmLog {
+    /// The log at `path`, for a test whose realm is not a confined one.
+    #[cfg(test)]
+    pub(crate) fn at(path: PathBuf) -> Self {
+        RealmLog { path }
     }
-    tracing::error!(
-        realm = realm_id,
-        log = %path.display(),
-        "the realm died during bring-up; the last {} bytes of its log follow (written by the \
-         confined child, so treat the content as untrusted):\n{tail}",
-        text.len() - from,
-    );
-    // And onto the refusal itself, not only into the log. The runtime
-    // directory -- and with it this file -- is removed by `RuntimeDirGuard`
-    // on the way out, so a caller that only ever sees the `SpawnError` would
-    // otherwise be reading about a file that no longer exists.
-    match err {
-        SpawnError::Confinement { class, detail } => SpawnError::Confinement {
-            class,
-            detail: format!("{detail}; the realm's own last words were: {tail}"),
-        },
-        other => other,
+
+    /// The end of the log: bounded, marked, and safe to print. `None` when the
+    /// realm wrote nothing.
+    ///
+    /// The app shares this directory, so the name may by now be a symlink to a
+    /// file of the operator's, or a FIFO whose `open` would never return. The
+    /// first is not followed, the second is not waited for, and only a regular
+    /// file is read.
+    fn last_words(&self) -> io::Result<Option<String>> {
+        let fd = rustix::fs::open(
+            &self.path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let mut file = fs::File::from(fd);
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::other("it is no longer a regular file"));
+        }
+        let cap = REALM_LOG_TAIL_BYTES as u64;
+        file.seek(SeekFrom::Start(meta.len().saturating_sub(cap)))?;
+        let mut bytes = Vec::new();
+        file.take(cap).read_to_end(&mut bytes)?;
+
+        // The bytes are bounded again after the escapes, which are longer than
+        // what they stand for.
+        let text = sanitise_for_terminal(String::from_utf8_lossy(&bytes).trim_end());
+        let mut from = text.len().saturating_sub(REALM_LOG_TAIL_BYTES);
+        while !text.is_char_boundary(from) {
+            from += 1;
+        }
+        let lines: Vec<&str> = text[from..].lines().collect();
+        let lines = &lines[lines.len().saturating_sub(REALM_LOG_TAIL_LINES)..];
+        if lines.iter().all(|line| line.trim().is_empty()) {
+            return Ok(None);
+        }
+        Ok(Some(
+            lines
+                .iter()
+                .map(|line| format!("{REALM_LOG_MARK}{line}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ))
+    }
+
+    /// Repeat the end of the log into the core's own output, and return it.
+    ///
+    /// Everything is in the message and nothing in a field: a field is printed
+    /// after the message, which would put it on the realm's last line.
+    pub(crate) fn repeat_last_words(&self, realm_id: &str) -> Option<String> {
+        let path = self.path.display();
+        match self.last_words() {
+            Ok(Some(tail)) => {
+                tracing::error!(
+                    "realm {realm_id} died before it had shown anything. Its log, {path}, ends \
+                     like this (the realm wrote these lines, so do not trust what they \
+                     claim):\n{tail}"
+                );
+                Some(tail)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                tracing::error!(
+                    "realm {realm_id} died before it had shown anything, and its log, {path}, \
+                     cannot be repeated here: {err}"
+                );
+                None
+            }
+        }
+    }
+
+    /// [`Self::repeat_last_words`] for a spawn that is being refused: the words
+    /// go onto the refusal too. The runtime directory -- and with it this file
+    /// -- is removed by `RuntimeDirGuard` on the way out, so a caller that only
+    /// ever sees the `SpawnError` would otherwise be reading about a file that
+    /// no longer exists.
+    fn explain(&self, realm_id: &str, err: SpawnError) -> SpawnError {
+        match (self.repeat_last_words(realm_id), err) {
+            (Some(tail), SpawnError::Confinement { class, detail }) => SpawnError::Confinement {
+                class,
+                detail: format!("{detail}; the realm's own last words were:\n{tail}"),
+            },
+            (_, err) => err,
+        }
     }
 }
 
@@ -2392,7 +2536,7 @@ fn tail_realm_log(path: &Path, realm_id: &str, err: SpawnError) -> SpawnError {
 ///
 /// `realm.log` lives inside the runtime directory the realm has bound
 /// read-write at `/run/vitrin`, so the confined app can truncate it and write
-/// whatever it likes -- and [`tail_realm_log`] echoes the last 4 KiB of it
+/// whatever it likes -- and [`RealmLog::repeat_last_words`] echoes the end of it
 /// into `vitrind`'s stderr. Bounded and labelled untrusted was not enough on
 /// its own: an escape sequence can move the cursor, repaint earlier lines, or
 /// set the title, so a realm that failed to start could forge output
@@ -4512,13 +4656,13 @@ pub(crate) mod tests {
     /// ([`tracing::subscriber::set_default`]) rather than global, because
     /// `main.rs`'s auto-approve banner test owns the one `set_global_default`
     /// this binary may install.
-    struct LogCapture {
+    pub(crate) struct LogCapture {
         lines: std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>,
         _guard: tracing::subscriber::DefaultGuard,
     }
 
     impl LogCapture {
-        fn install() -> Self {
+        pub(crate) fn install() -> Self {
             use tracing_subscriber::layer::SubscriberExt;
             let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let subscriber =
@@ -4530,7 +4674,7 @@ pub(crate) mod tests {
             }
         }
 
-        fn take(&self) -> Vec<(tracing::Level, String)> {
+        pub(crate) fn take(&self) -> Vec<(tracing::Level, String)> {
             std::mem::take(&mut *self.lines.lock().unwrap_or_else(|e| e.into_inner()))
         }
     }
@@ -7284,6 +7428,116 @@ pub(crate) mod tests {
         // untouched -- neither can reposition a cursor.
         assert_eq!(sanitise_for_terminal("a\nb\tc"), "a\nb\tc");
         assert!(safe.starts_with("ld.so: not found"), "{safe:?}");
+    }
+
+    #[test]
+    fn the_tail_of_a_realms_log_is_bounded_in_lines_and_in_bytes() {
+        let dir = scratch();
+        let log = RealmLog::at(dir.join(REALM_LOG_NAME));
+        let tail_of = |bytes: &[u8]| {
+            fs::write(&log.path, bytes).unwrap();
+            log.last_words().expect("a regular file is readable")
+        };
+
+        // A chatty app: the last lines and no others, each one marked.
+        let chatty: String = (1..=500).map(|n| format!("line {n}\n")).collect();
+        let want: Vec<String> = (437..=500)
+            .map(|n| format!("{REALM_LOG_MARK}line {n}"))
+            .collect();
+        assert_eq!(want.len(), REALM_LOG_TAIL_LINES);
+        assert_eq!(tail_of(chatty.as_bytes()), Some(want.join("\n")));
+
+        // A line with no end, which the line bound alone would let through. Of
+        // escapes: each is one byte in the file and six on the terminal.
+        let endless = tail_of(&vec![0x1b; 1024 * 1024]).expect("it wrote something");
+        assert!(
+            endless.len() <= REALM_LOG_TAIL_BYTES + REALM_LOG_MARK.len(),
+            "{} bytes reached the terminal",
+            endless.len()
+        );
+
+        // Cut in the middle of a character, and still text.
+        let cut = tail_of("\u{e9}".repeat(REALM_LOG_TAIL_BYTES).as_bytes());
+        assert!(cut.expect("it wrote something").ends_with('\u{e9}'));
+
+        // A realm that wrote nothing has no last words to repeat.
+        assert_eq!(tail_of(b""), None);
+        assert_eq!(tail_of(b"\n \n\n"), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_log_the_realm_replaced_is_neither_followed_nor_waited_for() {
+        // The app can write the directory its log is in, so by the time the
+        // core reads the name it may be anything the app could put there.
+        let dir = scratch();
+        let log = RealmLog::at(dir.join(REALM_LOG_NAME));
+        let secret = dir.join("secret");
+        fs::write(&secret, "the operator's own file\n").unwrap();
+
+        std::os::unix::fs::symlink(&secret, &log.path).unwrap();
+        log.last_words()
+            .expect_err("a symlink must not be followed");
+        fs::remove_file(&log.path).unwrap();
+
+        // An `open` that waited for a writer would hang this test, and the
+        // core's event loop with it.
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &log.path,
+            FileType::Fifo,
+            Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        log.last_words().expect_err("a FIFO is not a log");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_shim_that_is_gone_before_configure_has_its_last_words_repeated() {
+        // Issue #284 as it was reported: the shim's loader failed, and all the
+        // operator saw was "transport I/O error: Broken pipe".
+        let _fd = fd_lock();
+        let mut h = Harness::new("dead-before-configure");
+        let log = h.base.join(REALM_LOG_NAME);
+        let script = format!(
+            "echo 'error while loading shared libraries: libgone.so' > {}; exit 127",
+            log.display()
+        );
+        let realm = realm_with_spawn("realm-0", &mock_shim_bin(), &[], &[]);
+        let paths = SpawnPaths::under_with_shim_argv(
+            &h.base,
+            ["/bin/sh", "-c", &script].map(OsString::from).to_vec(),
+        );
+        let mut spawned = spawn_realm_with_env(
+            &realm,
+            &paths,
+            &mut h.recorder,
+            SpawnOrigin::Startup,
+            |_| None,
+        )
+        .expect("the spawn itself succeeds; the shim dies after it");
+        // Unconfined, so that this runs on every machine; the log is the one
+        // thing a confined spawn would have added.
+        spawned.log = Some(RealmLog::at(log));
+        wait_for("the shim to exit", || {
+            spawned.child_mut().try_wait().expect("waitpid")
+        });
+
+        let capture = LogCapture::install();
+        let err = spawned
+            .start_shim_session((1280u32, 800u32).into())
+            .err()
+            .expect("nobody is left to configure");
+        assert!(matches!(err, TransportError::Io(_)), "{err}");
+        let said = capture.take();
+        assert!(
+            said.iter()
+                .any(|(level, line)| *level == tracing::Level::ERROR
+                    && line.contains("    | error while loading shared libraries: libgone.so")),
+            "the core kept the reason to itself: {said:?}"
+        );
     }
 
     #[test]

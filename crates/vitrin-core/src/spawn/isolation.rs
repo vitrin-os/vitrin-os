@@ -124,7 +124,7 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
-use vitrin_realm_init::LandlockRequest;
+use vitrin_realm_init::{LandlockRequest, LANDLOCK_MIN_ABI};
 
 /// `landlock_create_ruleset(2)`.
 ///
@@ -501,6 +501,27 @@ impl Applied {
     /// it to the helper.
     pub fn landlock(self) -> LandlockRequest {
         self.landlock
+    }
+
+    /// Whether the realms of this session can be held to what a human approved
+    /// when they are handed a designated file (issue #350, D-058): confined, by
+    /// a Landlock domain no weaker than the one this build refuses to start
+    /// without.
+    ///
+    /// The mount table alone does not do it. The file belongs to the realm's
+    /// own uid, so a realm that holds it read-only can open it again through
+    /// `/proc/self/fd`, this time for writing. Landlock refuses that from ABI 1
+    /// and the same trick with `truncate(2)` from ABI 3, which
+    /// `vitrin-realm-init`'s `the_truncate_rung_is_measured_and_its_absence_is_measured_with_it`
+    /// measures. The line is drawn at [`LANDLOCK_MIN_ABI`] and not at 3 because
+    /// this build already says that none of its confinement claims hold below it.
+    pub fn bounds_a_designated_file(self) -> bool {
+        self.isolation == Isolation::Default
+            && match self.landlock {
+                LandlockRequest::Highest => true,
+                LandlockRequest::CappedAt(rung) => rung >= LANDLOCK_MIN_ABI,
+                LandlockRequest::Off => false,
+            }
     }
 }
 
@@ -1652,6 +1673,19 @@ fn has_newuidmap() -> bool {
         .any(|dir| Path::new(dir).join("newuidmap").exists())
 }
 
+/// Test-only: a selection no machine was asked about. Outside `cfg(test)` one
+/// comes from [`admit`] and nowhere else. Kept down here because the scans
+/// below read this file as far as its first `cfg(test)`.
+#[cfg(test)]
+impl Applied {
+    pub fn for_test(isolation: Isolation, landlock: LandlockRequest) -> Self {
+        Applied {
+            isolation,
+            landlock,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2468,6 +2502,30 @@ mod tests {
                      turning off a mechanism it was not asked about is a silent degradation"
                 );
             }
+        }
+    }
+
+    /// Issue #350, D-058: which sessions may be granted `designate_file`, over
+    /// every pair of settings the command line can select.
+    #[test]
+    fn a_designated_file_is_bounded_only_at_this_builds_landlock_floor() {
+        let caps = (1..=vitrin_realm_init::LANDLOCK_BUILD_MAX_RUNG).map(LandlockRequest::CappedAt);
+        for landlock in [LandlockRequest::Highest, LandlockRequest::Off]
+            .into_iter()
+            .chain(caps)
+        {
+            let at = |isolation| Applied::for_test(isolation, landlock).bounds_a_designated_file();
+            assert!(
+                !at(Isolation::Off),
+                "`--isolation=off --landlock={landlock}` confines nothing, whatever the second \
+                 flag says"
+            );
+            let want = match landlock {
+                LandlockRequest::Highest => true,
+                LandlockRequest::Off => false,
+                LandlockRequest::CappedAt(rung) => rung >= LANDLOCK_MIN_ABI,
+            };
+            assert_eq!(at(Isolation::Default), want, "--landlock={landlock}");
         }
     }
 

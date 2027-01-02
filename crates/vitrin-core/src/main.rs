@@ -810,6 +810,10 @@ USAGE:
                                 namespaces at all, the realm sees the whole
                                 filesystem and every socket on the machine, and
                                 the session warns about it every 60 seconds.
+                                It also hands over no files: `designate_file`
+                                is refused `unsupported` there, at
+                                --landlock=off, and under an `abi:N` cap below
+                                the floor.
                                 `off` is NOT a rung of the default/hardened/
                                 paranoid dial -- it is the dial being switched
                                 out. `none` is refused by name: it was renamed
@@ -3581,6 +3585,21 @@ where
         // possible at all.
         let configured = realms.picker_root().map(std::path::Path::to_path_buf);
         match configured {
+            // Issue #350, D-058. Admission refuses the verb in this session
+            // (`PetitionConfig::for_session`), so there is nobody to open a
+            // root for, and a grant that came about some other way would still
+            // find no picker behind it.
+            _ if !isolation_applied.bounds_a_designated_file() => {
+                tracing::warn!(
+                    isolation = %isolation_applied.isolation(),
+                    landlock = %isolation_applied.landlock(),
+                    "this session hands over NO files: every petition naming `designate_file` is \
+                     refused `unsupported`, whatever `[[picker]]` says. A realm could open a \
+                     file it was given read-only again for writing, and the Landlock ruleset \
+                     that stops it is off or capped below this build's floor"
+                );
+                None
+            }
             Some(path) => match picker::session::PickerRoot::open(&path) {
                 Ok(root) => {
                     tracing::info!(root = %root.shown().display(), "picker root opened");
@@ -3711,11 +3730,13 @@ where
          the human only on vitrind's own display, never written to a log"
     );
 
-    // `PetitionConfig::default()` rather than new flags: issue #77 asks for
+    // `PetitionConfig::for_session` rather than new flags: issue #77 asks for
     // the registry to be *constructed from the parsed consent policy*, and
-    // the defaults are the settled values in `petitions`' module docs. A
+    // its numbers are the settled values in `petitions`' module docs. A
     // deployment-tunable surface for them (notably `consent_timeout`) is a
-    // separate, deliberate CLI change.
+    // separate, deliberate CLI change. What it does take from the command
+    // line is how the realms are confined, because that decides whether
+    // `designate_file` may be granted at all (issue #350).
     // The shim binary the spawn manager execs to hold the realm's fd-3 core
     // connection (issue #103). Resolved here, before the backend starts, so a
     // core with no usable shim learns it up front rather than at the fork; the
@@ -3933,7 +3954,10 @@ where
     let seed = session::RuntimeSeed {
         listener,
         verifier,
-        petitions: petitions::PetitionRegistry::new(consent, petitions::PetitionConfig::default()),
+        petitions: petitions::PetitionRegistry::new(
+            consent,
+            petitions::PetitionConfig::for_session(isolation_applied),
+        ),
         grants: grants::GrantTable::new(),
         realms,
         recorder,

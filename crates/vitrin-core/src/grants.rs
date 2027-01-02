@@ -828,7 +828,10 @@ impl EgressTemplate {
 /// picker root it could open -- answers `internal` loudly rather than
 /// silently serving a verb with nothing behind it, and
 /// `a_designation_is_served_and_a_pickerless_deployment_still_refuses_loudly`
-/// pins both halves.
+/// pins both halves. Nor is it granted everywhere: this constant says what the
+/// build serves, and a session whose realms cannot be held to what was approved
+/// refuses the petition at admission
+/// ([`crate::petitions::PetitionConfig::serves_designate_file`], issue #350).
 ///
 /// Its considered consent copy landed at P2.6.8 (issue #192, D-048): the
 /// line is `VERB_CATALOGUE`'s `designate_file` entry in

@@ -538,18 +538,59 @@ class _Reveal:
         # agent's own observation, and the core's answer to the ask below
         # says that the node did not change between the two.
         before = self._grant._tree_since(self._expected_epoch)
-        self._patiently(
-            partial(
-                self._grant.actuate, reveal(self._node_id), expected_epoch=self._expected_epoch
-            )
-        )
+        version = self._grant._view._tree_cache.version
         node = before.nodes.get(self._node_id)
+        if node is not None:
+            self._told = _told(before, node)
+        try:
+            self._ask(self._expected_epoch)
+        except StaleEpoch as stale:
+            # A node in transition is refused whatever its epoch, so that
+            # answer does not say the node is as observed. Only the very tree
+            # the agent observed can: with a newer one, the agent decides.
+            if not stale.in_transition or node is None or version != self._expected_epoch:
+                raise
+            node = self._ask_once_settled(stale)
         if node is None:
-            raise self._stale(self._grant._view._tree_cache.version)
-        self._told = _told(before, node)
+            raise self._stale(version)
         self._size = self._measure()
         obs, done = self._watch(node.bounds, self._timeout * _ASK_SHARE)
         return obs if done else self._turn_the_wheel(obs)
+
+    def _ask(self, epoch: int) -> None:
+        self._patiently(
+            partial(self._grant.actuate, reveal(self._node_id), expected_epoch=epoch)
+        )
+
+    def _ask_once_settled(self, stale: StaleEpoch) -> Node:
+        """Ask again after the core refused the ask because the node was in
+        transition, as the rows of a list are after the scroll the last reveal
+        caused. Returns the node as it was when the ask was admitted.
+
+        The refused ask never reached the app. It is repeated when a tree
+        shows the node settled and still the one the agent chose, and not at
+        the epoch the refusal names: that is an estimate, which a view that
+        stops drawing may never reach. A node still in transition at the
+        deadline raises the core's last refusal.
+        """
+        while True:
+            if time.monotonic() + _POLL_S >= self._deadline:
+                raise stale
+            time.sleep(_POLL_S)
+            obs = self._patiently(self._observe)
+            node = obs.tree.nodes.get(self._node_id)
+            if node is None or _told(obs.tree, node) != self._told:
+                raise self._stale(obs.version)
+            if NodeState.IN_TRANSITION in node.states:
+                continue
+            try:
+                self._ask(obs.version)
+            except StaleEpoch as again:
+                if not again.in_transition:
+                    raise
+                stale = again
+            else:
+                return node
 
     def click(self) -> None:
         """Click the node, after :meth:`run` when its click point is not in
@@ -638,7 +679,7 @@ class _Reveal:
 
     def _patiently(self, use: Callable[[], _T]) -> _T:
         """One use of the grant, waited for until the deadline. Every refusal
-        but a rate-limited one ends the reveal."""
+        but a rate-limited one is raised."""
         return patiently(use, self._deadline)
 
     def _stale(self, version: int) -> StaleEpoch:

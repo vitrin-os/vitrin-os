@@ -228,10 +228,11 @@ class StaleEpoch(VitrinError):
     estimate, always above ``current_epoch``; :attr:`in_transition` says which.
     ``node_id``, ``expected_epoch`` and ``verb`` say which act it was.
 
-    **The SDK does not retry** (P2.3.6). A retry loop in here would hide the
+    **actuate does not retry** (P2.3.6). A retry loop in here would hide the
     very number the epoch design is measured by, and turn a false reject into
     a latency nobody sees. Observe again, find the element afresh, and decide:
-    which is what the PRD's own pseudocode does.
+    which is what the PRD's own pseudocode does. The one exception is the ask of
+    :meth:`~vitrin_os.client.Grant.reveal` for a node in transition.
     """
 
     guidance: ClassVar[str] = (

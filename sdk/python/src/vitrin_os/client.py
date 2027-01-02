@@ -803,7 +803,10 @@ class Grant(_Proxy):
         and ``scroll`` requests, sized by the bounds the tree gives and
         checked after each step. Everything sent is an ordinary use of this
         grant, so it needs ``observe`` and ``actuate.pointer``, and a use that
-        is over the rate is repeated after the wait its refusal names.
+        is over the rate is repeated after the wait its refusal names. An ask
+        the core refused because the node was still in transition, as rows are
+        just after a scroll, is repeated once the node has settled, if
+        ``expected_epoch`` is that of the newest tree this view was served.
 
         In view means inside the view and inside every scrolling container
         the tree names (:mod:`vitrin_os.viewport`). ``obs.epoch`` of the
@@ -814,7 +817,8 @@ class Grant(_Proxy):
         brought the node into view within ``timeout`` seconds;
         :class:`~vitrin_os.errors.StaleEpoch` when the node is not as the
         agent observed it, also when scrolling made it so (a list may draw
-        another row into the same widgets); and the typed
+        another row into the same widgets), or is still in transition at the
+        timeout; and the typed
         :class:`~vitrin_os.errors.GrantRefused` when the core refused a use.
         The view stays where it was scrolled to in every case.
         """

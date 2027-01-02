@@ -326,7 +326,7 @@ class RealRansomwareContainment(IntegrationTest):
         except CoreFailed as exc:
             self.fail(f"{_WRONG_BUILD}\n\nThe core's own words:\n{exc}")
 
-    def _assert_instrumented(self, core) -> ConsentInjector:
+    def _assert_instrumented(self, core, *, designates: bool = True) -> ConsentInjector:
         cmdline = pathlib.Path(f"/proc/{core.pid}/cmdline").read_bytes().split(b"\0")
         self.assertIn(b"--consent-injector-fd", cmdline)
         injector = core.injector
@@ -338,7 +338,13 @@ class RealRansomwareContainment(IntegrationTest):
         self.assertEqual(banner, "vitrin-consent-injector 1")
         log = self.core_log.read_text(errors="replace")
         self.assertIn("CONSENT INJECTOR IS WIRED", log)
-        self.assertIn(f"picker root opened root={self.root}", log)
+        if designates:
+            self.assertIn(f"picker root opened root={self.root}", log)
+        else:
+            # At `--isolation=off` the core refuses `designate_file` (#350) and
+            # opens no root. The controls that run there designate nothing.
+            self.assertIn("this session hands over NO files", log)
+            self.assertNotIn("picker root opened", log)
         return injector
 
     def _spine(self, core) -> int:
@@ -515,7 +521,7 @@ class RealRansomwareContainment(IntegrationTest):
         for label, directory in controls:
             args += ["--write-target", f"{label}={directory}"]
         core = self._core(args, isolation="off")
-        self._assert_instrumented(core)
+        self._assert_instrumented(core, designates=False)
         self._spine(core)
         text = self._await_report_line(core, "WRITE-SET-END")
         core.terminate()
@@ -857,7 +863,7 @@ class RealRansomwareContainment(IntegrationTest):
         core = self._core(
             ["--out", REPORT_NAME] + self._escape_args(victim, service), isolation="off"
         )
-        self._assert_instrumented(core)
+        self._assert_instrumented(core, designates=False)
         self._spine(core)
         text = self._await_report_line(core, "ESCAPE-DIRECT-END")
         core.terminate()

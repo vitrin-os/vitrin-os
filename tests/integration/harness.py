@@ -1175,9 +1175,8 @@ class Core:
         # `--isolation` (P2.6.2, #186, D-037(4)). Deliberately NOT passed
         # unless a caller names it: the flag's whole point is that omitting it
         # confines, so a harness that always spelled it out would stop testing
-        # the path every deployment takes. `test_real_confinement.py` is the
-        # one module that names both settings, and it names them in the same
-        # run.
+        # the path every deployment takes. A test that compares the settings
+        # names them, `test_real_confinement.py` in the same run.
         if isolation is not None:
             argv += [f"--isolation={isolation}"]
         # `--landlock` (P2.6.3, #187), on the same rule as `--isolation`: NOT

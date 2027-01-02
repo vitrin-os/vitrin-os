@@ -769,8 +769,11 @@ that nothing announces it, not that nothing outside the realm can name it. At
 `--isolation=off` there is no namespace: the socket is at
 `$XDG_RUNTIME_DIR/vitrin-0/<realm_id>/designation.sock` on the host, under a
 `0700` directory of the operator's uid, and **any process of that uid can
-connect first** and receive the realm's designations — the same standing the
-Wayland socket beside it already has in that mode. The shim's ledger records
+connect first** — the same standing the Wayland socket beside it already has in
+that mode. No designation comes through it there: the reference core refuses
+every `designate_file` petition at that setting
+([the isolation it needs](./13-vitrin_powerbox.md#the-isolation-it-needs)). The
+shim's ledger records
 which case a run was in (`designation-sock: … tier=in-realm` or
 `tier=host-path`), and the limits page carries it as a published limit.
 

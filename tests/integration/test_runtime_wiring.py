@@ -17,8 +17,10 @@ import errno
 import hashlib
 import os
 import platform
+import shutil
 import signal
 import struct
+import tempfile
 import time
 import unittest
 from collections.abc import Callable
@@ -168,6 +170,49 @@ class Shutdown(IntegrationTest):
 
     def test_sigterm_with_isolation_off(self):
         self._ends_in_order("off")
+
+
+class DesignationNeedsTheIsolationFloor(IntegrationTest):
+    """**Issue #350** -- `designate_file` is granted only where the realms'
+    isolation holds a handed-over file to what was approved (D-058).
+
+    `petitions.rs` holds the rule. What only the shipped binary can show is that
+    `run_session` applies it to the isolation this core was started with. Every
+    core here has a picker root, so a missing one explains no refusal.
+    """
+
+    ASKED = (("designate.file",), ("observe", "designate.file"), ("observe",))
+
+    def _outcomes(self, **isolation: str) -> list[str]:
+        root = tempfile.mkdtemp(prefix="vitrin-picker-root-")
+        self.addCleanup(shutil.rmtree, root, True)
+        core = self.core(picker_root=root, **isolation)
+        conn = core.connect()
+        outcomes = []
+        for verbs in self.ASKED:
+            try:
+                whole_realm_grant(conn, verbs=verbs)
+                outcomes.append("granted")
+            except errors.GrantUnsupported:
+                outcomes.append("unsupported")
+        conn.close()
+        core.terminate()
+        journaled = [e["outcome"] for e in core.entries() if e["kind"] == "petition_resolved"]
+        self.assertEqual(journaled, outcomes, "the journal says what the agent was told")
+        return outcomes
+
+    def test_it_is_granted_at_the_shipped_default(self):
+        self.assertEqual(self._outcomes(), ["granted", "granted", "granted"])
+
+    def test_it_is_refused_whole_with_isolation_off(self):
+        self.assertEqual(
+            self._outcomes(isolation="off"), ["unsupported", "unsupported", "granted"]
+        )
+
+    def test_it_is_refused_whole_with_landlock_off(self):
+        self.assertEqual(
+            self._outcomes(landlock="off"), ["unsupported", "unsupported", "granted"]
+        )
 
 
 class ProcessTree(IntegrationTest):

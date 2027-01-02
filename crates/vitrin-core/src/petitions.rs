@@ -243,7 +243,8 @@
 //!
 //! **Policy-check order at admission** (documented determinism):
 //! `unavailable` (addressing: which realm) precedes `unsupported` (policy:
-//! flags, unserved verb bits, durable rung, resource granularity)
+//! flags, unserved verb bits, a verb this session's isolation cannot
+//! enforce, durable rung, resource granularity)
 //! precedes `denied` (the dead-man switch has fired) precedes `layout_held`
 //! precedes `busy` (admission).
 //! Petitions refused by any of these never enter the pending table, never
@@ -266,6 +267,7 @@ use crate::grants::{
 };
 use crate::identity::PrincipalIdentity;
 use crate::realm::RealmRegistry;
+use crate::spawn::isolation::Applied;
 
 /// A core-global, never-reused identifier for one accepted principal
 /// connection, minted by [`PetitionRegistry::register_connection`]. The
@@ -358,8 +360,8 @@ const COOL_DOWN_FORGOTTEN: Duration = Duration::from_secs(3600);
 /// Deployment-tunable petition policy. Defaults are the settled values in
 /// the module docs.
 ///
-/// `run_session` constructs the registry with [`Self::default`]: no CLI
-/// surface overrides these yet, so `consent_timeout` is 120 s in every
+/// `run_session` constructs the registry with [`Self::for_session`]: no CLI
+/// surface overrides the numbers yet, so `consent_timeout` is 120 s in every
 /// shipped session. A `--consent-timeout` flag is the obvious next step and
 /// is what an *integration* test of the timeout against the shipped binary
 /// would need; the in-process tests inject a short one by building the
@@ -378,16 +380,38 @@ pub(crate) struct PetitionConfig {
     /// The concrete ceiling behind the wire's `max_event_rate = 0`
     /// ("server default, never unlimited"), in events per second.
     pub default_max_event_rate: NonZeroU32,
+    /// Whether this session's realms can be held to what a human approved when
+    /// they are handed a file ([`Applied::bounds_a_designated_file`]). Where
+    /// they cannot, a petition naming `designate_file` resolves `unsupported`.
+    pub serves_designate_file: bool,
 }
 
-impl Default for PetitionConfig {
-    fn default() -> Self {
+impl PetitionConfig {
+    /// The policy of a session whose realms are confined as `applied` says.
+    ///
+    /// The only constructor outside tests, and it takes the isolation, so no
+    /// session can be built that did not say how its realms are confined.
+    pub fn for_session(applied: Applied) -> Self {
         Self {
             consent_timeout: Duration::from_secs(120),
             max_pending_per_identity: 4,
             max_pending_global: 16,
             default_max_event_rate: NonZeroU32::new(20).expect("20 is non-zero"),
+            serves_designate_file: applied.bounds_a_designated_file(),
         }
+    }
+}
+
+/// The policy of a session at the shipped isolation default, for tests.
+#[cfg(test)]
+impl Default for PetitionConfig {
+    fn default() -> Self {
+        use crate::spawn::isolation::Isolation;
+        use vitrin_realm_init::LandlockRequest;
+        Self::for_session(Applied::for_test(
+            Isolation::Default,
+            LandlockRequest::Highest,
+        ))
     }
 }
 
@@ -951,6 +975,14 @@ impl PetitionRegistry {
         // verb (M2) must add the pairing check here, because deleting the
         // bit from `UNSERVED_VERB_BITS` deletes the only thing enforcing it.
         if req.verbs.bits() & crate::grants::UNSERVED_VERB_BITS != 0 {
+            return declined(Outcome::Unsupported);
+        }
+        // A verb this core serves and this session cannot enforce (issue #350,
+        // D-058). Refused here, before anybody is asked: a grant the human
+        // approved and nothing holds is what "a deployment MUST NOT grant a
+        // verb it does not enforce" (IDL) is there to prevent. Whole, like the
+        // refusal above.
+        if req.verbs.contains(Verb::DESIGNATE_FILE) && !self.config.serves_designate_file {
             return declined(Outcome::Unsupported);
         }
         let Ok(rung) = PersistenceRung::try_from(req.persistence) else {
@@ -1794,6 +1826,81 @@ mod tests {
 
         // No refusal entered the pending table.
         assert_eq!(reg.pending_total(), 0);
+    }
+
+    /// **Issue #350: `designate_file` is granted only where the realms'
+    /// isolation holds the file to what was approved** (D-058). It is a served
+    /// verb, so the test above never reaches it: what refuses it is how this
+    /// session is confined, and not this build.
+    #[test]
+    fn designate_file_below_the_isolation_floor_resolves_unsupported_never_narrowed() {
+        use crate::spawn::isolation::Isolation;
+        use vitrin_realm_init::{LandlockRequest, LANDLOCK_MIN_ABI};
+        assert_eq!(
+            Verb::DESIGNATE_FILE.bits() & crate::grants::UNSERVED_VERB_BITS,
+            0,
+            "an unserved verb is refused at every isolation, and the refusals below would say \
+             nothing about this one"
+        );
+        let t0 = t0();
+        let at = |policy, isolation, landlock| {
+            let applied = Applied::for_test(isolation, landlock);
+            PetitionRegistry::new(policy, PetitionConfig::for_session(applied))
+        };
+        let ask = |reg: &mut PetitionRegistry, verbs: Verb| {
+            let connection = reg.register_connection();
+            let mut req = request(DEMO, connection, 10);
+            req.verbs = verbs;
+            reg.admit(req, t0, &realms(), false)
+        };
+        let (alone, mixed) = (Verb::DESIGNATE_FILE, Verb::OBSERVE | Verb::DESIGNATE_FILE);
+
+        for policy in [ConsentPolicy::Interactive, ConsentPolicy::AutoApprove] {
+            for (isolation, landlock) in [
+                (Isolation::Off, LandlockRequest::Highest),
+                (Isolation::Default, LandlockRequest::Off),
+                (
+                    Isolation::Default,
+                    LandlockRequest::CappedAt(LANDLOCK_MIN_ABI - 1),
+                ),
+            ] {
+                let mut reg = at(policy, isolation, landlock);
+                expect_declined(ask(&mut reg, alone), Outcome::Unsupported);
+                expect_declined(ask(&mut reg, mixed), Outcome::Unsupported);
+                assert_eq!(
+                    reg.pending_total(),
+                    0,
+                    "nobody is asked about a refused one"
+                );
+                // And nothing else is refused with it.
+                let observe = ask(&mut reg, Verb::OBSERVE);
+                assert!(
+                    !matches!(
+                        observe,
+                        Admission::Resolved(Resolution {
+                            verdict: Verdict::Declined { .. },
+                            ..
+                        })
+                    ),
+                    "--isolation={isolation} --landlock={landlock}: {observe:?}"
+                );
+            }
+        }
+
+        // The control: the same petitions at the shipped default.
+        for verbs in [alone, mixed] {
+            let mut reg = registry(ConsentPolicy::AutoApprove);
+            let Admission::Resolved(res) = ask(&mut reg, verbs) else {
+                panic!("auto-approve resolves it at once");
+            };
+            let Verdict::Granted { grant } = res.verdict else {
+                panic!("the shipped default serves it, got {:?}", res.verdict);
+            };
+            assert_eq!(grant.effective.verbs, verbs);
+        }
+        let mut reg = registry(ConsentPolicy::Interactive);
+        let asked = ask(&mut reg, alone);
+        assert!(matches!(asked, Admission::Pending { .. }), "{asked:?}");
     }
 
     /// **P2.7.3: `egress` is served over one endpoint and nothing else.** Not

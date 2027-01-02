@@ -94,7 +94,7 @@ authentication, because the core created both ends itself.
 | `vitrin_launcher` | Realm-launch facet (since wire version 2) — fork a new realm instance from an operator-written template, under a core-minted id; `launch` carries no arguments, so the command never crosses the wire |
 | `vitrin_layout_focus` | Focus facet (since wire version 2) — bind the output to the granted realm and send the human's own input there, one act |
 | `vitrin_layout_arrange` | Arrangement facet (since wire version 2) — fill the output, or compose at the app's own size; `place`, `resize`, `raise` and stacking are absent rather than refused |
-| `vitrin_powerbox` | Designation facet (since wire version 2) — ask the human to pick one file or one directory subtree and have the **descriptor** delivered: a file to the realm and the agent, a directory to the agent only; no path crosses the wire in either direction. **Served by `vitrind` since P2.6.6 landed the core-drawn picker** (issue #190); a deployment with no picker root it can open answers `internal` rather than serving a verb with nothing behind it, and the consent copy naming what approving it costs landed at P2.6.8 (issue #192, D-048) |
+| `vitrin_powerbox` | Designation facet (since wire version 2) — ask the human to pick one file or one directory subtree and have the **descriptor** delivered: a file to the realm and the agent, a directory to the agent only; no path crosses the wire in either direction. **Served by `vitrind` since P2.6.6 landed the core-drawn picker** (issue #190); a deployment with no picker root it can open answers `internal` rather than serving a verb with nothing behind it, a petition is refused `unsupported` at `--isolation=off` and `--landlock=off`, where nothing holds the realm to what was approved (issue #350, D-058), and the consent copy naming what approving it costs landed at P2.6.8 (issue #192, D-048) |
 | `vitrin_egress` | Egress facet (since wire version 2) — one outbound connection to the single `host:port` the grant names, handed back as a socket fd. **Served by `vitrind`** through `vitrin-egress-proxy`, a process the operator starts outside the core and names with `--egress-proxy`; a deployment without one answers `internal`. The grant is pinned to the addresses the name led to when it was approved |
 
 Each has a prose page under
@@ -198,7 +198,8 @@ Version 0 is frozen for Phase 1 — **not forever**. The wire integer is now
   verb leaves its resource empty, and one that names `file:` or `dir:` still
   resolves `unsupported`; a deployment with no picker root it can
   open answers `internal` rather than serving a verb with nothing behind it,
-  and the consent copy naming what approving it costs landed at P2.6.8 (issue
+  at `--isolation=off` and `--landlock=off` the petition itself resolves
+  `unsupported` (issue #350), and the consent copy naming what approving it costs landed at P2.6.8 (issue
   #192, D-048), replacing the minimum line that named the verb without
   describing it.
   This core **dispatches** the messages as of issue #322 — `get_powerbox`

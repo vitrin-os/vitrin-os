@@ -3211,11 +3211,27 @@ agent's copy** — one open file description, delivered twice — so a `read` by
 either advances the other's cursor; the remedy (positional I/O) is on the
 [protocol page](https://github.com/vitrin-os/vitrin-os/blob/main/docs/protocol/13-vitrin_powerbox.md#the-two-halves-share-one-file-offset).
 
-**At `--isolation=off`, any process of your uid can connect first and receive
-the realm's designations.** In that mode there is no namespace: the socket is
-at `$XDG_RUNTIME_DIR/vitrin-0/<realm_id>/designation.sock` on the host, under
-a `0700` directory of the operator's uid, with the same standing the Wayland
-socket beside it has — reachable by anything running as you. The socket's own
+**At `--isolation=off` and at `--landlock=off`, no file can be designated at
+all.** A realm runs as your own uid, so a file you hand it read-only is its
+user's file too, and it can open it again through its own `/proc/self/fd`, this
+time for writing. Only the realm's Landlock ruleset refuses that. So where there
+is no ruleset, or `--landlock=abi:N` caps it below `build.landlock_min_abi`,
+`vitrind` refuses every petition that names `designate_file` with `unsupported`,
+whole, and you are never asked
+([#350](https://github.com/vitrin-os/vitrin-os/issues/350)). Directories go with
+it: a subtree reaches the agent and never the realm, but one verb carries both.
+An agent that needs a file there has to get it some other way.
+
+**"Read" holds the app and not the agent.** The ruleset is the realm's, and the
+agent that asked gets its own copy of the descriptor outside every realm. If it
+runs as you, it can open a file you gave it to read again for writing, as it can
+any other file of yours. That is so at the shipped default too.
+
+**At `--isolation=off` the socket is still on the host, and nothing comes
+through it.** In that mode there is no namespace: the socket is at
+`$XDG_RUNTIME_DIR/vitrin-0/<realm_id>/designation.sock`, under a `0700`
+directory of the operator's uid, with the same standing the Wayland socket
+beside it has — any process of your uid can connect first. The socket's own
 node is `0700` and the shim verifies it, but that keeps out *other users*,
 which is not the threat. The shim's ledger records which case a run was in:
 `designation-sock: … tier=in-realm` at `--isolation=default`, where the

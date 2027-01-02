@@ -628,6 +628,8 @@ if [ -n "${VITRIN_LANDLOCK:-}" ]; then
   echo "    This run is NOT evidence for any milestone and NOT the shipped default."
   echo "    test_real_confinement.py is EXPECTED to fail here: its confined half"
   echo "    asserts the session requested \`highest\`."
+  echo "    At \`off\`, or under a cap below the build's floor, so is every gate that"
+  echo "    designates a file: the core refuses \`designate_file\` there (#350)."
   echo ""
 fi
 

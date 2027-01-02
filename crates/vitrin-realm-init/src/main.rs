@@ -47,7 +47,8 @@
 //! unshared six namespaces and mounted nothing would pass every check in
 //! *this* file and be refused by those.
 
-use std::ffi::{CStr, CString, OsStr};
+use std::ffi::{CStr, CString, OsStr, OsString};
+use std::fs::FileType;
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -133,8 +134,8 @@ fn errno() -> i32 {
 /// undebuggable" stays false now that diagnostics no longer share the
 /// operator's terminal.
 ///
-/// It costs nothing on the success path and this process makes a few hundred
-/// syscalls in its whole life.
+/// It costs nothing on the success path and this process makes some hundreds of
+/// syscalls in its whole life, most of them for the entries of `/etc`.
 fn check(rc: libc::c_int, stage: Stage) -> Result<libc::c_int, Fail> {
     if rc < 0 {
         let fail = Fail::at(stage);
@@ -987,6 +988,10 @@ fn symlink_rel(target: &str, link_rel: &str) -> Result<(), Fail> {
 struct Sources {
     usr: Source,
     etc: Source,
+    /// What of `/etc` the realm gets. Names and not a descriptor each, because
+    /// there can be more of them than a process may hold open; [`bind_etc`]
+    /// resolves them beneath `etc`'s own descriptor.
+    etc_entries: Vec<(OsString, FileType)>,
     /// The host's `/bin`-class compatibility shape, already resolved: a
     /// symlink contributes its target, a real directory contributes a
     /// descriptor. Mirrored rather than assumed, because a merged-`/usr`
@@ -1036,6 +1041,72 @@ const DEV_NODES: [&str; 6] = ["null", "zero", "full", "random", "urandom", "tty"
 /// guessed at here.
 fn bind_is_file(path: &Path) -> bool {
     !path.is_dir()
+}
+
+/// The one entry of `/etc` a realm must not have.
+const RESOLV_CONF: &str = "resolv.conf";
+
+/// The entries of the host's `/etc` a realm gets: all but its resolver
+/// configuration (issue #434).
+///
+/// A realm has no way to a DNS server, so all `resolv.conf` can tell an app is
+/// which servers the operator uses and in which domains they search. It is left
+/// out whatever it is on this host: a file, a link, or a file some container
+/// runtime mounted there. So are the places the same servers are under another
+/// name:
+///
+/// - **What the link leads to, if that is in `/etc` too**: see
+///   [`resolv_conf_leads_to`].
+/// - **Every other name with `resolv` in it.** They are its copies and its next
+///   versions. Debian's systemd-resolved moves the plain file it finds to
+///   `.resolv.conf.systemd-resolved.bak`, Tailscale moves it to
+///   `resolv.pre-tailscale-backup.conf`, Debian's resolvconf copies it below
+///   `resolvconf/`, and a DHCP client writes the new one beside the old one
+///   before it renames it.
+/// - **`ppp` and `netns`**, in which pppd and `ip netns` keep a `resolv.conf` of
+///   their own. By name and not by looking inside, because a directory is bound
+///   live and pppd writes its file when the link comes up.
+///
+/// Other files there can name a DNS server as well, a network manager's own
+/// configuration for one. They stay, and `docs/book/src/limits.md` says so.
+fn etc_entries(etc: &Path) -> std::io::Result<Vec<(OsString, FileType)>> {
+    let led_to = resolv_conf_leads_to(etc);
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(etc)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !name.to_string_lossy().contains("resolv")
+            && name != "ppp"
+            && name != "netns"
+            && Some(&name) != led_to.as_ref()
+        {
+            entries.push((name, entry.file_type()?));
+        }
+    }
+    Ok(entries)
+}
+
+/// The entry of `etc` under which the file is that its `resolv.conf` leads to,
+/// or `None` if that is not in there.
+///
+/// The whole entry, however far down the file is, so that no directory has to be
+/// put together around a hole. And also where there is no such file **yet**: a
+/// link into a directory of `/etc` can lead nowhere until the network is up, and
+/// the realm would see the file arrive. What counts is then the last directory
+/// on the way that exists.
+fn resolv_conf_leads_to(etc: &Path) -> Option<OsString> {
+    let etc = std::fs::canonicalize(etc).ok()?;
+    let mut at = etc.join(RESOLV_CONF);
+    // As many links as the kernel follows.
+    for _ in 0..40 {
+        let Ok(next) = std::fs::read_link(&at) else {
+            break;
+        };
+        at = at.parent()?.join(next);
+    }
+    let exists = at.ancestors().find_map(|at| at.canonicalize().ok())?;
+    let beneath = exists.strip_prefix(&etc).ok()?;
+    beneath.iter().next().map(OsStr::to_owned)
 }
 
 fn open_sources(config: &Config) -> Result<Sources, Fail> {
@@ -1094,9 +1165,16 @@ fn open_sources(config: &Config) -> Result<Sources, Fail> {
         binds.push((target, Source::open(extra, bind_is_file(extra))?));
     }
 
+    let etc = Path::new("/etc");
+    let etc_entries = etc_entries(etc).map_err(|err| {
+        eprintln!("vitrin-realm-init: list {}: {err}", etc.display());
+        Fail::with(Stage::Mount, err.raw_os_error().unwrap_or(libc::EIO))
+    })?;
+
     Ok(Sources {
         usr: Source::open(Path::new("/usr"), false)?,
-        etc: Source::open(Path::new("/etc"), false)?,
+        etc: Source::open(etc, false)?,
+        etc_entries,
         compat,
         dev_nodes,
         render_nodes,
@@ -1106,6 +1184,96 @@ fn open_sources(config: &Config) -> Result<Sources, Fail> {
         app_dir,
         binds,
     })
+}
+
+/// K4's `/etc`: the host's, put together one entry at a time so that
+/// [`etc_entries`] can leave some out.
+///
+/// **Not a mount over the file to hide**, which would be one line. A mount
+/// point that is renamed over in another mount namespace is unmounted in this
+/// one (mount_namespaces(7), since Linux 3.18), and renaming a new file over
+/// `/etc/resolv.conf` is how the host's DHCP client or VPN updates it: the
+/// realm would have the host's servers from the first lease renewal on. Here
+/// the name does not exist, and nothing the host does brings it into being.
+///
+/// Not an overlay either. Nobody defines what one shows once the tree beneath
+/// it is changed, and the host's `/etc` is changed while realms run.
+///
+/// The price is that the list of names is the host's at this moment. An entry
+/// the host adds later is not in this realm, and one it removes, or replaces by
+/// a rename, is here as it was. What changes inside a directory, or in place, is
+/// seen.
+///
+/// **Two syscalls an entry, and the flags of all of them in one at the end.** A
+/// desktop's `/etc` has more than two hundred entries, the core waits
+/// [`vitrin_realm_init::HELPER_DEADLINE`] for the whole realm, and
+/// `tests/integration/landlock-denials.sh` runs it under an `strace` that stops
+/// at every syscall. [`bind`] makes seven or more.
+fn bind_etc(etc: &Source, entries: &[(OsString, FileType)]) -> Result<(), Fail> {
+    mkdir_rel("etc")?;
+    // A mount of its own, so that the flags can be set from here down.
+    mount_raw(Some(c"etc"), c"etc", None, MS_BIND, None, Stage::Mount)?;
+    let host = PathBuf::from(format!("/proc/self/fd/{}", etc.fd));
+    for (name, kind) in entries {
+        let source = host.join(name);
+        let target = Path::new("etc").join(name);
+        let label = target.display();
+        let to = cstr(target.as_os_str())?;
+        // SAFETY: in each of these, `to` and `leads_to` are live NUL-terminated
+        // paths.
+        if kind.is_symlink() {
+            // An error is an entry that has gone since it was listed.
+            if let Ok(leads_to) = std::fs::read_link(&source) {
+                let leads_to = cstr(leads_to.as_os_str())?;
+                let made = unsafe { libc::symlink(leads_to.as_ptr(), to.as_ptr()) };
+                step(&format!("symlink {label}"), made, Stage::Mount)?;
+            }
+            continue;
+        }
+        let made = if kind.is_dir() {
+            unsafe { libc::mkdir(to.as_ptr(), 0o755) }
+        } else {
+            unsafe { libc::mknod(to.as_ptr(), libc::S_IFREG | 0o644, 0) }
+        };
+        step(&format!("create bind target {label}"), made, Stage::Mount)?;
+        let from = cstr(source.as_os_str())?;
+        match mount_raw(Some(&from), &to, None, MS_BIND, None, Stage::Mount) {
+            // Gone as well: some program's temporary file.
+            Err(fail) if fail.errno == libc::ENOENT => {
+                let flag = if kind.is_dir() { libc::AT_REMOVEDIR } else { 0 };
+                let removed = unsafe { libc::unlinkat(libc::AT_FDCWD, to.as_ptr(), flag) };
+                step(&format!("remove {label}"), removed, Stage::Mount)?;
+            }
+            bound => bound?,
+        }
+    }
+
+    // [`RO_BIND`], on every mount from `etc` down. It sets flags and clears
+    // none, so an entry that is a `noexec` mount on the host stays one; a
+    // remount would ask for that flag to go, which the kernel refuses.
+    const MOUNT_ATTR_RDONLY: u64 = 1;
+    const MOUNT_ATTR_NOSUID: u64 = 2;
+    const MOUNT_ATTR_NODEV: u64 = 4;
+    // `struct mount_attr`: the flags to set, those to clear, the propagation and
+    // a user namespace, the last three of them left alone.
+    let attr = [
+        MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV,
+        0,
+        0,
+        0,
+    ];
+    // SAFETY: a literal path, and `attr` is live and of the size passed.
+    let set = unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            libc::AT_FDCWD,
+            c"etc".as_ptr(),
+            libc::AT_RECURSIVE,
+            attr.as_ptr(),
+            std::mem::size_of_val(&attr),
+        )
+    };
+    step("mount_setattr etc", set as libc::c_int, Stage::Mount).map(|_| ())
 }
 
 /// K2-K8: everything between "we are PID 1" and "the old root is gone".
@@ -1139,7 +1307,7 @@ fn build_mount_table(config: &Config, stage_dev: u64) -> Result<(), Fail> {
     // `/etc/ssh/*_key` and NetworkManager's `system-connections` are
     // protected by mode bits, not by this bind. Stated because "read-only"
     // reads as harmless.
-    bind(&sources.etc, "etc", RO_BIND)?;
+    bind_etc(&sources.etc, &sources.etc_entries)?;
 
     mount_fs("proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, "")?;
     // A **fresh** sysfs, never a bind. A bind of the host's would show
@@ -1892,7 +2060,6 @@ fn drop_all_capabilities() -> Result<(), Fail> {
 mod tests {
     use super::*;
     use std::cell::Cell;
-    use std::ffi::OsString;
     use std::os::unix::ffi::OsStrExt;
     use vitrin_realm_init::{
         plan_rung, LandlockRequest, TmpfsCaps, LANDLOCK_BUILD_MAX_RUNG, LANDLOCK_MIN_ABI,
@@ -1906,7 +2073,9 @@ mod tests {
     fn fork_and_measure(body: impl Fn() -> i32) -> i32 {
         // SAFETY: the child reaches `_exit` through syscalls only -- no
         // allocation, no locking, no destructor -- which is the contract every
-        // `body` below honors.
+        // `body` below honors but one: `mounted_etc` runs `bind_etc`, which
+        // allocates. glibc makes `malloc` usable in the child of a process with
+        // threads, and nothing there takes a lock another thread could hold.
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed: {}", std::io::Error::last_os_error());
         if pid == 0 {
@@ -1980,6 +2149,225 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    /// A host's `/etc` and `/run`, before anything says which servers it uses.
+    fn scratch_etc(name: &str) -> (Scratch, PathBuf) {
+        let scratch = Scratch::new(name);
+        let etc = scratch.dir.join("etc");
+        for dir in ["run", "etc/ssl", "etc/dns/now", "etc/ppp", "etc/netns"] {
+            std::fs::create_dir_all(scratch.dir.join(dir)).unwrap();
+        }
+        for file in [
+            "run/stub",
+            "etc/hosts",
+            "etc/ssl/certs",
+            "etc/dns/now/servers",
+        ] {
+            std::fs::write(scratch.dir.join(file), file).unwrap();
+        }
+        std::os::unix::fs::symlink("../proc/self/mounts", etc.join("mtab")).unwrap();
+        (scratch, etc)
+    }
+
+    /// **However the host has `/etc/resolv.conf`, the realm gets none** (#434),
+    /// nor the same servers under another name, and it does get everything else.
+    #[test]
+    fn a_realms_etc_has_no_resolver_file_in_any_layout() {
+        use std::os::unix::fs::symlink;
+
+        const SERVERS: &str = "nameserver 192.0.2.53";
+        // Each layout, and what the realm gets of it.
+        type Layout = (&'static str, fn(&Path), &'static [&'static str]);
+        let layouts: [Layout; 9] = [
+            ("none", |_| (), &["dns", "hosts", "mtab", "ssl"]),
+            (
+                "a plain file",
+                |etc| std::fs::write(etc.join("resolv.conf"), SERVERS).unwrap(),
+                &["dns", "hosts", "mtab", "ssl"],
+            ),
+            (
+                "a link out of /etc",
+                |etc| symlink("../run/stub", etc.join("resolv.conf")).unwrap(),
+                &["dns", "hosts", "mtab", "ssl"],
+            ),
+            (
+                "a link out of /etc that leads nowhere",
+                |etc| symlink("../run/absent/stub", etc.join("resolv.conf")).unwrap(),
+                &["dns", "hosts", "mtab", "ssl"],
+            ),
+            (
+                "a link to the file beside it",
+                |etc| {
+                    std::fs::write(etc.join("servers"), SERVERS).unwrap();
+                    symlink("servers", etc.join("resolv.conf")).unwrap();
+                },
+                &["dns", "hosts", "mtab", "ssl"],
+            ),
+            (
+                "a link further down, by way of another",
+                |etc| {
+                    symlink(etc.join("dns/now/servers"), etc.join("hop")).unwrap();
+                    symlink("hop", etc.join("resolv.conf")).unwrap();
+                },
+                &["hop", "hosts", "mtab", "ssl"],
+            ),
+            (
+                "a link to where a file will be",
+                |etc| symlink("dns/later/servers", etc.join("resolv.conf")).unwrap(),
+                &["hosts", "mtab", "ssl"],
+            ),
+            (
+                "a link to itself",
+                |etc| symlink("resolv.conf", etc.join("resolv.conf")).unwrap(),
+                &["dns", "hosts", "mtab", "ssl"],
+            ),
+            (
+                "a plain file with its copies",
+                |etc| {
+                    std::fs::create_dir(etc.join("resolvconf")).unwrap();
+                    for name in [
+                        "resolv.conf",
+                        ".resolv.conf.systemd-resolved.bak",
+                        "resolv.conf.dhclient-new.42",
+                        "resolv.pre-tailscale-backup.conf",
+                    ] {
+                        std::fs::write(etc.join(name), SERVERS).unwrap();
+                    }
+                },
+                &["dns", "hosts", "mtab", "ssl"],
+            ),
+        ];
+        for (at, (layout, lay, expected)) in layouts.into_iter().enumerate() {
+            let (_scratch, etc) = scratch_etc(&format!("etc-{at}"));
+            lay(&etc);
+            let mut names: Vec<_> = etc_entries(&etc)
+                .expect("the scratch /etc can be listed")
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            names.sort_unstable();
+            assert_eq!(names, expected, "/etc/resolv.conf is {layout}");
+        }
+    }
+
+    /// Move this process, a forked child, into a mount namespace in which it may
+    /// mount, and into an empty root on `dir` as [`stage_new_root`] leaves one.
+    fn enter_a_staged_root(dir: &Path) -> std::io::Result<()> {
+        let done = |rc: libc::c_int| match rc {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        };
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        done(unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) })?;
+        std::fs::write("/proc/self/setgroups", "deny")?;
+        std::fs::write("/proc/self/uid_map", format!("{uid} {uid} 1"))?;
+        std::fs::write("/proc/self/gid_map", format!("{gid} {gid} 1"))?;
+        let dir = Scratch::c(dir);
+        let none = std::ptr::null();
+        done(unsafe { libc::mount(none, c"/".as_ptr(), none, MS_REC | MS_PRIVATE, none.cast()) })?;
+        let tmpfs = c"tmpfs".as_ptr();
+        done(unsafe { libc::mount(tmpfs, dir.as_ptr(), tmpfs, 0, none.cast()) })?;
+        done(unsafe { libc::chdir(dir.as_ptr()) })
+    }
+
+    /// Whether this machine lets [`enter_a_staged_root`] through, which is less
+    /// than a whole realm asks for.
+    fn a_staged_root() -> vitrin_skip::Verdict {
+        let scratch = Scratch::new("staged-root");
+        let errno = fork_and_measure(|| match enter_a_staged_root(&scratch.dir) {
+            Ok(()) => 0,
+            Err(err) => err.raw_os_error().unwrap_or(SETUP_FAILED),
+        });
+        vitrin_skip::Verdict::capable_if(
+            errno == 0,
+            format!(
+                "an unprivileged user namespace may not mount here ({}), so no realm's /etc can \
+                 be built",
+                std::io::Error::from_raw_os_error(errno)
+            ),
+        )
+    }
+
+    /// In the child: build the realm's `/etc` out of `etc`, have the host write
+    /// its resolver file anew, and say what the realm has then.
+    fn mounted_etc(etc: &Path, root: &Path) -> std::io::Result<Vec<String>> {
+        let failed = |fail: Fail| std::io::Error::from_raw_os_error(fail.errno);
+        enter_a_staged_root(root)?;
+        // After it, as `pid_one` does: a descriptor from before the `unshare`
+        // is on the old namespace's mount, and the kernel binds nothing from
+        // there (`EINVAL`).
+        let source = Source::open(etc, false).map_err(failed)?;
+        let mut entries = etc_entries(etc)?;
+        // One that goes between the listing and the mount.
+        std::fs::write(etc.join("passwd.lock"), "")?;
+        let gone = std::fs::symlink_metadata(etc.join("passwd.lock"))?.file_type();
+        std::fs::remove_file(etc.join("passwd.lock"))?;
+        entries.push(("passwd.lock".into(), gone));
+        bind_etc(&source, &entries).map_err(failed)?;
+
+        // As a DHCP client does it, with the realm running.
+        std::fs::write(etc.join("resolv.conf.new"), "nameserver 192.0.2.54")?;
+        std::fs::rename(etc.join("resolv.conf.new"), etc.join("resolv.conf"))?;
+
+        let mut seen: Vec<String> = std::fs::read_dir("etc")?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<std::io::Result<_>>()?;
+        seen.sort_unstable();
+        seen.push(std::fs::read_to_string("etc/hosts")?);
+        seen.push(std::fs::read_to_string("etc/ssl/certs")?);
+        seen.push(std::fs::read_link("etc/mtab")?.display().to_string());
+        for (what, tried) in [
+            ("read resolv.conf", std::fs::read("etc/resolv.conf").err()),
+            ("add to /etc", std::fs::write("etc/new", "").err()),
+            ("write a file", std::fs::write("etc/hosts", "").err()),
+            (
+                "add to a directory",
+                std::fs::write("etc/ssl/new", "").err(),
+            ),
+        ] {
+            let errno = tried.and_then(|err| err.raw_os_error());
+            seen.push(format!("{what}: {errno:?}"));
+        }
+        Ok(seen)
+    }
+
+    /// **On a host where `/etc/resolv.conf` is a plain file, a realm does not
+    /// have it, nor the one the host puts in its place later** (#434). Through
+    /// the kernel, with [`bind_etc`] itself, and on any machine that can build a
+    /// realm, whichever way that machine has the file.
+    #[test]
+    fn a_plain_resolv_conf_is_not_in_the_etc_the_kernel_builds() {
+        vitrin_skip::skip_unless!(vitrin_skip::CONFINEMENT, a_staged_root());
+        let (scratch, etc) = scratch_etc("plain");
+        std::fs::write(etc.join("resolv.conf"), "nameserver 192.0.2.53").unwrap();
+        let (root, report) = (scratch.dir.join("root"), scratch.dir.join("report"));
+        std::fs::create_dir(&root).unwrap();
+
+        let code = fork_and_measure(|| {
+            let said = match mounted_etc(&etc, &root) {
+                Ok(seen) => seen.join("\n"),
+                Err(err) => format!("failed: {err}"),
+            };
+            i32::from(std::fs::write(&report, said).is_err())
+        });
+        assert_eq!(code, 0, "the child could not write its report");
+        let said = std::fs::read_to_string(&report).expect("the child's report");
+        let refused = |what: &str, errno: i32| format!("{what}: {:?}", Some(errno));
+        let expected = [
+            "dns".to_string(),
+            "hosts".to_string(),
+            "mtab".to_string(),
+            "ssl".to_string(),
+            "etc/hosts".to_string(),
+            "etc/ssl/certs".to_string(),
+            "../proc/self/mounts".to_string(),
+            refused("read resolv.conf", libc::ENOENT),
+            refused("add to /etc", libc::EROFS),
+            refused("write a file", libc::EROFS),
+            refused("add to a directory", libc::EROFS),
+        ];
+        assert_eq!(said.lines().collect::<Vec<_>>(), expected);
     }
 
     /// Whether this kernel can run a measurement that needs Landlock ABI

@@ -141,6 +141,7 @@ def resolve(order: dict) -> dict:
 
     return {
         "resolv_conf": met(lambda: open("/etc/resolv.conf", "rb").close()),
+        "copies": [name for name in os.listdir("/etc") if "resolv" in name],
         "sent": {address: met(lambda: send(address)) for address in order["send"]},
         "getaddrinfo": met(lambda: socket.getaddrinfo(order["resolve"], 80)),
     }

@@ -168,6 +168,12 @@ const INVENTORY: &[Sanctioned] = &[
     },
     Sanctioned {
         class: "confinement",
+        test: "vitrin_realm_init::tests::a_plain_resolv_conf_is_not_in_the_etc_the_kernel_builds",
+        why: "the kernel or its policy lets no unprivileged user namespace mount, so there is no \
+              /etc of a realm to look at",
+    },
+    Sanctioned {
+        class: "confinement",
         test: "vitrind::spawn::tests::the_confined_shim_holds_no_authority_it_was_not_handed",
         why: "the kernel refuses the six namespaces a confined realm needs (ns.all=false)",
     },

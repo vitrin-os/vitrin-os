@@ -1122,13 +1122,22 @@ found. A use that names an address is judged once.
 line, *"DNS only in the proxy"*, is as written: the core asks for each lookup
 over the link (its version is now 2), and reads no resolver configuration itself.
 
-**Deviation: `/etc/resolv.conf` is not always missing from a realm.** The row says
-the mount namespace has none. The realm's `/etc` is a read-only bind of the
-host's (P2.6.2), so the file is missing where the host links it into `/run`, as
-systemd-resolved does, and readable where it is a plain file. GitHub's runners
-come both ways. What makes the proxy the only resolver is the other half, the
-network namespace with no route to any server. `limits.md` publishes this, and
-[#434](https://github.com/vitrin-os/vitrin-os/issues/434) is where it closes.
+**`/etc/resolv.conf` is missing from a realm on every host since 2027-01-02
+([#434](https://github.com/vitrin-os/vitrin-os/issues/434)).** The row says the
+mount namespace has none. As P2.7.4 landed, that held only where the host links
+the file into `/run`, as systemd-resolved does: the realm's `/etc` was one
+read-only bind of the host's (P2.6.2), so a plain file there was readable, and
+GitHub's runners come both ways. `vitrin-realm-init` now binds the entries of
+`/etc` one by one and leaves out `resolv.conf`, the entry of `/etc` it links
+into, and the entries in which other programs keep a copy of it: every name with
+`resolv` in it (systemd-resolved's package and Tailscale keep the plain file they
+replaced under such a name), `ppp` and `netns`. Two cheaper ways were not taken.
+A file mounted over this one is unmounted when the host renames a new
+version into its place, which is how DHCP clients update it. What an overlay
+shows is undefined once the tree beneath it changes. What it costs is in
+`limits.md`: a running realm has the entries `/etc` had when it started. What
+makes the proxy the only resolver is still the other half, the network namespace
+with no route to any server.
 
 **`unavailable` answers a name with no address.** The issue does not say what a
 petition for one resolves to. The entry's meaning is widened from the realm to

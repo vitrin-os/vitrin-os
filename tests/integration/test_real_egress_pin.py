@@ -203,16 +203,15 @@ class RealEgressPin(EgressRealm):
     def no_resolver_inside(self) -> None:
         """The three places a resolver could be, looked at by the realm's app."""
         found = self.report(self.order(resolve=ONE, send=ELSEWHERE))
-        print(f"\n[real-egress-pin] inside the realm: {found}")
+        host = "a link" if os.path.islink("/etc/resolv.conf") else "a plain file"
+        print(f"\n[real-egress-pin] /etc/resolv.conf is {host} on the host; "
+              f"inside the realm: {found}")
         self.assertEqual(found["sent"], dict.fromkeys(ELSEWHERE, "ENETUNREACH"))
         self.assertIsNotNone(found["getaddrinfo"])
-        # A realm's `/etc` is the host's. Where the host links the file into
-        # `/run`, as systemd-resolved has it, a realm has no such file. Where it
-        # is a file in `/etc` itself, the realm reads which server the host asks
-        # and still has no way to it (#434). GitHub's runners come both ways.
-        # The two answers above are what holds on every host.
-        linked = not os.path.realpath("/etc/resolv.conf").startswith("/etc/")
-        self.assertEqual(found["resolv_conf"], "ENOENT" if linked else None)
+        # A realm's `/etc` is the host's without this file, whether the host has
+        # a link there or a plain file (#434). GitHub's runners come both ways.
+        self.assertEqual(found["resolv_conf"], "ENOENT")
+        self.assertEqual(found["copies"], [], "a copy of it under another name")
 
     def assert_journal(self) -> None:
         """The core's record says what each grant is pinned to, where each use

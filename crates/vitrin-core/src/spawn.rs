@@ -7277,6 +7277,37 @@ pub(crate) mod tests {
                 "the journal's writable set is not the one the parent can measure right now"
             );
 
+            // The realm's `/etc` is the host's less its resolver file and the
+            // places that has copies (#434), and the helper puts it together
+            // entry by entry, so an entry it lost would show up as an app that
+            // fails far from here.
+            let names = |etc: &str| -> Vec<std::ffi::OsString> {
+                fs::read_dir(etc)
+                    .expect("/etc can be listed")
+                    .map(|entry| entry.expect("an entry of /etc").file_name())
+                    .collect()
+            };
+            let realms = names(&format!("/proc/{shim}/root/etc"));
+            let resolver = fs::canonicalize("/etc/resolv.conf");
+            for name in names("/etc") {
+                let withheld = name.to_string_lossy().contains("resolv")
+                    || name == "ppp"
+                    || name == "netns"
+                    || resolver
+                        .as_ref()
+                        .is_ok_and(|file| file.starts_with(Path::new("/etc").join(&name)));
+                assert_eq!(
+                    realms.contains(&name),
+                    !withheld,
+                    "/etc/{} in the realm",
+                    name.display()
+                );
+            }
+            assert_eq!(
+                fs::read(format!("/proc/{shim}/root/etc/passwd")).expect("the realm's passwd"),
+                fs::read("/etc/passwd").expect("the host's passwd"),
+            );
+
             // The device closure the limits page is about.
             for absent in ["/dev/input", "/dev/dri/card0", "/dev/kmsg"] {
                 assert!(

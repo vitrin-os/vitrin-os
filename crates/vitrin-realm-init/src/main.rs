@@ -3023,6 +3023,53 @@ mod tests {
              the denial above proves only that Landlock was switched on"
         );
         assert_eq!(size, 0);
+
+        // **What `designate_file` rests on** (issue #350, D-058). A realm that
+        // was handed a file read-only holds a descriptor of a file its own uid
+        // owns, and tries to get more out of it through its own `/proc`. No
+        // rule names the file, as none names a designated one.
+        let through_proc = |rung: Option<u32>, act: &dyn Fn(&CString) -> libc::c_int| -> i32 {
+            std::fs::write(&victim, vec![b'x'; 100]).expect("re-fill the victim");
+            let held = std::fs::File::open(&victim).expect("a read-only descriptor");
+            let fd = std::os::fd::AsRawFd::as_raw_fd(&held);
+            let again = CString::new(format!("/proc/self/fd/{fd}")).expect("no NUL");
+            let ruleset = rung.map(|rung| {
+                let ruleset = landlock::create_ruleset(rung)
+                    .expect("a ruleset at a rung the skip above says this kernel has");
+                assert_eq!(ruleset.rung(), rung, "the ladder stepped down under us");
+                ruleset
+            });
+            let entering = ruleset.as_ref().map(|ruleset| entered.entering(ruleset));
+            fork_and_measure(|| {
+                if let Some(entering) = entering {
+                    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } < 0 {
+                        return SETUP_FAILED;
+                    }
+                    if landlock::restrict_self(entering, 0).is_err() {
+                        return SETUP_FAILED + 4;
+                    }
+                }
+                if act(&again) < 0 {
+                    return errno();
+                }
+                0
+            })
+        };
+        let reopen = |path: &CString| unsafe { libc::open(path.as_ptr(), libc::O_RDWR) };
+        let truncate = |path: &CString| unsafe { libc::truncate(path.as_ptr(), 0) };
+        for (rung, reopened, truncated) in [
+            (None, 0, 0),
+            (Some(2), libc::EACCES, 0),
+            (Some(3), libc::EACCES, libc::EACCES),
+        ] {
+            assert_eq!(
+                (through_proc(rung, &reopen), through_proc(rung, &truncate)),
+                (reopened, truncated),
+                "rung {rung:?}: opening for writing, and truncating, a file held read-only. If \
+                 no ruleset already refuses both, or rung 3 refuses only one, the floor \
+                 `Applied::bounds_a_designated_file` draws is in the wrong place"
+            );
+        }
         // No closing call: the rung this body entered was checked AT THE MINT
         // against `BEHAVIOURAL_RUNGS`, before a token existed. What the ledger
         // still compares on drop is the converse -- a declared rung this run

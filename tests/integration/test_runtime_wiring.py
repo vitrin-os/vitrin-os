@@ -12,11 +12,16 @@ Every test runs under a hard deadline and reaps its cores; see
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import hashlib
 import os
+import platform
 import signal
+import struct
 import time
 import unittest
+from collections.abc import Callable
 
 from harness import (
     MOCK_SHIM,
@@ -34,6 +39,59 @@ from harness import (
 require_binaries()
 
 from vitrin_os import errors  # noqa: E402  (needs PYTHONPATH, which run.sh sets)
+
+
+#: `unshare(2)`'s number on the machines this suite runs on. A machine missing
+#: here fails the test that needs it, by name, rather than skipping.
+UNSHARE_NR = {"x86_64": 272, "aarch64": 97}
+
+
+def deny_unshare() -> Callable[[], None]:
+    """A `preexec` under which every `unshare` the core makes answers `EPERM`.
+
+    That is what a kernel that will not give an unprivileged process a user
+    namespace answers, so `vitrind`'s own probe finds this machine below the
+    isolation floor. Nothing in the binary is told to pretend: the filter is
+    the kernel's, and it outlives the `execve`.
+
+    Everything that allocates happens here, before the fork; the function
+    returned only makes the two calls.
+    """
+    PR_SET_SECCOMP, PR_SET_NO_NEW_PRIVS = 22, 38
+    SECCOMP_MODE_FILTER = 2
+    RET_ALLOW, RET_ERRNO = 0x7FFF0000, 0x00050000
+    # BPF: load `seccomp_data.nr`; if it is `unshare`, fall through to the
+    # errno, else jump over it to the allow.
+    LD_W_ABS, JMP_JEQ_K, RET_K = 0x20, 0x15, 0x06
+    program = b"".join(
+        struct.pack("=HBBI", *insn)
+        for insn in (
+            (LD_W_ABS, 0, 0, 0),
+            (JMP_JEQ_K, 0, 1, UNSHARE_NR[platform.machine()]),
+            (RET_K, 0, 0, RET_ERRNO | errno.EPERM),
+            (RET_K, 0, 0, RET_ALLOW),
+        )
+    )
+    code = ctypes.create_string_buffer(program, len(program))
+    # `struct sock_fprog`: an instruction count, then a pointer to them.
+    fprog = ctypes.create_string_buffer(
+        struct.pack("@HP", len(program) // 8, ctypes.addressof(code))
+    )
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
+    filter_at = ctypes.addressof(fprog)
+
+    def install(_keep_alive=(code, fprog)) -> None:
+        # An unprivileged process may install a filter only once it has given
+        # up gaining privileges through `execve`.
+        for args in (
+            (PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0),
+            (PR_SET_SECCOMP, SECCOMP_MODE_FILTER, filter_at, 0, 0),
+        ):
+            if prctl(*args) != 0:
+                raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+
+    return install
 
 
 class EndToEnd(IntegrationTest):
@@ -299,12 +357,40 @@ class SingleCorePerRuntimeTree(IntegrationTest):
 
 
 class BootRefusals(IntegrationTest):
-    """The R6 guard, which fails closed on a registry it cannot audit.
+    """The two refusals that come before anything else in `run_session`: the
+    isolation floor, then the R6 guard, which fails closed on a registry it
+    cannot audit.
 
-    Worth an integration test rather than trusting the unit tests: this
-    check runs before anything else in `run_session`, so it is the one
-    refusal a startup-ordering regression would silently skip.
+    Worth an integration test rather than trusting the unit tests: they are
+    the refusals a startup-ordering regression would silently skip, and only
+    the shipped binary has an exit status.
     """
+
+    def test_a_core_below_the_isolation_floor_exits_non_zero(self):
+        """Issue #185's criterion in both halves, on one process (#310): below
+        the floor it exits non-zero *and* names the failing probe."""
+        refused = self.core(preexec=deny_unshare(), wait=False)
+        self.assertEqual(
+            refused.await_exit(timeout=30), 1,
+            "a core below the isolation floor must say so in its exit status; "
+            f"output: {refused.output()}",
+        )
+        self.assertIn(
+            "isolation floor requires `namespaces` and this machine reports "
+            f"`restricted-by-policy(errno={errno.EPERM})`",
+            refused.output(),
+            "the status must be the floor's refusal and not some other failure",
+        )
+        self.assertFalse(
+            refused.socket.exists() or refused.recorder.exists(),
+            "a refused core must leave no socket and no log behind",
+        )
+
+        # The same command line under the same filter, asking for no
+        # confinement: it serves, and ends in order. So the status above is
+        # the floor's, not the filter's or this configuration's.
+        unconfined = self.core(preexec=deny_unshare(), isolation="off")
+        self.assertEqual(unconfined.terminate(), 0, unconfined.output())
 
     def test_auto_approve_refuses_a_world_readable_registry(self):
         staged = self.core(wait=False)

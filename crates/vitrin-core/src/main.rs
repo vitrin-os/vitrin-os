@@ -3474,8 +3474,56 @@ fn run_session<R>(
 where
     R: FnOnce(session::RuntimeSeed) -> (Recorder, Result<(), Box<dyn std::error::Error>>),
 {
+    // The probe and nothing else, so that every caller `main` has is measured
+    // against the kernel it runs on and none can pass a report of its own.
+    run_session_on(
+        spawn::isolation::Report::probe(),
+        consent,
+        principals_path,
+        recorder_path,
+        realm_path,
+        shim_path,
+        capture_dump,
+        screenshot_dir,
+        backlight,
+        isolation,
+        consent_injector,
+        backend,
+    )
+}
+
+/// [`run_session`] on a [`Report`](spawn::isolation::Report) it is handed
+/// rather than one it takes: everything after the probe, the floor gate first.
+///
+/// Apart from [`run_session`] because the exit status of a floor refusal could
+/// not be tested while one function both probed and decided (issue #310): a
+/// test could only ever get the answer the machine running it gives. Whatever
+/// this returns is what the process exits with -- [`run_session`] and `main`
+/// pass it on unread.
+///
+/// **Only [`run_session`] and tests call this.** A second production caller
+/// would be a way to start a session on a measurement nobody took.
+#[allow(clippy::too_many_arguments)]
+fn run_session_on<R>(
+    isolation_report: spawn::isolation::Report,
+    consent: ConsentPolicy,
+    principals_path: Option<PathBuf>,
+    recorder_path: Option<PathBuf>,
+    realm_path: Option<PathBuf>,
+    shim_path: Option<PathBuf>,
+    capture_dump: Option<PathBuf>,
+    screenshot_dir: Option<PathBuf>,
+    backlight: Option<backlight::BacklightConfig>,
+    isolation: IsolationOptions,
+    consent_injector: bool,
+    backend: R,
+) -> ExitCode
+where
+    R: FnOnce(session::RuntimeSeed) -> (Recorder, Result<(), Box<dyn std::error::Error>>),
+{
     // ---------------------------------------------------------------------
-    // The isolation floor (P2.6.2, #186, D-036(6)). THE FIRST STATEMENT.
+    // The isolation floor (P2.6.2, #186, D-036(6)). THE FIRST STATEMENT,
+    // after the probe `run_session` hands in.
     // ---------------------------------------------------------------------
     //
     // Before `block_loop_signals`, before the consent banner (which spawns a
@@ -3489,8 +3537,8 @@ where
     // creating it would be exactly the artifact this ordering exists to
     // avoid. That is consistent with every other pre-recorder refusal in this
     // function.
-    let (isolation_applied, isolation_report) = match admit_isolation(&isolation) {
-        Ok(pair) => pair,
+    let isolation_applied = match admit_isolation(&isolation, &isolation_report) {
+        Ok(applied) => applied,
         Err(()) => return ExitCode::FAILURE,
     };
     // The R6 guard runs before anything at all, including the realm: a
@@ -4080,8 +4128,8 @@ fn default_recorder_path() -> Result<PathBuf, vitrin_ipc::PathError> {
 /// guessing one. Only its *location* is decided here; whether it exists and
 /// is safe to exec is the spawn-time audit's question (`crate::spawn`), which
 /// refuses a missing or untrusted-writable shim exactly as it does an app.
-/// Measure this kernel, relate it to what this build applies, and either
-/// return the admitted selection or emit the refusal (D-036(6)).
+/// Relate one measurement of this kernel to what this build applies, and
+/// either return the admitted selection or emit the refusal (D-036(6)).
 ///
 /// Four branches, and the copy differs on all four because the operator's
 /// next move does:
@@ -4098,12 +4146,12 @@ fn default_recorder_path() -> Result<PathBuf, vitrin_ipc::PathError> {
 ///   derived from the sysctls actually read.
 fn admit_isolation(
     options: &IsolationOptions,
-) -> Result<(spawn::isolation::Applied, spawn::isolation::Report), ()> {
-    let report = spawn::isolation::Report::probe();
-    match spawn::isolation::admit(options.isolation, options.landlock, &report) {
+    report: &spawn::isolation::Report,
+) -> Result<spawn::isolation::Applied, ()> {
+    match spawn::isolation::admit(options.isolation, options.landlock, report) {
         Ok(applied) if applied.isolation() == spawn::isolation::Isolation::Off => {
             warn_unconfined();
-            Ok((applied, report))
+            Ok(applied)
         }
         Ok(applied) => {
             tracing::info!(
@@ -4212,10 +4260,10 @@ fn admit_isolation(
                      domain's denials, not as an operating mode."
                 );
             }
-            if let Some(forecast) = spawn::isolation::forecast(&report) {
+            if let Some(forecast) = spawn::isolation::forecast(report) {
                 tracing::warn!("{forecast}");
             }
-            Ok((applied, report))
+            Ok(applied)
         }
         Err(refusal) => {
             tracing::error!(
@@ -6536,6 +6584,93 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&registry_dir).ok();
         std::fs::remove_dir_all(&demo_dir).ok();
+    }
+
+    /// Issue #185's "exits non-zero" half, which nothing observed until #310:
+    /// a machine missing a floor mechanism ends [`run_session`] with a failing
+    /// status, before the session has made or started anything.
+    ///
+    /// The status is what the process exits with, because `main` returns this
+    /// function's value; `test_runtime_wiring.py`'s
+    /// `test_a_core_below_the_isolation_floor_exits_non_zero` reads it off the
+    /// shipped binary. Which mechanism the refusal names is
+    /// `every_floor_mechanism_refuses_when_its_probe_fails`'s to assert.
+    #[test]
+    fn run_session_fails_below_the_isolation_floor_before_anything_starts() {
+        // In a process of its own, because it moves `XDG_RUNTIME_DIR`: tests
+        // that read that variable twice and compare run on the shared pool.
+        crate::capture::tests::run_fd_isolated(
+            "tests::run_session_fails_below_the_isolation_floor_before_anything_starts",
+            floor_refusals_fail_and_leave_nothing,
+        );
+    }
+
+    fn floor_refusals_fail_and_leave_nothing() {
+        use spawn::isolation::tests::{full_report, report_missing};
+
+        let (dir, realm, log) = scratch_session("floor");
+        let (registry_dir, registry) = scratch_registry(&[DEMO_PRINCIPAL]);
+        // Every input but the report is one a session starts on, so the
+        // report is the only thing left that can refuse it. The runtime
+        // directory is a scratch one for the reason the test above gives.
+        let runtime_dir = dir.join("xdg");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::env::set_var("XDG_RUNTIME_DIR", &runtime_dir);
+        let start = |report| {
+            let ran = std::cell::Cell::new(false);
+            let code = run_session_on(
+                report,
+                ConsentPolicy::AutoApprove,
+                Some(registry.clone()),
+                Some(log.clone()),
+                Some(realm.clone()),
+                None,
+                None,
+                None,
+                None,
+                IsolationOptions {
+                    isolation: spawn::isolation::Isolation::Default,
+                    landlock: vitrin_realm_init::LandlockRequest::Highest,
+                    app_landlock: true,
+                    // Resolved at startup and audited only at a spawn, which
+                    // this backend never reaches.
+                    realm_init: Some(PathBuf::from("/usr/bin/true")),
+                    egress_proxy: None,
+                },
+                false,
+                |seed| {
+                    ran.set(true);
+                    (seed.recorder, Ok(()))
+                },
+            );
+            (code, ran.get())
+        };
+
+        assert!(
+            !spawn::isolation::FLOOR.is_empty(),
+            "FLOOR is empty, so nothing below would be tried"
+        );
+        for &mechanism in spawn::isolation::FLOOR {
+            let (code, ran) = start(report_missing(mechanism));
+            assert!(
+                is_failure(code),
+                "a machine missing {mechanism} was refused with an exit status that is not a \
+                 failure, so whatever started `vitrind` reads the refusal as a clean exit"
+            );
+            assert!(!ran, "a machine missing {mechanism} reached the backend");
+            assert!(
+                !log.exists() && !runtime_dir.join("vitrin-0").exists(),
+                "a machine missing {mechanism} left a log or a runtime tree behind"
+            );
+        }
+        // The same session on a machine with everything does start, so the
+        // failures above are the floor's and not this fixture's.
+        let (code, ran) = start(full_report());
+        assert!(!is_failure(code), "a fully capable machine was refused");
+        assert!(ran, "a fully capable machine never ran its backend");
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&registry_dir).ok();
     }
 
     #[test]

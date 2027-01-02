@@ -1653,7 +1653,7 @@ fn has_newuidmap() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1712,7 +1712,7 @@ mod tests {
     /// hard-coded 6 quietly turned every `admit(...).is_ok()` in this module
     /// into a refusal. Spelled from the constant so raising the floor moves
     /// this with it rather than reddening a dozen unrelated tests.
-    fn full_report() -> Report {
+    pub(crate) fn full_report() -> Report {
         Report {
             kernel_release: "0.0.0-test".to_string(),
             namespaces: vec![NamespaceProbe {
@@ -1729,6 +1729,21 @@ mod tests {
             subuid_range: false,
             newuidmap: false,
         }
+    }
+
+    /// [`full_report`] with one mechanism's probe failed: a machine below the
+    /// floor for exactly that reason.
+    pub(crate) fn report_missing(mechanism: Mechanism) -> Report {
+        let mut report = full_report();
+        match mechanism {
+            Mechanism::Namespaces => {
+                report.namespaces_combined = Support::RestrictedByPolicy(libc::EPERM)
+            }
+            Mechanism::Landlock => report.landlock_abi = Err(Support::Absent(libc::ENOSYS)),
+            Mechanism::Seccomp => report.seccomp_filter = Support::Absent(libc::EINVAL),
+            Mechanism::NoNewPrivs => report.no_new_privs = Support::Absent(libc::EINVAL),
+        }
+        report
     }
 
     #[test]
@@ -2312,15 +2327,7 @@ mod tests {
         // a machine missing a mechanism the tier needs is never `IntraUser`,
         // whether or not that mechanism is in this build's floor.
         for mechanism in base {
-            let mut report = full_report();
-            match mechanism {
-                Mechanism::Namespaces => {
-                    report.namespaces_combined = Support::RestrictedByPolicy(libc::EPERM)
-                }
-                Mechanism::Landlock => report.landlock_abi = Err(Support::Absent(libc::ENOSYS)),
-                Mechanism::Seccomp => report.seccomp_filter = Support::Absent(libc::EINVAL),
-                Mechanism::NoNewPrivs => report.no_new_privs = Support::Absent(libc::EINVAL),
-            }
+            let report = report_missing(mechanism);
             assert_eq!(
                 report.tier(),
                 Tier::None,
@@ -2415,15 +2422,7 @@ mod tests {
             Mechanism::NoNewPrivs,
         ];
         for mechanism in all {
-            let mut report = full_report();
-            match mechanism {
-                Mechanism::Namespaces => {
-                    report.namespaces_combined = Support::RestrictedByPolicy(libc::EPERM)
-                }
-                Mechanism::Landlock => report.landlock_abi = Err(Support::Absent(libc::ENOSYS)),
-                Mechanism::Seccomp => report.seccomp_filter = Support::Absent(libc::EINVAL),
-                Mechanism::NoNewPrivs => report.no_new_privs = Support::Absent(libc::EINVAL),
-            }
+            let report = report_missing(mechanism);
             let outcome = admit(Isolation::Default, LandlockRequest::Highest, &report);
             if FLOOR.contains(&mechanism) {
                 let refusal = outcome.expect_err("a floor mechanism failed and the spawn started");

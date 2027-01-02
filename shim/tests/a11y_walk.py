@@ -23,6 +23,7 @@ TABLE = "org.a11y.atspi.Table"
 #: are asked how many rows there are.
 LISTS = {31, 55, 65, 66, 98}  # list, table, tree, tree_table, list_box
 ROWS = {32, 90, 91}  # list_item, table_row, tree_item
+ALERT = 2
 #: AtspiCoordType WINDOW: the collector reads the same (shim/src/a11y.c).
 COORD_TYPE_WINDOW = 1
 MAX_DEPTH = 256
@@ -61,6 +62,12 @@ def quote(s):
 def _count(v):
     """An attribute that is a count, or 0."""
     return int(v) if v.isascii() and v.isdigit() and int(v) < 2**31 else 0
+
+
+def _says_alert(roles):
+    """Whether a page's `role` names an alert before an alertdialog."""
+    named = [r for r in roles.lower().split() if r in ("alert", "alertdialog")]
+    return named[:1] == ["alert"]
 
 
 def _rows(conn, bus, path, role, ifaces):
@@ -113,6 +120,9 @@ def _node(conn, bus, path, depth, out):
         line += b" ext=-"
     if role and role[0] in LISTS | ROWS:
         line += _rows(conn, bus, path, role[0], ifaces[0] if ifaces else [])
+    if role and role[0] == ALERT:
+        attrs = _call(conn, bus, path, ACCESSIBLE, "GetAttributes", None, "(a{ss})")
+        line += b" alert=%d" % _says_alert((attrs[0] if attrs else {}).get("xml-roles", ""))
     out.append(line)
     for kbus, kpath in (kids[0] if kids else []):
         if kpath != NULL_PATH:

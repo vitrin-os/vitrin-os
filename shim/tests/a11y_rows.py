@@ -58,6 +58,7 @@ FLOOD = 500
 #: Shorter than the late re-read's 500 ms, which finds the change in an app that
 #: draws nothing more.
 OWN_COUNT_S = 0.4
+ALERT = 2
 LIST, LIST_ITEM, TABLE, CELL, ROW, HEADING, SECTION = 31, 32, 55, 56, 90, 83, 85
 
 
@@ -84,6 +85,9 @@ class Lists(silent.App):
         self.headings("chat", 10)
         self.listing("loading", 10, total=10, tag=True)
         self.listing("big", 151, total=150)  # call() leaves 150
+        for name, role in (("Required", "alert"), ("Sure?", "alertdialog"), ("Saved", None)):
+            self.add(frame, None, ALERT, name, attrs={"xml-roles": role} if role else {})
+        self.late_alert = self.add(frame, None, ALERT, "Late")
 
     def listing(self, name, rows, first=1, total=None, tag=False, items=None):
         attrs = {"tag": "ul"} if tag else {}
@@ -120,8 +124,12 @@ class Lists(silent.App):
     def call(self, conn, sender, path, iface, method, params, inv):
         if method == "GetChildren" and len(self.nodes[path]["kids"]) >= 100:
             self.say("children %s %s\n" % (path, sender))
-        if method == "GetAttributes" and self.nodes[path]["role"] not in (LIST, LIST_ITEM, TABLE, ROW):
+        if method == "GetAttributes" and self.nodes[path]["role"] not in (LIST, LIST_ITEM, TABLE, ROW, ALERT):
             self.say("attributes %s %s\n" % (path, sender))
+        if method == "GetAttributes" and path == self.late_alert:
+            super().call(conn, sender, path, iface, method, params, inv)
+            self.nodes[path]["attrs"] = {"xml-roles": "alert"}  # and no signal
+            return
         if method == "GetChildAtIndex" and path == self.lists["big"]:
             # The list changes while it is being read, before the row that is
             # read next and after it.
@@ -309,6 +317,19 @@ def main():
             conv.fail("a row that is not drawn: found %s, warned %s" % (missing, said), ctx)
         print("OK: find(name='virtual 7'): None, and %s" % said[0].message)
 
+        # AT-SPI's one role for an alert and an alertdialog, told apart by what the
+        # page wrote. The first tree with them has them right: a push waits.
+        alerts = {name: tree.find(name=name).role.name for name in ("Required", "Sure?", "Saved")}
+        if alerts != {"Required": "ALERT", "Sure?": "ALERT_DIALOG", "Saved": "ALERT_DIALOG"}:
+            conv.fail("the alerts are %s" % alerts, ctx)
+        # Firefox's first answer for a new alert has no `xml-roles` yet.
+        deadline = time.monotonic() + 15.0
+        while (late := pushed(ctx).find(name="Late").role.name) != "ALERT":
+            if time.monotonic() > deadline:
+                conv.fail("an alert that said so late is still %s" % late, ctx)
+            time.sleep(0.02)
+        print("OK: a page's alert is an alert, and an alertdialog is not")
+
         # The very large list changed while it was read (Lists.call), and must
         # still be the app's, row for row.
         conn = a11y_walk.connect("unix:path=%s" % os.path.join(rt, "a11y-bus"))
@@ -408,14 +429,14 @@ def main():
             conv.fail("what had no room is still marked: %s" % (tree.partial,), ctx)
 
         # No call that makes the app name every row at once, and none for the
-        # attributes of a node that is no list and no row.
+        # attributes of a node that is no list, no row and no alert.
         with open(ctx["acks"]) as f:
             asked = [line.split() for line in f if line.startswith(("children ", "attributes "))]
         for what, path, sender in asked:
             if sender != conn.get_unique_name():
                 conv.fail("the shim asked %s for its %s" % (path, what), ctx)
-        print("OK: no very large list was asked for all of its rows at once, and only lists and "
-              "rows for their attributes")
+        print("OK: no very large list was asked for all of its rows at once, and only lists, "
+              "rows and alerts for their attributes")
     finally:
         if core.poll() is None:
             core.send_signal(signal.SIGTERM)

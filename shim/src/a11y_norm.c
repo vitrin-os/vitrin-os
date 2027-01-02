@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "a11y_norm.h"
 #include "vitrin-protocol.h"
@@ -176,7 +177,15 @@ void vitrin_tree_put(struct vitrin_tree_buf *b, const struct vitrin_tree_node *n
  * to be announced from: 53 of the 323 nodes of a page with no alert in it
  * (159.0.8154.112, 2026-12-31). All 53 are hidden, by AT-SPI's states and so
  * by node_state, and have no name, so a search for an alert that wants one on
- * screen leaves out `hidden`. */
+ * screen leaves out `hidden`.
+ *
+ * FIREFOX'S ALERT is the other way round: it sends ARIA's alert as `alert`
+ * (140 ESR, 2026-12-31), the value that is an alertdialog from Chromium and
+ * from the adapter. The number cannot tell them apart, so what the page wrote
+ * does: a node of that role whose `xml-roles` names an alert is an `alert`, and
+ * any other stays an `alert_dialog`. Firefox's first answer for a new alert may
+ * lack the attribute, with no signal when it comes (2027-01-02): the late re-read
+ * (a11y.h) finds it, and until then the node is an `alert_dialog`. */
 static const uint32_t role_map[] = {
 	[0] = VITRIN_VIEW_NODE_ROLE_UNKNOWN, /* invalid */
 	[1] = VITRIN_VIEW_NODE_ROLE_LABEL, /* accelerator_label */
@@ -337,6 +346,7 @@ enum {
 
 /* AtspiRole values this file refines by role. */
 enum {
+	R_ALERT = 2,
 	R_APPLICATION = 75,
 	R_CHECK_BOX = 7,
 	R_CHECK_MENU_ITEM = 8,
@@ -360,14 +370,37 @@ static bool has(const uint32_t st[2], unsigned bit) {
 	return (st[bit / 32] >> (bit % 32)) & 1u;
 }
 
-uint32_t vitrin_a11y_map_role(uint32_t atspi_role, const uint32_t atspi_states[2]) {
+uint32_t vitrin_a11y_map_role(uint32_t atspi_role, const uint32_t atspi_states[2],
+		bool says_alert) {
 	if (atspi_role >= sizeof(role_map) / sizeof(role_map[0])) {
 		return VITRIN_VIEW_NODE_ROLE_UNKNOWN; /* a role newer than this table */
 	}
 	if ((atspi_role == R_ENTRY || atspi_role == R_TEXT) && has(atspi_states, S_MULTI_LINE)) {
 		return VITRIN_VIEW_NODE_ROLE_MULTILINE_TEXT_INPUT;
 	}
+	if (atspi_role == R_ALERT && says_alert) {
+		return VITRIN_VIEW_NODE_ROLE_ALERT;
+	}
 	return role_map[atspi_role];
+}
+
+bool vitrin_a11y_is_alert(uint32_t r) {
+	return r == R_ALERT;
+}
+
+bool vitrin_a11y_says_alert(const char *v) {
+	static const char space[] = " \t\n\f\r"; /* HTML's */
+	for (v += strspn(v, space); *v != '\0'; v += strspn(v, space)) {
+		size_t len = strcspn(v, space);
+		if (len == strlen("alert") && strncasecmp(v, "alert", len) == 0) {
+			return true;
+		}
+		if (len == strlen("alertdialog") && strncasecmp(v, "alertdialog", len) == 0) {
+			return false;
+		}
+		v += len;
+	}
+	return false;
 }
 
 bool vitrin_a11y_is_list(uint32_t r) {
@@ -601,7 +634,7 @@ static void normalize(const struct vitrin_atspi_node *nodes, size_t i, size_t ke
 	const struct vitrin_atspi_node *a = &nodes[i];
 	memset(t, 0, sizeof(*t));
 	t->id = plans[i].id;
-	t->role = vitrin_a11y_map_role(a->role, a->states);
+	t->role = vitrin_a11y_map_role(a->role, a->states, a->says_alert);
 	if (a->has_extents && a->extents[2] >= 0 && a->extents[3] >= 0) {
 		t->has_bounds = true;
 		t->x = a->extents[0];

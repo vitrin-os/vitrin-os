@@ -78,6 +78,9 @@
 //! - `--rows hand-over|decline|silent|too-many` — with `--serve`, answer every
 //!   `request_rows` that way ([`MockShim::serve_rows`]) once the frames are
 //!   painted. Without it one goes unanswered, as any message does.
+//! - `--say TEXT` — with `--serve`, write that line to stderr after bring-up.
+//!   Without a flag that paints, this is a realm that has said something and
+//!   shown nothing: what a death in bring-up looks like from the core.
 //! - `--seat` — with `--serve`, mint the input-delivery object
 //!   ([`MockShim::get_seat`]) during bring-up, so the core's `ShimServer`
 //!   has a seat to address. A real shim mints one; the fixture defaulted to
@@ -176,6 +179,15 @@ fn main() -> ExitCode {
         loop {
             std::thread::park();
         }
+    }
+
+    // `--say TEXT` (issue #284).
+    if let Some(text) = args
+        .iter()
+        .position(|a| a == "--say")
+        .and_then(|i| args.get(i + 1))
+    {
+        eprintln!("{text}");
     }
 
     // `--seat`: mint the input-delivery object so the core has a seat to

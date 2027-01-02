@@ -304,7 +304,7 @@ which a position is not below its list's total, and MUST NOT take a total for
 authority over anything. None of these properties is target-invalidating: a list
 that grows by a row leaves the epoch of every other row alone.
 
-**What the reference shim reads.** Over AT-SPI2, for these roles only: the
+**What the reference shim reads.** Over AT-SPI2, for a list or a row only: the
 object attributes `posinset`, `setsize` and `child-item-count`, and the Table
 interface's `NRows`. The total is the largest of them, except that a table
 row's `child-item-count` is not read: Firefox counts its cells there. Where the

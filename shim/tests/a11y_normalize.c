@@ -190,6 +190,7 @@ static size_t parse_dump(const char *path, struct pnode **out) {
 			p->n.has_extents = true;
 		}
 		/* Not in a dump recorded before the collector read it (P2.1.12). */
+		bool says_alert = strstr(s, " alert=1") != NULL;
 		s = strstr(s, " rows=");
 		int markup = 0;
 		if (s != NULL && sscanf(s, " rows=%" SCNu32 ",%" SCNu32 ",%" SCNu32 ",%" SCNu32 ",%d",
@@ -198,6 +199,7 @@ static size_t parse_dump(const char *path, struct pnode **out) {
 			die("bad rows", line);
 		}
 		p->n.markup = markup != 0;
+		p->n.says_alert = says_alert;
 		p->n.name = p->name;
 		p->n.desc = p->desc;
 		p->n.text = p->text;
@@ -427,6 +429,49 @@ static int check_edges(void) {
 	free(next);
 	if (bad == 0) {
 		printf("ok: U+FFFC, invalid UTF-8, the 4096-byte cut, implied states, the node bound\n");
+	}
+	return bad;
+}
+
+/* AT-SPI's role `alert` is an alertdialog, unless the page wrote `alert`. */
+static int check_alerts(void) {
+	static const struct {
+		uint32_t atspi_role;
+		const char *xml_roles; /* NULL: the node has no such attribute */
+		uint32_t want;
+	} cases[] = {
+		{2, "alert", VITRIN_VIEW_NODE_ROLE_ALERT}, /* Firefox, role=alert */
+		{2, "alertdialog", VITRIN_VIEW_NODE_ROLE_ALERT_DIALOG}, /* Chromium */
+		{2, NULL, VITRIN_VIEW_NODE_ROLE_ALERT_DIALOG}, /* GTK */
+		{2, "", VITRIN_VIEW_NODE_ROLE_ALERT_DIALOG},
+		{2, " made-up\tALERT alertdialog", VITRIN_VIEW_NODE_ROLE_ALERT},
+		{2, "alertdialog alert", VITRIN_VIEW_NODE_ROLE_ALERT_DIALOG},
+		{2, "alerts", VITRIN_VIEW_NODE_ROLE_ALERT_DIALOG},
+		{101, "alert", VITRIN_VIEW_NODE_ROLE_ALERT}, /* Chromium, role=alert */
+		{16, "alert", VITRIN_VIEW_NODE_ROLE_DIALOG}, /* no other role is moved */
+	};
+	int bad = 0;
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		const char *said = cases[i].xml_roles;
+		struct vitrin_atspi_node node = {.role = cases[i].atspi_role,
+			.says_alert = said != NULL && vitrin_a11y_says_alert(said)};
+		uint8_t *p = NULL;
+		size_t len = 0, kept = 0;
+		uint32_t got = UINT32_MAX;
+		if (vitrin_a11y_serialize(&node, 1, &p, &len, &kept) && kept == 1) {
+			const uint8_t *q = p + VITRIN_TREE_HEADER_LEN + 8; /* after record_len, id */
+			got = (uint32_t)q[0] | (uint32_t)q[1] << 8 | (uint32_t)q[2] << 16 |
+			      (uint32_t)q[3] << 24;
+		}
+		free(p);
+		if (got != cases[i].want) {
+			fprintf(stderr, "FAIL: AT-SPI role %u with xml-roles \"%s\" is role %u, not %u\n",
+				cases[i].atspi_role, said != NULL ? said : "(none)", got, cases[i].want);
+			bad++;
+		}
+	}
+	if (bad == 0) {
+		printf("ok: an alert and an alertdialog, whichever AT-SPI role each came as\n");
 	}
 	return bad;
 }
@@ -1189,8 +1234,8 @@ static int cmp_str(const void *a, const void *b) {
 static int check_dir(const char *dir) {
 	bool regen = getenv("VITRIN_REGEN_GOLDEN") != NULL &&
 		     strcmp(getenv("VITRIN_REGEN_GOLDEN"), "1") == 0;
-	int bad = check_worked_examples() + check_edges() + check_bounds() + check_two_runs() +
-		  check_run_edits() + check_growing() + check_document() + check_text_cut() +
+	int bad = check_worked_examples() + check_edges() + check_bounds() + check_alerts() +
+		  check_two_runs() + check_run_edits() + check_growing() + check_document() + check_text_cut() +
 		  check_rows();
 	DIR *d = opendir(dir);
 	if (d == NULL) {

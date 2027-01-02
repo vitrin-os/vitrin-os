@@ -106,6 +106,9 @@ struct vitrin_atspi_node {
 	/* An element of a web page, or a node that would not say. A browser whose
 	 * page declares no total answers with the number of elements there are. */
 	bool markup;
+	/* A node of AtspiRole `alert` whose page declares it ARIA's `alert`
+	 * (vitrin_a11y_says_alert); false where nothing said so. */
+	bool says_alert;
 	uint32_t omitted;     /* children of the app's that `kids` does not have */
 	const uint32_t *kids; /* indices into the same array */
 	size_t n_kids;
@@ -160,7 +163,8 @@ size_t vitrin_tree_key_from_hex(const char *hex, size_t len,
 /* The role and the states of one AT-SPI node in the schema's terms.
  * `states` receives at most VITRIN_TREE_MAX_STATES values, ascending; the
  * count is returned. */
-uint32_t vitrin_a11y_map_role(uint32_t atspi_role, const uint32_t atspi_states[2]);
+uint32_t vitrin_a11y_map_role(uint32_t atspi_role, const uint32_t atspi_states[2],
+	bool says_alert);
 size_t vitrin_a11y_map_states(uint32_t atspi_role, const uint32_t atspi_states[2],
 	uint32_t states[VITRIN_TREE_MAX_STATES]);
 
@@ -169,6 +173,13 @@ size_t vitrin_a11y_map_states(uint32_t atspi_role, const uint32_t atspi_states[2
  * alone: one more read for every node is what that would cost otherwise. */
 bool vitrin_a11y_is_list(uint32_t atspi_role);
 bool vitrin_a11y_is_row(uint32_t atspi_role);
+
+/* Whether an AtspiRole is `alert`, which is two things (a11y_norm.c, FIREFOX'S
+ * ALERT): the attribute `xml-roles` is read for it, to tell them apart. */
+bool vitrin_a11y_is_alert(uint32_t atspi_role);
+/* Whether an `xml-roles`, a page's own `role` attribute, makes a node of that
+ * role ARIA's `alert`: of `alert` and `alertdialog`, the one it names first. */
+bool vitrin_a11y_says_alert(const char *xml_roles);
 
 /* Copy `in` into `out` (`max` + 1 bytes) the way a property is carried:
  * U+FFFC removed, cut at the first invalid UTF-8 sequence and at `max` bytes

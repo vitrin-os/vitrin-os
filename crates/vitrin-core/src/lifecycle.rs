@@ -190,6 +190,21 @@
 //! period (`vitrin_realm_init::TERM_GRACE`). At `--isolation=off` there is no
 //! supervisor: a shim that ignores its core's hang-up outlives it.
 //!
+//! # A realm that dies before it has shown anything (issue #284)
+//!
+//! A confined realm writes its diagnostics to a log file instead of the
+//! operator's terminal, so a death before the first picture would leave that
+//! terminal with "realm died" and no reason. The core repeats the end of the
+//! log there; [`crate::spawn`]'s docs say when, how much of it, and why.
+//!
+//! The two halves of that happen at different moments. **Whether** the realm
+//! had shown anything is read in [`RealmLifecycle::die`], before the funnel
+//! takes the `ShimServer` that knows. **The log** is read in
+//! [`RealmLifecycle::collect_exit`], once the process is reaped: a shim hangs
+//! up before it writes its closing lines, so at the end of stream the file is
+//! not finished. A realm the core ends with the session
+//! ([`DeathCause::Shutdown`]) owes no explanation and gets none.
+//!
 //! # The orphan residual, and its closure at `--isolation=default`
 //!
 //! This section used to publish a gap: rung 3 killed the shim, a shim killed
@@ -302,7 +317,7 @@ use crate::rows::{AskedRows, RowsEnd};
 use crate::scene::Scene;
 use crate::shim::ShimFault;
 use crate::shim::ShimServer;
-use crate::spawn::{self, SpawnedParts};
+use crate::spawn::{self, RealmLog, SpawnedParts};
 
 /// How often the shutdown ladder re-checks whether the shim has exited.
 /// Small enough that a prompt exit is not padded by the poll interval,
@@ -730,6 +745,12 @@ pub(crate) struct RealmLifecycle {
     /// `Connection` it used to be.
     hangup: Option<Hangup>,
     runtime_dir: PathBuf,
+    /// The realm's log file; `None` for a realm that writes to the core's own
+    /// stdout and stderr.
+    log: Option<RealmLog>,
+    /// Whether the realm died in bring-up: on its own, having shown nothing.
+    /// Written with [`Self::death`], read when the process is reaped.
+    died_unseen: bool,
     /// Held until the realm is fully torn down, and released *after* the
     /// runtime directory is removed (module docs). Never read: its
     /// existence is the effect.
@@ -819,6 +840,7 @@ impl RealmLifecycle {
             mut child,
             runtime_dir,
             connection,
+            log,
             realm_lock,
         } = parts;
         let hangup = match place(connection) {
@@ -841,6 +863,8 @@ impl RealmLifecycle {
             child: Some(child),
             hangup: Some(hangup),
             runtime_dir,
+            log,
+            died_unseen: false,
             _realm_lock: realm_lock,
             death: None,
             exit: None,
@@ -1163,6 +1187,13 @@ impl RealmLifecycle {
             return false;
         }
         self.death = Some(cause);
+        // Read here because step 1 takes the server that knows. A realm with
+        // no server never got as far as a session, so it showed nothing.
+        self.died_unseen = cause != DeathCause::Shutdown
+            && !teardown
+                .shim
+                .as_ref()
+                .is_some_and(ShimServer::has_shown_something);
 
         // 1. The surface leaves the scene -- through the pre-existing
         //    teardown funnel, never a second one. This is what makes the
@@ -1357,6 +1388,10 @@ impl RealmLifecycle {
             core_initiated = self.core_initiated(),
             "realm shim reaped: {class}"
         );
+        // Last, and only now: the process is gone, so its log is complete.
+        if let (true, Some(log)) = (self.died_unseen, &self.log) {
+            log.repeat_last_words(self.realm_id.as_str());
+        }
     }
 
     /// Poll for the shim's exit until `budget` runs out. Returns whether it
@@ -1601,7 +1636,9 @@ mod tests {
     use crate::recorder::tests::{of_kind, read_log, scratch_recorder, Json};
     use crate::scene::Scene;
     use crate::shim::ShimServer;
-    use crate::spawn::tests::{children_of, mock_shim_bin, ppid_of, scratch, wait_for, DEADLINE};
+    use crate::spawn::tests::{
+        children_of, mock_shim_bin, ppid_of, scratch, wait_for, LogCapture, DEADLINE,
+    };
     use crate::spawn::{spawn_realm_with_env, SpawnOrigin, SpawnPaths};
 
     /// The realm view every rig configures its shim at.
@@ -1994,6 +2031,109 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    // -- a death before anything was shown (issue #284) ---------------------
+
+    /// The line every realm in this section leaves in its log.
+    const LAST_WORDS: &str = "error while loading shared libraries: libgone.so";
+
+    fn kill_dash_9(life: &RealmLifecycle) {
+        let pid = life.pid() as libc::pid_t;
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    }
+
+    /// Spawn a shim with `args`, give it a log that holds [`LAST_WORDS`], bring
+    /// it to its death with `end`, and return what the core said at `ERROR`.
+    ///
+    /// The realm is unconfined, so that this runs on every machine; the log is
+    /// the one thing a confined spawn would have added. The confined half is
+    /// `tests/integration/test_runtime_wiring.py`.
+    fn said_at_death(
+        args: &[&str],
+        end: impl FnOnce(&mut Rig, &mut RealmLifecycle),
+    ) -> Vec<String> {
+        let _fd = fd_lock();
+        let mut rig = Rig::new("lifecycle-last-words");
+        let mut life = rig.spawn(args);
+        let log = rig.base.join("realm.log");
+        std::fs::write(&log, format!("{LAST_WORDS}\n")).unwrap();
+        life.log = Some(RealmLog::at(log));
+        let capture = LogCapture::install();
+        end(&mut rig, &mut life);
+        assert!(life.is_reaped(), "a realm that is not over proves nothing");
+        capture
+            .take()
+            .into_iter()
+            .filter(|(level, _)| *level == tracing::Level::ERROR)
+            .map(|(_, line)| line)
+            .collect()
+    }
+
+    #[test]
+    fn a_realm_killed_in_bring_up_has_its_last_words_repeated() {
+        // Both orders of the two signals a death arrives as.
+        let eof_first = said_at_death(&["--serve"], |rig, life| {
+            kill_dash_9(life);
+            wait_for_death(rig, life);
+            reap_within_deadline(rig, life);
+        });
+        let reap_first = said_at_death(&["--serve"], |rig, life| {
+            kill_dash_9(life);
+            reap_within_deadline(rig, life);
+        });
+        for said in [eof_first, reap_first] {
+            assert_eq!(said.len(), 1, "once, and nothing else: {said:?}");
+            assert!(said[0].contains(&format!("| {LAST_WORDS}")), "{said:?}");
+        }
+    }
+
+    #[test]
+    fn a_realm_that_was_seen_or_was_ended_by_the_core_is_not_explained() {
+        // It had a picture: whatever it says now, it is not why it never
+        // started, and its log is where an operator already looks.
+        let seen = said_at_death(&["--serve", "--animate", "100000"], |rig, life| {
+            wait_until_painted(rig, life);
+            kill_dash_9(life);
+            wait_for_death(rig, life);
+            reap_within_deadline(rig, life);
+        });
+        assert_eq!(seen, Vec::<String>::new());
+
+        // The session ended first: nothing went wrong with the realm.
+        let ended = said_at_death(&["--serve"], |rig, life| {
+            life.shutdown(quick_timing(), &mut rig.teardown());
+        });
+        assert_eq!(ended, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_shims_closing_lines_are_waited_for() {
+        // The shim hangs up and then writes, which is the order the real one
+        // does it in. At the end of stream its log is still empty. It ignores
+        // the SIGTERM the hangup earns it, as a shim on its way out does.
+        let _fd = fd_lock();
+        let mut rig = Rig::new("lifecycle-closing-lines");
+        let log = rig.base.join("realm.log");
+        std::fs::write(&log, "").unwrap();
+        let script = format!(
+            "trap '' TERM; exec 3>&-; sleep 0.3; echo '{LAST_WORDS}' > {}",
+            log.display()
+        );
+        let mut life = rig.spawn_program("/bin/sh", &["-c", &script]);
+        life.log = Some(RealmLog::at(log.clone()));
+
+        let capture = LogCapture::install();
+        wait_for_death(&mut rig, &mut life);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
+        reap_within_deadline(&mut rig, &mut life);
+        assert!(
+            capture
+                .take()
+                .iter()
+                .any(|(_, line)| line.contains(&format!("| {LAST_WORDS}"))),
+            "the log was read before the shim had finished it"
+        );
     }
 
     // -- acceptance: kill -9 mid-capture-loop ------------------------------

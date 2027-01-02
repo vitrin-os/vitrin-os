@@ -103,6 +103,7 @@ struct vitrin_a11y_node {
 	 * a11y_norm.h names it; 0 where it says nothing. */
 	uint32_t pos_in_set, set_size, item_count, n_rows;
 	bool markup;
+	bool says_alert; /* `xml-roles` names an alert (a11y_norm.h) */
 	uint64_t counts_swept; /* the relayout sweep that last asked it as a row */
 	bool table;      /* implements org.a11y.atspi.Table */
 	/* A VERY LARGE LIST (a11y.h). */
@@ -545,10 +546,12 @@ static enum read_kind kids_read(const struct vitrin_a11y_node *n) {
 	return vitrin_a11y_is_list(n->role) ? R_COUNT : R_KIDS;
 }
 
-/* HOW MANY ROWS (a11y.h): ask a list, or a row of one, what it says of them. */
-static void ask_counts(struct vitrin_shim *s, const struct vitrin_a11y_node *n, bool sweep) {
+/* Ask a list, or a row of one, what it says of how many rows there are (a11y.h,
+ * HOW MANY ROWS), and an alert which of two things it is (a11y_norm.c, FIREFOX'S
+ * ALERT). */
+static void ask_attrs(struct vitrin_shim *s, const struct vitrin_a11y_node *n, bool sweep) {
 	bool list = vitrin_a11y_is_list(n->role);
-	if (list || vitrin_a11y_is_row(n->role)) {
+	if (list || vitrin_a11y_is_row(n->role) || vitrin_a11y_is_alert(n->role)) {
 		enqueue_read(s, n->bus, n->path, R_ATTRS, 0, 0, sweep, sweep);
 	}
 	if (list && n->table) {
@@ -578,7 +581,7 @@ static size_t count_rows(struct vitrin_a11y *a, const struct vitrin_a11y_node *n
 static void sweep_counts(struct vitrin_shim *s, const struct vitrin_a11y_node *n) {
 	struct vitrin_a11y *a = &s->a11y;
 	if (vitrin_a11y_is_list(n->role) && (n->table || said_count(n))) {
-		ask_counts(s, n, true);
+		ask_attrs(s, n, true);
 	}
 	size_t rows = count_rows(a, n);
 	bool more = n->item_count > rows, asked = false;
@@ -593,7 +596,7 @@ static void sweep_counts(struct vitrin_shim *s, const struct vitrin_a11y_node *n
 		}
 		if (k->markup ? more || !asked : said_count(k)) {
 			k->counts_swept = a->relayouts;
-			ask_counts(s, k, true);
+			ask_attrs(s, k, true);
 			asked = true;
 		}
 	}
@@ -626,7 +629,7 @@ static void set_role(struct vitrin_shim *s, struct vitrin_a11y_node *n, uint32_t
 	n->have |= HAVE_ROLE;
 	s->a11y.gen += changed;
 	if (changed || n->refreshing) {
-		ask_counts(s, n, false);
+		ask_attrs(s, n, false);
 	}
 	if (!(n->have & HAVE_KIDS) || n->refreshing) {
 		issue(s, n->bus, n->path, kids_read(n));
@@ -1063,7 +1066,7 @@ static int on_late_timer(void *data) {
 		if (n->text_iface) {
 			issue(s, n->bus, n->path, R_TEXT);
 		}
-		ask_counts(s, n, false);
+		ask_attrs(s, n, false);
 	}
 	if (next != UINT64_MAX && a->late_timer != NULL) {
 		uint64_t wait = next - now;
@@ -1279,6 +1282,7 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 		case R_ATTRS:
 			n->pos_in_set = n->set_size = n->item_count = 0;
 			n->markup = true; /* it would not say (a11y_norm.h) */
+			n->says_alert = false;
 			break;
 		case R_NROWS:
 			n->n_rows = 0;
@@ -1311,7 +1315,7 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 	}
 	case R_ATTRS: {
 		uint32_t pos = 0, set = 0, items = 0;
-		bool markup = false;
+		bool markup = false, says_alert = false;
 		r = sd_bus_message_enter_container(m, 'a', "{ss}");
 		while (r > 0 && (r = sd_bus_message_enter_container(m, 'e', "ss")) > 0) {
 			const char *k = NULL, *v = NULL;
@@ -1327,19 +1331,22 @@ static void apply_reply(struct vitrin_shim *s, struct a11y_read *c, sd_bus_messa
 				items = parse_count(v);
 			} else if (strcmp(k, "tag") == 0) {
 				markup = true; /* only a browser says what element a node is */
+			} else if (strcmp(k, "xml-roles") == 0) {
+				says_alert = vitrin_a11y_says_alert(v);
 			}
 			r = sd_bus_message_exit_container(m);
 			r = r < 0 ? r : 1;
 		}
 		markup |= r < 0;
 		if (pos == n->pos_in_set && set == n->set_size && items == n->item_count &&
-				markup == n->markup && r >= 0) {
+				markup == n->markup && says_alert == n->says_alert && r >= 0) {
 			return; /* nothing new costs no push */
 		}
 		n->pos_in_set = pos;
 		n->set_size = set;
 		n->item_count = items;
 		n->markup = markup;
+		n->says_alert = says_alert;
 		a->gen++;
 		if (c->sweep) {
 			relayout_arm(s); /* the other rows of its list, if it spoke for them */
@@ -2077,7 +2084,7 @@ void vitrin_a11y_surface_mapped(struct vitrin_shim *s) {
  *   then, for each embedded root in (bus, path) byte order, its subtree in
  *   child order, one node per line, indented two spaces per level:
  *   <bus> <path> role=<u> states=<8 hex>.<8 hex> name=<q> desc=<q> text=<q|->
- *     ext=<x>,<y>,<w>,<h>|- [rows=<posinset>,<setsize>,<child-item-count>,<NRows>,<0|1>]
+ *     ext=<x>,<y>,<w>,<h>|- [rows=<posinset>,<setsize>,<child-item-count>,<NRows>,<0|1>] [alert=<0|1>]
  *
  * <q> is the string in double quotes with `"` and `\` backslash-escaped and
  * every byte below 0x20 written \u00XX; every other byte is copied as is.
@@ -2087,8 +2094,9 @@ void vitrin_a11y_surface_mapped(struct vitrin_shim *s) {
  * and on a row of one (vitrin_a11y_is_list, _is_row): what it says of how many
  * rows there are, 0 for what it does not say, and 1 for an element of a web page
  * or a node that would not answer. On the rows of a web page's list that has no
- * more than it has drawn, they may be old: they are not sent. A field the mirror
- * has no value for prints `?` -- which never matches a walk, and cannot appear in
+ * more than it has drawn, they may be old: they are not sent. `alert` is on a
+ * node of AT-SPI's role `alert`: whether its `xml-roles` names one. A field the
+ * mirror has no value for prints `?` -- which never matches a walk, and cannot appear in
  * a dump written at a push, because a push waits for every read. */
 static void put_quoted(FILE *f, const char *v) {
 	fputc('"', f);
@@ -2156,6 +2164,9 @@ static void dump_node(FILE *f, struct vitrin_a11y *a, const char *bus, const cha
 	if (vitrin_a11y_is_list(n->role) || vitrin_a11y_is_row(n->role)) {
 		fprintf(f, " rows=%u,%u,%u,%u,%d", n->pos_in_set, n->set_size, n->item_count, n->n_rows,
 			n->markup);
+	}
+	if (vitrin_a11y_is_alert(n->role)) {
+		fprintf(f, " alert=%d", n->says_alert);
 	}
 	fputc('\n', f);
 	for (size_t i = 0; i < n->n_kids; i++) {
@@ -2263,6 +2274,7 @@ static uint32_t snap_visit(struct snap *sn, struct vitrin_a11y_node *m, int dept
 	out->item_count = m->item_count;
 	out->n_rows = m->n_rows;
 	out->markup = m->markup;
+	out->says_alert = m->says_alert;
 	out->omitted = (uint32_t)m->unread;
 	uint32_t *kids = &sn->kids[sn->kp];
 	sn->kp += m->n_kids;

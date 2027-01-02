@@ -299,8 +299,9 @@
  * QML 39. Nothing here can invent the rest, but the app often says how many
  * there are, and the push passes it on (a11y_norm.h). A node whose role is a
  * list's or a row's has its GetAttributes read, for `posinset`, `setsize` and
- * `child-item-count`, and a list with a Table its NRows. Only those roles: read
- * for every node, it would be a call more for each. No signal tells of a change
+ * `child-item-count`, and a list with a Table its NRows. Only those roles,
+ * and an alert's for `xml-roles` (a11y_norm.c, FIREFOX'S ALERT): read for every
+ * node, it would be a call more for each. No signal tells of a change
  * to any of them, so the relayout sweep reads them again where they said
  * something before: scrolling or growing a list draws a frame. Of a web page's
  * list it reads one row for them all, and the others while there are more rows

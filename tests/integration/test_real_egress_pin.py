@@ -211,7 +211,7 @@ class RealEgressPin(EgressRealm):
         # A realm's `/etc` is the host's without this file, whether the host has
         # a link there or a plain file (#434). GitHub's runners come both ways.
         self.assertEqual(found["resolv_conf"], "ENOENT")
-        self.assertEqual(found["copies"], [], "the same servers under another name")
+        self.assertEqual(found["copies"], [], "a copy of it under another name")
 
     def assert_journal(self) -> None:
         """The core's record says what each grant is pinned to, where each use

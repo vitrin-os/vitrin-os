@@ -1122,10 +1122,11 @@ mount namespace has none. As P2.7.4 landed, that held only where the host links
 the file into `/run`, as systemd-resolved does: the realm's `/etc` was one
 read-only bind of the host's (P2.6.2), so a plain file there was readable, and
 GitHub's runners come both ways. `vitrin-realm-init` now binds the entries of
-`/etc` one by one and leaves out `resolv.conf`, what it links to inside `/etc`,
-and every other name with `resolv.conf` in it, because systemd-resolved's package
-keeps the plain file it replaced under such a name. Two cheaper ways were not
-taken. A file mounted over this one is unmounted when the host renames a new
+`/etc` one by one and leaves out `resolv.conf`, the entry of `/etc` it links
+into, and the entries in which other programs keep a copy of it: every name with
+`resolv` in it (systemd-resolved's package and Tailscale keep the plain file they
+replaced under such a name), `ppp` and `netns`. Two cheaper ways were not taken.
+A file mounted over this one is unmounted when the host renames a new
 version into its place, which is how DHCP clients update it. What an overlay
 shows is undefined once the tree beneath it changes. What it costs is in
 `limits.md`: a running realm has the entries `/etc` had when it started. What

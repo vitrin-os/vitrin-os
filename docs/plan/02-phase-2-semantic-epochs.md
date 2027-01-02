@@ -487,6 +487,12 @@ D-047 reads as the enumeration it was, not as a claim of completeness.
 > P2.6.8's") are **not** swept: they are dated records and stand, and this
 > block is what supersedes them.
 
+> **EXECUTED 2027-01-02 BY [#350](https://github.com/vitrin-os/vitrin-os/issues/350):**
+> the finding the block above files is built. `designate_file` is refused
+> `unsupported` at admission in a session whose realms are not held by a Landlock
+> domain at this build's floor
+> ([D-058](20-decision-log.md#d-058--designate_file-is-granted-only-in-a-session-whose-realms-are-held-by-a-landlock-domain-at-this-builds-floor)).
+
 > **EXECUTED 2026-09-12 BY P2.6.9
 > ([#193](https://github.com/vitrin-os/vitrin-os/issues/193), recorded as
 > [D-049](20-decision-log.md#d-049--p269-the-ransomware-gate-landed-four-deviations-from-issue-193s-own-text-recorded-on-d-045s-precedent-and-the-gate-asserts-the-write-set-against-the-enforced-eight-hierarchy-set-not-the-plan-rows-flattering-two-element-phrasing))

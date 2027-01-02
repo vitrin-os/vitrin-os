@@ -723,8 +723,10 @@
         the asks to. A deployment with no picker root it can open admits
         the petition and answers each ask
         vitrin_grant.refused(designate_file, "internal") rather than
-        serving a verb with nothing behind it. The reference core
-        serves "net:" since P2.7.3; one with no egress proxy resolves a
+        serving a verb with nothing behind it; one whose realms are not
+        confined well enough to hold a designated file to what was approved
+        resolves the petition "unsupported" whole (see verb). The reference
+        core serves "net:" since P2.7.3; one with no egress proxy resolves a
         petition for a DNS name "unavailable", since nothing there can look
         it up, admits one for an address, and answers each use of that
         "internal". A net: selector that
@@ -989,7 +991,9 @@
         considered one. Whether the verb is served remains a property of
         the deployment: one with no picker root it can open admits the
         petition and answers each ask vitrin_grant.refused(designate_file,
-        "internal") rather than serving a verb with nothing behind it.
+        "internal") rather than serving a verb with nothing behind it, and
+        one whose realms' isolation cannot hold a designated file to what
+        was approved refuses the petition "unsupported" (see verb).
 
         IT WAS NOT, UNTIL ISSUE #322, AND THAT RECORD IS KEPT BECAUSE THE
         FAILURE MODE IS GENERIC RATHER THAN THIS REQUEST'S. This request
@@ -1207,9 +1211,17 @@
         (#190) and the reference core has served the verb since, so
         whether a designate_file petition is answered "unsupported" is a
         property of the deployment rather than of the wire. The reference
-        core does not decline the bit at admission; where it cannot serve
-        an ask it says so at the ask: a deployment with no picker root it
-        can open admits the petition and refuses each ask
+        core answers in one of two places, by what it lacks. Where it has
+        the picker and nothing holds a realm to what the human approved, it
+        refuses the PETITION "unsupported", whole: a realm handed a file
+        read-only can open it again for writing through its own /proc,
+        because the file is its own user's, and only a filesystem ruleset
+        on the realm refuses that. So the reference core serves the verb
+        only in a session whose realms are confined, by a Landlock ruleset
+        at or above the ABI that build requires (#350, D-058). Where the
+        isolation holds and the picker is what is missing, it says so at
+        the ask: a deployment with no picker root it can open admits the
+        petition and refuses each ask
         vitrin_grant.refused(designate_file, "internal"), loudly, rather
         than serving a verb with nothing behind it. The
         human-readable consent copy that names what approving it costs
@@ -1432,7 +1444,7 @@
       <entry name="observe_cursor" value="8" summary="capture frames that include the human principal's cursor - reading the human's attention, hence a verb and not a display preference; meaningful only alongside observe, and a petition naming it without observe resolves unsupported; another agent principal's cursor is not purchasable by this or any verb; refused unsupported in version 1"/>
       <entry name="layout_arrange" value="16" summary="arrange the granted realm's view, subject to the ordering invariants no grant can purchase; exercised through vitrin_layout_arrange, which defines set_fullscreen and no other request - place, resize, raise and stacking are absent rather than refused, because a scene showing one unstacked realm cannot honour them; at most one holder per output, counting a live grant that carries this verb AND a petition still pending for it, so a second petition while either exists resolves layout_held"/>
       <entry name="layout_focus" value="32" summary="bind the output to a view of the granted realm and direct input there - one act, because routing keys to a realm the human cannot see is focus theft in its sharpest form; exercised through vitrin_layout_focus; separate from layout_arrange because focus theft is at once the sharpest attack and the most legitimate need, so it must be attenuable alone"/>
-      <entry name="designate_file" value="64" summary="designate one file to the granted realm and the asking agent, or one directory subtree to the asking agent alone, through the vitrin_powerbox facet; the human picks in a core-drawn picker and what crosses the wire is a file descriptor, never a path, so this is authority to ASK for a designation rather than authority over any named file; a delivered fd is kernel authority the core cannot recall, so revocation stops future designations and kills the grant row while the payload keeps every fd already handed over until its realm dies - PRD P2's revocation is immediate and transitive is FALSE for designations already made; refused unsupported in version 1, which cannot mint the facet at all; at version 2 whether it is served is a property of the deployment, and the reference core has served it since P2.6.6 (#190) landed the core-drawn picker - a deployment with no picker root it can open answers internal rather than serving a verb with nothing behind it, and the human-readable consent copy that names what approving it costs landed at P2.6.8 (#192, D-048), replacing the minimum line that had named the verb without describing it"/>
+      <entry name="designate_file" value="64" summary="designate one file to the granted realm and the asking agent, or one directory subtree to the asking agent alone, through the vitrin_powerbox facet; the human picks in a core-drawn picker and what crosses the wire is a file descriptor, never a path, so this is authority to ASK for a designation rather than authority over any named file; a delivered fd is kernel authority the core cannot recall, so revocation stops future designations and kills the grant row while the payload keeps every fd already handed over until its realm dies - PRD P2's revocation is immediate and transitive is FALSE for designations already made; refused unsupported in version 1, which cannot mint the facet at all; at version 2 whether it is served is a property of the deployment, and the reference core has served it since P2.6.6 (#190) landed the core-drawn picker - a deployment with no picker root it can open answers internal rather than serving a verb with nothing behind it, one whose realms' isolation cannot hold a designated file to what was approved refuses the petition unsupported (#350, D-058), and the human-readable consent copy that names what approving it costs landed at P2.6.8 (#192, D-048), replacing the minimum line that had named the verb without describing it"/>
       <entry name="egress" value="128" summary="open one outbound connection to the host:port named by this grant's net: resource selector, or to one listed by its egress_template: name, through an out-of-core mediating proxy that asks the enforcement chokepoint per connection and holds no grant of its own; exercised through the vitrin_egress facet, which is a separate interface of its own rather than a request on the filesystem powerbox, since interface/@verb is one value per interface; the selector's grammar is wildcard-free, so a blanket egress grant is inexpressible rather than refused, and one selector covers exactly itself - though not every spelling of one endpoint is one selector, since the host is compared byte-exactly and kept as presented; a connection ends when the grant does; the addresses each host led to at grant time are pinned into the grant row and shown on the consent prompt, and a connection to any other address is refused not_granted, whether the use names a host or an address (P2.7.4, #198) - a name is looked up by the proxy and nowhere else; the dotted SDK name is egress unchanged, the wire name carrying no underscore to replace; petitioned alone and with exactly one net: selector or one egress_template: name, or refused unsupported; refused unsupported in version 1, which cannot mint the facet at all; at version 2 whether it is served is a property of the deployment, and the reference core has served it since P2.7.3 (#197) - a deployment with no proxy resolves a petition for a DNS name unavailable and answers a use of any other internal, rather than serving a verb with nothing behind it"/>
       <entry name="realm_launch" value="512" summary="launch the realm template this grant addresses into a new realm instance, through the vitrin_launcher facet; the template names the program and no command ever crosses the wire, so this is authority over an operator-written template rather than over an arbitrary command; bit 256 is allocated to a verb not yet defined here and was skipped rather than reused, as 64 was until designate_file landed on it and 128 was until egress did; refused unsupported in version 1, which cannot mint the facet at all, and by any deployment that does not serve it"/>
     </enum>
@@ -1460,7 +1472,7 @@
       <entry name="denied" value="1" summary="the human said no, to this petition or to all of them with the dead-man switch"/>
       <entry name="timed_out" value="2" summary="the consent prompt expired unanswered; petitioning again later is legal"/>
       <entry name="unavailable" value="3" summary="what the petition names is not there: the realm was unknown, vacant, or closed while the petition was pending, or a DNS name an egress petition's net: selector or egress_template: list carries has no address, or this deployment has no proxy to look it up"/>
-      <entry name="unsupported" value="4" summary="in-range but refused by policy: durable rung without provenance, reserved flag set, unserved resource prefix, or a defined verb this deployment or resource does not serve (an out-of-range verb bit is instead fatal invalid_argument)"/>
+      <entry name="unsupported" value="4" summary="in-range but refused by policy: durable rung without provenance, reserved flag set, unserved resource prefix, a defined verb this deployment or resource does not serve, or one this deployment cannot enforce at the isolation its realms run at (an out-of-range verb bit is instead fatal invalid_argument)"/>
       <entry name="busy" value="5" summary="the pending-petition admission cap for this verified identity (across all of its connections) was reached, or the human refused one of its prompts a moment ago; petitioning again later is legal"/>
       <entry name="layout_held" value="6" summary="layout_arrange is already spoken for on this output, and there is at most one holder per output; the holder may be a live grant that carries the verb OR a petition still pending for it, because two petitions racing through a human's two approvals would otherwise mint two holders - so a petition that is only waiting really does hold the slot. A distinct entry rather than a reuse of busy, whose meaning is the consent-fatigue valve, and answered at admission rather than at use because contention is about who HOLDS the authority rather than about one use of it - it never reaches a prompt, so it costs the human nothing. Retrying once the holder's grant expires, is revoked, or its connection ends - or once the pending petition resolves to anything other than granted - is legal, and this outcome is the ONLY thing the core says about arbitration: choosing between two would-be holders is window-management policy and belongs outside the core"/>
     </enum>
@@ -4608,8 +4620,10 @@
       Whether it is served is now a property of the deployment: one with
       no picker root it can open admits the petition and answers each ask
       vitrin_grant.refused(designate_file, "internal"), loudly, rather
-      than serving a verb with nothing behind it. The consent copy that
-      names what approving the verb costs was the last piece owed, and it
+      than serving a verb with nothing behind it. One whose realms'
+      isolation cannot hold a designated file to what was approved refuses
+      the petition "unsupported" (see vitrin_grant.verb). The consent copy
+      that names what approving the verb costs was the last piece owed, and it
       landed at P2.6.8 (#192, D-048), replacing the minimum line that had
       named the verb without describing it.
 
@@ -4886,7 +4900,7 @@
         on is prompt noise rather than attenuation. A save-only flow is
         served by read_write.
       </description>
-      <entry name="read" value="0" summary="the descriptor is opened for reading, so the holder cannot change the contents; its mode and dates it may, where it runs as the file's owner"/>
+      <entry name="read" value="0" summary="the descriptor is opened for reading, so the holder cannot change the contents through it; where it runs as the file's owner it may change the file's mode and dates, and may open the file again for writing unless a filesystem ruleset on it refuses that, as the one on a realm does and as nothing does for an agent outside every realm"/>
       <entry name="read_write" value="1" summary="the descriptor is opened for reading and writing, so the holder may change or truncate what it names"/>
     </enum>
 

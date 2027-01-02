@@ -184,7 +184,10 @@ death.
   **and still resolve to in the reference core**: it serves `designate_file` to
   a petition that leaves `resource` null or empty, and each ask then states its
   kind (`request_file` or `request_dir`). One that names `file:` or `dir:` it
-  refuses whole, rather than granting a kind it would not hold the asks to.
+  refuses whole, rather than granting a kind it would not hold the asks to. So
+  it does every petition for the verb in a session whose realms' isolation
+  [cannot hold a designated file](./13-vitrin_powerbox.md#the-isolation-it-needs)
+  to what was approved.
   Whether a prefix is *served* is a property of a
   deployment, exactly as it is for a verb.
 - **`net:HOST:PORT` is the one prefix whose grammar is normative rather than

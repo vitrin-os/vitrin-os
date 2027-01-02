@@ -331,7 +331,9 @@ it.
 deployment until P2.6.6 landed the core-drawn picker that mints a descriptor,
 and the reference core has served it since. Whether it is served is now a
 property of the deployment: one with no picker root it can open answers
-`internal` rather than serving a verb with nothing behind it, and the consent
+`internal` rather than serving a verb with nothing behind it, one whose realms'
+isolation [cannot hold a designated file](13-vitrin_powerbox.md#the-isolation-it-needs)
+to what was approved refuses the petition `unsupported`, and the consent
 copy that names what approving it costs landed at P2.6.8 (issue #192, D-048),
 replacing the minimum line that had named the verb without describing it. Its
 facet, [`vitrin_powerbox`](13-vitrin_powerbox.md), landed with the bit.
@@ -1656,7 +1658,9 @@ named here so their absence is understood as a decision, not an omission:
   facet with `request_file`/`request_dir`, and
   `vitrin_shim_session.designation`. Serving it is a deployment's property: a
   deployment with no picker root it can open answers `internal` rather than
-  serving a verb with nothing behind it. The consent copy that tells a human
+  serving a verb with nothing behind it, and one whose realms' isolation
+  [cannot hold a designated file](13-vitrin_powerbox.md#the-isolation-it-needs)
+  to what was approved refuses the petition `unsupported`. The consent copy that tells a human
   what approving it costs landed at P2.6.8 (issue #192, D-048); between P2.6.6
   and P2.6.8 the card named the verb and did not describe it. What the wire
   decided, and would

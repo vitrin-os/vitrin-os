@@ -35,14 +35,47 @@ no ambient reach for it to be a convenience over.
 
 **Whether `designate_file` is served is a property of the deployment, and the
 reference core has served it since P2.6.6 (issue #190) landed the core-drawn
-picker.** A petition naming the verb is admitted on the same terms as any
-other served verb's, a grant may carry the bit, and an ask through a facet
-minted from such a grant raises the picker. The IDL's sentence on the verb is
+picker.** In a session whose realms are [confined well
+enough](#the-isolation-it-needs), a petition naming the verb is admitted on the
+same terms as any other served verb's, a grant may carry the bit, and an ask
+through a facet minted from such a grant raises the picker. The IDL's sentence on the verb is
 the one this section restates: a deployment with no picker root it can open
 answers `internal` rather than serving a verb with nothing behind it, and the
 human-readable consent copy that names what approving it costs landed at
 P2.6.8 (issue #192, D-048), replacing the minimum line that had named the
 verb without describing it.
+
+### The isolation it needs
+
+**The reference core grants `designate_file` only in a session whose realms are
+confined, by a Landlock ruleset at or above the ABI that build requires**
+(issue #350, D-058). Anywhere else it refuses the petition
+[`unsupported`](./04-vitrin_grant.md#outcome), **whole**, before a human is
+asked. In `vitrind`'s terms that is `--isolation=off`, `--landlock=off`, and a
+`--landlock=abi:N` cap below the floor `--print-floor` prints.
+
+The reason is what a descriptor is. A realm runs as the operator's own uid, so a
+file the human hands over belongs to the realm's user too. A realm that was given
+it read-only can open it again through its own `/proc/self/fd`, this time for
+writing, and the kernel allows that unless a filesystem ruleset on the realm
+refuses it. Without the ruleset the `mode` the human approved binds nothing in
+the realm, and a deployment MUST NOT grant a verb it does not enforce.
+
+**The ruleset is on the realm and not on the asking agent**, at any setting. The
+agent gets a copy of the same descriptor and runs outside every realm. One that
+runs as the operator's uid can open a file it was given with `read` again for
+writing, as it can any other file of that user.
+
+**Directories are refused with files**, though a subtree reaches the asking
+agent only and no realm. One verb carries both asks and a petition does not say
+which it will make, so it is answered as a whole.
+
+**This is the petition's answer and not the ask's**, unlike a missing picker
+root. A missing root is a mechanism that is not there, and `internal` says so
+when it is needed. A grant that nothing enforces should never be held, and a
+human should not be asked to approve one.
+
+### What the reference core dispatches
 
 **The reference core dispatches the facet's messages, and dispatch is the
 weaker half of that claim.** Since issue #322 `vitrind` dispatches
@@ -86,7 +119,9 @@ bit alone still admits nothing: an admitted ask is handed to a sink the
 deployment installs, and a deployment with no picker root it can open answers
 `internal`, loudly, rather than serving a verb with no mechanism behind it.
 Forgetting the rest of E2.6 therefore still produces a refusal, not a grant
-nothing enforces.
+nothing enforces. And a session whose realms' isolation
+[cannot hold a designated file](#the-isolation-it-needs) refuses the petition
+before any of that.
 
 This interface's messages are `since="2"`, so they do not exist on a version-1
 connection at all; sending one there is fatal `invalid_opcode`. The verb *bit*
@@ -556,7 +591,7 @@ out-of-range value is fatal `invalid_argument`.
 
 | entry | value | meaning |
 |---|---|---|
-| `read` | 0 | the descriptor is opened for reading |
+| `read` | 0 | the descriptor is opened for reading, so the holder cannot change the contents through it; [what else it may do](#the-isolation-it-needs) depends on what confines it |
 | `read_write` | 1 | opened for reading and writing, so the holder may change or truncate what it names |
 
 **There is no write-only rung, deliberately.** The pair exists to be put to a
@@ -679,8 +714,9 @@ Direction key: **A→C** agent→core, **C→A** core→agent, **C→S** core→
 2. C→A  vitrin_grant.resolved(unsupported, 0, once, 0)
 ```
 
-Every deployment before P2.6.6, and any deployment that declines the verb now:
-this is the whole interaction. A petition mixing `designate_file` with a
+Every deployment before P2.6.6, and any deployment that declines the verb now,
+the reference core [at an isolation that cannot hold the
+file](#the-isolation-it-needs) included: this is the whole interaction. A petition mixing `designate_file` with a
 served verb is refused **whole**, never narrowed to the served remainder.
 
 ### 2. The served path (the reference core since P2.6.6)

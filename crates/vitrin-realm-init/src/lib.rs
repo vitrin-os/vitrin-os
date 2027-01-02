@@ -581,9 +581,10 @@ pub struct Plan {
 /// below are *reasoned*, not measured, and they are flagged here as revisable
 /// the moment a measurement exists.
 ///
-/// - **`root` = 4 MiB.** The new root holds mount points (empty directories)
-///   and a handful of symlinks, and it is remounted read-only before the app
-///   exists, so nothing can grow it after bring-up. The number is deliberately
+/// - **`root` = 4 MiB.** The new root holds mount points (empty directories and
+///   files, one for each entry of the host's `/etc`) and some symlinks, and it
+///   is remounted read-only before the app exists, so nothing can grow it after
+///   bring-up. The number is deliberately
 ///   ~1000x what the table needs rather than as small as possible, so adding a
 ///   row later cannot turn into an `ENOSPC` nobody can read.
 /// - **`dev` = 1 MiB.** Bind targets (empty files) and one symlink. Device

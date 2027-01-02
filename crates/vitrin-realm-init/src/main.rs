@@ -47,7 +47,7 @@
 //! unshared six namespaces and mounted nothing would pass every check in
 //! *this* file and be refused by those.
 
-use std::ffi::{CStr, CString, OsStr};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -133,8 +133,8 @@ fn errno() -> i32 {
 /// undebuggable" stays false now that diagnostics no longer share the
 /// operator's terminal.
 ///
-/// It costs nothing on the success path and this process makes a few hundred
-/// syscalls in its whole life.
+/// It costs nothing on the success path and this process makes a few thousand
+/// syscalls in its whole life, most of them for the entries of `/etc`.
 fn check(rc: libc::c_int, stage: Stage) -> Result<libc::c_int, Fail> {
     if rc < 0 {
         let fail = Fail::at(stage);
@@ -987,6 +987,10 @@ fn symlink_rel(target: &str, link_rel: &str) -> Result<(), Fail> {
 struct Sources {
     usr: Source,
     etc: Source,
+    /// What of `/etc` the realm gets, by name. Names and not a descriptor
+    /// each, because there can be more of them than a process may hold open;
+    /// [`bind_etc`] resolves them beneath `etc`'s own descriptor.
+    etc_names: Vec<OsString>,
     /// The host's `/bin`-class compatibility shape, already resolved: a
     /// symlink contributes its target, a real directory contributes a
     /// descriptor. Mirrored rather than assumed, because a merged-`/usr`
@@ -1036,6 +1040,46 @@ const DEV_NODES: [&str; 6] = ["null", "zero", "full", "random", "urandom", "tty"
 /// guessed at here.
 fn bind_is_file(path: &Path) -> bool {
     !path.is_dir()
+}
+
+/// The names in the host's `/etc` a realm gets: all but its resolver
+/// configuration (issue #434).
+///
+/// A realm has no way to a DNS server, so all `resolv.conf` can tell an app is
+/// which servers the operator uses and in which domains they search. Three
+/// kinds of entry carry that, and none of them is in the list:
+///
+/// - **`resolv.conf` itself**, whatever it is on this host: a file, a link, or
+///   a file some container runtime mounted there.
+/// - **What it leads to, where it is a link and that is in `/etc` too**: the
+///   same file under another name. If that is further down, the whole entry of
+///   `/etc` it is under goes, so that nothing has to be rebuilt around a hole.
+/// - **Any other name with `resolv.conf` in it.** Those are its copies and its
+///   next versions: Debian's systemd-resolved moves the plain file it finds to
+///   `.resolv.conf.systemd-resolved.bak`, readable by everyone, and a DHCP
+///   client writes the new one beside the old one before it renames it.
+///
+/// Other files there can name a DNS server as well, a network manager's own
+/// configuration for one. They stay, and `docs/book/src/limits.md` says so.
+fn etc_names(etc: &Path) -> std::io::Result<Vec<OsString>> {
+    const RESOLV_CONF: &str = "resolv.conf";
+
+    let led_to = std::fs::canonicalize(etc.join(RESOLV_CONF)).ok();
+    let led_to = match (&led_to, std::fs::canonicalize(etc)) {
+        (Some(file), Ok(etc)) => file
+            .strip_prefix(etc)
+            .ok()
+            .and_then(|beneath| beneath.iter().next()),
+        _ => None,
+    };
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(etc)? {
+        let name = entry?.file_name();
+        if !name.to_string_lossy().contains(RESOLV_CONF) && Some(name.as_os_str()) != led_to {
+            names.push(name);
+        }
+    }
+    Ok(names)
 }
 
 fn open_sources(config: &Config) -> Result<Sources, Fail> {
@@ -1094,9 +1138,16 @@ fn open_sources(config: &Config) -> Result<Sources, Fail> {
         binds.push((target, Source::open(extra, bind_is_file(extra))?));
     }
 
+    let etc = Path::new("/etc");
+    let etc_names = etc_names(etc).map_err(|err| {
+        eprintln!("vitrin-realm-init: list {}: {err}", etc.display());
+        Fail::with(Stage::Mount, err.raw_os_error().unwrap_or(libc::EIO))
+    })?;
+
     Ok(Sources {
         usr: Source::open(Path::new("/usr"), false)?,
-        etc: Source::open(Path::new("/etc"), false)?,
+        etc: Source::open(etc, false)?,
+        etc_names,
         compat,
         dev_nodes,
         render_nodes,
@@ -1106,6 +1157,44 @@ fn open_sources(config: &Config) -> Result<Sources, Fail> {
         app_dir,
         binds,
     })
+}
+
+/// K4's `/etc`: the host's, put together one entry at a time so that
+/// [`etc_names`] can leave some out.
+///
+/// **Not a mount over the file to hide**, which would be one line. A mount
+/// point that is renamed over in another mount namespace is unmounted in this
+/// one (mount_namespaces(7), since Linux 3.18), and renaming a new file over
+/// `/etc/resolv.conf` is how the host's DHCP client or VPN updates it: the
+/// realm would have the host's servers from the first lease renewal on. Here
+/// the name does not exist, and nothing the host does brings it into being.
+///
+/// Not an overlay either. Nobody defines what one shows once the tree beneath
+/// it is changed, and the host's `/etc` is changed while realms run.
+///
+/// The price is that the list of names is the host's at this moment. An entry
+/// the host adds later is not in this realm, and one it replaces by a rename is
+/// here as it was. What changes inside a directory, or in place, is seen.
+fn bind_etc(sources: &Sources) -> Result<(), Fail> {
+    mkdir_rel("etc")?;
+    let host = PathBuf::from(format!("/proc/self/fd/{}", sources.etc.fd));
+    for name in &sources.etc_names {
+        let entry = host.join(name);
+        let target = format!("etc/{}", name.to_string_lossy());
+        // Gone since it was listed: some program's temporary file.
+        let Ok(meta) = std::fs::symlink_metadata(&entry) else {
+            continue;
+        };
+        if meta.is_symlink() {
+            let Ok(to) = std::fs::read_link(&entry) else {
+                continue;
+            };
+            symlink_rel(&to.to_string_lossy(), &target)?;
+        } else {
+            bind(&Source::open(&entry, !meta.is_dir())?, &target, RO_BIND)?;
+        }
+    }
+    Ok(())
 }
 
 /// K2-K8: everything between "we are PID 1" and "the old root is gone".
@@ -1139,7 +1228,7 @@ fn build_mount_table(config: &Config, stage_dev: u64) -> Result<(), Fail> {
     // `/etc/ssh/*_key` and NetworkManager's `system-connections` are
     // protected by mode bits, not by this bind. Stated because "read-only"
     // reads as harmless.
-    bind(&sources.etc, "etc", RO_BIND)?;
+    bind_etc(&sources)?;
 
     mount_fs("proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, "")?;
     // A **fresh** sysfs, never a bind. A bind of the host's would show
@@ -1892,7 +1981,6 @@ fn drop_all_capabilities() -> Result<(), Fail> {
 mod tests {
     use super::*;
     use std::cell::Cell;
-    use std::ffi::OsString;
     use std::os::unix::ffi::OsStrExt;
     use vitrin_realm_init::{
         plan_rung, LandlockRequest, TmpfsCaps, LANDLOCK_BUILD_MAX_RUNG, LANDLOCK_MIN_ABI,
@@ -1979,6 +2067,78 @@ mod tests {
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// **However the host has `/etc/resolv.conf`, the realm gets none** (#434),
+    /// nor the file under another name, and it does get everything else.
+    #[test]
+    fn a_realms_etc_has_no_resolver_file_in_any_layout() {
+        use std::os::unix::fs::symlink;
+
+        type Layout = (&'static str, fn(&Path), &'static [&'static str]);
+        let layouts: [Layout; 7] = [
+            (
+                "a plain file",
+                |etc| std::fs::write(etc.join("resolv.conf"), "nameserver 192.0.2.53").unwrap(),
+                &["dns", "hosts", "mtab", "ssl"],
+            ),
+            (
+                "a link out of /etc",
+                |etc| symlink("../run/stub", etc.join("resolv.conf")).unwrap(),
+                &["dns", "hosts", "mtab", "ssl"],
+            ),
+            (
+                "a link out of /etc that leads nowhere",
+                |etc| symlink("../run/absent", etc.join("resolv.conf")).unwrap(),
+                &["dns", "hosts", "mtab", "ssl"],
+            ),
+            (
+                "a link to the file beside it",
+                |etc| {
+                    std::fs::write(etc.join("servers"), "nameserver 192.0.2.53").unwrap();
+                    symlink("servers", etc.join("resolv.conf")).unwrap();
+                },
+                &["dns", "hosts", "mtab", "ssl"],
+            ),
+            (
+                "a link further down, by way of another",
+                |etc| {
+                    symlink(etc.join("dns/now/servers"), etc.join("hop")).unwrap();
+                    symlink("hop", etc.join("resolv.conf")).unwrap();
+                },
+                &["hop", "hosts", "mtab", "ssl"],
+            ),
+            (
+                "a plain file with its copies",
+                |etc| {
+                    for name in [
+                        "resolv.conf",
+                        ".resolv.conf.systemd-resolved.bak",
+                        "resolv.conf.dhclient-new.42",
+                    ] {
+                        std::fs::write(etc.join(name), "nameserver 192.0.2.53").unwrap();
+                    }
+                },
+                &["dns", "hosts", "mtab", "ssl"],
+            ),
+            ("none", |_| (), &["dns", "hosts", "mtab", "ssl"]),
+        ];
+        for (at, (layout, lay, expected)) in layouts.into_iter().enumerate() {
+            let scratch = Scratch::new(&format!("etc-{at}"));
+            let etc = scratch.dir.join("etc");
+            for dir in ["run", "etc/ssl", "etc/dns/now"] {
+                std::fs::create_dir_all(scratch.dir.join(dir)).unwrap();
+            }
+            for file in ["run/stub", "etc/hosts", "etc/dns/now/servers"] {
+                std::fs::write(scratch.dir.join(file), "x").unwrap();
+            }
+            symlink("../proc/self/mounts", etc.join("mtab")).unwrap();
+            lay(&etc);
+
+            let mut names = etc_names(&etc).expect("the scratch /etc can be listed");
+            names.sort_unstable();
+            assert_eq!(names, expected, "/etc/resolv.conf is {layout}");
         }
     }
 

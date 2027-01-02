@@ -351,7 +351,7 @@ until the view's epoch reaches it or the node is no longer in transition,
 whichever comes first. Authority is judged before staleness, so a grant that
 lost its authority raises its `GrantRefused` subclass, never `StaleEpoch`.
 
-**The SDK does not retry** (plan 02, P2.3.6). A retry loop in here would hide
+**`actuate` does not retry** (plan 02, P2.3.6). A retry loop in here would hide
 the false-reject rate that P2.3.7 measures, and the PRD's own pseudocode
 leaves the retry to the agent. `StaleEpoch.retryable` is `False` for the same
 reason: the old act on the old epoch will be refused again.
@@ -388,8 +388,13 @@ observation's `epoch`, since the old one is stale once the node moved.
   itself when scrolling changed what names the node: a list may draw another row
   into the same widgets, and its "Delete" button then has the same id and is for
   something else.
-- Any refusal of a use is raised as itself. Only `RateLimited` is waited out,
-  within `timeout`: a use over the rate was not performed.
+- Any refusal of a use is raised as itself. Only two are waited out, within
+  `timeout`, because nothing was performed: `RateLimited`, and the ask itself
+  refused because the node was still in transition, as the rows of a list are
+  just after the last `reveal` scrolled it. The SDK asks again once a tree shows
+  the node settled and still the one that was observed. It can tell that only
+  when `expected_epoch` is the newest tree's; otherwise, and at the timeout, the
+  `StaleEpoch` is raised with `in_transition` true. A click is never repeated.
 
 "In view" is judged inside the view and inside every scrolling container the
 tree names, so a row hidden under the edge of a list is out of view. A web page's

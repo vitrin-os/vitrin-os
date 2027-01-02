@@ -352,17 +352,14 @@ class App:
         name = type(action).__name__.lower()
         self.log.append((name, action.node_id, expected_epoch))
         node = self._latch().nodes.get(action.node_id)
-        if (
-            node is None
-            or self._epochs[action.node_id] > expected_epoch
-            or NodeState.IN_TRANSITION in node.states
-        ):
+        moving = node is not None and NodeState.IN_TRANSITION in node.states
+        if node is None or self._epochs[action.node_id] > expected_epoch or moving:
             raise StaleEpoch(
                 verb=Verb.ACTUATE_POINTER,
                 node_id=action.node_id,
                 expected_epoch=expected_epoch,
                 current_epoch=self.version,
-                retry_after_epoch=0,
+                retry_after_epoch=self.version + 1 if moving else 0,
             )
         if name == "reveal":
             if self.answers_ask:
@@ -519,6 +516,69 @@ def test_a_node_that_changed_since_it_was_observed_is_not_asked_for_again(monkey
     app._scroll_to(40)
     with pytest.raises(StaleEpoch):
         app.reveal(node, expected_epoch=epoch)
+    assert [entry[0] for entry in app.log] == ["reveal"]
+
+
+def _next_row_while_the_list_moves(app: App) -> tuple[Node, int]:
+    """Row 30's button, observed while the list still glides from a scroll."""
+    app._scroll_to(300)
+    app._sleep(0.1)
+    node, epoch = _button(app, 30)
+    assert NodeState.IN_TRANSITION in node.states
+    return node, epoch
+
+
+@pytest.mark.parametrize("answers_ask", [True, False])
+def test_a_row_still_moving_from_the_last_scroll_is_asked_for_once_it_settles(
+    monkeypatch, answers_ask
+) -> None:
+    app = App(monkeypatch, answers_ask=answers_ask, glide=0.5)
+    node, epoch = _next_row_while_the_list_moves(app)
+    obs = app.reveal(node, expected_epoch=epoch)
+    box = obs.tree[node.id].bounds
+    assert LIST.y <= box.y and box.y + box.height <= LIST.y + LIST.height
+    first, second = app.did("reveal")
+    assert first == ("reveal", node.id, epoch)
+    assert second[2] > epoch, "asked again at the version the row settled at"
+    assert bool(app.did("scroll")) is not answers_ask
+
+
+def test_a_row_that_never_settles_is_the_cores_refusal_at_the_timeout(monkeypatch) -> None:
+    app = App(monkeypatch, answers_ask=True, glide=1000.0)
+    node, epoch = _next_row_while_the_list_moves(app)
+    start = app.now
+    with pytest.raises(StaleEpoch) as excinfo:
+        app.reveal(node, expected_epoch=epoch, timeout=3.0)
+    assert excinfo.value.in_transition
+    assert app.now - start <= 3.0
+    assert [entry[0] for entry in app.log] == ["reveal"], "not asked while it moves"
+
+
+def test_a_row_that_becomes_another_while_it_settles_is_not_asked_for_again(monkeypatch) -> None:
+    # The old row's text stands until the list has come to rest at the top.
+    app = App(monkeypatch, answers_ask=True, glide=0.5, recycles=True)
+    app._scroll_to(300)
+    app._sleep(1.0)
+    app._scroll_to(0)
+    app._sleep(0.1)
+    node, epoch = _button(app, 30)
+    assert NodeState.IN_TRANSITION in node.states
+    with pytest.raises(StaleEpoch) as excinfo:
+        app.reveal(node, expected_epoch=epoch)
+    assert not excinfo.value.in_transition
+    assert [entry[0] for entry in app.log] == ["reveal"]
+
+
+def test_a_moving_row_of_an_older_tree_is_the_agents_to_decide(monkeypatch) -> None:
+    # The SDK no longer has the tree the agent chose the row in, and the core
+    # refuses a moving node whatever changed about it.
+    app = App(monkeypatch, answers_ask=True, glide=0.5)
+    node, epoch = _next_row_while_the_list_moves(app)
+    app._sleep(0.1)
+    assert app.observe_tree().epoch > epoch
+    with pytest.raises(StaleEpoch) as excinfo:
+        app.reveal(node, expected_epoch=epoch)
+    assert excinfo.value.in_transition
     assert [entry[0] for entry in app.log] == ["reveal"]
 
 

@@ -491,6 +491,9 @@ pub(crate) struct ShimServer {
     /// Zero-copy instrumentation: every core-side CPU copy of client
     /// pixels (the shm copy-in — the only such site) is recorded here.
     copy_meter: CopyMeter,
+    /// Whether a latched buffer has held anything but black
+    /// ([`Self::has_shown_something`]).
+    shown: bool,
     /// What the trees latched on this connection came from (P2.5.5).
     tree_sources: TreeSourceCounts,
     /// Reads this connection's trees off the event loop.
@@ -564,6 +567,7 @@ impl ShimServer {
             owed_frame_dones: VecDeque::new(),
             retained_dmabuf: None,
             copy_meter: CopyMeter::default(),
+            shown: false,
             tree_sources: TreeSourceCounts::default(),
             tree_reader: Reader::in_place(),
             held_commit: None,
@@ -623,6 +627,23 @@ impl ShimServer {
     /// after the commit and may not take effect before it.
     pub fn commit_in_hand(&self) -> bool {
         self.held_commit.is_some()
+    }
+
+    /// Whether this realm has put anything on the screen: a commit has latched
+    /// a buffer that is not black from edge to edge. Once true, always true.
+    ///
+    /// What [`crate::lifecycle`] asks to tell a realm that died in bring-up
+    /// from one that died in use (issue #284). "Has a surface" does not answer
+    /// that. The shim draws its output before its app has a window, so the
+    /// first buffer of every realm is a black one the app had no part in: with
+    /// an app that never connected, measured 16 ms after the shim came up. An
+    /// app that has only ever drawn black counts as having shown nothing, and
+    /// to the human in front of it that is what it has shown.
+    ///
+    /// The pixels of a zero-copy buffer are never read, so one that was
+    /// imported counts as something shown.
+    pub fn has_shown_something(&self) -> bool {
+        self.shown
     }
 
     /// What this connection's latched trees came from (P2.5.5).
@@ -1581,6 +1602,7 @@ impl ShimServer {
             // refused one leaves the previous content, and the epoch, alone.
             let outcome = self.apply_dmabuf(surface_id, pending, importer, send)?;
             if outcome.is_none() {
+                self.shown = true;
                 scene.bump_epoch(crate::semantic::EpochCause::Frame);
             }
             return Ok(outcome);
@@ -1617,6 +1639,7 @@ impl ShimServer {
         )
         .map_err(|e| ShimViolation::InvalidBuffer(format!("copy-in failed: {e}")))?;
         self.copy_meter.record(rgba.len());
+        self.shown = self.shown || !is_black(&rgba);
 
         // Structurally exact by construction; mapped anyway so a future
         // copy-in bug surfaces as the protocol's own condition, never as a
@@ -1743,6 +1766,13 @@ impl ShimServer {
             }
         }
     }
+}
+
+/// Whether every pixel of a tightly packed RGBA buffer is black, whatever its
+/// alpha. Stops at the first that is not, so a real frame costs a few bytes.
+fn is_black(rgba: &[u8]) -> bool {
+    rgba.chunks_exact(BYTES_PER_PIXEL)
+        .all(|px| px[..3] == [0, 0, 0])
 }
 
 /// Copy `height` rows of `width * 4` bytes out of the shim's fd at the
@@ -2995,6 +3025,8 @@ pub(crate) mod tests {
         mock.commit().unwrap();
         process_n_with(&mut server, &mut scene, &mut core, Some(&mut importer), 3).unwrap();
         assert!(importer.holds_content);
+        // Its pixels are never read, so an imported buffer counts as it is.
+        assert!(server.has_shown_something());
         assert_wire_silent(mock_conn(&mut mock)); // no buffer_done: deferred
         server
             .presented(1, &mut |frame| core.send_message(frame, None))
@@ -3701,6 +3733,47 @@ pub(crate) mod tests {
         }
         let state = server.surfaces.get(&SURFACE_ID).unwrap();
         assert_eq!(state.pending_damage.len(), MAX_DAMAGE_RECTS);
+    }
+
+    /// The shim's own first frame is a black one it draws before its app has a
+    /// window, so a realm has shown something only once a pixel is not black.
+    #[test]
+    fn a_black_frame_is_not_something_shown() {
+        let (mut server, mut scene, mut core, mut shim) = setup();
+        shim.send_message(
+            &session::requests::CreateSurface {
+                surface: SURFACE_ID,
+            }
+            .encode(SHIM_SESSION_ID),
+            None,
+        )
+        .unwrap();
+        process_n(&mut server, &mut scene, &mut core, 1).unwrap();
+        let mut commit = |buffer_id: u32, pixels: &[u8]| {
+            send_attach(
+                &mut shim,
+                SURFACE_ID,
+                buffer_id,
+                memfd(pixels),
+                Kind::Shm,
+                Format::Xrgb8888,
+                2,
+                2,
+                8,
+            );
+            send_commit(&mut shim, SURFACE_ID);
+            assert!(process_n(&mut server, &mut scene, &mut core, 2).unwrap());
+            server.has_shown_something()
+        };
+
+        // Opaque black, as the shim draws it, is not the absence of bytes.
+        let black = [0, 0, 0, 0xff].repeat(4);
+        let mut one_pixel = black.clone();
+        one_pixel[13] = 1;
+        assert!(!commit(1, &black));
+        assert!(commit(2, &one_pixel));
+        // A latch: an app that goes dark has still been seen.
+        assert!(commit(3, &black));
     }
 
     #[test]

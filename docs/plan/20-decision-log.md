@@ -1987,6 +1987,8 @@ The card renders it as `- designate_file: ` followed by that text. Four facts it
 
 **[#350](https://github.com/vitrin-os/vitrin-os/issues/350) — *"A deployment MUST NOT grant a verb it does not enforce: `designate_file` is admitted at every isolation tier."*** The IDL states the rule in its verb enum, #192's own key-decisions section ties it to P2.6.1 (*"on a tier with no Landlock, `designate_file` is not enforceable end-to-end, and the deployment must refuse it"*), and the tree does not keep it: `PetitionRegistry::admit` and `PetitionConfig` in `crates/vitrin-core/src/petitions.rs` know no tier, and the only tier-shaped refusal that exists — the picker-root probe in `crates/vitrin-core/src/main.rs`, which answers `internal` when no root can be opened — is **use-time**, so a grant the human approved is held and then refused at every ask, which is precisely the authority-nobody-enforces shape the sentence forbids. It is out of this task's scope and was filed instead of built, with three consequences named on the issue so whoever builds it does not rediscover them: **admission-time is the only shape that survives the session rig**, which seeds `confinement: None` and inserts `DESIGNATE_FILE` rows directly, bypassing admission; **`test_real_powerbox.py` runs confined** at the harness default, so the suite survives a refusal at `off`; and **the consent copy above was written to state the grant's reach, not the sandbox's**, so it stays true on every tier and closing #350 changes which petitions reach the card, not what the card says.
 
+> **AMENDED 2027-01-02 BY [D-058](#d-058--designate_file-is-granted-only-in-a-session-whose-realms-are-held-by-a-landlock-domain-at-this-builds-floor):** built, at admission, and the floor it is refused below is decided there.
+
 **[#348](https://github.com/vitrin-os/vitrin-os/issues/348) is closed by this PR's `track:protocol` commit.** P2.6.6 left the IDL contradicting itself on `designate_file`'s served status in three descriptions, and the verb entry itself still said the consent copy was *"still owed (P2.6.8, Q13)"* — a sentence copied by `cargo xtask codegen` into `crates/vitrin-protocol/src/generated/vitrin_grant.rs` and `shim/include/vitrin-protocol.h`. The protocol commit rewrites every description that says the copy is owed or the verb unserved to the post-P2.6.8 truth — served by the reference core since P2.6.6, considered copy landed at P2.6.8 and recorded here, `internal` where no picker root opens — keeping the defined-before-served history in the past tense and every `egress` sentence, which is still true; regenerates the checked-in code; and sweeps the prose pages that restate those clauses in the same commit. [13-vitrin_powerbox.md](../protocol/13-vitrin_powerbox.md)'s "still owed" row flips to "landed" and points at `VERB_CATALOGUE`'s entry **without quoting the string** — a second unchecked copy of a rendered line is this repo's dominant defect class, and the golden is the one checked copy.
 
 ---
@@ -2770,6 +2772,69 @@ wallet's rule that a presentation needs input from a physical device at this
 machine. It names no authorization server as a dependency. It does not decide
 how an approval travels or how a person can know what they are signing (Q20), or
 what the catalogue looks like (Q21).
+
+### D-058 — `designate_file` is granted only in a session whose realms are held by a Landlock domain at this build's floor
+
+**Status:** accepted (2027-01-02), append-only. **Executes**
+[#350](https://github.com/vitrin-os/vitrin-os/issues/350), which D-048 filed.
+Decision 3 is the issue's own. Decisions 1, 2 and 4 were taken while building it,
+because the issue left the floor open.
+
+**The question.** The IDL says that *"a deployment MUST NOT grant a verb it does
+not enforce"*, and #192 said of this verb: *"on a tier with no Landlock,
+`designate_file` is not enforceable end-to-end, and the deployment must refuse
+it"*. The core granted it at every setting. #350 proposed *"at least the shipped
+default; refused `unsupported` at `--isolation=off`"*. That leaves
+`--landlock=off` and the `--landlock=abi:N` cap, which keep the namespaces and
+take the ruleset away or weaken it.
+
+**What was measured** (2 January 2027, Linux 7.0, and since then by
+`the_truncate_rung_is_measured_and_its_absence_is_measured_with_it` on every test
+run). A process
+holds a read-only descriptor of a file its own uid owns, and reaches the file
+again through `/proc/self/fd`. That is a realm with a designated file: it runs as
+the operator's uid.
+
+| Landlock ruleset | open it again for writing | `truncate(2)` |
+|---|---|---|
+| none | works | works |
+| ABI 1 and 2 | `EACCES` | works |
+| ABI 3 and above | `EACCES` | `EACCES` |
+
+The test takes the measurement with no ruleset and at ABI 2 and 3. ABI 1 and 5
+were measured by hand, once. All of it ran on the bare kernel and not in a
+realm's mount namespace.
+
+**Decision 1: the floor is `--isolation=default` with a Landlock domain at or
+above `LANDLOCK_MIN_ABI`**, which is 6 in this build. Below it `vitrind` refuses
+the petition. That is `--isolation=off`, `--landlock=off`, and a cap under 6. The
+shipped default is above it on every kernel the core starts on, because a kernel
+under the floor is refused at startup.
+
+**Decision 2: 6, and not the 3 the table would allow.** This build already says
+that none of its confinement claims hold under its floor. A second, lower number
+for one verb would be a claim about rulesets no session is meant to run with, and
+it would have to be kept right by hand.
+
+**Decision 3: at admission, and whole.** The human is not asked to approve what
+nothing will hold. A missing picker root is still answered `internal` at the ask:
+there the mechanism is absent, and nothing is granted that leaks.
+
+**Decision 4: the setting decides, not the kernel's answer.** Admission reads the
+isolation the session was started with (`Applied`), which the startup check has
+already held against the kernel. A realm whose ruleset then fails to apply does
+not start.
+
+`--app-landlock=off` does not count. It takes away the app's second domain, and
+the realm's own still holds the app.
+
+**Costs, stated:**
+
+- A debugging session at `--landlock=off` cannot be handed a file, and the
+  integration suite's `VITRIN_LANDLOCK=off` control run fails the gates that
+  designate one.
+- The refusal is the same `unsupported` an agent gets for a verb the build does
+  not serve. Which of the two it was is in the core's log, and not on the wire.
 
 ---
 

@@ -3336,12 +3336,48 @@ pub const CLAIMS: &[Claim] = &[
         ],
     },
     Claim {
+        id: "no-designation-below-the-isolation-floor",
+        says: "At --isolation=off, at --landlock=off and under a --landlock=abi:N cap below \
+               the build's floor, a petition naming designate_file is refused `unsupported` \
+               whole, because nothing there holds a realm to the mode the human approved.",
+        issue: "#350 asked for the refusal and the commit adding this row builds it. What is \
+                left is a cost and not a gap: those settings are for debugging, and a session \
+                at one of them cannot be handed a file.",
+        surfaces: &[Anchor {
+            path: LIMITS,
+            needle: "**At `--isolation=off` and at `--landlock=off`, no file can be designated at",
+        }],
+        evidence: &[
+            Evidence::Contains {
+                path: "crates/vitrin-core/src/petitions.rs",
+                needle: "if req.verbs.contains(Verb::DESIGNATE_FILE) && !self.config.serves_designate_file {",
+                means: "admission still refuses the verb where the session cannot enforce it, \
+                        before a human is asked. Without this line the page promises a refusal \
+                        and the core grants the verb at every setting again.",
+            },
+            Evidence::Contains {
+                path: "crates/vitrin-core/src/petitions.rs",
+                needle: "serves_designate_file: applied.bounds_a_designated_file(),",
+                means: "what admission reads is still derived from the isolation the session \
+                        was started with, and not a constant somebody can set.",
+            },
+            Evidence::Contains {
+                path: "crates/vitrin-core/src/spawn/isolation.rs",
+                needle: "LandlockRequest::CappedAt(rung) => rung >= LANDLOCK_MIN_ABI,\n                LandlockRequest::Off => false,",
+                means: "the three settings the page names are still the ones refused: no \
+                        ruleset, and a cap below the floor, with `--isolation=off` refused by \
+                        the line above them.",
+            },
+        ],
+    },
+    Claim {
         id: "designation-socket-is-uid-reachable-at-isolation-off",
         says: "At --isolation=off any process of the operator's uid can connect to \
-               designation.sock first and receive the realm's designations; the ledger \
+               designation.sock first, and no designation comes through it there; the ledger \
                records tier=host-path there and tier=in-realm when the socket's directory is \
                the realm's /run/vitrin.",
-        issue: "#191 built the relay and the commit adding this row closes it. The \
+        issue: "#191 built the relay and its commit added this row; #350 refused the verb at \
+                that setting, so the socket is reachable and carries nothing. The \
                 reachability is the debugging tier's, not a gap: `--isolation=off` is \
                 published as having no sandbox at all, and this row names one more thing \
                 that follows from it.",
@@ -4428,6 +4464,9 @@ pub const COVERED_CLAIMS: &[&str] = &[
     "directory-designation-reaches-the-agent-only",
     "designation-with-no-connected-app-is-closed-not-queued",
     "designation-socket-holds-one-connection-first-holds",
+    // #350's: the verb the relay carries is refused where nothing holds a realm
+    // to the mode that was approved.
+    "no-designation-below-the-isolation-floor",
     "designation-socket-is-uid-reachable-at-isolation-off",
     "scm-rights-inflight-budget-is-a-shared-dos-surface",
     // Renamed from app-realm-is-handed-the-shims-two-sockets by P2.1.3 (#325).

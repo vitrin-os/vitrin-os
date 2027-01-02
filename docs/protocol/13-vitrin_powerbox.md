@@ -35,9 +35,10 @@ no ambient reach for it to be a convenience over.
 
 **Whether `designate_file` is served is a property of the deployment, and the
 reference core has served it since P2.6.6 (issue #190) landed the core-drawn
-picker.** A petition naming the verb is admitted on the same terms as any
-other served verb's, a grant may carry the bit, and an ask through a facet
-minted from such a grant raises the picker. The IDL's sentence on the verb is
+picker.** In a session whose realms are [confined well
+enough](#the-isolation-it-needs), a petition naming the verb is admitted on the
+same terms as any other served verb's, a grant may carry the bit, and an ask
+through a facet minted from such a grant raises the picker. The IDL's sentence on the verb is
 the one this section restates: a deployment with no picker root it can open
 answers `internal` rather than serving a verb with nothing behind it, and the
 human-readable consent copy that names what approving it costs landed at
@@ -57,8 +58,17 @@ The reason is what a descriptor is. A realm runs as the operator's own uid, so a
 file the human hands over belongs to the realm's user too. A realm that was given
 it read-only can open it again through its own `/proc/self/fd`, this time for
 writing, and the kernel allows that unless a filesystem ruleset on the realm
-refuses it. Without the ruleset the `mode` the human approved binds nothing in the realm,
-and a deployment MUST NOT grant a verb it does not enforce.
+refuses it. Without the ruleset the `mode` the human approved binds nothing in
+the realm, and a deployment MUST NOT grant a verb it does not enforce.
+
+**The ruleset is on the realm and not on the asking agent**, at any setting. The
+agent gets a copy of the same descriptor and runs outside every realm. One that
+runs as the operator's uid can open a file it was given with `read` again for
+writing, as it can any other file of that user.
+
+**Directories are refused with files**, though a subtree reaches the asking
+agent only and no realm. One verb carries both asks and a petition does not say
+which it will make, so it is answered as a whole.
 
 **This is the petition's answer and not the ask's**, unlike a missing picker
 root. A missing root is a mechanism that is not there, and `internal` says so
@@ -581,7 +591,7 @@ out-of-range value is fatal `invalid_argument`.
 
 | entry | value | meaning |
 |---|---|---|
-| `read` | 0 | the descriptor is opened for reading |
+| `read` | 0 | the descriptor is opened for reading, so the holder cannot change the contents through it; [what else it may do](#the-isolation-it-needs) depends on what confines it |
 | `read_write` | 1 | opened for reading and writing, so the holder may change or truncate what it names |
 
 **There is no write-only rung, deliberately.** The pair exists to be put to a

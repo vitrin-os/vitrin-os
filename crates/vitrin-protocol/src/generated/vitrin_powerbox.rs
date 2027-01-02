@@ -452,7 +452,7 @@ pub mod events {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum Mode {
-    /// the descriptor is opened for reading, so the holder cannot change the contents; its mode and dates it may, where it runs as the file's owner
+    /// the descriptor is opened for reading, so the holder cannot change the contents through it; where it runs as the file's owner it may change the file's mode and dates, and may open the file again for writing unless a filesystem ruleset on it refuses that, as the one on a realm does and as nothing does for an agent outside every realm
     Read = 0,
     /// the descriptor is opened for reading and writing, so the holder may change or truncate what it names
     ReadWrite = 1,

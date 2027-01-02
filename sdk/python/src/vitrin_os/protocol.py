@@ -149,7 +149,9 @@ VERB_MASK = int(
 # version" — ended when P2.6.6 landed the core-drawn picker and
 # `crates/vitrin-core/src/grants.rs` added the bit to `SERVED_VERB_BITS`; the
 # reference core serves the verb at version 2 today, so a petition naming it is
-# put to the human there instead of being resolved `unsupported` unasked. Two
+# put to the human there instead of being resolved `unsupported` unasked --
+# except in a session whose realms are not confined well enough to be held to the
+# answer, `--isolation=off` among them (issue #350). Two
 # things to keep straight about it: the considered consent copy for the verb
 # landed at P2.6.8 (issue #192, D-048 — from P2.6.6 to P2.6.8 the card carried
 # a minimum honest line, which is what let the verb be served at all), and

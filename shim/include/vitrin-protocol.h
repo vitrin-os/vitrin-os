@@ -1907,7 +1907,7 @@ static inline bool vitrin_layout_arrange_mode_is_valid(uint32_t v) {
  *
  * Plain enum: a wire value MUST exactly equal one defined entry. */
 typedef enum {
-    /* the descriptor is opened for reading, so the holder cannot change the contents; its mode and dates it may, where it runs as the file's owner */
+    /* the descriptor is opened for reading, so the holder cannot change the contents through it; where it runs as the file's owner it may change the file's mode and dates, and may open the file again for writing unless a filesystem ruleset on it refuses that, as the one on a realm does and as nothing does for an agent outside every realm */
     VITRIN_POWERBOX_MODE_READ = 0,
     /* the descriptor is opened for reading and writing, so the holder may change or truncate what it names */
     VITRIN_POWERBOX_MODE_READ_WRITE = 1,

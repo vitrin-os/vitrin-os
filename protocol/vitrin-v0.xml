@@ -4900,7 +4900,7 @@
         on is prompt noise rather than attenuation. A save-only flow is
         served by read_write.
       </description>
-      <entry name="read" value="0" summary="the descriptor is opened for reading, so the holder cannot change the contents; its mode and dates it may, where it runs as the file's owner"/>
+      <entry name="read" value="0" summary="the descriptor is opened for reading, so the holder cannot change the contents through it; where it runs as the file's owner it may change the file's mode and dates, and may open the file again for writing unless a filesystem ruleset on it refuses that, as the one on a realm does and as nothing does for an agent outside every realm"/>
       <entry name="read_write" value="1" summary="the descriptor is opened for reading and writing, so the holder may change or truncate what it names"/>
     </enum>
 

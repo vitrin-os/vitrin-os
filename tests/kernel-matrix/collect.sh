@@ -55,7 +55,8 @@
 #   9. kernel.release must equal the PINNED release -- booting the wrong image
 #      is the single most plausible way to publish a row about a kernel nobody
 #      ran
-#  10. exactly one startup verdict must be present -- neither zero nor both
+#  10. exactly one startup verdict must be present -- neither zero nor both --
+#      and a refusal must have exited 1
 #  11. every manifest record must produce a row, and every row file must have a
 #      manifest record (full runs only)
 #  12. a run that processed no records at all is a failure, not a pass
@@ -396,6 +397,23 @@ $(tail -n 20 "$log")"
   if [ "$refusals" -ge 1 ] && [ "$admissions" -eq 0 ]; then
     verdict=refused
     verbatim="$(grep -m1 "fatal: this build's isolation floor requires" <<<"$startup")"
+    # The exit status is checked here and deliberately NOT recorded in the row
+    # (issue #310). It is 1 whichever verdict a kernel gets: init.c gives the
+    # startup phase no principal registry, so a session the floor ADMITS is
+    # refused by the auto-approve guard right after and exits 1 as well. A cell
+    # that never differs says nothing about the kernel, and under `verdict:
+    # admitted` it would read as a failure. That is also why the verdict above
+    # comes from the preflight's line, and why an admitted session's status is
+    # not looked at.
+    #
+    # On a refusal it does mean something: this is the only place in the
+    # repository where a real kernel below the floor refuses the shipped binary,
+    # and a refusal that exits 0 tells whatever started `vitrind` that all is
+    # well.
+    local st_startup
+    st_startup="$(phase_status "$log" startup)"
+    [ "$st_startup" = "exit=1" ] \
+      || fail "[$id] \`vitrind\` refused this kernel and then reported $st_startup, not exit=1. A core below the isolation floor must fail, not only say so."
   elif [ "$admissions" -ge 1 ] && [ "$refusals" -eq 0 ]; then
     verdict=admitted
     verbatim="$(grep -m1 'realms will be confined:' <<<"$startup")"

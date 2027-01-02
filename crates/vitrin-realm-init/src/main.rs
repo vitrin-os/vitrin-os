@@ -2293,9 +2293,12 @@ mod tests {
     /// its resolver file anew, and say what the realm has then.
     fn mounted_etc(etc: &Path, root: &Path) -> std::io::Result<Vec<String>> {
         let failed = |fail: Fail| std::io::Error::from_raw_os_error(fail.errno);
+        enter_a_staged_root(root)?;
+        // After it, as `pid_one` does: a descriptor from before the `unshare`
+        // is on the old namespace's mount, and the kernel binds nothing from
+        // there (`EINVAL`).
         let source = Source::open(etc, false).map_err(failed)?;
         let mut entries = etc_entries(etc)?;
-        enter_a_staged_root(root)?;
         // One that goes between the listing and the mount.
         std::fs::write(etc.join("passwd.lock"), "")?;
         let gone = std::fs::symlink_metadata(etc.join("passwd.lock"))?.file_type();

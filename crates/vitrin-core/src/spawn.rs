@@ -7277,9 +7277,10 @@ pub(crate) mod tests {
                 "the journal's writable set is not the one the parent can measure right now"
             );
 
-            // The realm's `/etc` is the host's less its resolver file (#434),
-            // and the helper puts it together entry by entry, so an entry it
-            // lost would show up as an app that fails far from here.
+            // The realm's `/etc` is the host's less its resolver file and the
+            // places that has copies (#434), and the helper puts it together
+            // entry by entry, so an entry it lost would show up as an app that
+            // fails far from here.
             let names = |etc: &str| -> Vec<std::ffi::OsString> {
                 fs::read_dir(etc)
                     .expect("/etc can be listed")
@@ -7289,7 +7290,9 @@ pub(crate) mod tests {
             let realms = names(&format!("/proc/{shim}/root/etc"));
             let resolver = fs::canonicalize("/etc/resolv.conf");
             for name in names("/etc") {
-                let withheld = name.to_string_lossy().contains("resolv.conf")
+                let withheld = name.to_string_lossy().contains("resolv")
+                    || name == "ppp"
+                    || name == "netns"
                     || resolver
                         .as_ref()
                         .is_ok_and(|file| file.starts_with(Path::new("/etc").join(&name)));

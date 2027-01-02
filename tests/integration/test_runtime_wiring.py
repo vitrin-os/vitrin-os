@@ -13,6 +13,11 @@ Every test runs under a hard deadline and reaps its cores; see
 from __future__ import annotations
 
 import hashlib
+import os
+import pathlib
+import shutil
+import signal
+import tempfile
 import time
 import unittest
 
@@ -140,6 +145,48 @@ class ProcessTree(IntegrationTest):
         self.assertTrue(
             any("mock-shi" in name or "shim" in name for name in shims.values()),
             f"the supervisor must fork a shim; the shims found were {shims}",
+        )
+
+
+class LastWords(IntegrationTest):
+    """**Issue #284** -- a realm that dies in bring-up says why, where the
+    operator is looking.
+
+    A confined realm writes to a log file instead of the core's terminal, so a
+    death before its first picture would leave that terminal with a broken pipe
+    and no reason. Here the realm is confined by the shipped core and killed
+    from outside, and its one line has to come out of the core. Nothing else
+    could put it there: the realm does not hold the core's output.
+    """
+
+    LAST_WORDS = "error while loading shared libraries: libgone.so"
+
+    def _wait(self, what: str, met) -> None:
+        deadline = time.monotonic() + 15
+        while not met():
+            self.assertLess(time.monotonic(), deadline, f"timed out waiting for {what}")
+            time.sleep(0.05)
+
+    def test_a_realm_killed_in_bring_up_is_explained_by_the_core(self):
+        work = pathlib.Path(tempfile.mkdtemp(prefix="vitrin-last-words-"))
+        self.addCleanup(shutil.rmtree, work, ignore_errors=True)
+        # A shim that speaks to its log and never to the core, so the realm
+        # stays in bring-up until it is killed.
+        shim = work / "mute-shim"
+        shim.write_text(f"#!/bin/sh\necho '{self.LAST_WORDS}' >&2\nexec sleep 600\n")
+        shim.chmod(0o755)
+
+        core = self.core(shim=shim)
+        self._wait("the realm's last words", lambda: self.LAST_WORDS in core.realm_output())
+        (pid,) = await_shims(core.pid)
+        os.kill(pid, signal.SIGKILL)
+        self._wait("the realm's exit", lambda: "realm_exited" in core.kinds())
+        core.terminate()
+
+        self.assertIn(
+            f"    | {self.LAST_WORDS}\n",
+            core.output(),
+            "the realm died in bring-up and the core did not repeat what it said",
         )
 
 

@@ -2830,11 +2830,21 @@ the realm's own still holds the app.
 
 **Costs, stated:**
 
+- Directories are refused with files. A subtree reaches the asking agent only,
+  so nothing measured above is about it. But one verb carries both asks, and a
+  petition does not say which it will make.
 - A debugging session at `--landlock=off` cannot be handed a file, and the
   integration suite's `VITRIN_LANDLOCK=off` control run fails the gates that
   designate one.
 - The refusal is the same `unsupported` an agent gets for a verb the build does
-  not serve. Which of the two it was is in the core's log, and not on the wire.
+  not serve. But the reference core serves this one, so an agent that knows the
+  build learns from it, without a card being shown, that the session is below the
+  floor.
+
+**What this entry does not do.** It holds the realm and not the asking agent,
+which gets a copy of the same descriptor and runs outside every realm. An agent
+with the operator's uid can open a file it was given to read again for writing,
+at every setting, as it can any other file of that user.
 
 ---
 

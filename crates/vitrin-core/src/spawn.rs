@@ -331,15 +331,14 @@
 //!   trades against -- "a shim that cannot say why it failed to start is
 //!   undebuggable" -- is answered rather than accepted: the helper writes the
 //!   failing mount entry and its errno to that file, and a bring-up failure
-//!   puts the tail of it in the core's log, and in the refusal itself when the
-//!   spawn is what failed.
+//!   puts the tail of it in the core's log.
 //!
 //! # The tail of a dead realm's log: when, and how much
 //!
 //! **When: the realm is over and it never showed anything** (issue #284). What
 //! the core sees of such a death is a broken pipe or an end of stream,
 //! whatever caused it; the cause is in the realm's log. There are three places
-//! it can happen, and each repeats the tail:
+//! it can happen, and each repeats the tail, once:
 //!
 //! - the helper's handshake fails ([`launch_confined`]);
 //! - the shim is gone before `configure` reaches it
@@ -2279,7 +2278,8 @@ where
             // Ended here rather than by that drop, which would come after the
             // log is read: a helper that is still running has not finished it.
             child.end();
-            return Err(log.explain(realm_id, err));
+            log.repeat_last_words(realm_id);
+            return Err(err);
         }
     };
 
@@ -2489,11 +2489,13 @@ impl RealmLog {
         ))
     }
 
-    /// Repeat the end of the log into the core's own output, and return it.
+    /// Repeat the end of the log into the core's own output.
     ///
     /// Everything is in the message and nothing in a field: a field is printed
-    /// after the message, which would put it on the realm's last line.
-    pub(crate) fn repeat_last_words(&self, realm_id: &str) -> Option<String> {
+    /// after the message, which would put it on the realm's last line. For the
+    /// same reason no error carries the tail: what reports an error adds its own
+    /// words to it, and a refused spawn is reported more than once.
+    pub(crate) fn repeat_last_words(&self, realm_id: &str) {
         let path = self.path.display();
         match self.last_words() {
             Ok(Some(tail)) => {
@@ -2502,31 +2504,14 @@ impl RealmLog {
                      like this (the realm wrote these lines, so do not trust what they \
                      claim):\n{tail}"
                 );
-                Some(tail)
             }
-            Ok(None) => None,
+            Ok(None) => {}
             Err(err) => {
                 tracing::error!(
                     "realm {realm_id} died before it had shown anything, and its log, {path}, \
                      cannot be repeated here: {err}"
                 );
-                None
             }
-        }
-    }
-
-    /// [`Self::repeat_last_words`] for a spawn that is being refused: the words
-    /// go onto the refusal too. The runtime directory -- and with it this file
-    /// -- is removed by `RuntimeDirGuard` on the way out, so a caller that only
-    /// ever sees the `SpawnError` would otherwise be reading about a file that
-    /// no longer exists.
-    fn explain(&self, realm_id: &str, err: SpawnError) -> SpawnError {
-        match (self.repeat_last_words(realm_id), err) {
-            (Some(tail), SpawnError::Confinement { class, detail }) => SpawnError::Confinement {
-                class,
-                detail: format!("{detail}; the realm's own last words were:\n{tail}"),
-            },
-            (_, err) => err,
         }
     }
 }
@@ -7456,9 +7441,13 @@ pub(crate) mod tests {
             endless.len()
         );
 
-        // Cut in the middle of a character, and still text.
-        let cut = tail_of("\u{e9}".repeat(REALM_LOG_TAIL_BYTES).as_bytes());
-        assert!(cut.expect("it wrote something").ends_with('\u{e9}'));
+        // Cut in the middle of a character, twice, and still text: the last
+        // letter makes the length odd, so the read starts inside an e-acute,
+        // and the replacement character it earns makes the text too long again.
+        let accents = "\u{e9}".repeat(REALM_LOG_TAIL_BYTES) + "x";
+        let cut = tail_of(accents.as_bytes()).expect("it wrote something");
+        assert!(cut.ends_with("\u{e9}x"));
+        assert!(cut.len() <= REALM_LOG_TAIL_BYTES + REALM_LOG_MARK.len());
 
         // A realm that wrote nothing has no last words to repeat.
         assert_eq!(tail_of(b""), None);
@@ -7492,6 +7481,38 @@ pub(crate) mod tests {
         .unwrap();
         log.last_words().expect_err("a FIFO is not a log");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refused_handshake_repeats_the_helpers_last_words_once() {
+        // The mock shim as the helper: it knows neither the protocol nor its
+        // arguments, says so in one line, and exits. No namespace is needed for
+        // that, so this runs on every machine.
+        let _fd = fd_lock();
+        let mut h = Harness::new("refused-handshake");
+        let mut confinement = h.confinement();
+        confinement.realm_init = mock_shim_bin();
+        let canary = confinement.canaries[0].clone();
+        let words = "vitrin-mock-shim: expected --serve or --app";
+
+        let realm = realm_with_spawn("realm-0", &mock_shim_bin(), &[], &[]);
+        let paths = h.paths().confined(confinement);
+        let capture = LogCapture::install();
+        let err = spawn_realm_with_env(
+            &realm,
+            &paths,
+            &mut h.recorder,
+            SpawnOrigin::Startup,
+            |_| None,
+        )
+        .expect_err("a helper that cannot speak the protocol must be refused");
+        let said = capture.take();
+        let repeats = said.iter().filter(|(_, line)| line.contains(words)).count();
+        assert_eq!(repeats, 1, "{said:?}");
+        // Whoever reports the refusal adds words of its own, which would then
+        // stand on a line that is marked as the realm's.
+        assert!(!err.to_string().contains(words), "{err}");
+        let _ = fs::remove_file(&canary);
     }
 
     #[test]

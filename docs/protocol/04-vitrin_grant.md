@@ -231,7 +231,9 @@ costs was a minimum line until **P2.6.8** (issue #192, D-048) landed the
 considered one. Whether the verb is served remains a deployment's property: a
 deployment with no picker root it can open admits the petition and answers
 each ask `refused(designate_file, internal)` rather than serving a verb with
-nothing behind it.
+nothing behind it, and one whose realms' isolation
+[cannot hold a designated file](13-vitrin_powerbox.md#the-isolation-it-needs)
+to what was approved refuses the petition `unsupported`.
 
 > **It was not, until issue #322, and the record is kept because the failure
 > mode is generic.** This request reached the wire with no dispatch arm behind
@@ -483,7 +485,7 @@ name unchanged. `egress` is the first such entry.
 | `observe_cursor` | 0x8 | **no** — resolves `unsupported` | capture frames that include the human principal's cursor; meaningful only alongside `observe` |
 | `layout_arrange` | 0x10 | yes | arrange the granted realm's view, through the [`vitrin_layout_arrange`](18-vitrin_layout_arrange.md) facet; **one holder per output** — a live grant carrying it, or a petition still pending for it — so a second petition while either exists resolves `layout_held` |
 | `layout_focus` | 0x20 | yes | bind the output to the granted realm and direct the human's input there, through the [`vitrin_layout_focus`](17-vitrin_layout_focus.md) facet |
-| `designate_file` | 0x40 | yes, since P2.6.6 — a deployment with no picker root it can open answers `internal`; the consent copy naming what approving it costs landed at P2.6.8 (D-048) | designate one file to the granted realm and the asking agent, or one directory subtree to the asking agent alone, through the [`vitrin_powerbox`](13-vitrin_powerbox.md) facet; the human picks in the core-drawn picker and what crosses is a **descriptor, never a path**. **A delivered fd cannot be recalled** — see [that page](13-vitrin_powerbox.md#revocation-cannot-recall-a-delivered-descriptor) |
+| `designate_file` | 0x40 | yes, since P2.6.6 — a deployment with no picker root it can open answers `internal`, and a petition is refused `unsupported` where the realms' [isolation cannot hold a designated file](13-vitrin_powerbox.md#the-isolation-it-needs); the consent copy naming what approving it costs landed at P2.6.8 (D-048) | designate one file to the granted realm and the asking agent, or one directory subtree to the asking agent alone, through the [`vitrin_powerbox`](13-vitrin_powerbox.md) facet; the human picks in the core-drawn picker and what crosses is a **descriptor, never a path**. **A delivered fd cannot be recalled** — see [that page](13-vitrin_powerbox.md#revocation-cannot-recall-a-delivered-descriptor) |
 | `egress` | 0x80 | yes, since P2.7.3 — petitioned **alone** and with exactly one `net:` selector or one `egress_template:` name; a deployment with no egress proxy answers `internal` | open one outbound connection to the `host:port` this grant's [`net:` selector](#the-net-resource-prefix) names, or to one its [`egress_template:`](#the-egress_template-resource-prefix) lists, through an out-of-core mediating proxy, using the [`vitrin_egress`](19-vitrin_egress.md) facet. Its connections [end with the grant](19-vitrin_egress.md#what-an-egress-grant-does-not-bound) |
 | `realm_launch` | 0x200 | yes | launch the realm template this grant addresses into a new realm instance, through the [`vitrin_launcher`](16-vitrin_launcher.md) facet |
 
@@ -926,7 +928,11 @@ between the two the consent card named the verb, which is Q13's letter, and
 did not describe it; the considered copy that says what approving it costs is
 now the line the card renders. And the bit alone still admits nothing — a
 deployment with no picker root it can open answers `internal`, loudly, rather
-than serving a verb with no mechanism behind it.
+than serving a verb with no mechanism behind it. Nor is the bit enough to be
+granted: in a session whose realms' isolation
+[cannot hold a designated file](13-vitrin_powerbox.md#the-isolation-it-needs) to
+what was approved, the reference core refuses the petition `unsupported`, whole
+(issue #350, D-058).
 
 **`egress` has left it too**, in three steps: the bit landed first, its facet
 next, and the mechanism last. The reference core makes the staging structural
@@ -1103,7 +1109,7 @@ All outcomes are recoverable: a denial is an answer, not a protocol violation.
 | `denied` | 1 | the human said no, to this petition or to all of them with the dead-man switch |
 | `timed_out` | 2 | the consent prompt expired unanswered; petitioning again later is legal |
 | `unavailable` | 3 | what the petition names is not there: the realm was unknown, vacant, or closed while the petition was pending, or a DNS name an `egress` petition's [`net:` selector](#the-net-resource-prefix) or [`egress_template:` list](#the-egress_template-resource-prefix) carries has no address, or this deployment has no proxy to look it up |
-| `unsupported` | 4 | well-formed but refused by policy: durable rung without provenance, reserved flag set, unserved resource prefix, or a defined verb this deployment does not serve (an *out-of-range* verb bit is instead fatal `invalid_argument`) |
+| `unsupported` | 4 | well-formed but refused by policy: durable rung without provenance, reserved flag set, unserved resource prefix, a defined verb this deployment or resource does not serve, or one this deployment cannot enforce at the isolation its realms run at (an *out-of-range* verb bit is instead fatal `invalid_argument`) |
 | `busy` | 5 | the pending-petition admission cap for this verified identity (across all of its connections) was reached, or the human refused one of its prompts a moment ago; petitioning again later is legal |
 | `layout_held` | 6 | `layout_arrange` is already spoken for on this output — by a live grant carrying it, or by another petition still pending for it |
 

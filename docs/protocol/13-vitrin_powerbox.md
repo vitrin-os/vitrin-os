@@ -44,6 +44,29 @@ human-readable consent copy that names what approving it costs landed at
 P2.6.8 (issue #192, D-048), replacing the minimum line that had named the
 verb without describing it.
 
+### The isolation it needs
+
+**The reference core grants `designate_file` only in a session whose realms are
+confined, by a Landlock ruleset at or above the ABI that build requires**
+(issue #350, D-058). Anywhere else it refuses the petition
+[`unsupported`](./04-vitrin_grant.md#outcome), **whole**, before a human is
+asked. In `vitrind`'s terms that is `--isolation=off`, `--landlock=off`, and a
+`--landlock=abi:N` cap below the floor `--print-floor` prints.
+
+The reason is what a descriptor is. A realm runs as the operator's own uid, so a
+file the human hands over belongs to the realm's user too. A realm that was given
+it read-only can open it again through its own `/proc/self/fd`, this time for
+writing, and the kernel allows that unless a filesystem ruleset on the realm
+refuses it. Without the ruleset the `mode` the human approved binds nothing in the realm,
+and a deployment MUST NOT grant a verb it does not enforce.
+
+**This is the petition's answer and not the ask's**, unlike a missing picker
+root. A missing root is a mechanism that is not there, and `internal` says so
+when it is needed. A grant that nothing enforces should never be held, and a
+human should not be asked to approve one.
+
+### What the reference core dispatches
+
 **The reference core dispatches the facet's messages, and dispatch is the
 weaker half of that claim.** Since issue #322 `vitrind` dispatches
 [`get_powerbox`](./04-vitrin_grant.md#get_powerbox),
@@ -86,7 +109,9 @@ bit alone still admits nothing: an admitted ask is handed to a sink the
 deployment installs, and a deployment with no picker root it can open answers
 `internal`, loudly, rather than serving a verb with no mechanism behind it.
 Forgetting the rest of E2.6 therefore still produces a refusal, not a grant
-nothing enforces.
+nothing enforces. And a session whose realms' isolation
+[cannot hold a designated file](#the-isolation-it-needs) refuses the petition
+before any of that.
 
 This interface's messages are `since="2"`, so they do not exist on a version-1
 connection at all; sending one there is fatal `invalid_opcode`. The verb *bit*
@@ -679,8 +704,9 @@ Direction key: **A→C** agent→core, **C→A** core→agent, **C→S** core→
 2. C→A  vitrin_grant.resolved(unsupported, 0, once, 0)
 ```
 
-Every deployment before P2.6.6, and any deployment that declines the verb now:
-this is the whole interaction. A petition mixing `designate_file` with a
+Every deployment before P2.6.6, and any deployment that declines the verb now,
+the reference core [at an isolation that cannot hold the
+file](#the-isolation-it-needs) included: this is the whole interaction. A petition mixing `designate_file` with a
 served verb is refused **whole**, never narrowed to the served remainder.
 
 ### 2. The served path (the reference core since P2.6.6)

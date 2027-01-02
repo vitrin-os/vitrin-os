@@ -614,8 +614,10 @@ pairing for them, and the refusal terminal carries no designation id to re-pair
 with — so this SDK's blocking one-ask-at-a-time shape is the shape to keep.
 
 Whether a deployment serves `designate.file` at all is a property of that
-deployment (it needs a picker). The reference core has served it since P2.6.6;
-a core without one answers the petition `unsupported`, which is a recoverable
+deployment (it needs a picker, and realms confined well enough to be held to what
+the human approved). The reference core has served it since P2.6.6, and refuses
+it at `--isolation=off` and `--landlock=off`. A core that does not serve it
+answers the petition `unsupported` (`GrantUnsupported`), which is a recoverable
 answer, not a dead socket.
 
 ## Test-vector sharing (decision)
